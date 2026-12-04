@@ -251,7 +251,7 @@ async fn process_group_cleanup_kills_grandchildren_on_timeout() {
         .expect("create scout runner");
 
     let result = runner
-        .probe_background_grandchild(Duration::from_millis(800), CancellationToken::new())
+        .probe_background_grandchild(Duration::from_secs(4), CancellationToken::new())
         .await
         .expect("probe background grandchild timeout");
 
@@ -279,7 +279,9 @@ async fn process_group_cleanup_kills_grandchildren_on_cancellation() {
     let cancel = CancellationToken::new();
     let cancel_trigger = cancel.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // `taskpolicy -b` pins the probe to efficiency cores; leave ample time for the
+        // sandboxed interpreter to start and print the grandchild PID under parallel test load.
+        tokio::time::sleep(Duration::from_secs(3)).await;
         cancel_trigger.cancel();
     });
 
