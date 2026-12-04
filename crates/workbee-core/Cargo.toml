@@ -8,10 +8,21 @@ repository.workspace = true
 description = "Core types, policies, storage, prompt governance, and telemetry schemas for WorkBee"
 
 [dependencies]
+blake3.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+globset.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+ulid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
