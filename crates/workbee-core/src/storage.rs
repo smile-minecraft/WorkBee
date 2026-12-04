@@ -132,6 +132,19 @@ impl StorageLayout {
         checker: &dyn MountChecker,
         fallback_dir: &Path,
     ) -> Result<Self, CoreError> {
+        // The `/Volumes/<Vol>` check below is lexical, so `..` segments could make a mounted
+        // volume vouch for a sibling path on the system disk (e.g. `/Volumes/Ext/../Fake`).
+        if !raw_data_dir.is_absolute()
+            || raw_data_dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(CoreError::Config(format!(
+                "data_dir must be an absolute path without '..' segments: {}",
+                raw_data_dir.display()
+            )));
+        }
+
         if let Some(volume_root) = extract_macos_volume_root(&raw_data_dir) {
             let mounted = if volume_root == Path::new("/Volumes") {
                 false
@@ -402,6 +415,29 @@ mod tests {
             extract_macos_volume_root(Path::new("/Users/smile/.workbee")),
             None
         );
+    }
+
+    #[test]
+    fn data_dir_with_dot_segments_or_relative_path_is_rejected() {
+        let fallback = tempdir().expect("fallback");
+        for raw in [
+            "/Volumes/MountedExt/../WorkBeeFakeSibling/data",
+            "relative/workbee-data",
+        ] {
+            let err = StorageLayout::resolve_with_checker(
+                PathBuf::from(raw),
+                MissingDataDirPolicy::FallbackTmp,
+                RetentionConfig::default(),
+                &FakeMountChecker { mounted: true },
+                fallback.path(),
+            )
+            .expect_err("`..` segments and relative paths must be rejected");
+            assert!(
+                matches!(err, CoreError::Config(_)),
+                "unexpected error for {raw}: {err:?}"
+            );
+        }
+        assert!(!Path::new("/Volumes/WorkBeeFakeSibling").exists());
     }
 
     #[test]
