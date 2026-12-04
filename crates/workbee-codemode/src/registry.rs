@@ -1,0 +1,332 @@
+//! Profile-filtered tool registry and `search_tools` implementation.
+//!
+//! Enforces `docs/workbee-v1-spec.md` §5:
+//! - Only the fixed 2-tool surface (`search_tools` and `execute_code`) is exposed to the LLM.
+//! - `search_tools` filters both `tools.*` and `mcp.<server>.<tool>` by active [`PolicyProfile`]
+//!   and returns at most [`MAX_SEARCH_RESULTS`] (8) concise TypeScript signatures.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use workbee_core::{McpToolKind, PolicyEngine, PolicyProfile};
+
+use crate::MAX_SEARCH_RESULTS;
+
+/// Namespace filter accepted by `search_tools`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolNamespace {
+    Tools,
+    Mcp,
+}
+
+/// Built-in host tools under the `tools.*` namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinTool {
+    ReadFile,
+    SearchText,
+    ListFiles,
+    ReadSkill,
+    ApplyPatch,
+    RunPreset,
+}
+
+impl BuiltinTool {
+    /// All 6 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 6] = [
+        BuiltinTool::ReadFile,
+        BuiltinTool::SearchText,
+        BuiltinTool::ListFiles,
+        BuiltinTool::ReadSkill,
+        BuiltinTool::ApplyPatch,
+        BuiltinTool::RunPreset,
+    ];
+
+    /// JavaScript property name under `tools`.
+    pub fn js_name(self) -> &'static str {
+        match self {
+            Self::ReadFile => "readFile",
+            Self::SearchText => "searchText",
+            Self::ListFiles => "listFiles",
+            Self::ReadSkill => "readSkill",
+            Self::ApplyPatch => "applyPatch",
+            Self::RunPreset => "runPreset",
+        }
+    }
+
+    /// Qualified tool symbol (`tools.<name>`).
+    pub fn qualified_name(self) -> &'static str {
+        match self {
+            Self::ReadFile => "tools.readFile",
+            Self::SearchText => "tools.searchText",
+            Self::ListFiles => "tools.listFiles",
+            Self::ReadSkill => "tools.readSkill",
+            Self::ApplyPatch => "tools.applyPatch",
+            Self::RunPreset => "tools.runPreset",
+        }
+    }
+
+    /// Looks up a built-in tool by its JavaScript method name.
+    pub fn from_js_name(name: &str) -> Option<Self> {
+        match name {
+            "readFile" => Some(Self::ReadFile),
+            "searchText" => Some(Self::SearchText),
+            "listFiles" => Some(Self::ListFiles),
+            "readSkill" => Some(Self::ReadSkill),
+            "applyPatch" => Some(Self::ApplyPatch),
+            "runPreset" => Some(Self::RunPreset),
+            _ => None,
+        }
+    }
+
+    /// Concise TypeScript signature returned by `search_tools`.
+    pub fn ts_signature(self) -> &'static str {
+        match self {
+            Self::ReadFile => {
+                "tools.readFile(args: { path: string, startLine?: number, endLine?: number }): Promise<any>"
+            }
+            Self::SearchText => {
+                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number }): Promise<any>"
+            }
+            Self::ListFiles => {
+                "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<any>"
+            }
+            Self::ReadSkill => "tools.readSkill(args: { name: string }): Promise<any>",
+            Self::ApplyPatch => {
+                "tools.applyPatch(args: { path: string, patch: string }): Promise<any>"
+            }
+            Self::RunPreset => {
+                "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
+            }
+        }
+    }
+
+    /// Short description used for keyword matching in `search_tools`.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::ReadFile => "Read UTF-8 file contents within the workspace",
+            Self::SearchText => "Search text patterns across workspace files",
+            Self::ListFiles => "List workspace files optionally filtered by path or glob",
+            Self::ReadSkill => "Read an explicit named skill document on demand",
+            Self::ApplyPatch => "Apply a patch to a file within allowed scope paths",
+            Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
+        }
+    }
+
+    /// Returns whether this built-in tool is allowed to be exposed under `profile`.
+    ///
+    /// Fail-closed: `applyPatch` is only exposed under [`PolicyProfile::Editor`].
+    pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
+        match self {
+            Self::ReadFile
+            | Self::SearchText
+            | Self::ListFiles
+            | Self::ReadSkill
+            | Self::RunPreset => true,
+            Self::ApplyPatch => matches!(profile, PolicyProfile::Editor),
+        }
+    }
+}
+
+/// Metadata for a registered tool in [`ToolRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolEntry {
+    pub namespace: ToolNamespace,
+    /// Qualified JS symbol (e.g. `tools.readFile` or `mcp.docs.lookup`).
+    pub qualified_name: String,
+    /// Concise TypeScript-style function signature.
+    pub ts_signature: String,
+    /// Concise summary for search ranking.
+    pub summary: String,
+    /// Whether the active `PolicyEngine` permits calling this tool.
+    pub allowed: bool,
+    /// For MCP tools: JS server identifier.
+    pub mcp_server: Option<String>,
+    /// For MCP tools: JS tool identifier.
+    pub mcp_tool: Option<String>,
+    /// For MCP tools: original upstream MCP tool name.
+    pub mcp_raw_tool: Option<String>,
+    /// For MCP tools: resolved classification.
+    pub mcp_kind: Option<McpToolKind>,
+}
+
+/// Request payload for `search_tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchToolsRequest {
+    pub query: String,
+    #[serde(default)]
+    pub namespace: Option<ToolNamespace>,
+}
+
+/// Single hit returned by `search_tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSearchHit {
+    pub name: String,
+    pub namespace: ToolNamespace,
+    pub signature: String,
+    pub summary: String,
+}
+
+/// Response payload for `search_tools` (capped at [`MAX_SEARCH_RESULTS`] = 8 hits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchToolsResponse {
+    pub tools: Vec<ToolSearchHit>,
+    pub total_matches: usize,
+    pub truncated: bool,
+}
+
+/// Lookup result for pre-flight symbol validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolStatus {
+    /// Tool is registered and permitted under the active policy.
+    Allowed,
+    /// Tool is registered, but denied under the active policy.
+    DeniedByProfile,
+    /// Tool does not exist in the registry.
+    Unknown,
+}
+
+/// Deterministic, profile-aware index of all built-in and downstream MCP tools.
+#[derive(Debug, Clone)]
+pub struct ToolRegistry {
+    profile: PolicyProfile,
+    entries: BTreeMap<String, ToolEntry>,
+}
+
+impl ToolRegistry {
+    /// Builds a registry containing all built-in tools filtered by `policy`, plus any
+    /// pre-discovered MCP tool descriptors.
+    pub fn build(policy: &PolicyEngine, mcp_entries: Vec<ToolEntry>) -> Self {
+        let profile = policy.profile();
+        let mut entries = BTreeMap::new();
+
+        for builtin in BuiltinTool::ALL {
+            let allowed = builtin.is_allowed_in_profile(profile);
+            let qualified_name = builtin.qualified_name().to_string();
+            entries.insert(
+                qualified_name.clone(),
+                ToolEntry {
+                    namespace: ToolNamespace::Tools,
+                    qualified_name,
+                    ts_signature: builtin.ts_signature().to_string(),
+                    summary: builtin.summary().to_string(),
+                    allowed,
+                    mcp_server: None,
+                    mcp_tool: None,
+                    mcp_raw_tool: None,
+                    mcp_kind: None,
+                },
+            );
+        }
+
+        for entry in mcp_entries {
+            entries.insert(entry.qualified_name.clone(), entry);
+        }
+
+        Self { profile, entries }
+    }
+
+    /// Returns the active [`PolicyProfile`].
+    pub fn profile(&self) -> PolicyProfile {
+        self.profile
+    }
+
+    /// Checks whether a qualified symbol (`tools.<name>` or `mcp.<server>.<tool>`) is registered
+    /// and permitted under the active policy.
+    pub fn check_symbol(&self, qualified_name: &str) -> SymbolStatus {
+        match self.entries.get(qualified_name) {
+            Some(entry) if entry.allowed => SymbolStatus::Allowed,
+            Some(_) => SymbolStatus::DeniedByProfile,
+            None => SymbolStatus::Unknown,
+        }
+    }
+
+    /// Returns all permitted built-in tools in deterministic order.
+    pub fn allowed_builtins(&self) -> Vec<BuiltinTool> {
+        BuiltinTool::ALL
+            .into_iter()
+            .filter(|t| {
+                self.entries
+                    .get(t.qualified_name())
+                    .is_some_and(|e| e.allowed)
+            })
+            .collect()
+    }
+
+    /// Returns all permitted MCP tool entries in deterministic order.
+    pub fn allowed_mcp_tools(&self) -> Vec<&ToolEntry> {
+        self.entries
+            .values()
+            .filter(|e| e.namespace == ToolNamespace::Mcp && e.allowed)
+            .collect()
+    }
+
+    /// Executes `search_tools`, returning at most [`MAX_SEARCH_RESULTS`] (8) permitted tools.
+    pub fn search(&self, req: &SearchToolsRequest) -> SearchToolsResponse {
+        let terms: Vec<String> = req
+            .query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let mut scored: Vec<(u32, &ToolEntry)> = self
+            .entries
+            .values()
+            .filter(|entry| entry.allowed)
+            .filter(|entry| req.namespace.is_none_or(|ns| entry.namespace == ns))
+            .filter_map(|entry| {
+                if terms.is_empty() {
+                    return Some((1, entry));
+                }
+                let name_lower = entry.qualified_name.to_ascii_lowercase();
+                let sig_lower = entry.ts_signature.to_ascii_lowercase();
+                let summary_lower = entry.summary.to_ascii_lowercase();
+
+                let mut score: u32 = 0;
+                for term in &terms {
+                    if name_lower == *term {
+                        score += 100;
+                    } else if name_lower.contains(term) {
+                        score += 40;
+                    } else if sig_lower.contains(term) {
+                        score += 20;
+                    } else if summary_lower.contains(term) {
+                        score += 10;
+                    } else {
+                        return None;
+                    }
+                }
+                Some((score, entry))
+            })
+            .collect();
+
+        // Deterministic sort: highest score first, then lexicographical by qualified_name.
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
+        });
+
+        let total_matches = scored.len();
+        let truncated = total_matches > MAX_SEARCH_RESULTS;
+        let tools = scored
+            .into_iter()
+            .take(MAX_SEARCH_RESULTS)
+            .map(|(_, entry)| ToolSearchHit {
+                name: entry.qualified_name.clone(),
+                namespace: entry.namespace,
+                signature: entry.ts_signature.clone(),
+                summary: entry.summary.clone(),
+            })
+            .collect();
+
+        SearchToolsResponse {
+            tools,
+            total_matches,
+            truncated,
+        }
+    }
+}
