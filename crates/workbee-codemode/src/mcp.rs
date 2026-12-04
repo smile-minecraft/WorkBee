@@ -1,0 +1,455 @@
+//! Downstream MCP client bridge built on `rmcp`.
+//!
+//! Connects to downstream MCP servers (over stdio child processes or in-process async
+//! transports such as `tokio::io::duplex` for tests), discovers tools, classifies them
+//! fail-closed into [`McpToolKind`], filters them through [`PolicyEngine`], and dispatches
+//! `mcp.<server>.<tool>(args)` calls from the QuickJS sandbox.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::{IntoTransport, TokioChildProcess};
+use rmcp::{ClientHandler, ServiceExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use workbee_core::{McpToolKind, PolicyEngine};
+
+use crate::error::CodeModeError;
+use crate::registry::{ToolEntry, ToolNamespace};
+
+/// Configuration for connecting to a downstream stdio MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerStdioConfig {
+    /// Logical server name exposed under `mcp.<name>.*`.
+    pub name: String,
+    /// Executable path or command name.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional explicit per-tool classification overrides keyed by either
+    /// `"<server>.<tool>"` or `"<tool>"`.
+    #[serde(default)]
+    pub tool_kinds: BTreeMap<String, McpToolKindConfig>,
+}
+
+/// Serializable mirror of [`workbee_core::McpToolKind`] for config files and test fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolKindConfig {
+    ReadOnly,
+    Verification,
+    Mutating,
+}
+
+impl From<McpToolKindConfig> for McpToolKind {
+    fn from(value: McpToolKindConfig) -> Self {
+        match value {
+            McpToolKindConfig::ReadOnly => McpToolKind::ReadOnly,
+            McpToolKindConfig::Verification => McpToolKind::Verification,
+            McpToolKindConfig::Mutating => McpToolKind::Mutating,
+        }
+    }
+}
+
+/// Minimal `rmcp` client handler used by [`McpBridge`].
+#[derive(Debug, Default, Clone)]
+struct WorkbeeMcpClientHandler;
+
+impl ClientHandler for WorkbeeMcpClientHandler {}
+
+/// Discovered downstream MCP tool metadata.
+#[derive(Debug, Clone)]
+pub struct DiscoveredMcpTool {
+    /// Sanitized JS identifier for the server (`mcp.<js_server>.<js_tool>`).
+    pub js_server: String,
+    /// Sanitized JS identifier for the tool.
+    pub js_tool: String,
+    /// Original server name from configuration.
+    pub raw_server: String,
+    /// Original tool name reported by the MCP server.
+    pub raw_tool: String,
+    /// Fail-closed tool classification.
+    pub kind: McpToolKind,
+    /// Concise TypeScript-style signature.
+    pub ts_signature: String,
+    /// Concise description.
+    pub summary: String,
+}
+
+struct ConnectedServer {
+    raw_server: String,
+    service: Mutex<Option<RunningService<RoleClient, WorkbeeMcpClientHandler>>>,
+    tools: BTreeMap<String, DiscoveredMcpTool>,
+}
+
+impl fmt::Debug for ConnectedServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectedServer")
+            .field("raw_server", &self.raw_server)
+            .field("tools", &self.tools.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Manages downstream MCP client connections and exposes profile-filtered tools to QuickJS.
+#[derive(Debug, Default)]
+pub struct McpBridge {
+    servers: BTreeMap<String, ConnectedServer>,
+}
+
+impl McpBridge {
+    /// Creates an empty bridge with no downstream MCP servers.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Connects to a downstream MCP server over stdio using `rmcp`'s [`TokioChildProcess`].
+    pub async fn connect_stdio(
+        &mut self,
+        config: McpServerStdioConfig,
+    ) -> Result<(), CodeModeError> {
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args);
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
+        let transport = TokioChildProcess::new(cmd).map_err(|err| {
+            CodeModeError::Mcp(format!(
+                "failed to spawn MCP server '{}': {err}",
+                config.name
+            ))
+        })?;
+        let overrides: BTreeMap<String, McpToolKind> = config
+            .tool_kinds
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect();
+        self.connect_transport(config.name, transport, overrides)
+            .await
+    }
+
+    /// Connects to a downstream MCP server over any `rmcp` transport (including in-process
+    /// `tokio::io::duplex` streams in tests) and discovers its tools.
+    pub async fn connect_transport<T, E, A>(
+        &mut self,
+        server_name: impl Into<String>,
+        transport: T,
+        tool_kind_overrides: BTreeMap<String, McpToolKind>,
+    ) -> Result<(), CodeModeError>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let raw_server = server_name.into();
+        let js_server = sanitize_js_ident(&raw_server);
+        if js_server.is_empty() {
+            return Err(CodeModeError::Mcp(format!(
+                "invalid MCP server name '{raw_server}'"
+            )));
+        }
+
+        let service = WorkbeeMcpClientHandler
+            .serve(transport)
+            .await
+            .map_err(|err| {
+                CodeModeError::Mcp(format!(
+                    "failed to initialize MCP client for '{raw_server}': {err}"
+                ))
+            })?;
+
+        let raw_tools = service.list_all_tools().await.map_err(|err| {
+            CodeModeError::Mcp(format!(
+                "failed to list tools from MCP server '{raw_server}': {err}"
+            ))
+        })?;
+
+        let mut tools = BTreeMap::new();
+        for tool in raw_tools {
+            let raw_tool = tool.name.to_string();
+            let js_tool = sanitize_js_ident(&raw_tool);
+            if js_tool.is_empty() {
+                continue;
+            }
+            let kind = classify_mcp_tool(&raw_server, &tool, &tool_kind_overrides);
+            let ts_signature = format_mcp_ts_signature(&js_server, &js_tool, &tool);
+            let summary = tool
+                .description
+                .as_deref()
+                .unwrap_or("Downstream MCP tool")
+                .trim()
+                .to_string();
+
+            tools.insert(
+                js_tool.clone(),
+                DiscoveredMcpTool {
+                    js_server: js_server.clone(),
+                    js_tool,
+                    raw_server: raw_server.clone(),
+                    raw_tool,
+                    kind,
+                    ts_signature,
+                    summary,
+                },
+            );
+        }
+
+        self.servers.insert(
+            js_server,
+            ConnectedServer {
+                raw_server,
+                service: Mutex::new(Some(service)),
+                tools,
+            },
+        );
+        Ok(())
+    }
+
+    /// Builds [`ToolEntry`] records for every discovered MCP tool, marking `allowed`
+    /// strictly according to [`PolicyEngine::check_mcp_tool`].
+    pub fn tool_entries(&self, policy: &PolicyEngine) -> Vec<ToolEntry> {
+        let mut entries = Vec::new();
+        for server in self.servers.values() {
+            for tool in server.tools.values() {
+                let allowed = is_mcp_tool_allowed(policy, tool);
+                entries.push(ToolEntry {
+                    namespace: ToolNamespace::Mcp,
+                    qualified_name: format!("mcp.{}.{}", tool.js_server, tool.js_tool),
+                    ts_signature: tool.ts_signature.clone(),
+                    summary: tool.summary.clone(),
+                    allowed,
+                    mcp_server: Some(tool.js_server.clone()),
+                    mcp_tool: Some(tool.js_tool.clone()),
+                    mcp_raw_tool: Some(tool.raw_tool.clone()),
+                    mcp_kind: Some(tool.kind),
+                });
+            }
+        }
+        entries
+    }
+
+    /// Invokes a downstream MCP tool after re-verifying permissions via [`PolicyEngine`]
+    /// (second line of defense, fail-closed).
+    pub async fn call_tool(
+        &self,
+        policy: &PolicyEngine,
+        js_server: &str,
+        js_tool: &str,
+        args: Value,
+    ) -> Result<Value, CodeModeError> {
+        let qualified = format!("mcp.{js_server}.{js_tool}");
+        let server = self
+            .servers
+            .get(js_server)
+            .ok_or_else(|| CodeModeError::PolicyDenied {
+                tool: qualified.clone(),
+                reason: format!("MCP server '{js_server}' is not connected"),
+            })?;
+        let tool = server
+            .tools
+            .get(js_tool)
+            .ok_or_else(|| CodeModeError::PolicyDenied {
+                tool: qualified.clone(),
+                reason: format!("MCP tool '{js_tool}' is not registered on '{js_server}'"),
+            })?;
+
+        if !is_mcp_tool_allowed(policy, tool) {
+            return Err(CodeModeError::PolicyDenied {
+                tool: qualified,
+                reason: format!(
+                    "MCP tool '{}.{}' (kind={:?}) is not permitted under '{:?}' profile",
+                    tool.raw_server,
+                    tool.raw_tool,
+                    tool.kind,
+                    policy.profile()
+                ),
+            });
+        }
+
+        let arguments: Option<Map<String, Value>> = match args {
+            Value::Null => None,
+            Value::Object(map) => Some(map),
+            other => {
+                return Err(CodeModeError::HostToolError {
+                    tool: qualified,
+                    message: format!("MCP tool arguments must be a JSON object, got {other}"),
+                });
+            }
+        };
+
+        let mut params = CallToolRequestParams::new(tool.raw_tool.clone());
+        if let Some(obj) = arguments {
+            params = params.with_arguments(obj);
+        }
+
+        let guard = server.service.lock().await;
+        let service = guard
+            .as_ref()
+            .ok_or_else(|| CodeModeError::Mcp(format!("MCP server '{js_server}' is shut down")))?;
+
+        let result = service.call_tool(params).await.map_err(|err| {
+            CodeModeError::Mcp(format!(
+                "MCP call '{}.{}' failed: {err}",
+                tool.raw_server, tool.raw_tool
+            ))
+        })?;
+
+        call_tool_result_to_json(&qualified, result)
+    }
+
+    /// Gracefully shuts down all connected downstream MCP clients.
+    pub async fn shutdown(&self) {
+        for server in self.servers.values() {
+            let mut guard = server.service.lock().await;
+            if let Some(service) = guard.take() {
+                let _ = service.cancel().await;
+            }
+        }
+    }
+}
+
+/// Fail-closed classification of a downstream MCP tool:
+/// 1. Explicit config override (`"<server>.<tool>"` or `"<tool>"`) wins.
+/// 2. MCP `ToolAnnotations` with `readOnlyHint == true` and `destructiveHint != true` -> `ReadOnly`.
+/// 3. Anything else (missing annotations or ambiguous hints) defaults to `Mutating` (fail-closed).
+pub fn classify_mcp_tool(
+    raw_server: &str,
+    tool: &Tool,
+    overrides: &BTreeMap<String, McpToolKind>,
+) -> McpToolKind {
+    let qualified = format!("{raw_server}.{}", tool.name);
+    if let Some(&kind) = overrides.get(&qualified) {
+        return kind;
+    }
+    if let Some(&kind) = overrides.get(tool.name.as_ref()) {
+        return kind;
+    }
+    if let Some(annotations) = &tool.annotations
+        && annotations.read_only_hint == Some(true)
+        && annotations.destructive_hint != Some(true)
+    {
+        return McpToolKind::ReadOnly;
+    }
+    McpToolKind::Mutating
+}
+
+/// Evaluates [`PolicyEngine::check_mcp_tool`] against canonical names.
+///
+/// For `Editor`, allows either `"<raw_server>.<raw_tool>"`, `"<js_server>.<js_tool>"`,
+/// or `"<raw_tool>"` to match `mcp_allowlist`.
+fn is_mcp_tool_allowed(policy: &PolicyEngine, tool: &DiscoveredMcpTool) -> bool {
+    let raw_qualified = format!("{}.{}", tool.raw_server, tool.raw_tool);
+    let js_qualified = format!("{}.{}", tool.js_server, tool.js_tool);
+    policy.check_mcp_tool(&raw_qualified, tool.kind).is_ok()
+        || policy.check_mcp_tool(&js_qualified, tool.kind).is_ok()
+        || policy.check_mcp_tool(&tool.raw_tool, tool.kind).is_ok()
+}
+
+fn call_tool_result_to_json(
+    qualified: &str,
+    result: CallToolResult,
+) -> Result<Value, CodeModeError> {
+    if result.is_error == Some(true) {
+        let text = extract_text_summary(&result);
+        return Err(CodeModeError::HostToolError {
+            tool: qualified.to_string(),
+            message: if text.is_empty() {
+                "MCP tool returned isError=true".to_string()
+            } else {
+                text
+            },
+        });
+    }
+
+    if let Some(structured) = result.structured_content {
+        return Ok(structured);
+    }
+
+    let text = extract_text_summary(&result);
+    if !text.is_empty() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            return Ok(parsed);
+        }
+        return Ok(Value::String(text));
+    }
+
+    serde_json::to_value(&result.content).map_err(|err| CodeModeError::Mcp(err.to_string()))
+}
+
+fn extract_text_summary(result: &CallToolResult) -> String {
+    let mut parts = Vec::new();
+    for block in &result.content {
+        if let Some(text) = block.as_text() {
+            parts.push(text.text.as_str());
+        }
+    }
+    parts.join("\n")
+}
+
+/// Sanitizes an MCP server or tool name into a valid ASCII JavaScript identifier.
+pub fn sanitize_js_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if idx == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn format_mcp_ts_signature(js_server: &str, js_tool: &str, tool: &Tool) -> String {
+    let mut fields = Vec::new();
+    let required: Vec<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    if let Some(props) = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    {
+        let mut sorted: BTreeMap<&str, &Value> = BTreeMap::new();
+        for (k, v) in props {
+            sorted.insert(k.as_str(), v);
+        }
+        for (prop_name, schema) in sorted {
+            let ts_ty = match schema.get("type").and_then(Value::as_str) {
+                Some("string") => "string",
+                Some("number") | Some("integer") => "number",
+                Some("boolean") => "boolean",
+                Some("array") => "any[]",
+                Some("object") => "Record<string, any>",
+                _ => "any",
+            };
+            let opt = if required.contains(&prop_name) {
+                ""
+            } else {
+                "?"
+            };
+            fields.push(format!("{prop_name}{opt}: {ts_ty}"));
+        }
+    }
+
+    if fields.is_empty() {
+        format!("mcp.{js_server}.{js_tool}(args?: Record<string, any>): Promise<any>")
+    } else {
+        format!(
+            "mcp.{js_server}.{js_tool}(args: {{ {} }}): Promise<any>",
+            fields.join(", ")
+        )
+    }
+}

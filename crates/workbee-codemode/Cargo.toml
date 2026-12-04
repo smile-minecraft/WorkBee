@@ -8,6 +8,17 @@ repository.workspace = true
 description = "Embedded rquickjs Code Mode sandbox, pre-flight checker, and downstream MCP bridge"
 
 [dependencies]
+rmcp.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+workbee-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,263 @@
+//! Async host tool callback trait injected into the Code Mode sandbox.
+//!
+//! `workbee-codemode` never reads files or spawns OS commands directly; callers
+//! (Broker / Agent Loop in production, mock implementations in tests) supply a
+//! [`HostTools`] implementation, while `workbee-codemode` enforces [`PolicyEngine`]
+//! checks before every host invocation.
+
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use workbee_core::PolicyEngine;
+
+use crate::error::CodeModeError;
+
+/// Boxed `Send` future returned by [`HostTools`] methods.
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CodeModeError>> + Send + 'a>>;
+
+/// Arguments for `tools.readFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileRequest {
+    pub path: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
+/// Arguments for `tools.searchText`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchTextRequest {
+    pub query: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+/// Arguments for `tools.listFiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListFilesRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+/// Arguments for `tools.readSkill`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSkillRequest {
+    pub name: String,
+}
+
+/// Arguments for `tools.applyPatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyPatchRequest {
+    pub path: String,
+    pub patch: String,
+}
+
+/// Arguments for `tools.runPreset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPresetRequest {
+    pub preset: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Host-provided async callbacks backing the `tools.*` namespace inside QuickJS.
+///
+/// All calls are first validated against [`PolicyEngine`] by `workbee-codemode` before
+/// delegating to this trait.
+pub trait HostTools: Send + Sync + std::fmt::Debug {
+    fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value>;
+    fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, Value>;
+    fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value>;
+    fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value>;
+    fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
+    fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
+}
+
+/// Enforces the Rust host-layer [`PolicyEngine`] check before dispatching a built-in tool call.
+pub(crate) fn enforce_builtin_policy(
+    policy: &PolicyEngine,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(), CodeModeError> {
+    match tool_name {
+        "readFile" => {
+            let req: ReadFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy
+                .check_read(Path::new(&req.path))
+                .map_err(|err| CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                })?;
+            Ok(())
+        }
+        "searchText" => {
+            let req: SearchTextRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+        "listFiles" => {
+            let req: ListFilesRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+        "readSkill" => {
+            let req: ReadSkillRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            let name = req.name.trim();
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: format!("invalid skill name '{}'", req.name),
+                });
+            }
+            Ok(())
+        }
+        "applyPatch" => {
+            let req: ApplyPatchRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            Ok(())
+        }
+        "runPreset" => {
+            let req: RunPresetRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy
+                .check_run_preset(&req.preset)
+                .map_err(|err| CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                })?;
+            Ok(())
+        }
+        _ => Err(CodeModeError::PolicyDenied {
+            tool: format!("tools.{tool_name}"),
+            reason: "unknown built-in tool".to_string(),
+        }),
+    }
+}
+
+/// Dispatches a validated built-in tool call to [`HostTools`].
+pub(crate) async fn dispatch_builtin_tool(
+    host_tools: &dyn HostTools,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, CodeModeError> {
+    match tool_name {
+        "readFile" => {
+            let req: ReadFileRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.read_file(req).await
+        }
+        "searchText" => {
+            let req: SearchTextRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.search_text(req).await
+        }
+        "listFiles" => {
+            let req: ListFilesRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.list_files(req).await
+        }
+        "readSkill" => {
+            let req: ReadSkillRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.read_skill(req).await
+        }
+        "applyPatch" => {
+            let req: ApplyPatchRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.apply_patch(req).await
+        }
+        "runPreset" => {
+            let req: RunPresetRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.run_preset(req).await
+        }
+        _ => Err(CodeModeError::PolicyDenied {
+            tool: format!("tools.{tool_name}"),
+            reason: "unknown built-in tool".to_string(),
+        }),
+    }
+}

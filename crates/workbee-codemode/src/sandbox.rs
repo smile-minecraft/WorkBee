@@ -1,0 +1,732 @@
+//! Isolated, ephemeral `rquickjs` (QuickJS-NG) sandbox execution engine.
+//!
+//! Enforces `docs/workbee-v1-spec.md` §5.1 and §5.2:
+//! - Every `execute_code` invocation creates a brand-new `AsyncRuntime` and `AsyncContext`
+//!   and drops both immediately upon completion.
+//! - Global scope contains NO `fetch`, `fs`, `process`, `require`, `import`, `eval`,
+//!   `setTimeout`, `setInterval`, or `Proxy`; only policy-filtered `tools.*` and
+//!   `mcp.<server>.<tool>` async functions are injected (and frozen).
+//! - Hard runtime limits:
+//!   1. `set_memory_limit(16 MiB)` -> `CodeModeError::MemoryLimitExceeded` + `sandboxOomKills`
+//!   2. `set_interrupt_handler` (10 s wall-clock + external `CancellationToken`, also
+//!      cancelling in-flight host futures) -> `CodeModeError::Timeout` / `Cancelled`
+//!   3. `max_host_calls = 12` -> immediate abort with `CodeModeError::HostCallLimitExceeded`
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use rquickjs::context::intrinsic;
+use rquickjs::function::{Async, Opt};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, Ctx, Error as JsError, Function, Object, Promise, Value,
+};
+use serde_json::Value as JsonValue;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+use workbee_core::PolicyEngine;
+
+use crate::error::CodeModeError;
+use crate::host::{HostTools, dispatch_builtin_tool, enforce_builtin_policy};
+use crate::mcp::McpBridge;
+use crate::metrics::CodeModeMetricsCollector;
+use crate::registry::{BuiltinTool, ToolEntry, ToolRegistry};
+use crate::{MAX_HOST_CALLS, MAX_SCRIPT_BYTES, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIMEOUT_SECS};
+
+/// Configurable runtime limits for the QuickJS sandbox (defaults match the v1 spec).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    /// Hard QuickJS memory limit in bytes (default: 16 MiB).
+    pub memory_limit_bytes: usize,
+    /// Hard script byte length cap enforced during pre-flight (default: 16 KiB).
+    pub max_script_bytes: usize,
+    /// Maximum host tool / MCP calls allowed per `execute_code` invocation (default: 12).
+    pub max_host_calls: usize,
+    /// Wall-clock timeout per `execute_code` invocation (default: 10 s).
+    pub timeout: Duration,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: SANDBOX_MEMORY_LIMIT_BYTES,
+            max_script_bytes: MAX_SCRIPT_BYTES,
+            max_host_calls: MAX_HOST_CALLS,
+            timeout: Duration::from_secs(SANDBOX_TIMEOUT_SECS),
+        }
+    }
+}
+
+/// Raw execution outcome produced by [`execute_in_sandbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SandboxRunOutput {
+    /// Serialized return value from the async JavaScript snippet.
+    pub output_text: String,
+    /// Number of host calls actually attempted during this invocation.
+    pub host_calls: u32,
+}
+
+/// Safe subset of QuickJS intrinsics (explicitly excludes `Proxy`; `Eval` is required by
+/// QuickJS's internal parser/compiler and the global `eval` function is removed in `harden_globals`).
+type SandboxIntrinsics = (
+    intrinsic::Date,
+    intrinsic::Eval,
+    intrinsic::RegExpCompiler,
+    intrinsic::RegExp,
+    intrinsic::Json,
+    intrinsic::MapSet,
+    intrinsic::TypedArrays,
+    intrinsic::Promise,
+    intrinsic::DOMException,
+);
+
+/// Shared cancellation, limit, and error state for a single `execute_code` run.
+struct ExecState {
+    deadline: Instant,
+    timeout: Duration,
+    max_host_calls: usize,
+    host_calls: AtomicUsize,
+    timed_out: AtomicBool,
+    cancelled: AtomicBool,
+    host_call_exceeded: AtomicBool,
+    timeout_recorded: AtomicBool,
+    oom_recorded: AtomicBool,
+    fatal_error: StdMutex<Option<CodeModeError>>,
+    external_cancel: CancellationToken,
+    exec_cancel: CancellationToken,
+    metrics: Arc<CodeModeMetricsCollector>,
+}
+
+impl ExecState {
+    fn record_timeout_once(&self) {
+        if !self.timeout_recorded.swap(true, Ordering::AcqRel) {
+            self.metrics.record_timeout();
+        }
+    }
+
+    fn record_oom_once(&self) {
+        if !self.oom_recorded.swap(true, Ordering::AcqRel) {
+            self.metrics.record_oom_kill();
+        }
+    }
+
+    fn record_fatal_if_empty(&self, err: CodeModeError) {
+        if let Ok(mut slot) = self.fatal_error.lock()
+            && slot.is_none()
+        {
+            *slot = Some(err);
+        }
+    }
+
+    fn take_fatal(&self) -> Option<CodeModeError> {
+        self.fatal_error.lock().ok().and_then(|mut s| s.take())
+    }
+
+    fn check_and_increment_host_calls(&self) -> Result<(), CodeModeError> {
+        let prev = self.host_calls.fetch_add(1, Ordering::AcqRel);
+        let next = prev + 1;
+        if next > self.max_host_calls {
+            self.host_call_exceeded.store(true, Ordering::Release);
+            self.exec_cancel.cancel();
+            let err = CodeModeError::HostCallLimitExceeded {
+                max_calls: self.max_host_calls,
+            };
+            self.record_fatal_if_empty(CodeModeError::HostCallLimitExceeded {
+                max_calls: self.max_host_calls,
+            });
+            return Err(err);
+        }
+        self.metrics.record_host_calls(1);
+        Ok(())
+    }
+}
+
+/// Input parameters bundled for [`execute_in_sandbox`].
+pub(crate) struct SandboxRunParams {
+    pub code: String,
+    pub config: SandboxConfig,
+    pub policy: Arc<PolicyEngine>,
+    pub registry: ToolRegistry,
+    pub host_tools: Arc<dyn HostTools>,
+    pub mcp_bridge: Arc<McpBridge>,
+    pub metrics: Arc<CodeModeMetricsCollector>,
+    pub external_cancel: CancellationToken,
+}
+
+/// Executes a pre-flight-validated JavaScript snippet inside a brand-new, ephemeral
+/// QuickJS-NG `AsyncRuntime` / `AsyncContext` on a dedicated worker thread.
+pub(crate) async fn execute_in_sandbox(
+    params: SandboxRunParams,
+) -> Result<SandboxRunOutput, CodeModeError> {
+    let SandboxRunParams {
+        code,
+        config,
+        policy,
+        registry,
+        host_tools,
+        mcp_bridge,
+        metrics,
+        external_cancel,
+    } = params;
+    if external_cancel.is_cancelled() {
+        return Err(CodeModeError::Cancelled);
+    }
+
+    let exec_cancel = external_cancel.child_token();
+    let state = Arc::new(ExecState {
+        deadline: Instant::now() + config.timeout,
+        timeout: config.timeout,
+        max_host_calls: config.max_host_calls,
+        host_calls: AtomicUsize::new(0),
+        timed_out: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        host_call_exceeded: AtomicBool::new(false),
+        timeout_recorded: AtomicBool::new(false),
+        oom_recorded: AtomicBool::new(false),
+        fatal_error: StdMutex::new(None),
+        external_cancel: external_cancel.clone(),
+        exec_cancel: exec_cancel.clone(),
+        metrics: Arc::clone(&metrics),
+    });
+
+    // Background watcher cancels in-flight host futures immediately on timeout or external cancel.
+    let watcher_state = Arc::clone(&state);
+    let watcher_done = CancellationToken::new();
+    let watcher_done_child = watcher_done.clone();
+    let watcher = tokio::spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(watcher_state.timeout) => {
+                watcher_state.timed_out.store(true, Ordering::Release);
+                watcher_state.exec_cancel.cancel();
+            }
+            () = watcher_state.external_cancel.cancelled() => {
+                watcher_state.cancelled.store(true, Ordering::Release);
+                watcher_state.exec_cancel.cancel();
+            }
+            () = watcher_done_child.cancelled() => {}
+        }
+    });
+
+    let (tx, rx) = oneshot::channel();
+    let thread_state = Arc::clone(&state);
+
+    let spawn_res = std::thread::Builder::new()
+        .name("workbee-qjs".to_string())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || {
+            let outcome = run_sandbox_thread(
+                code,
+                config,
+                policy,
+                registry,
+                host_tools,
+                mcp_bridge,
+                thread_state,
+            );
+            let _ = tx.send(outcome);
+        });
+
+    if let Err(err) = spawn_res {
+        watcher_done.cancel();
+        watcher.abort();
+        return Err(CodeModeError::RuntimeInit(format!(
+            "failed to spawn QuickJS worker thread: {err}"
+        )));
+    }
+
+    let outcome = rx.await.map_err(|_| {
+        CodeModeError::RuntimeInit("QuickJS worker thread terminated unexpectedly".to_string())
+    })?;
+
+    watcher_done.cancel();
+    let _ = watcher.await;
+
+    outcome
+}
+
+fn run_sandbox_thread(
+    code: String,
+    config: SandboxConfig,
+    policy: Arc<PolicyEngine>,
+    registry: ToolRegistry,
+    host_tools: Arc<dyn HostTools>,
+    mcp_bridge: Arc<McpBridge>,
+    state: Arc<ExecState>,
+) -> Result<SandboxRunOutput, CodeModeError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| {
+            CodeModeError::RuntimeInit(format!("failed to create local async runtime: {err}"))
+        })?;
+
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async move {
+        run_quickjs_async(
+            code, config, policy, registry, host_tools, mcp_bridge, state,
+        )
+        .await
+    })
+}
+
+async fn run_quickjs_async(
+    code: String,
+    config: SandboxConfig,
+    policy: Arc<PolicyEngine>,
+    registry: ToolRegistry,
+    host_tools: Arc<dyn HostTools>,
+    mcp_bridge: Arc<McpBridge>,
+    state: Arc<ExecState>,
+) -> Result<SandboxRunOutput, CodeModeError> {
+    let qjs_rt = AsyncRuntime::new()
+        .map_err(|err| CodeModeError::RuntimeInit(format!("AsyncRuntime::new failed: {err}")))?;
+
+    qjs_rt.set_memory_limit(config.memory_limit_bytes).await;
+    qjs_rt.set_max_stack_size(512 * 1024).await;
+
+    let int_state = Arc::clone(&state);
+    qjs_rt
+        .set_interrupt_handler(Some(Box::new(move || {
+            if int_state.host_call_exceeded.load(Ordering::Acquire) {
+                return true;
+            }
+            if int_state.external_cancel.is_cancelled() {
+                int_state.cancelled.store(true, Ordering::Release);
+                int_state.exec_cancel.cancel();
+                return true;
+            }
+            if Instant::now() >= int_state.deadline {
+                int_state.timed_out.store(true, Ordering::Release);
+                int_state.exec_cancel.cancel();
+                return true;
+            }
+            false
+        })))
+        .await;
+
+    let qjs_ctx = AsyncContext::builder()
+        .with::<SandboxIntrinsics>()
+        .build_async(&qjs_rt)
+        .await
+        .map_err(|err| {
+            CodeModeError::RuntimeInit(format!("AsyncContext::build_async failed: {err}"))
+        })?;
+
+    let allowed_builtins = registry.allowed_builtins();
+    let allowed_mcp: Vec<ToolEntry> = registry.allowed_mcp_tools().into_iter().cloned().collect();
+    let exec_state = Arc::clone(&state);
+
+    let eval_result = qjs_ctx
+        .async_with(async move |ctx| -> Result<String, CodeModeError> {
+            harden_globals(&ctx)?;
+            inject_tools_object(&ctx, &allowed_builtins, &policy, &host_tools, &exec_state)?;
+            inject_mcp_object(&ctx, &allowed_mcp, &policy, &mcp_bridge, &exec_state)?;
+
+            let wrapped = format!("(async function __workbee_entry__() {{\n{code}\n}})()");
+            let promise: Promise<'_> = ctx.eval(wrapped).map_err(|err| {
+                classify_js_error(&ctx, err, &exec_state, config.memory_limit_bytes)
+            })?;
+
+            let value: Value<'_> = promise.into_future().await.map_err(|err| {
+                classify_js_error(&ctx, err, &exec_state, config.memory_limit_bytes)
+            })?;
+
+            js_value_to_output_string(&ctx, value, &exec_state, config.memory_limit_bytes)
+        })
+        .await;
+
+    // Explicitly drop context and runtime before returning so memory is reclaimed immediately.
+    drop(qjs_ctx);
+    drop(qjs_rt);
+
+    match eval_result {
+        Ok(Ok(output_text)) => {
+            // Double-check if a fatal host error or timeout occurred concurrently.
+            if let Some(err) = check_terminal_flags(&state) {
+                return Err(err);
+            }
+            let host_calls = state
+                .host_calls
+                .load(Ordering::Acquire)
+                .min(u32::MAX as usize) as u32;
+            Ok(SandboxRunOutput {
+                output_text,
+                host_calls,
+            })
+        }
+        Ok(Err(err)) => {
+            if let Some(override_err) = check_terminal_flags(&state) {
+                return Err(override_err);
+            }
+            Err(err)
+        }
+        Err(job_err) => {
+            if let Some(override_err) = check_terminal_flags(&state) {
+                return Err(override_err);
+            }
+            let msg = job_err.to_string();
+            if is_oom_message(&msg) {
+                state.record_oom_once();
+                return Err(CodeModeError::MemoryLimitExceeded {
+                    limit_bytes: config.memory_limit_bytes,
+                    detail: msg,
+                });
+            }
+            Err(CodeModeError::JsException(msg))
+        }
+    }
+}
+
+fn check_terminal_flags(state: &ExecState) -> Option<CodeModeError> {
+    if state.host_call_exceeded.load(Ordering::Acquire) {
+        return Some(CodeModeError::HostCallLimitExceeded {
+            max_calls: state.max_host_calls,
+        });
+    }
+    if state.timed_out.load(Ordering::Acquire) {
+        state.record_timeout_once();
+        return Some(CodeModeError::Timeout {
+            timeout_secs: state.timeout.as_secs().max(1),
+        });
+    }
+    if state.cancelled.load(Ordering::Acquire) || state.external_cancel.is_cancelled() {
+        return Some(CodeModeError::Cancelled);
+    }
+    if let Some(fatal) = state.take_fatal() {
+        return Some(fatal);
+    }
+    None
+}
+
+fn harden_globals(ctx: &Ctx<'_>) -> Result<(), CodeModeError> {
+    let globals = ctx.globals();
+    for name in [
+        "eval",
+        "fetch",
+        "fs",
+        "process",
+        "require",
+        "setTimeout",
+        "setInterval",
+        "setImmediate",
+        "clearTimeout",
+        "clearInterval",
+        "queueMicrotask",
+    ] {
+        let _ = globals.remove(name);
+    }
+    Ok(())
+}
+
+fn inject_tools_object<'js>(
+    ctx: &Ctx<'js>,
+    allowed_builtins: &[BuiltinTool],
+    policy: &Arc<PolicyEngine>,
+    host_tools: &Arc<dyn HostTools>,
+    state: &Arc<ExecState>,
+) -> Result<(), CodeModeError> {
+    let tools_obj = Object::new(ctx.clone())
+        .map_err(|err| CodeModeError::RuntimeInit(format!("create tools object failed: {err}")))?;
+
+    for builtin in allowed_builtins {
+        let js_name = builtin.js_name();
+        let policy = Arc::clone(policy);
+        let host_tools = Arc::clone(host_tools);
+        let state = Arc::clone(state);
+
+        let func = Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, raw_args: Opt<Value<'js>>| {
+                let policy = Arc::clone(&policy);
+                let host_tools = Arc::clone(&host_tools);
+                let state = Arc::clone(&state);
+                async move {
+                    state
+                        .check_and_increment_host_calls()
+                        .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
+
+                    let args_json = js_opt_arg_to_json(&ctx, raw_args)
+                        .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
+
+                    if let Err(err) = enforce_builtin_policy(&policy, js_name, &args_json) {
+                        let msg = err.to_string();
+                        state.record_fatal_if_empty(err);
+                        return Err(throw_js_error(&ctx, msg));
+                    }
+
+                    let exec_cancel = state.exec_cancel.clone();
+                    let call_res = tokio::select! {
+                        res = dispatch_builtin_tool(host_tools.as_ref(), js_name, args_json) => res,
+                        () = exec_cancel.cancelled() => {
+                            if state.timed_out.load(Ordering::Acquire) {
+                                Err(CodeModeError::Timeout {
+                                    timeout_secs: state.timeout.as_secs().max(1),
+                                })
+                            } else {
+                                Err(CodeModeError::Cancelled)
+                            }
+                        }
+                    };
+
+                    match call_res {
+                        Ok(val) => json_to_js_value(&ctx, &val)
+                            .map_err(|err| throw_js_error(&ctx, err.to_string())),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            Err(throw_js_error(&ctx, msg))
+                        }
+                    }
+                }
+            }),
+        )
+        .map_err(|err| CodeModeError::RuntimeInit(format!("bind tools.{js_name} failed: {err}")))?;
+
+        tools_obj.set(js_name, func).map_err(|err| {
+            CodeModeError::RuntimeInit(format!("set tools.{js_name} failed: {err}"))
+        })?;
+    }
+
+    freeze_object(ctx, &tools_obj)?;
+    ctx.globals()
+        .set("tools", tools_obj)
+        .map_err(|err| CodeModeError::RuntimeInit(format!("set global tools failed: {err}")))?;
+    Ok(())
+}
+
+fn inject_mcp_object<'js>(
+    ctx: &Ctx<'js>,
+    allowed_mcp: &[ToolEntry],
+    policy: &Arc<PolicyEngine>,
+    mcp_bridge: &Arc<McpBridge>,
+    state: &Arc<ExecState>,
+) -> Result<(), CodeModeError> {
+    let mcp_root = Object::new(ctx.clone())
+        .map_err(|err| CodeModeError::RuntimeInit(format!("create mcp object failed: {err}")))?;
+
+    let mut by_server: BTreeMap<String, Vec<&ToolEntry>> = BTreeMap::new();
+    for entry in allowed_mcp {
+        if let Some(server) = &entry.mcp_server {
+            by_server.entry(server.clone()).or_default().push(entry);
+        }
+    }
+
+    for (server_name, entries) in by_server {
+        let server_obj = Object::new(ctx.clone()).map_err(|err| {
+            CodeModeError::RuntimeInit(format!("create mcp.{server_name} object failed: {err}"))
+        })?;
+
+        for entry in entries {
+            let Some(tool_name) = entry.mcp_tool.clone() else {
+                continue;
+            };
+            let srv = server_name.clone();
+            let tool = tool_name.clone();
+            let policy = Arc::clone(policy);
+            let bridge = Arc::clone(mcp_bridge);
+            let state = Arc::clone(state);
+
+            let func = Function::new(
+                ctx.clone(),
+                Async(move |ctx: Ctx<'js>, raw_args: Opt<Value<'js>>| {
+                    let srv = srv.clone();
+                    let tool = tool.clone();
+                    let policy = Arc::clone(&policy);
+                    let bridge = Arc::clone(&bridge);
+                    let state = Arc::clone(&state);
+                    async move {
+                        state
+                            .check_and_increment_host_calls()
+                            .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
+
+                        let args_json = js_opt_arg_to_json(&ctx, raw_args)
+                            .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
+
+                        let exec_cancel = state.exec_cancel.clone();
+                        let call_res = tokio::select! {
+                            res = bridge.call_tool(&policy, &srv, &tool, args_json) => res,
+                            () = exec_cancel.cancelled() => {
+                                if state.timed_out.load(Ordering::Acquire) {
+                                    Err(CodeModeError::Timeout {
+                                        timeout_secs: state.timeout.as_secs().max(1),
+                                    })
+                                } else {
+                                    Err(CodeModeError::Cancelled)
+                                }
+                            }
+                        };
+
+                        match call_res {
+                            Ok(val) => json_to_js_value(&ctx, &val)
+                                .map_err(|err| throw_js_error(&ctx, err.to_string())),
+                            Err(err) => {
+                                let msg = err.to_string();
+                                if matches!(err, CodeModeError::PolicyDenied { .. }) {
+                                    state.record_fatal_if_empty(err);
+                                }
+                                Err(throw_js_error(&ctx, msg))
+                            }
+                        }
+                    }
+                }),
+            )
+            .map_err(|err| {
+                CodeModeError::RuntimeInit(format!(
+                    "bind mcp.{server_name}.{tool_name} failed: {err}"
+                ))
+            })?;
+
+            server_obj.set(tool_name.as_str(), func).map_err(|err| {
+                CodeModeError::RuntimeInit(format!(
+                    "set mcp.{server_name}.{tool_name} failed: {err}"
+                ))
+            })?;
+        }
+
+        freeze_object(ctx, &server_obj)?;
+        mcp_root
+            .set(server_name.as_str(), server_obj)
+            .map_err(|err| {
+                CodeModeError::RuntimeInit(format!("set mcp.{server_name} failed: {err}"))
+            })?;
+    }
+
+    freeze_object(ctx, &mcp_root)?;
+    ctx.globals()
+        .set("mcp", mcp_root)
+        .map_err(|err| CodeModeError::RuntimeInit(format!("set global mcp failed: {err}")))?;
+    Ok(())
+}
+
+fn freeze_object<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<(), CodeModeError> {
+    let object_ctor: Object<'js> = ctx
+        .globals()
+        .get("Object")
+        .map_err(|err| CodeModeError::RuntimeInit(format!("get Object failed: {err}")))?;
+    let freeze: Function<'js> = object_ctor
+        .get("freeze")
+        .map_err(|err| CodeModeError::RuntimeInit(format!("get Object.freeze failed: {err}")))?;
+    let _: Value<'js> = freeze
+        .call((obj.clone(),))
+        .map_err(|err| CodeModeError::RuntimeInit(format!("Object.freeze failed: {err}")))?;
+    Ok(())
+}
+
+fn js_opt_arg_to_json<'js>(
+    ctx: &Ctx<'js>,
+    raw_args: Opt<Value<'js>>,
+) -> Result<JsonValue, CodeModeError> {
+    let Some(val) = raw_args.0 else {
+        return Ok(JsonValue::Object(serde_json::Map::new()));
+    };
+    if val.is_undefined() || val.is_null() {
+        return Ok(JsonValue::Object(serde_json::Map::new()));
+    }
+    let json_str = ctx
+        .json_stringify(&val)
+        .map_err(|err| CodeModeError::JsException(format!("failed to serialize arguments: {err}")))?
+        .and_then(|s| s.to_string().ok())
+        .unwrap_or_else(|| "{}".to_string());
+    serde_json::from_str(&json_str).map_err(|err| {
+        CodeModeError::JsException(format!("failed to parse serialized arguments: {err}"))
+    })
+}
+
+fn json_to_js_value<'js>(ctx: &Ctx<'js>, value: &JsonValue) -> Result<Value<'js>, CodeModeError> {
+    let raw = serde_json::to_string(value).map_err(|err| {
+        CodeModeError::JsException(format!("serialize host result failed: {err}"))
+    })?;
+    ctx.json_parse(raw).map_err(|err| {
+        CodeModeError::JsException(format!("parse host result into JS failed: {err}"))
+    })
+}
+
+fn js_value_to_output_string<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    state: &ExecState,
+    memory_limit_bytes: usize,
+) -> Result<String, CodeModeError> {
+    if value.is_undefined() {
+        return Ok("null".to_string());
+    }
+    if let Some(s) = value.as_string() {
+        return s
+            .to_string()
+            .map_err(|err| classify_js_error(ctx, err, state, memory_limit_bytes));
+    }
+    match ctx.json_stringify(&value) {
+        Ok(Some(s)) => s
+            .to_string()
+            .map_err(|err| classify_js_error(ctx, err, state, memory_limit_bytes)),
+        Ok(None) => Ok("null".to_string()),
+        Err(err) => Err(classify_js_error(ctx, err, state, memory_limit_bytes)),
+    }
+}
+
+fn throw_js_error(ctx: &Ctx<'_>, msg: String) -> JsError {
+    match rquickjs::String::from_str(ctx.clone(), &msg) {
+        Ok(js_str) => ctx.throw(js_str.into_value()),
+        Err(err) => err,
+    }
+}
+
+fn classify_js_error(
+    ctx: &Ctx<'_>,
+    err: JsError,
+    state: &ExecState,
+    memory_limit_bytes: usize,
+) -> CodeModeError {
+    if let Some(terminal) = check_terminal_flags(state) {
+        return terminal;
+    }
+
+    if matches!(err, JsError::Allocation) {
+        state.record_oom_once();
+        return CodeModeError::MemoryLimitExceeded {
+            limit_bytes: memory_limit_bytes,
+            detail: "QuickJS allocation failed".to_string(),
+        };
+    }
+
+    let caught = ctx.catch();
+    let detail = if let Some(exc) = caught.as_exception() {
+        exc.message().unwrap_or_else(|| format!("{exc:?}"))
+    } else if let Some(s) = caught.as_string() {
+        s.to_string().unwrap_or_else(|_| err.to_string())
+    } else {
+        err.to_string()
+    };
+
+    if is_oom_message(&detail) {
+        state.record_oom_once();
+        return CodeModeError::MemoryLimitExceeded {
+            limit_bytes: memory_limit_bytes,
+            detail,
+        };
+    }
+
+    if detail.to_ascii_lowercase().contains("interrupted") {
+        if state.host_call_exceeded.load(Ordering::Acquire) {
+            return CodeModeError::HostCallLimitExceeded {
+                max_calls: state.max_host_calls,
+            };
+        }
+        if state.timed_out.load(Ordering::Acquire) {
+            state.record_timeout_once();
+            return CodeModeError::Timeout {
+                timeout_secs: state.timeout.as_secs().max(1),
+            };
+        }
+        if state.cancelled.load(Ordering::Acquire) || state.external_cancel.is_cancelled() {
+            return CodeModeError::Cancelled;
+        }
+    }
+
+    CodeModeError::JsException(detail)
+}
+
+fn is_oom_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("out of memory") || lower.contains("allocation failed")
+}

@@ -1,0 +1,175 @@
+//! High-level [`CodeModeEngine`] exposing the fixed 2-tool Code Mode interface
+//! (`search_tools` and `execute_code`), pre-flight validation, sandbox execution,
+//! 6 KB output spill handling, and telemetry accumulation.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use workbee_core::{
+    CodeModeMetrics, PolicyEngine, SessionSpillGuard, SpillOutcome, SpillPreview,
+    fixed_tool_schemas_json,
+};
+
+use crate::error::CodeModeError;
+use crate::host::HostTools;
+use crate::mcp::McpBridge;
+use crate::metrics::CodeModeMetricsCollector;
+use crate::preflight::run_preflight;
+use crate::registry::{SearchToolsRequest, SearchToolsResponse, ToolRegistry};
+use crate::sandbox::{SandboxConfig, SandboxRunParams, execute_in_sandbox};
+
+/// Request payload for `execute_code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteCodeRequest {
+    pub code: String,
+}
+
+/// Output payload returned by a successful `execute_code` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteCodeOutput {
+    /// Result fit within the 6 KiB threshold and is returned inline.
+    Inline(String),
+    /// Result exceeded 6 KiB, was written to the session spill directory, and only
+    /// the 25-line preview, total byte count, and file path are returned inline.
+    Spilled(SpillPreview),
+}
+
+/// Successful response from [`CodeModeEngine::execute_code`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecuteCodeResponse {
+    /// Inline string or spill preview.
+    pub output: ExecuteCodeOutput,
+    /// Number of host calls performed during this execution.
+    pub host_calls: u32,
+}
+
+/// Complete Code Mode execution facade for a single WorkBee session.
+///
+/// Exposes strictly the fixed 2-tool surface (`search_tools` and `execute_code`).
+#[derive(Debug)]
+pub struct CodeModeEngine {
+    policy: Arc<PolicyEngine>,
+    host_tools: Arc<dyn HostTools>,
+    mcp_bridge: Arc<McpBridge>,
+    registry: ToolRegistry,
+    config: SandboxConfig,
+    metrics: Arc<CodeModeMetricsCollector>,
+}
+
+impl CodeModeEngine {
+    /// Creates a new [`CodeModeEngine`] with default spec hard limits
+    /// (16 MiB RAM, 16 KiB script cap, 12 host calls, 10 s timeout).
+    pub fn new(
+        policy: Arc<PolicyEngine>,
+        host_tools: Arc<dyn HostTools>,
+        mcp_bridge: Arc<McpBridge>,
+    ) -> Self {
+        Self::with_config(policy, host_tools, mcp_bridge, SandboxConfig::default())
+    }
+
+    /// Creates a new [`CodeModeEngine`] with explicit [`SandboxConfig`].
+    pub fn with_config(
+        policy: Arc<PolicyEngine>,
+        host_tools: Arc<dyn HostTools>,
+        mcp_bridge: Arc<McpBridge>,
+        config: SandboxConfig,
+    ) -> Self {
+        let mcp_entries = mcp_bridge.tool_entries(&policy);
+        let registry = ToolRegistry::build(&policy, mcp_entries);
+        Self {
+            policy,
+            host_tools,
+            mcp_bridge,
+            registry,
+            config,
+            metrics: Arc::new(CodeModeMetricsCollector::new()),
+        }
+    }
+
+    /// Returns the deterministic JSON schema for the fixed 2-tool surface
+    /// (`search_tools` and `execute_code`), matching `workbee_core::fixed_tool_schemas_json`.
+    pub fn fixed_tool_schemas_json() -> String {
+        fixed_tool_schemas_json()
+    }
+
+    /// Returns the active [`ToolRegistry`].
+    pub fn registry(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
+    /// Returns the active [`SandboxConfig`].
+    pub fn config(&self) -> &SandboxConfig {
+        &self.config
+    }
+
+    /// Returns a snapshot of `RunTelemetry.codeMode` counters accumulated so far.
+    pub fn metrics(&self) -> CodeModeMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Returns the shared metrics collector so callers can inspect or merge counters directly.
+    pub fn metrics_collector(&self) -> Arc<CodeModeMetricsCollector> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Executes the `search_tools` meta-tool against the profile-filtered tool index.
+    ///
+    /// Always returns at most 8 concise TypeScript signatures.
+    pub fn search_tools(&self, req: &SearchToolsRequest) -> SearchToolsResponse {
+        self.metrics.record_search_call();
+        self.registry.search(req)
+    }
+
+    /// Executes the `execute_code` meta-tool:
+    /// 1. Runs zero-side-effect pre-flight validation (failures return
+    ///    `CodeModeError::PreflightRejected` with `consumes_step() == false` and increment
+    ///    `preflightRejects` without incrementing `execCalls`).
+    /// 2. Runs the snippet inside a fresh, ephemeral QuickJS-NG `AsyncContext`.
+    /// 3. Spills outputs exceeding 6 KiB via `spill_guard` (when provided) and increments
+    ///    `outputSpillCount`.
+    pub async fn execute_code(
+        &self,
+        req: &ExecuteCodeRequest,
+        spill_guard: Option<&mut SessionSpillGuard>,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecuteCodeResponse, CodeModeError> {
+        if let Err(rejection) =
+            run_preflight(&req.code, &self.registry, self.config.max_script_bytes)
+        {
+            self.metrics.record_preflight_reject();
+            return Err(CodeModeError::PreflightRejected(rejection));
+        }
+
+        self.metrics.record_exec_call();
+
+        let run = execute_in_sandbox(SandboxRunParams {
+            code: req.code.clone(),
+            config: self.config.clone(),
+            policy: Arc::clone(&self.policy),
+            registry: self.registry.clone(),
+            host_tools: Arc::clone(&self.host_tools),
+            mcp_bridge: Arc::clone(&self.mcp_bridge),
+            metrics: Arc::clone(&self.metrics),
+            external_cancel: cancel_token,
+        })
+        .await?;
+
+        let output = match spill_guard {
+            Some(guard) => match guard.spill_if_needed("execute_code", &run.output_text)? {
+                SpillOutcome::Inline(text) => ExecuteCodeOutput::Inline(text),
+                SpillOutcome::Spilled(preview) => {
+                    self.metrics.record_output_spill();
+                    ExecuteCodeOutput::Spilled(preview)
+                }
+            },
+            None => ExecuteCodeOutput::Inline(run.output_text),
+        };
+
+        Ok(ExecuteCodeResponse {
+            output,
+            host_calls: run.host_calls,
+        })
+    }
+}
