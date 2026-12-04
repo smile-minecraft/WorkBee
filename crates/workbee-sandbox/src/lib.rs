@@ -429,11 +429,14 @@ impl SandboxRunner {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<GrandchildProbeResult, SandboxError> {
-        let script = "import subprocess, time; p = subprocess.Popen(['sleep', '60']); print(p.pid, flush=True); time.sleep(60)";
+        // Fixed internal script (never model-controlled): background a `sleep` grandchild, print
+        // its PID, then block. `/bin/sh` starts in milliseconds even on cold CI runners, unlike
+        // an interpreter that may need seconds to warm up under `taskpolicy -b`.
+        let script = "sleep 60 & echo $!; wait";
         let args = vec!["-c".to_string(), script.to_string()];
         let output = self
             .exec_internal(
-                "python3",
+                "/bin/sh",
                 &args,
                 &BTreeMap::new(),
                 timeout,
