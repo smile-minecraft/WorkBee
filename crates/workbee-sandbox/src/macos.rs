@@ -139,10 +139,11 @@ pub fn build_sandboxed_command(
         .args(args)
         .current_dir(canonical_workspace);
 
+    // `env` is the sanitized child environment from `env::build_child_env`; never inherit the
+    // host environment (it may carry credentials or code-injection variables).
+    cmd.env_clear();
+    cmd.envs(env);
     cmd.env("TMPDIR", &tmp_param);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
 
     Ok((cmd, NetworkIsolationStatus::Enforced))
 }

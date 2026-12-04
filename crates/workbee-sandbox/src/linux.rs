@@ -101,11 +101,12 @@ pub fn build_sandboxed_command(
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args).current_dir(spec.canonical_workspace);
 
+    // `spec.env` is the sanitized child environment from `env::build_child_env`; never inherit
+    // the host environment (it may carry credentials or code-injection variables).
+    cmd.env_clear();
+    cmd.envs(spec.env);
     if let Some(tmp) = spec.canonical_tmp {
         cmd.env("TMPDIR", tmp);
-    }
-    for (k, v) in spec.env {
-        cmd.env(k, v);
     }
 
     install_pre_exec(

@@ -18,6 +18,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use workbee_core::{PolicyProfile, PresetsConfig};
 
+pub mod env;
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -461,7 +462,8 @@ impl SandboxRunner {
         max_output_bytes: usize,
         cancel: CancellationToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let (cmd, network_isolation) = self.build_platform_command(program, args, env)?;
+        let env = env::build_child_env(env)?;
+        let (cmd, network_isolation) = self.build_platform_command(program, args, &env)?;
         let res =
             process::spawn_and_supervise(cmd, program, timeout, max_output_bytes, cancel).await?;
         Ok(SandboxOutput::from_process_result(res, network_isolation))
@@ -558,6 +560,71 @@ mod tests {
         );
         assert_eq!(out.stdout.len(), 64);
         assert!(out.stdout_truncated);
+    }
+
+    #[tokio::test]
+    async fn sandboxed_child_does_not_inherit_host_environment() {
+        let parent = tempdir().expect("parent");
+        let ws = parent.path().join("workspace");
+        let tmp = parent.path().join("tmp");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let cfg = SandboxConfig {
+            profile: PolicyProfile::Editor,
+            workspace_root: ws,
+            session_tmp_dir: Some(tmp),
+            presets: PresetsConfig {
+                editor: vec!["env".to_string()],
+                verifier: Vec::new(),
+            },
+            require_network_isolation: false,
+            linux_limits: LinuxResourceLimits::default(),
+        };
+        let runner = SandboxRunner::new(cfg).expect("editor runner");
+
+        let mut req = PresetRequest::new("env", Vec::new());
+        req.env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            "/tmp/shared-target".to_string(),
+        );
+        let out = runner
+            .run_preset(&req, CancellationToken::new())
+            .await
+            .expect("run env");
+        assert!(
+            out.success(),
+            "env failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let keys: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert!(keys.contains(&"CARGO_TARGET_DIR"), "keys: {keys:?}");
+        assert!(keys.contains(&"PATH"), "keys: {keys:?}");
+        for key in keys {
+            assert!(
+                env::INHERITED_ENV_KEYS.contains(&key)
+                    || env::ALLOWED_CALLER_ENV_KEYS.contains(&key)
+                    || key == "TMPDIR"
+                    // Injected by macOS libSystem for every process; carries no host data.
+                    || key == "__CF_USER_TEXT_ENCODING",
+                "unexpected inherited environment variable {key}"
+            );
+        }
+
+        let mut denied = PresetRequest::new("env", Vec::new());
+        denied.env.insert(
+            "DYLD_INSERT_LIBRARIES".to_string(),
+            "/tmp/x.dylib".to_string(),
+        );
+        assert!(matches!(
+            runner.run_preset(&denied, CancellationToken::new()).await,
+            Err(SandboxError::InvalidArgument { .. })
+        ));
     }
 
     #[tokio::test]
