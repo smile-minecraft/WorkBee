@@ -1,0 +1,359 @@
+//! Defense-in-depth preset allowlist validation and argument sanitization.
+//!
+//! Even if a caller (such as Broker) has already checked [`workbee_core::PolicyEngine::check_run_preset`],
+//! `workbee-sandbox` re-validates every preset against [`PresetAllowlist`], parses it into an explicit
+//! `(program, args)` vector without invoking a shell, and checks extra arguments against dangerous flags,
+//! path traversal (`../`), symlink escapes, and sensitive file patterns.
+
+use std::path::Path;
+
+use workbee_core::{
+    PolicyProfile, PresetAllowlist, PresetsConfig, is_sensitive_path, resolve_and_validate_path,
+};
+
+use crate::error::SandboxError;
+
+/// Shell executables forbidden as preset entrypoints.
+const FORBIDDEN_SHELLS: [&str; 12] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "pwsh",
+    "powershell",
+    "cmd",
+];
+
+/// Shell metacharacters forbidden inside preset definitions.
+const FORBIDDEN_PRESET_CHARS: [char; 14] = [
+    ';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r', '\0', '"', '\'',
+];
+
+/// Validated executable program and argument vector ready for OS sandboxing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPreset {
+    /// Original normalized preset name (e.g. `"git diff"`).
+    pub preset: String,
+    /// Executable program name (never a shell).
+    pub program: String,
+    /// Complete argv tail (preset subcommands followed by validated caller extra arguments).
+    pub args: Vec<String>,
+}
+
+/// Validates `preset` and `extra_args` against `profile`, `presets_config`, and `canonical_workspace`.
+///
+/// Guarantees:
+/// 1. `preset` is present in [`PresetAllowlist::for_profile`].
+/// 2. `preset` contains no shell metacharacters and never invokes a shell executable.
+/// 3. `extra_args` contain no NUL bytes, no blocked code-execution flags for known tools, and no
+///    path-like arguments escaping `canonical_workspace` or targeting sensitive files.
+pub fn validate_and_resolve_preset(
+    profile: PolicyProfile,
+    presets_config: &PresetsConfig,
+    canonical_workspace: &Path,
+    preset: &str,
+    extra_args: &[String],
+) -> Result<ResolvedPreset, SandboxError> {
+    let trimmed = preset.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| FORBIDDEN_PRESET_CHARS.contains(&c)) {
+        return Err(SandboxError::InvalidPreset(preset.to_string()));
+    }
+
+    let allowlist = PresetAllowlist::for_profile(profile, presets_config);
+    if !allowlist.is_allowed(trimmed) {
+        return Err(SandboxError::PresetDenied {
+            profile,
+            preset: trimmed.to_string(),
+        });
+    }
+
+    let mut tokens = trimmed.split_whitespace();
+    let Some(program) = tokens.next() else {
+        return Err(SandboxError::InvalidPreset(preset.to_string()));
+    };
+
+    if is_forbidden_shell(program) {
+        return Err(SandboxError::InvalidPreset(trimmed.to_string()));
+    }
+
+    let mut args: Vec<String> = tokens.map(ToOwned::to_owned).collect();
+
+    validate_extra_args(program, canonical_workspace, extra_args)?;
+    args.extend(extra_args.iter().cloned());
+
+    Ok(ResolvedPreset {
+        preset: trimmed.to_string(),
+        program: program.to_string(),
+        args,
+    })
+}
+
+fn is_forbidden_shell(program: &str) -> bool {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    FORBIDDEN_SHELLS.contains(&base.as_str())
+}
+
+fn validate_extra_args(
+    program: &str,
+    canonical_workspace: &Path,
+    extra_args: &[String],
+) -> Result<(), SandboxError> {
+    let base_prog = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+
+    let mut after_double_dash = false;
+
+    for arg in extra_args {
+        if arg.contains('\0') {
+            return Err(SandboxError::InvalidArgument {
+                arg: arg.clone(),
+                reason: "argument contains NUL byte".to_string(),
+            });
+        }
+
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+
+        if !after_double_dash && arg.starts_with('-') {
+            check_dangerous_flag(&base_prog, arg)?;
+            if let Some((_, val)) = arg.split_once('=') {
+                validate_value_if_path_like(canonical_workspace, val, arg)?;
+            }
+            continue;
+        }
+
+        validate_value_if_path_like(canonical_workspace, arg, arg)?;
+    }
+
+    Ok(())
+}
+
+/// Blocks high-risk flags on known developer tools that could override execution hooks,
+/// escape the workspace directory, or spawn arbitrary external commands.
+fn check_dangerous_flag(program: &str, flag: &str) -> Result<(), SandboxError> {
+    let flag_name = flag.split('=').next().unwrap_or(flag);
+
+    let blocked = match program {
+        "git" => {
+            matches!(
+                flag_name,
+                "-c" | "-C"
+                    | "--config-env"
+                    | "--exec-path"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--upload-pack"
+                    | "--receive-pack"
+                    | "--ext-diff"
+            ) || flag.starts_with("-c") && flag.len() > 2
+                || flag.starts_with("-C") && flag.len() > 2
+        }
+        "rg" | "ripgrep" => matches!(flag_name, "--pre" | "--pre-glob"),
+        "cargo" => matches!(flag_name, "--config" | "--manifest-path" | "--target-dir"),
+        _ => false,
+    };
+
+    if blocked {
+        return Err(SandboxError::InvalidArgument {
+            arg: flag.to_string(),
+            reason: format!("flag '{flag_name}' is disallowed for preset program '{program}'"),
+        });
+    }
+
+    Ok(())
+}
+
+/// Checks whether `value` looks like a filesystem path (or matches an existing entry or sensitive
+/// pattern inside `canonical_workspace`) and validates it through `resolve_and_validate_path`.
+fn validate_value_if_path_like(
+    canonical_workspace: &Path,
+    value: &str,
+    original_arg: &str,
+) -> Result<(), SandboxError> {
+    if value.is_empty() {
+        return Ok(());
+    }
+
+    let path = Path::new(value);
+
+    // Block tilde expansion attempts or Windows-style backslash traversal explicitly.
+    if value == "~" || value.starts_with("~/") || value.contains('\\') {
+        return Err(SandboxError::InvalidArgument {
+            arg: original_arg.to_string(),
+            reason: "home-directory or backslash path forms are disallowed".to_string(),
+        });
+    }
+
+    // Always block sensitive names even when passed as bare filenames (e.g. `.env`, `secret.txt`).
+    if is_sensitive_path(path) {
+        return Err(SandboxError::InvalidArgument {
+            arg: original_arg.to_string(),
+            reason: "sensitive path pattern is blocked".to_string(),
+        });
+    }
+
+    let looks_like_path = value.contains('/')
+        || value == ".."
+        || value.contains("..")
+        || value.starts_with('.')
+        || path.is_absolute()
+        || std::fs::symlink_metadata(canonical_workspace.join(value)).is_ok();
+
+    if looks_like_path {
+        resolve_and_validate_path(canonical_workspace, path).map_err(|err| {
+            SandboxError::InvalidArgument {
+                arg: original_arg.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn scout_rejects_non_allowlisted_and_shell_presets() {
+        let ws = tempdir().expect("ws");
+        let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
+        let cfg = PresetsConfig {
+            editor: vec!["sh -c".to_string(), "cargo test".to_string()],
+            verifier: vec!["bash".to_string()],
+        };
+
+        assert!(
+            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "rg", &[]).is_ok()
+        );
+        assert!(
+            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "git diff", &[])
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "cargo test", &[]),
+            Err(SandboxError::PresetDenied { .. })
+        ));
+        assert!(matches!(
+            validate_and_resolve_preset(PolicyProfile::Editor, &cfg, &canonical, "sh -c", &[]),
+            Err(SandboxError::InvalidPreset(_))
+        ));
+        assert!(matches!(
+            validate_and_resolve_preset(PolicyProfile::Verifier, &cfg, &canonical, "bash", &[]),
+            Err(SandboxError::InvalidPreset(_))
+        ));
+        assert!(matches!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "rg; rm -rf /",
+                &[]
+            ),
+            Err(SandboxError::InvalidPreset(_))
+        ));
+    }
+
+    #[test]
+    fn blocks_traversal_symlink_escape_sensitive_files_and_dangerous_flags() {
+        let parent = tempdir().expect("parent");
+        let ws = parent.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir");
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}").expect("write");
+
+        let outside = parent.path().join("outside.txt");
+        std::fs::write(&outside, "secret").expect("write outside");
+        symlink(&outside, ws.join("escape_link")).expect("symlink");
+
+        let canonical = std::fs::canonicalize(&ws).expect("canonical");
+        let cfg = PresetsConfig::default();
+
+        // Legitimate arguments pass.
+        let resolved = validate_and_resolve_preset(
+            PolicyProfile::Scout,
+            &cfg,
+            &canonical,
+            "rg",
+            &["fn ok".to_string(), "src/lib.rs".to_string()],
+        )
+        .expect("valid rg");
+        assert_eq!(resolved.program, "rg");
+        assert_eq!(resolved.args, vec!["fn ok", "src/lib.rs"]);
+
+        // Traversal blocked.
+        assert!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "rg",
+                &["../outside.txt".to_string()],
+            )
+            .is_err()
+        );
+
+        // Bare symlink at workspace root escaping outside is blocked.
+        assert!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "rg",
+                &["escape_link".to_string()],
+            )
+            .is_err()
+        );
+
+        // Sensitive path blocked.
+        assert!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "rg",
+                &[".env".to_string()],
+            )
+            .is_err()
+        );
+
+        // Dangerous flags blocked.
+        assert!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "git diff",
+                &["-c".to_string(), "core.pager=sh".to_string()],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &canonical,
+                "rg",
+                &["--pre=sh".to_string(), "foo".to_string()],
+            )
+            .is_err()
+        );
+    }
+}

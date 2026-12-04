@@ -43,8 +43,10 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+libc.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio-util.workspace = true
 workbee-acp.workspace = true
 workbee-broker.workspace = true
 workbee-codemode.workspace = true
