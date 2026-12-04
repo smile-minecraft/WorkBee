@@ -1,6 +1,53 @@
-//! Core types, policy profiles, configuration, storage governance, and shared v1 schemas.
+//! Core types, configuration, external-drive mount safety, policy & path guard,
+//! deterministic KV-cache frozen prefix, weak-model guardrails, spill protection,
+//! and shared v1 telemetry/transcript contracts for WorkBee.
 
 use serde::{Deserialize, Serialize};
+
+pub mod config;
+pub mod error;
+pub mod guard;
+pub mod policy;
+pub mod prompt;
+pub mod spill;
+pub mod storage;
+pub mod telemetry;
+pub mod transcript;
+
+pub use config::{
+    ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides, LimitsConfig, LoadedConfig,
+    MissingDataDirPolicy, PresetsConfig, RetentionConfig, RulesConfig, StorageConfig,
+    TranscriptsMode, WorkbeeConfig, expand_tilde,
+};
+pub use error::CoreError;
+pub use guard::{
+    DEFAULT_LOOP_BREAKER_THRESHOLD, DEFAULT_NOOP_THRESHOLD, LoopBreaker, LoopBreakerDecision,
+    NoOpDecision, NoOpGuard, error_fingerprint, normalize_error,
+};
+pub use policy::{
+    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, is_sensitive_path,
+    resolve_and_validate_path,
+};
+pub use prompt::{
+    BYTES_PER_TOKEN, DEFAULT_SYSTEM_PROMPT, DynamicTaskPrompt, FrozenPrefix, LoadedRules,
+    LoadedSkill, PrefixCheckResult, PrefixHashGuard, RulesSource, canonicalize_json,
+    estimate_tokens, fixed_tool_schemas_json, format_blake3_hash, load_explicit_skills,
+    load_project_rules, truncate_to_tokens,
+};
+pub use spill::{
+    DEFAULT_PREVIEW_LINES, DEFAULT_SPILL_THRESHOLD_BYTES, SessionSpillGuard, SpillOutcome,
+    SpillPreview,
+};
+pub use storage::{
+    EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
+    extract_macos_volume_root,
+};
+pub use telemetry::{
+    CacheMetrics, CodeModeMetrics, GuardrailMetrics, RunTelemetry, TelemetryAppendResult,
+    TelemetryWriter, TokenMetrics, generate_run_id, generate_session_id, is_valid_blake3_hash,
+    is_valid_run_id,
+};
+pub use transcript::{TranscriptEntry, TranscriptWriter, should_persist_transcript};
 
 /// Shared telemetry and transcript schema version aligned with SmileWork v0.5.
 pub const SCHEMA_VERSION: u32 = 1;

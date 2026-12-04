@@ -33,9 +33,22 @@ agent-client-protocol = { version = "5.6", default-features = false, features = 
 tokio = { version = "1.54", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "1.2"
 clap = { version = "4.6", features = ["derive", "env"] }
 anyhow = "1.0"
+thiserror = "2.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# Core utilities
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7.0"
+globset = { version = "0.4", features = ["serde1"] }
+libc = "0.2"
+ulid = "3.0"
+
+# Testing
+tempfile = "3.27"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

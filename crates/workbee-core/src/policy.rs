@@ -1,0 +1,548 @@
+//! Fail-closed permission profiles, path canonicalization guard, and preset allowlists.
+//!
+//! Enforces `docs/workbee-v1-spec.md` §4.1 and §4.2 at the Rust host boundary.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+
+use crate::PolicyProfile;
+use crate::config::PresetsConfig;
+use crate::error::CoreError;
+
+/// Fixed command presets permitted under [`PolicyProfile::Scout`].
+pub const SCOUT_PRESETS: [&str; 4] = ["rg", "git status", "git diff", "git log"];
+
+/// Command preset allowlist derived from [`PolicyProfile`] and [`PresetsConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetAllowlist {
+    profile: PolicyProfile,
+    allowed: BTreeSet<String>,
+}
+
+impl PresetAllowlist {
+    /// Builds an allowlist for `profile`.
+    ///
+    /// For [`PolicyProfile::Scout`], configured presets are ignored and only [`SCOUT_PRESETS`]
+    /// are permitted (fail-closed).
+    pub fn for_profile(profile: PolicyProfile, config: &PresetsConfig) -> Self {
+        let allowed = match profile {
+            PolicyProfile::Scout => SCOUT_PRESETS.iter().map(|s| (*s).to_string()).collect(),
+            PolicyProfile::Editor => config
+                .editor
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            PolicyProfile::Verifier => config
+                .verifier
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        Self { profile, allowed }
+    }
+
+    /// Returns the profile this allowlist applies to.
+    pub fn profile(&self) -> PolicyProfile {
+        self.profile
+    }
+
+    /// Returns `true` if `preset` is allowed.
+    pub fn is_allowed(&self, preset: &str) -> bool {
+        self.allowed.contains(preset.trim())
+    }
+
+    /// Returns the sorted set of allowed preset names.
+    pub fn allowed_presets(&self) -> &BTreeSet<String> {
+        &self.allowed
+    }
+}
+
+/// Classification of upstream MCP tools for profile filtering (§4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpToolKind {
+    ReadOnly,
+    Verification,
+    Mutating,
+}
+
+/// Configuration for building a [`PolicyEngine`].
+#[derive(Debug, Clone)]
+pub struct PolicyConfig {
+    pub profile: PolicyProfile,
+    pub worktree_root: PathBuf,
+    pub scope_paths: Vec<String>,
+    pub session_temp_dir: Option<PathBuf>,
+    pub allow_in_place: bool,
+    pub allow_network: bool,
+    pub presets: PresetsConfig,
+    pub mcp_allowlist: BTreeSet<String>,
+}
+
+impl PolicyConfig {
+    /// Creates a fail-closed default `scout` policy rooted at `worktree_root`.
+    pub fn scout(worktree_root: PathBuf) -> Self {
+        Self {
+            profile: PolicyProfile::Scout,
+            worktree_root,
+            scope_paths: Vec::new(),
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+        }
+    }
+}
+
+/// Host-side policy and path validation engine.
+#[derive(Debug, Clone)]
+pub struct PolicyEngine {
+    profile: PolicyProfile,
+    canonical_worktree_root: PathBuf,
+    canonical_session_temp_dir: Option<PathBuf>,
+    scope_set: GlobSet,
+    has_scope_paths: bool,
+    allow_in_place: bool,
+    allow_network: bool,
+    preset_allowlist: PresetAllowlist,
+    mcp_allowlist: BTreeSet<String>,
+}
+
+impl PolicyEngine {
+    /// Constructs a [`PolicyEngine`], canonicalizing `worktree_root` and compiling `scope_paths`.
+    pub fn new(config: PolicyConfig) -> Result<Self, CoreError> {
+        let canonical_worktree_root =
+            std::fs::canonicalize(&config.worktree_root).map_err(|source| CoreError::Io {
+                path: config.worktree_root.clone(),
+                source,
+            })?;
+
+        let canonical_session_temp_dir = match config.session_temp_dir {
+            Some(dir) => Some(
+                std::fs::canonicalize(&dir)
+                    .map_err(|source| CoreError::Io { path: dir, source })?,
+            ),
+            None => None,
+        };
+
+        let mut builder = GlobSetBuilder::new();
+        let mut has_scope_paths = false;
+        for raw_pattern in &config.scope_paths {
+            let trimmed = raw_pattern.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let glob = Glob::new(trimmed).map_err(|source| CoreError::InvalidScopeGlob {
+                pattern: trimmed.to_string(),
+                source,
+            })?;
+            builder.add(glob);
+            has_scope_paths = true;
+        }
+        let scope_set = builder
+            .build()
+            .map_err(|source| CoreError::InvalidScopeGlob {
+                pattern: config.scope_paths.join(","),
+                source,
+            })?;
+
+        let preset_allowlist = PresetAllowlist::for_profile(config.profile, &config.presets);
+        let allow_network = match config.profile {
+            PolicyProfile::Scout | PolicyProfile::Verifier => false,
+            PolicyProfile::Editor => config.allow_network,
+        };
+
+        Ok(Self {
+            profile: config.profile,
+            canonical_worktree_root,
+            canonical_session_temp_dir,
+            scope_set,
+            has_scope_paths,
+            allow_in_place: config.allow_in_place,
+            allow_network,
+            preset_allowlist,
+            mcp_allowlist: config.mcp_allowlist,
+        })
+    }
+
+    /// Returns the active [`PolicyProfile`].
+    pub fn profile(&self) -> PolicyProfile {
+        self.profile
+    }
+
+    /// Returns the canonicalized `worktree_root`.
+    pub fn worktree_root(&self) -> &Path {
+        &self.canonical_worktree_root
+    }
+
+    /// Returns whether in-place editing (without a separate worktree) was explicitly enabled.
+    pub fn allow_in_place(&self) -> bool {
+        self.allow_in_place
+    }
+
+    /// Returns whether outbound network access is permitted.
+    pub fn allows_network(&self) -> bool {
+        self.allow_network
+    }
+
+    /// Returns the active command [`PresetAllowlist`].
+    pub fn preset_allowlist(&self) -> &PresetAllowlist {
+        &self.preset_allowlist
+    }
+
+    /// Validates a file read against `worktree_root` and sensitive-path rules.
+    ///
+    /// Returns the canonicalized absolute path on success.
+    pub fn check_read(&self, path: &Path) -> Result<PathBuf, CoreError> {
+        resolve_and_validate_path(&self.canonical_worktree_root, path)
+    }
+
+    /// Validates a file write according to the active [`PolicyProfile`].
+    ///
+    /// - `Scout`: always denied.
+    /// - `Editor`: must be strictly inside `worktree_root`, non-sensitive, and match `scope_paths`.
+    /// - `Verifier`: must be strictly inside `session_temp_dir` and non-sensitive.
+    pub fn check_write(&self, path: &Path) -> Result<PathBuf, CoreError> {
+        match self.profile {
+            PolicyProfile::Scout => Err(CoreError::PolicyDenied {
+                profile: "scout".to_string(),
+                reason: "write operations are forbidden in scout profile".to_string(),
+            }),
+            PolicyProfile::Editor => {
+                let resolved = resolve_and_validate_path(&self.canonical_worktree_root, path)?;
+                if !self.has_scope_paths {
+                    return Err(CoreError::OutsideScopePaths { path: resolved });
+                }
+                let rel = resolved
+                    .strip_prefix(&self.canonical_worktree_root)
+                    .map_err(|_| CoreError::PathOutsideRoot {
+                        root: self.canonical_worktree_root.clone(),
+                        path: resolved.clone(),
+                    })?;
+                if !self.scope_set.is_match(rel) {
+                    return Err(CoreError::OutsideScopePaths { path: resolved });
+                }
+                Ok(resolved)
+            }
+            PolicyProfile::Verifier => {
+                let temp_root = self.canonical_session_temp_dir.as_deref().ok_or_else(|| {
+                    CoreError::PolicyDenied {
+                        profile: "verifier".to_string(),
+                        reason: "no session temp directory configured for verifier writes"
+                            .to_string(),
+                    }
+                })?;
+                resolve_and_validate_path(temp_root, path)
+            }
+        }
+    }
+
+    /// Validates whether `preset` may be executed via `run_preset`.
+    pub fn check_run_preset(&self, preset: &str) -> Result<(), CoreError> {
+        if self.preset_allowlist.is_allowed(preset) {
+            Ok(())
+        } else {
+            Err(CoreError::PolicyDenied {
+                profile: format!("{:?}", self.profile).to_lowercase(),
+                reason: format!("preset '{preset}' is not in the allowlist"),
+            })
+        }
+    }
+
+    /// Validates whether an upstream MCP tool may be exposed/invoked under the active profile.
+    pub fn check_mcp_tool(&self, tool_name: &str, kind: McpToolKind) -> Result<(), CoreError> {
+        let allowed = match self.profile {
+            PolicyProfile::Scout => kind == McpToolKind::ReadOnly,
+            PolicyProfile::Editor => self.mcp_allowlist.contains(tool_name),
+            PolicyProfile::Verifier => kind == McpToolKind::Verification,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(CoreError::PolicyDenied {
+                profile: format!("{:?}", self.profile).to_lowercase(),
+                reason: format!("MCP tool '{tool_name}' is not permitted"),
+            })
+        }
+    }
+}
+
+/// Returns `true` if any component of `path` matches sensitive patterns:
+/// `.env*`, `.ssh`, `*secret*`, or `*.pem` (case-insensitive).
+pub fn is_sensitive_path(path: &Path) -> bool {
+    for component in path.components() {
+        let Component::Normal(seg) = component else {
+            continue;
+        };
+        let lower = seg.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with(".env")
+            || lower == ".ssh"
+            || lower.contains("secret")
+            || lower.ends_with(".pem")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `input` relative to `canonical_root`, enforcing canonical containment and blocking
+/// traversal (`../`), symlink escape, dangling symlinks, and sensitive paths.
+pub fn resolve_and_validate_path(
+    canonical_root: &Path,
+    input: &Path,
+) -> Result<PathBuf, CoreError> {
+    if is_sensitive_path(input) {
+        return Err(CoreError::SensitivePathBlocked {
+            path: input.to_path_buf(),
+        });
+    }
+
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        canonical_root.join(input)
+    };
+
+    let resolved = if std::fs::symlink_metadata(&candidate).is_ok() {
+        // Target exists (including symlinks). Canonicalize resolves all symlinks and `..`.
+        std::fs::canonicalize(&candidate).map_err(|_| CoreError::PathOutsideRoot {
+            root: canonical_root.to_path_buf(),
+            path: input.to_path_buf(),
+        })?
+    } else {
+        // Target does not yet exist: reject any `..` traversal in the non-existent tail and
+        // canonicalize the deepest existing ancestor.
+        resolve_nonexistent_path(canonical_root, &candidate, input)?
+    };
+
+    if !resolved.starts_with(canonical_root) {
+        return Err(CoreError::PathOutsideRoot {
+            root: canonical_root.to_path_buf(),
+            path: input.to_path_buf(),
+        });
+    }
+
+    if is_sensitive_path(&resolved) {
+        return Err(CoreError::SensitivePathBlocked { path: resolved });
+    }
+
+    Ok(resolved)
+}
+
+fn resolve_nonexistent_path(
+    canonical_root: &Path,
+    candidate: &Path,
+    original_input: &Path,
+) -> Result<PathBuf, CoreError> {
+    // Normalize lexical components of `candidate` first? No: if any `..` crosses a symlink or
+    // non-existent directory, we must not trust lexical collapse blindly. Reject `..` outright
+    // whenever the target does not exist on disk.
+    if original_input
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::PathOutsideRoot {
+            root: canonical_root.to_path_buf(),
+            path: original_input.to_path_buf(),
+        });
+    }
+
+    let mut tail = Vec::new();
+    let mut cursor = candidate.to_path_buf();
+
+    while std::fs::symlink_metadata(&cursor).is_err() {
+        let Some(name) = cursor.file_name() else {
+            return Err(CoreError::PathOutsideRoot {
+                root: canonical_root.to_path_buf(),
+                path: original_input.to_path_buf(),
+            });
+        };
+        tail.push(name.to_os_string());
+        if !cursor.pop() {
+            return Err(CoreError::PathOutsideRoot {
+                root: canonical_root.to_path_buf(),
+                path: original_input.to_path_buf(),
+            });
+        }
+    }
+
+    let mut resolved = std::fs::canonicalize(&cursor).map_err(|_| CoreError::PathOutsideRoot {
+        root: canonical_root.to_path_buf(),
+        path: original_input.to_path_buf(),
+    })?;
+
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn scout_blocks_all_writes_and_restricts_presets() {
+        let ws = tempdir().expect("ws");
+        let engine = PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).expect("init");
+
+        assert_eq!(engine.profile(), PolicyProfile::Scout);
+        assert!(!engine.allows_network());
+        assert!(engine.check_write(Path::new("src/lib.rs")).is_err());
+
+        for allowed in SCOUT_PRESETS {
+            assert!(engine.check_run_preset(allowed).is_ok());
+        }
+        assert!(engine.check_run_preset("cargo test").is_err());
+        assert!(engine.check_run_preset("rm -rf /").is_err());
+    }
+
+    #[test]
+    fn path_guard_blocks_traversal_symlink_escape_and_sensitive_files() {
+        let parent = tempdir().expect("parent");
+        let ws = parent.path().join("workspace");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}").expect("write main");
+
+        let outside = parent.path().join("outside.txt");
+        std::fs::write(&outside, "secret outside").expect("write outside");
+
+        let escape_link = ws.join("src/escape.txt");
+        symlink(&outside, &escape_link).expect("symlink");
+
+        // Sensitive files inside workspace
+        std::fs::write(ws.join(".env"), "KEY=1").expect("write .env");
+        std::fs::write(ws.join(".env.local"), "KEY=2").expect("write .env.local");
+        std::fs::write(ws.join("my_secret_token.txt"), "tok").expect("write secret");
+        std::fs::write(ws.join("cert.pem"), "pem").expect("write pem");
+        std::fs::create_dir_all(ws.join(".ssh")).expect("mkdir .ssh");
+        std::fs::write(ws.join(".ssh/id_rsa"), "key").expect("write id_rsa");
+
+        // Symlink inside workspace pointing to .env
+        let env_alias = ws.join("src/harmless_name.txt");
+        symlink(ws.join(".env"), &env_alias).expect("symlink .env");
+
+        let engine = PolicyEngine::new(PolicyConfig::scout(ws.clone())).expect("init");
+
+        // Legitimate read passes
+        assert!(engine.check_read(Path::new("src/main.rs")).is_ok());
+
+        // Traversal blocked
+        assert!(engine.check_read(Path::new("../outside.txt")).is_err());
+        assert!(
+            engine
+                .check_read(Path::new("src/../../outside.txt"))
+                .is_err()
+        );
+
+        // Symlink escape blocked
+        assert!(engine.check_read(Path::new("src/escape.txt")).is_err());
+
+        // Sensitive files blocked (direct and via symlink)
+        for bad in [
+            ".env",
+            ".env.local",
+            "my_secret_token.txt",
+            "cert.pem",
+            ".ssh/id_rsa",
+            "src/harmless_name.txt",
+        ] {
+            let err = engine
+                .check_read(Path::new(bad))
+                .expect_err(&format!("{bad} must be blocked"));
+            assert!(
+                matches!(err, CoreError::SensitivePathBlocked { .. }),
+                "expected SensitivePathBlocked for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_enforces_scope_paths_and_new_file_canonicalization() {
+        let ws = tempdir().expect("ws");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+
+        let cfg = PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig {
+                editor: vec!["cargo fmt".to_string(), "cargo check".to_string()],
+                verifier: Vec::new(),
+            },
+            mcp_allowlist: BTreeSet::from(["docs_lookup".to_string()]),
+        };
+        let engine = PolicyEngine::new(cfg).expect("init");
+
+        // New nested file inside scope_paths passes
+        let ok = engine
+            .check_write(Path::new("src/new_mod/file.rs"))
+            .expect("allowed write");
+        assert!(ok.ends_with("src/new_mod/file.rs"));
+
+        // Outside scope_paths rejected
+        assert!(matches!(
+            engine.check_write(Path::new("Cargo.toml")),
+            Err(CoreError::OutsideScopePaths { .. })
+        ));
+
+        // Traversal in non-existent path rejected
+        assert!(
+            engine
+                .check_write(Path::new("src/new_dir/../../Cargo.toml"))
+                .is_err()
+        );
+
+        // Preset allowlist
+        assert!(engine.check_run_preset("cargo fmt").is_ok());
+        assert!(engine.check_run_preset("cargo test").is_err());
+
+        // MCP allowlist
+        assert!(
+            engine
+                .check_mcp_tool("docs_lookup", McpToolKind::ReadOnly)
+                .is_ok()
+        );
+        assert!(
+            engine
+                .check_mcp_tool("other", McpToolKind::ReadOnly)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verifier_writes_only_to_session_temp_dir() {
+        let ws = tempdir().expect("ws");
+        let tmp = tempdir().expect("tmp");
+
+        let cfg = PolicyConfig {
+            profile: PolicyProfile::Verifier,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: Some(tmp.path().to_path_buf()),
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig {
+                editor: Vec::new(),
+                verifier: vec!["cargo test".to_string()],
+            },
+            mcp_allowlist: BTreeSet::new(),
+        };
+        let engine = PolicyEngine::new(cfg).expect("init");
+
+        assert!(engine.check_write(Path::new("report.json")).is_ok());
+        assert!(engine.check_write(&ws.path().join("src/lib.rs")).is_err());
+        assert!(engine.check_run_preset("cargo test").is_ok());
+    }
+}

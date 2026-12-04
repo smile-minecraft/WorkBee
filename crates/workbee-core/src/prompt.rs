@@ -1,0 +1,654 @@
+//! Project rules loading, explicit skill loading, deterministic frozen KV-cache prefix assembly,
+//! and `PrefixHashGuard`.
+//!
+//! Enforces `docs/workbee-v1-spec.md` §6:
+//! - `.workbee/RULES.md` capped at 1,500 tokens (deterministic 4 bytes ≈ 1 token estimator),
+//!   truncating with a warning when exceeded.
+//! - `AGENTS.md` is NEVER loaded by default (only when `rules.fallback_agents_md = true`).
+//! - Explicit skills (at most 2) are loaded from `skill_dirs` for the dynamic tail only.
+//! - Frozen prefix contains Block 1 (System Prompt), Block 2 (fixed 2-tool schema serialized via
+//!   `BTreeMap`), and Block 3 (`.workbee/RULES.md` + shared repo structure summary), strictly free
+//!   of timestamps, `sessionId`, or worktree paths.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::PolicyProfile;
+use crate::config::{RulesConfig, expand_tilde};
+use crate::error::CoreError;
+
+/// Deterministic byte-to-token ratio used for prompt budget estimation (4 bytes ≈ 1 token).
+pub const BYTES_PER_TOKEN: usize = 4;
+
+/// Default frozen Block 1 system prompt shared across all bees in a swarm.
+///
+/// Must never contain timestamps, session IDs, or worktree paths.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are WorkBee, a headless, fail-closed worker agent operating inside a constrained Code Mode sandbox.
+Use `search_tools` to discover permitted capabilities and `execute_code` to batch multi-step tool calls in JavaScript.
+Return concise, factual results grounded strictly in observed files and tool outputs.";
+
+/// Deterministic token estimator (`ceil(bytes / 4)`).
+pub fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(BYTES_PER_TOKEN)
+}
+
+/// Truncates `text` on a valid UTF-8 char boundary so `estimate_tokens(&truncated) <= max_tokens`.
+///
+/// Returns `(truncated_text, was_truncated)`.
+pub fn truncate_to_tokens(text: &str, max_tokens: usize) -> (String, bool) {
+    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (text[..cut].to_string(), true)
+}
+
+/// Formats a raw `blake3::Hash` into the canonical `blake3:<64-char-lowercase-hex>` string.
+pub fn format_blake3_hash(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
+/// Recursively converts any `serde_json::Value` into a deterministic canonical JSON string
+/// where every JSON object's keys are ordered lexicographically via `BTreeMap`.
+pub fn canonicalize_json(value: &Value) -> Result<String, CoreError> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Canonical<'a> {
+        Null,
+        Bool(bool),
+        Number(&'a serde_json::Number),
+        String(&'a str),
+        Array(Vec<Canonical<'a>>),
+        Object(BTreeMap<&'a str, Canonical<'a>>),
+    }
+
+    fn convert(v: &Value) -> Canonical<'_> {
+        match v {
+            Value::Null => Canonical::Null,
+            Value::Bool(b) => Canonical::Bool(*b),
+            Value::Number(n) => Canonical::Number(n),
+            Value::String(s) => Canonical::String(s.as_str()),
+            Value::Array(arr) => Canonical::Array(arr.iter().map(convert).collect()),
+            Value::Object(map) => {
+                let mut sorted = BTreeMap::new();
+                for (k, val) in map {
+                    sorted.insert(k.as_str(), convert(val));
+                }
+                Canonical::Object(sorted)
+            }
+        }
+    }
+
+    let canonical = convert(value);
+    Ok(serde_json::to_string(&canonical)?)
+}
+
+/// Returns the deterministic JSON serialization of the fixed 2-tool Code Mode schema
+/// (`search_tools` and `execute_code`), constructed exclusively with `BTreeMap`.
+pub fn fixed_tool_schemas_json() -> String {
+    let search_tools_props = BTreeMap::from([
+        (
+            "namespace".to_string(),
+            serde_json::json!({
+                "description": "Optional tool namespace filter",
+                "enum": ["tools", "mcp"],
+                "type": "string"
+            }),
+        ),
+        (
+            "query".to_string(),
+            serde_json::json!({
+                "description": "Keyword query to search permitted tools",
+                "type": "string"
+            }),
+        ),
+    ]);
+
+    let search_tools = BTreeMap::from([
+        (
+            "description".to_string(),
+            Value::String(
+                "Search permitted tools in the active profile and return concise signatures (max 8)."
+                    .to_string(),
+            ),
+        ),
+        (
+            "name".to_string(),
+            Value::String("search_tools".to_string()),
+        ),
+        (
+            "parameters".to_string(),
+            serde_json::json!({
+                "additionalProperties": false,
+                "properties": search_tools_props,
+                "required": ["query"],
+                "type": "object"
+            }),
+        ),
+    ]);
+
+    let execute_code_props = BTreeMap::from([(
+        "code".to_string(),
+        serde_json::json!({
+            "description": "Async JavaScript snippet executed in the QuickJS-NG sandbox",
+            "type": "string"
+        }),
+    )]);
+
+    let execute_code = BTreeMap::from([
+        (
+            "description".to_string(),
+            Value::String(
+                "Execute an async JavaScript snippet inside the sandboxed Code Mode runtime."
+                    .to_string(),
+            ),
+        ),
+        (
+            "name".to_string(),
+            Value::String("execute_code".to_string()),
+        ),
+        (
+            "parameters".to_string(),
+            serde_json::json!({
+                "additionalProperties": false,
+                "properties": execute_code_props,
+                "required": ["code"],
+                "type": "object"
+            }),
+        ),
+    ]);
+
+    let tools = Value::Array(vec![
+        serde_json::to_value(search_tools).expect("serialize search_tools schema"),
+        serde_json::to_value(execute_code).expect("serialize execute_code schema"),
+    ]);
+
+    canonicalize_json(&tools).expect("canonicalize fixed tool schemas")
+}
+
+/// Source from which project rules were loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesSource {
+    WorkbeeRules,
+    AgentsMdFallback,
+    None,
+}
+
+/// Loaded and budget-enforced project rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedRules {
+    pub source: RulesSource,
+    pub path: Option<PathBuf>,
+    pub content: String,
+    pub content_hash: String,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Loads project rules according to [`RulesConfig`].
+///
+/// - Reads `<repo_root>/<rules.rules_file>` (default `.workbee/RULES.md`) when present.
+/// - Never reads `AGENTS.md` unless `config.fallback_agents_md` is `true` and `.workbee/RULES.md`
+///   is absent.
+/// - Truncates content to `<= config.rules_max_tokens` and records a warning if truncated.
+pub fn load_project_rules(
+    repo_root: &Path,
+    config: &RulesConfig,
+) -> Result<LoadedRules, CoreError> {
+    let primary_path = repo_root.join(&config.rules_file);
+    let (source, chosen_path) = if primary_path.is_file() {
+        (RulesSource::WorkbeeRules, Some(primary_path))
+    } else if config.fallback_agents_md {
+        let fallback = repo_root.join("AGENTS.md");
+        if fallback.is_file() {
+            (RulesSource::AgentsMdFallback, Some(fallback))
+        } else {
+            (RulesSource::None, None)
+        }
+    } else {
+        (RulesSource::None, None)
+    };
+
+    let Some(path) = chosen_path else {
+        return Ok(LoadedRules {
+            source: RulesSource::None,
+            path: None,
+            content: String::new(),
+            content_hash: format_blake3_hash(b""),
+            estimated_tokens: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        });
+    };
+
+    let raw = std::fs::read_to_string(&path).map_err(|source| CoreError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let (content, truncated) = truncate_to_tokens(&raw, config.rules_max_tokens);
+    let mut warnings = Vec::new();
+    if truncated {
+        warnings.push(format!(
+            "rules file {} exceeded {} tokens (estimated {} tokens) and was truncated",
+            path.display(),
+            config.rules_max_tokens,
+            estimate_tokens(&raw),
+        ));
+    }
+    if source == RulesSource::AgentsMdFallback {
+        warnings.push(format!(
+            "loaded fallback AGENTS.md from {} because rules.fallback_agents_md = true",
+            path.display(),
+        ));
+    }
+
+    let content_hash = format_blake3_hash(content.as_bytes());
+    let estimated_tokens = estimate_tokens(&content);
+    Ok(LoadedRules {
+        source,
+        path: Some(path),
+        content,
+        content_hash,
+        estimated_tokens,
+        truncated,
+        warnings,
+    })
+}
+
+/// A single explicitly requested skill loaded for the dynamic task tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub path: PathBuf,
+    pub content: String,
+}
+
+/// Loads explicitly named skills (capped at `config.max_explicit_skills`, default 2) from
+/// `config.skill_dirs`.
+///
+/// Skills are intended strictly for the dynamic tail (`User #1`) and must never be placed into the
+/// frozen KV-cache prefix.
+pub fn load_explicit_skills(
+    skill_names: &[String],
+    config: &RulesConfig,
+    repo_root: &Path,
+    home_dir: Option<&Path>,
+) -> Result<Vec<LoadedSkill>, CoreError> {
+    if skill_names.len() > config.max_explicit_skills {
+        return Err(CoreError::TooManySkills {
+            requested: skill_names.len(),
+            max: config.max_explicit_skills,
+        });
+    }
+
+    let mut loaded = Vec::with_capacity(skill_names.len());
+    for raw_name in skill_names {
+        let name = raw_name.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(CoreError::Skill {
+                name: raw_name.clone(),
+                reason: "invalid skill name".to_string(),
+            });
+        }
+
+        let mut found: Option<PathBuf> = None;
+        for dir in &config.skill_dirs {
+            let expanded = expand_tilde(dir, home_dir);
+            let base = if expanded.is_absolute() {
+                expanded
+            } else {
+                repo_root.join(expanded)
+            };
+            let candidates = [
+                base.join(name).join("SKILL.md"),
+                base.join(format!("{name}.md")),
+            ];
+            if let Some(hit) = candidates.into_iter().find(|p| p.is_file()) {
+                found = Some(hit);
+                break;
+            }
+        }
+
+        let Some(path) = found else {
+            return Err(CoreError::Skill {
+                name: name.to_string(),
+                reason: "skill not found in configured skill_dirs".to_string(),
+            });
+        };
+
+        let content = std::fs::read_to_string(&path).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        loaded.push(LoadedSkill {
+            name: name.to_string(),
+            path,
+            content,
+        });
+    }
+
+    Ok(loaded)
+}
+
+/// Cross-swarm deterministic frozen prompt prefix (Blocks 1, 2, and 3).
+///
+/// Must never include timestamps, `sessionId`, worktree paths, or per-task explicit skills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenPrefix {
+    /// Block 1: System prompt.
+    pub system_prompt: String,
+    /// Block 2: Deterministic JSON schema of `search_tools` and `execute_code`.
+    pub tools_schema_json: String,
+    /// Block 3: Versioned `.workbee/RULES.md` plus shared repo structure summary.
+    pub rules_and_repo_block: String,
+    /// Canonical `blake3:<64-char-lowercase-hex>` digest of the assembled frozen prefix.
+    pub prefix_hash: String,
+}
+
+impl FrozenPrefix {
+    /// Assembles the frozen prefix from Block 1, Block 2 (fixed 2-tool schema), and Block 3
+    /// (loaded rules + shared repo structure summary).
+    pub fn assemble(
+        system_prompt: impl Into<String>,
+        rules: &LoadedRules,
+        repo_summary: &str,
+    ) -> Self {
+        let system_prompt = system_prompt.into();
+        let tools_schema_json = fixed_tool_schemas_json();
+        let rules_and_repo_block = format!(
+            "[RULES hash={}]\n{}\n\n[REPO_SUMMARY]\n{}",
+            rules.content_hash,
+            rules.content.trim(),
+            repo_summary.trim(),
+        );
+
+        let canonical =
+            Self::serialize_blocks(&system_prompt, &tools_schema_json, &rules_and_repo_block);
+        let prefix_hash = format_blake3_hash(&canonical);
+
+        Self {
+            system_prompt,
+            tools_schema_json,
+            rules_and_repo_block,
+            prefix_hash,
+        }
+    }
+
+    /// Assembles the frozen prefix using [`DEFAULT_SYSTEM_PROMPT`].
+    pub fn assemble_default(rules: &LoadedRules, repo_summary: &str) -> Self {
+        Self::assemble(DEFAULT_SYSTEM_PROMPT, rules, repo_summary)
+    }
+
+    /// Returns the deterministic byte representation hashed by [`PrefixHashGuard`].
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        Self::serialize_blocks(
+            &self.system_prompt,
+            &self.tools_schema_json,
+            &self.rules_and_repo_block,
+        )
+    }
+
+    /// Returns the canonical `blake3:<64-char-lowercase-hex>` hash of this prefix.
+    pub fn prefix_hash(&self) -> &str {
+        &self.prefix_hash
+    }
+
+    fn serialize_blocks(block1: &str, block2: &str, block3: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(block1.len() + block2.len() + block3.len() + 64);
+        out.extend_from_slice(b"---BLOCK1:SYSTEM---\n");
+        out.extend_from_slice(block1.as_bytes());
+        out.extend_from_slice(b"\n---BLOCK2:TOOLS---\n");
+        out.extend_from_slice(block2.as_bytes());
+        out.extend_from_slice(b"\n---BLOCK3:RULES_REPO---\n");
+        out.extend_from_slice(block3.as_bytes());
+        out
+    }
+}
+
+/// Dynamic task tail (`User #1`) injected strictly AFTER the explicit cache breakpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicTaskPrompt {
+    pub session_id: String,
+    pub work_id: Option<String>,
+    pub profile: PolicyProfile,
+    pub scope_paths: Vec<String>,
+    pub worktree_path: PathBuf,
+    pub skills: Vec<LoadedSkill>,
+    pub objective: String,
+    pub acceptance: Vec<String>,
+}
+
+impl DynamicTaskPrompt {
+    /// Renders the per-task dynamic `User #1` message without mutating the frozen prefix.
+    pub fn render(&self) -> String {
+        let mut buf = String::new();
+        buf.push_str(&format!("session_id: {}\n", self.session_id));
+        if let Some(work_id) = &self.work_id {
+            buf.push_str(&format!("work_id: {work_id}\n"));
+        }
+        buf.push_str(&format!("profile: {:?}\n", self.profile));
+        buf.push_str(&format!("worktree: {}\n", self.worktree_path.display()));
+        if !self.scope_paths.is_empty() {
+            buf.push_str(&format!("scope_paths: {}\n", self.scope_paths.join(", ")));
+        }
+        if !self.skills.is_empty() {
+            buf.push_str("\n[EXPLICIT_SKILLS]\n");
+            for skill in &self.skills {
+                buf.push_str(&format!("## {}\n{}\n", skill.name, skill.content.trim()));
+            }
+        }
+        buf.push_str(&format!("\n[OBJECTIVE]\n{}\n", self.objective.trim()));
+        if !self.acceptance.is_empty() {
+            buf.push_str("\n[ACCEPTANCE]\n");
+            for item in &self.acceptance {
+                buf.push_str(&format!("- {item}\n"));
+            }
+        }
+        buf
+    }
+}
+
+/// Result of a [`PrefixHashGuard`] verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixCheckResult {
+    /// Prefix hash matched the frozen baseline.
+    Stable { hash: String },
+    /// Prefix hash drifted from the frozen baseline.
+    Drifted {
+        expected: String,
+        actual: String,
+        drift_count: u32,
+    },
+}
+
+/// Detects silent KV-cache prefix drift across turns in a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixHashGuard {
+    expected_hash: String,
+    drift_count: u32,
+}
+
+impl PrefixHashGuard {
+    /// Initializes the guard from the initial [`FrozenPrefix`].
+    pub fn new(prefix: &FrozenPrefix) -> Self {
+        Self {
+            expected_hash: format_blake3_hash(&prefix.canonical_bytes()),
+            drift_count: 0,
+        }
+    }
+
+    /// Returns the baseline `blake3:<64-char-lowercase-hex>` hash.
+    pub fn expected_hash(&self) -> &str {
+        &self.expected_hash
+    }
+
+    /// Returns the accumulated `cache.prefixDriftCount`.
+    pub fn drift_count(&self) -> u32 {
+        self.drift_count
+    }
+
+    /// Verifies `prefix` against the baseline hash, incrementing `drift_count` on mismatch.
+    pub fn check(&mut self, prefix: &FrozenPrefix) -> PrefixCheckResult {
+        self.check_bytes(&prefix.canonical_bytes())
+    }
+
+    /// Verifies raw frozen prefix bytes against the baseline hash.
+    pub fn check_bytes(&mut self, bytes: &[u8]) -> PrefixCheckResult {
+        let actual = format_blake3_hash(bytes);
+        if actual == self.expected_hash {
+            PrefixCheckResult::Stable { hash: actual }
+        } else {
+            self.drift_count = self.drift_count.saturating_add(1);
+            PrefixCheckResult::Drifted {
+                expected: self.expected_hash.clone(),
+                actual,
+                drift_count: self.drift_count,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rules_truncation_and_no_default_agents_md() {
+        let repo = tempdir().expect("repo");
+        // Only AGENTS.md exists -> must NOT be loaded when fallback_agents_md = false.
+        std::fs::write(repo.path().join("AGENTS.md"), "Giant agent guide").expect("write agents");
+
+        let cfg = RulesConfig::default();
+        let loaded = load_project_rules(repo.path(), &cfg).expect("load");
+        assert_eq!(loaded.source, RulesSource::None);
+        assert!(loaded.content.is_empty());
+
+        // Enabling fallback_agents_md loads AGENTS.md with warning.
+        let cfg_fallback = RulesConfig {
+            fallback_agents_md: true,
+            ..RulesConfig::default()
+        };
+        let loaded_fb = load_project_rules(repo.path(), &cfg_fallback).expect("load fb");
+        assert_eq!(loaded_fb.source, RulesSource::AgentsMdFallback);
+        assert_eq!(loaded_fb.content, "Giant agent guide");
+        assert!(!loaded_fb.warnings.is_empty());
+
+        // .workbee/RULES.md exceeding 1500 tokens is truncated with warning.
+        std::fs::create_dir_all(repo.path().join(".workbee")).expect("mkdir .workbee");
+        let huge_rules = "rust-rule ".repeat(1_000); // 10,000 bytes => 2,500 tokens
+        std::fs::write(repo.path().join(".workbee/RULES.md"), &huge_rules).expect("write rules");
+
+        let loaded_rules = load_project_rules(repo.path(), &cfg).expect("load rules");
+        assert_eq!(loaded_rules.source, RulesSource::WorkbeeRules);
+        assert!(loaded_rules.truncated);
+        assert!(loaded_rules.estimated_tokens <= 1_500);
+        assert!(!loaded_rules.warnings.is_empty());
+    }
+
+    #[test]
+    fn frozen_prefix_hash_identical_across_five_distinct_sessions() {
+        let repo = tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join(".workbee")).expect("mkdir");
+        std::fs::write(
+            repo.path().join(".workbee/RULES.md"),
+            "Always run cargo test.",
+        )
+        .expect("write rules");
+
+        let skills_root = repo.path().join(".claude/skills");
+        for name in ["alpha", "beta", "gamma"] {
+            let dir = skills_root.join(name);
+            std::fs::create_dir_all(&dir).expect("mkdir skill");
+            std::fs::write(dir.join("SKILL.md"), format!("Skill {name} instructions"))
+                .expect("write skill");
+        }
+
+        let cfg = RulesConfig::default();
+        let rules = load_project_rules(repo.path(), &cfg).expect("load rules");
+        let repo_summary = "crates/workbee-core\ncrates/workbee-cli";
+
+        let skill_sets: [&[&str]; 5] = [
+            &[],
+            &["alpha"],
+            &["alpha", "beta"],
+            &["gamma"],
+            &["beta", "gamma"],
+        ];
+
+        let mut hashes = Vec::new();
+        for (i, skill_names) in skill_sets.iter().enumerate() {
+            let names: Vec<String> = skill_names.iter().map(|s| (*s).to_string()).collect();
+            let skills =
+                load_explicit_skills(&names, &cfg, repo.path(), None).expect("load skills");
+
+            let prefix = FrozenPrefix::assemble_default(&rules, repo_summary);
+            let tail = DynamicTaskPrompt {
+                session_id: format!("sess_01J0000000000000000000000{i}"),
+                work_id: Some(format!("W-{i}")),
+                profile: PolicyProfile::Editor,
+                scope_paths: vec![format!("src/mod_{i}.rs")],
+                worktree_path: PathBuf::from(format!("/tmp/wt-{i}")),
+                skills,
+                objective: format!("Task {i}"),
+                acceptance: vec!["passes tests".to_string()],
+            };
+            assert!(tail.render().contains(&format!("Task {i}")));
+            assert!(prefix.prefix_hash().starts_with("blake3:"));
+            assert_eq!(prefix.prefix_hash().len(), "blake3:".len() + 64);
+            hashes.push(prefix.prefix_hash().to_string());
+        }
+
+        for h in &hashes[1..] {
+            assert_eq!(h, &hashes[0]);
+        }
+
+        // More than 2 explicit skills rejected.
+        let too_many: Vec<String> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(matches!(
+            load_explicit_skills(&too_many, &cfg, repo.path(), None),
+            Err(CoreError::TooManySkills {
+                requested: 3,
+                max: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn prefix_hash_guard_detects_drift() {
+        let rules = LoadedRules {
+            source: RulesSource::None,
+            path: None,
+            content: String::new(),
+            content_hash: format_blake3_hash(b""),
+            estimated_tokens: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+        let p1 = FrozenPrefix::assemble_default(&rules, "repo-a");
+        let p2 = FrozenPrefix::assemble_default(&rules, "repo-b");
+
+        let mut guard = PrefixHashGuard::new(&p1);
+        assert!(matches!(guard.check(&p1), PrefixCheckResult::Stable { .. }));
+        assert_eq!(guard.drift_count(), 0);
+
+        assert!(matches!(
+            guard.check(&p2),
+            PrefixCheckResult::Drifted { drift_count: 1, .. }
+        ));
+        assert_eq!(guard.drift_count(), 1);
+    }
+}
