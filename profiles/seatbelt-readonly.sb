@@ -15,6 +15,10 @@
 ;; Deny all network access (fail-closed).
 (deny network*)
 
+;; Allow writing to /dev/null so standard CLI tools (git, rg) do not fail.
+(allow file-write-data
+    (literal "/dev/null"))
+
 ;; Only allow writing to the per-session temporary directory (e.g., verifier scratch).
 (allow file-write*
     (subpath (param "TMPDIR")))

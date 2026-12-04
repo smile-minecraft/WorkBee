@@ -15,6 +15,10 @@
 ;; Deny all network access by default (fail-closed).
 (deny network*)
 
+;; Allow writing to /dev/null so standard CLI tools (git, rg) do not fail.
+(allow file-write-data
+    (literal "/dev/null"))
+
 ;; Restrict file writes strictly to the assigned workspace and per-session TMPDIR.
 (allow file-write*
     (subpath (param "WORKSPACE"))

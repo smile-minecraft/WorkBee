@@ -8,6 +8,17 @@ repository.workspace = true
 description = "OS-level sandboxing (macOS Seatbelt, Linux Landlock/rlimit) and process-group cleanup"
 
 [dependencies]
+libc.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+workbee-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
