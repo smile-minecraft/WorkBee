@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.env
+.env.*
+!.env.example
+.workbee/local.toml

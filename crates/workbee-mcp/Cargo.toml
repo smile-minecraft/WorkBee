@@ -1,0 +1,13 @@
+[package]
+name = "workbee-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin Orchestrator MCP stdio server for spawning, monitoring, and cancelling WorkBee sessions"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+(version 1)
+
+;; WorkBee macOS Seatbelt workspace-writable policy template.
+;; Parameterized at runtime via -D WORKSPACE=<path> -D TMPDIR=<path>.
+(deny default)
+
+;; Allow process execution and system library reads so dyld/dynamic binaries work reliably.
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup)
+(allow file-read*)
+
+;; Deny all network access by default (fail-closed).
+(deny network*)
+
+;; Restrict file writes strictly to the assigned workspace and per-session TMPDIR.
+(allow file-write*
+    (subpath (param "WORKSPACE"))
+    (subpath (param "TMPDIR")))

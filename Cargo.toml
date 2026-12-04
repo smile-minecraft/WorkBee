@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/workbee-core",
+    "crates/workbee-sandbox",
+    "crates/workbee-codemode",
+    "crates/workbee-broker",
+    "crates/workbee-acp",
+    "crates/workbee-mcp",
+    "crates/workbee-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/smile-minecraft/WorkBee"
+
+[workspace.dependencies]
+# Internal crates
+workbee-core = { path = "crates/workbee-core" }
+workbee-sandbox = { path = "crates/workbee-sandbox" }
+workbee-codemode = { path = "crates/workbee-codemode" }
+workbee-broker = { path = "crates/workbee-broker" }
+workbee-acp = { path = "crates/workbee-acp" }
+workbee-mcp = { path = "crates/workbee-mcp" }
+
+# Protocol
+agent-client-protocol = { version = "5.6", default-features = false, features = ["stdio", "process", "schemars"] }
+
+# Runtime & CLI
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.6", features = ["derive", "env"] }
+anyhow = "1.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -1,0 +1,13 @@
+[package]
+name = "workbee-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS-level sandboxing (macOS Seatbelt, Linux Landlock/rlimit) and process-group cleanup"
+
+[dependencies]
+
+[lints]
+workspace = true

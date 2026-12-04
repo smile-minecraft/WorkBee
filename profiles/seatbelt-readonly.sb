@@ -1,0 +1,20 @@
+(version 1)
+
+;; WorkBee macOS Seatbelt read-only policy template.
+;; Parameterized at runtime via -D WORKSPACE=<path> -D TMPDIR=<path>.
+(deny default)
+
+;; Allow process execution and system library reads so dyld/dynamic binaries work reliably.
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup)
+(allow file-read*)
+
+;; Deny all network access (fail-closed).
+(deny network*)
+
+;; Only allow writing to the per-session temporary directory (e.g., verifier scratch).
+(allow file-write*
+    (subpath (param "TMPDIR")))

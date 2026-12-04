@@ -1,0 +1,53 @@
+[package]
+name = "workbee-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-binary CLI entrypoint for WorkBee (ACP stdio, Orchestrator MCP, Broker, init/doctor/gc)"
+
+[[bin]]
+name = "workbee"
+path = "src/main.rs"
+
+[[test]]
+name = "acp_e2e"
+path = "../../tests/acp_e2e.rs"
+
+[[test]]
+name = "mcp_orchestrator"
+path = "../../tests/mcp_orchestrator.rs"
+
+[[test]]
+name = "sandbox_escape"
+path = "../../tests/sandbox_escape.rs"
+
+[[test]]
+name = "codemode_limits"
+path = "../../tests/codemode_limits.rs"
+
+[[test]]
+name = "storage_gc"
+path = "../../tests/storage_gc.rs"
+
+[[test]]
+name = "swarm_stress"
+path = "../../tests/swarm_stress.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+workbee-acp.workspace = true
+workbee-broker.workspace = true
+workbee-codemode.workspace = true
+workbee-core.workspace = true
+workbee-mcp.workspace = true
+workbee-sandbox.workspace = true
+
+[lints]
+workspace = true

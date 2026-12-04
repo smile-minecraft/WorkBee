@@ -1,0 +1,20 @@
+[workspace]
+members = ["cargo:."]
+
+# Configuration for cargo-dist (cross-platform binary releases & Homebrew formula)
+[dist]
+cargo-dist-version = "0.28.0"
+ci = "github"
+installers = ["shell", "homebrew"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+tap = "smile-minecraft/homebrew-tap"
+publish-jobs = ["homebrew"]
+install-path = "CARGO_HOME"
+install-updater = false

@@ -1,0 +1,13 @@
+[package]
+name = "workbee-codemode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded rquickjs Code Mode sandbox, pre-flight checker, and downstream MCP bridge"
+
+[dependencies]
+
+[lints]
+workspace = true
