@@ -456,6 +456,50 @@ async fn sandbox_globals_lack_io_and_timers_and_contexts_are_ephemeral() {
 }
 
 #[tokio::test]
+async fn sandbox_blocks_function_constructors_reached_through_computed_access() {
+    let ws = tempdir().expect("ws");
+    let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
+    let host = Arc::new(MockHostTools::default());
+    let engine = CodeModeEngine::new(policy, host, Arc::new(McpBridge::empty()));
+
+    let res = engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"
+                    const key = 'con' + 'structor';
+                    const probes = [
+                        ({})[key][key],
+                        (async () => {})[key],
+                        (function* () {})[key],
+                        (async function* () {})[key],
+                    ];
+                    const results = [];
+                    for (const C of probes) {
+                        try { C('return 1'); results.push('created'); }
+                        catch (e) { results.push('blocked'); }
+                    }
+                    return { results };
+                "#
+                .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("constructor probe runs");
+
+    let ExecuteCodeOutput::Inline(text) = res.output else {
+        panic!("expected inline output");
+    };
+    let parsed: Value = serde_json::from_str(&text).expect("parse json");
+    assert_eq!(
+        parsed["results"],
+        serde_json::json!(["blocked", "blocked", "blocked", "blocked"]),
+        "dynamic code constructors must be unusable: {text}"
+    );
+}
+
+#[tokio::test]
 async fn sandbox_kills_infinite_loop_on_timeout_and_external_cancellation() {
     let ws = tempdir().expect("ws");
     let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());

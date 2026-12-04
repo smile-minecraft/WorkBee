@@ -416,6 +416,29 @@ fn harden_globals(ctx: &Ctx<'_>) -> Result<(), CodeModeError> {
     ] {
         let _ = globals.remove(name);
     }
+
+    // The Eval intrinsic must stay loaded so the host can compile the entry wrapper, which means
+    // the `Function` family of constructors could still be reached at runtime through computed
+    // property access (e.g. `({})['con' + 'structor']['con' + 'structor']`). Replace every
+    // dynamic-code constructor with a thrower so model code can never compile new code.
+    ctx.eval::<(), _>(
+        r#"(() => {
+            const thrower = function () { throw new TypeError("dynamic code generation is disabled"); };
+            const ctors = [
+                Function,
+                (async function () {}).constructor,
+                (function* () {}).constructor,
+                (async function* () {}).constructor,
+            ];
+            for (const C of ctors) {
+                Object.defineProperty(C.prototype, "constructor", {
+                    value: thrower, writable: false, enumerable: false, configurable: false,
+                });
+            }
+            delete globalThis.Function;
+        })();"#,
+    )
+    .map_err(|err| CodeModeError::RuntimeInit(format!("disable dynamic code failed: {err}")))?;
     Ok(())
 }
 
