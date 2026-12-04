@@ -258,9 +258,14 @@ async fn process_group_cleanup_kills_grandchildren_on_timeout() {
     assert!(result.output.timed_out, "expected probe to time out");
     assert!(!result.output.cancelled);
 
-    let grandchild_pid = result
-        .grandchild_pid
-        .expect("grandchild pid should be printed before timeout");
+    let grandchild_pid = result.grandchild_pid.unwrap_or_else(|| {
+        panic!(
+            "grandchild pid should be printed before timeout; exit={:?} stdout={:?} stderr={:?}",
+            result.output.exit_code,
+            String::from_utf8_lossy(&result.output.stdout),
+            String::from_utf8_lossy(&result.output.stderr)
+        )
+    });
 
     // Allow the OS a brief moment to complete process teardown after SIGKILL.
     wait_until_gone(grandchild_pid, Duration::from_secs(2)).await;
@@ -296,9 +301,14 @@ async fn process_group_cleanup_kills_grandchildren_on_cancellation() {
     );
     assert!(!result.output.timed_out);
 
-    let grandchild_pid = result
-        .grandchild_pid
-        .expect("grandchild pid should be printed before cancellation");
+    let grandchild_pid = result.grandchild_pid.unwrap_or_else(|| {
+        panic!(
+            "grandchild pid should be printed before cancellation; exit={:?} stdout={:?} stderr={:?}",
+            result.output.exit_code,
+            String::from_utf8_lossy(&result.output.stdout),
+            String::from_utf8_lossy(&result.output.stderr)
+        )
+    });
 
     wait_until_gone(grandchild_pid, Duration::from_secs(2)).await;
     assert!(
