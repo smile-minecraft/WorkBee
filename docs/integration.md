@@ -25,7 +25,7 @@ The following flags and environment variables apply **only in ACP mode** (runnin
 | :--- | :--- | :--- | :--- |
 | `--default-profile <PROFILE>` | `WORKBEE_DEFAULT_PROFILE` | unset (`scout`) | Starting profile (`scout`, `verifier`, or `editor`) when `session/new` specifies neither `session/set_config_option` nor `_meta.workbee.profile`. Unset sessions fail closed to `scout`. |
 | `--max-profile <PROFILE>` | `WORKBEE_MAX_PROFILE` | `editor` | Highest profile (`scout`, `verifier`, or `editor`) any session on this process may reach. Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`. |
-| `--scope-to-cwd` | `WORKBEE_SCOPE_TO_CWD` | `false` | When `true` (`1`/`true`), locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
+| `--scope-to-cwd` | `WORKBEE_SCOPE_TO_CWD` | `false` | When truthy (`true`/`1`/`yes`; `false`/`0`/`no` disable it, any other value refuses to start), locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
 
 Privilege order is `scout < verifier < editor`. If `--default-profile` exceeds `--max-profile`, `workbee` exits with a startup error before accepting ACP requests.
 
@@ -180,7 +180,7 @@ Investigate token refresh edge cases under src/auth and add unit tests.
 ### Parsing and Non-Escalation Rules
 
 - **Parsed per turn and stripped**: WorkBee parses the directive at the start of every `session/prompt` turn and strips it before sending the prompt text to the model. A prompt that contains only the directive (with no remaining text) is rejected. Only the first leading directive is consumed.
-- **Malformed or oversized comments stay plain text**: Invalid JSON, non-object JSON, unterminated `<!-- workbee: ...`, or directives exceeding 8 KiB are left untouched in the prompt as plain text and logged as warnings; they never abort the turn or grant permissions.
+- **Malformed or oversized comments stay plain text**: Invalid JSON, non-object JSON, unterminated `<!-- workbee: ...`, or directives exceeding 8 KiB are left untouched in the prompt as plain text, logged as warnings, and reported as `"directive: <reason>"` in `_meta.telemetry.ignoredDirectives`; they never abort the turn or grant permissions.
 - **Allowed fields (5 only)**: `tags`, `workId`, `projectId`, `skills`, `scopePaths`.
 - **Ignored fields**: Every other field—including `profile`, `maxSteps`, `timeoutSecs`, `maxContextTokens`, `useWorktree`, `keepWorktree`, and `model`—as well as any allowed field with an invalid type or value is ignored and recorded as `"<field>: <reason>"` in `_meta.telemetry.ignoredDirectives`.
 
@@ -196,7 +196,7 @@ A directive's `scopePaths` can **only narrow** the session's existing write scop
 - Every requested entry must be a non-empty literal relative path, optionally ending in `/**` (leading `./` and trailing `/` are trimmed; glob metacharacters `* ? [ ] { } !`, absolute paths, `.`, and `..` segments are rejected). An empty array `[]` is rejected.
 - Every requested entry must fall under the session's active `scopePaths`—either matching an allowed entry verbatim, lying under `**`, or lying under `<literal-prefix>/**` (non-literal allowed patterns such as `src/**/*.rs` cannot be narrowed except by exact match).
 - An empty session scope (for example an `editor` session started without `scopePaths` or `--scope-to-cwd`) has no write scope to narrow, so any `scopePaths` directive is rejected.
-- A literal path or directory `dir` expands to `["dir", "dir/**"]` (unless `dir` already equals an allowed entry verbatim, or was passed as `dir/**`).
+- A literal `dir` expands to `["dir", "dir/**"]`, but each half is emitted only when the session scope already covers it: `dir` itself needs an equal entry, `**`, or a strictly enclosing `prefix/**`; `dir/**` needs `**` or a `prefix/**` at or above `dir`. Because `dir/**` does not match `dir` itself, a session scoped to `dir/**` narrows a literal `dir` to `["dir/**"]` only. An entry passed as `dir/**` yields only the subtree.
 - Validation is all-or-nothing: if any single entry fails, the entire `scopePaths` directive is ignored and recorded in `_meta.telemetry.ignoredDirectives`, leaving the session's original `scopePaths` intact.
 
 ---
