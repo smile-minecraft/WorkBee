@@ -229,10 +229,17 @@ impl ConnectionState {
         if entry.running {
             return Err(AcpError::PromptInProgress(session_id.to_string()));
         }
-        let turn = match parsed.directive {
+        let mut turn = match parsed.directive {
             Some(directive) => self.apply_directive(entry, directive),
             None => entry.resolved.clone(),
         };
+        // A directive that stayed plain text is reported too, so a client sees why nothing applied.
+        turn.ignored_directives.extend(
+            parsed
+                .warnings
+                .iter()
+                .map(|warning| format!("directive: {warning}")),
+        );
         for ignored in &turn.ignored_directives {
             tracing::warn!(%session_id, directive = %ignored, "prompt directive field ignored");
         }
@@ -604,6 +611,17 @@ mod tests {
             .expect("begin");
         assert!(task.tags.is_empty());
         assert!(turn.ignored_directives[0].starts_with("tags:"));
+    }
+
+    #[test]
+    fn malformed_directives_stay_in_the_prompt_and_are_reported() {
+        let (state, _tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+        let prompt = "<!-- workbee: {not json} --> do it".to_string();
+        let (turn, task) = state.begin_prompt(&session, prompt.clone()).expect("begin");
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(turn.ignored_directives.len(), 1);
+        assert!(turn.ignored_directives[0].starts_with("directive: "));
     }
 
     #[test]

@@ -193,12 +193,14 @@ const GLOB_META: [char; 7] = ['*', '?', '[', ']', '{', '}', '!'];
 /// The check is deliberately conservative so it can never widen the write set:
 ///
 /// - each requested entry must be a literal relative path, optionally ending in `/**`;
-/// - it is accepted only when it equals an allowed entry, or lies under an allowed `**` or
-///   `<literal prefix>/**` entry;
+/// - a pattern is only emitted when an allowed entry provably matches everything it matches: the
+///   literal path itself needs an equal allowed entry, `**`, or a strictly enclosing
+///   `<literal prefix>/**`; a `<path>/**` subtree needs `**` or an allowed `<prefix>/**` with
+///   `prefix` equal to or above `path` (note that `dir/**` does not match `dir` itself);
 /// - an empty `allowed` scope means "no writes", so nothing can be narrowed from it.
 ///
-/// A literal directory `dir` becomes `["dir", "dir/**"]` so the directory itself and its contents
-/// are both in scope. Any rejected entry rejects the whole request.
+/// A literal `dir` therefore becomes `["dir", "dir/**"]` when both are covered, or only the
+/// covered half. Any entry that yields nothing rejects the whole request.
 pub fn narrow_scope(allowed: &[String], requested: &[String]) -> Result<Vec<String>, String> {
     if allowed.is_empty() {
         return Err("the session has no write scope to narrow".to_string());
@@ -208,21 +210,29 @@ pub fn narrow_scope(allowed: &[String], requested: &[String]) -> Result<Vec<Stri
     }
     let mut narrowed = Vec::new();
     let mut seen = BTreeSet::new();
-    for entry in requested {
+    for raw in requested {
+        let entry = raw.trim();
         let base = literal_base(entry)?;
-        if !allowed.iter().any(|pattern| covers(pattern, entry, &base)) {
+        let subtree = allowed.iter().any(|pattern| allows_subtree(pattern, &base));
+        let mut expansions = Vec::with_capacity(2);
+        if entry.ends_with("/**") {
+            if subtree {
+                expansions.push(format!("{base}/**"));
+            }
+        } else {
+            if allowed.iter().any(|pattern| allows_path(pattern, &base)) {
+                expansions.push(base.clone());
+            }
+            if subtree {
+                expansions.push(format!("{base}/**"));
+            }
+        }
+        if expansions.is_empty() {
             return Err(format!(
                 "'{entry}' is not inside the session scope [{}]",
                 allowed.join(", ")
             ));
         }
-        let expansions = if allowed.iter().any(|pattern| pattern == entry) {
-            vec![entry.clone()]
-        } else if entry.ends_with("/**") {
-            vec![format!("{base}/**")]
-        } else {
-            vec![base.clone(), format!("{base}/**")]
-        };
         for pattern in expansions {
             if seen.insert(pattern.clone()) {
                 narrowed.push(pattern);
@@ -261,21 +271,31 @@ fn literal_base(entry: &str) -> Result<String, String> {
     Ok(base.to_string())
 }
 
-/// Whether the allowed `pattern` provably covers the literal `base`.
-fn covers(pattern: &str, entry: &str, base: &str) -> bool {
-    if pattern == entry || pattern == "**" {
-        return true;
-    }
-    let Some(prefix) = pattern.strip_suffix("/**") else {
-        return false;
-    };
-    if prefix.contains(GLOB_META) {
-        return false;
-    }
-    base == prefix
-        || base
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Returns the literal prefix of an allowed `<prefix>/**` pattern.
+fn literal_prefix(pattern: &str) -> Option<&str> {
+    pattern
+        .strip_suffix("/**")
+        .filter(|prefix| !prefix.is_empty() && !prefix.contains(GLOB_META))
+}
+
+/// Whether `path` lies strictly below `prefix`.
+fn strictly_under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether the allowed `pattern` matches the literal path `path` itself.
+fn allows_path(pattern: &str, path: &str) -> bool {
+    pattern == path
+        || pattern == "**"
+        || literal_prefix(pattern).is_some_and(|prefix| strictly_under(path, prefix))
+}
+
+/// Whether the allowed `pattern` matches every path strictly below `path` (`<path>/**`).
+fn allows_subtree(pattern: &str, path: &str) -> bool {
+    pattern == "**"
+        || literal_prefix(pattern)
+            .is_some_and(|prefix| path == prefix || strictly_under(path, prefix))
 }
 
 #[cfg(test)]
@@ -432,5 +452,95 @@ mod tests {
         assert!(narrow_scope(&[], &strings(&["src"])).is_err());
         assert!(narrow_scope(&strings(&["src/**/*.rs"]), &strings(&["src/a.rs"])).is_err());
         assert!(narrow_scope(&allowed, &[]).is_err());
+    }
+
+    #[test]
+    fn narrowing_never_adds_the_directory_a_subtree_scope_excludes() {
+        // `out/**` matches nothing named exactly `out`, so the literal must not be granted.
+        let allowed = strings(&["out/artifacts/**"]);
+        assert_eq!(
+            narrow_scope(&allowed, &strings(&["out/artifacts"])).expect("narrow"),
+            strings(&["out/artifacts/**"])
+        );
+        assert_eq!(
+            narrow_scope(&allowed, &strings(&["out/artifacts/x"])).expect("narrow"),
+            strings(&["out/artifacts/x", "out/artifacts/x/**"])
+        );
+        assert!(narrow_scope(&allowed, &strings(&["out"])).is_err());
+        // An exact file scope can be restated but never grows a subtree.
+        assert_eq!(
+            narrow_scope(&strings(&["a.txt"]), &strings(&["a.txt"])).expect("narrow"),
+            strings(&["a.txt"])
+        );
+        assert!(narrow_scope(&strings(&["a.txt"]), &strings(&["a.txt/**"])).is_err());
+    }
+
+    /// Every path the narrowed scope lets the real policy engine write must also be writable
+    /// under the original scope.
+    #[test]
+    fn narrowed_scopes_are_subsets_under_the_real_policy_engine() {
+        use workbee_core::{PolicyConfig, PolicyEngine, PolicyProfile, PresetsConfig};
+
+        let ws = tempfile::tempdir().expect("ws");
+        let engine = |scope: &[String]| {
+            PolicyEngine::new(PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: ws.path().to_path_buf(),
+                scope_paths: scope.to_vec(),
+                session_temp_dir: None,
+                allow_in_place: true,
+                allow_network: false,
+                presets: PresetsConfig::default(),
+                mcp_allowlist: BTreeSet::new(),
+            })
+            .expect("engine")
+        };
+        let probes = [
+            "out",
+            "out/artifacts",
+            "out/artifacts/a.bin",
+            "out/artifacts/x/y.bin",
+            "src",
+            "src/auth",
+            "src/auth/login.rs",
+            "src/lib.rs",
+            "a.txt",
+            "a.txt/b",
+            "docs/guide.md",
+        ];
+        let cases: [(&[&str], &[&str]); 6] = [
+            (&["out/artifacts/**"], &["out/artifacts"]),
+            (&["out/artifacts/**"], &["out/artifacts/x"]),
+            (&["src/**"], &["src/auth"]),
+            (&["src/**"], &["src/auth/**", "src/lib.rs"]),
+            (&["**"], &["docs", "a.txt"]),
+            (&["a.txt"], &["a.txt"]),
+        ];
+        for (allowed, requested) in cases {
+            let allowed = strings(allowed);
+            let narrowed = narrow_scope(&allowed, &strings(requested)).expect("narrow");
+            let (wide, narrow) = (engine(&allowed), engine(&narrowed));
+            for probe in probes {
+                let path = Path::new(probe);
+                if narrow.check_write(path).is_ok() {
+                    assert!(
+                        wide.check_write(path).is_ok(),
+                        "{narrowed:?} allows {probe} but {allowed:?} does not"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrowing_trims_entries_consistently() {
+        assert_eq!(
+            narrow_scope(&strings(&["src/lib.rs"]), &strings(&[" src/lib.rs "])).expect("narrow"),
+            strings(&["src/lib.rs"])
+        );
+        assert_eq!(
+            narrow_scope(&strings(&["src/**"]), &strings(&["src/auth/** "])).expect("narrow"),
+            strings(&["src/auth/**"])
+        );
     }
 }

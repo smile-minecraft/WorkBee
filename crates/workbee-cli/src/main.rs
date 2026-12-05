@@ -61,7 +61,12 @@ struct Cli {
     max_profile: ProfileFlag,
 
     /// ACP mode only: lock `editor` writes to the session `cwd` when no `scopePaths` are given.
-    #[arg(long, env = "WORKBEE_SCOPE_TO_CWD")]
+    #[arg(
+        long,
+        env = "WORKBEE_SCOPE_TO_CWD",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     scope_to_cwd: bool,
 
     #[command(subcommand)]
