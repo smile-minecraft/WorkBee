@@ -9,11 +9,15 @@ description = "Local Unix Domain Socket resource broker, concurrency limiter, re
 
 [dependencies]
 workbee-core.workspace = true
+workbee-codemode.workspace = true
+workbee-sandbox.workspace = true
 
 blake3.workspace = true
 chrono.workspace = true
 fs2.workspace = true
+futures.workspace = true
 lru.workspace = true
+reqwest.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

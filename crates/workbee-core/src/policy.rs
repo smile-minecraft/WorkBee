@@ -272,14 +272,15 @@ impl PolicyEngine {
 }
 
 /// Returns `true` if any component of `path` matches sensitive patterns:
-/// `.env*`, `.ssh`, `*secret*`, or `*.pem` (case-insensitive).
+/// `.git`, `.env*`, `.ssh`, `*secret*`, or `*.pem` (case-insensitive).
 pub fn is_sensitive_path(path: &Path) -> bool {
     for component in path.components() {
         let Component::Normal(seg) = component else {
             continue;
         };
         let lower = seg.to_string_lossy().to_ascii_lowercase();
-        if lower.starts_with(".env")
+        if lower == ".git"
+            || lower.starts_with(".env")
             || lower == ".ssh"
             || lower.contains("secret")
             || lower.ends_with(".pem")
@@ -519,6 +520,41 @@ mod tests {
                 .check_mcp_tool("other", McpToolKind::ReadOnly)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn editor_never_allows_writing_git_metadata_even_with_wildcard_scope() {
+        let ws = tempdir().expect("ws");
+        std::fs::create_dir_all(ws.path().join(".git/hooks")).expect("mkdir .git/hooks");
+        std::fs::write(ws.path().join(".git/config"), "[core]\n").expect("write config");
+
+        for scope_paths in [
+            vec!["**".to_string()],
+            vec![".git/**".to_string()],
+            vec!["**".to_string(), ".git/**".to_string()],
+        ] {
+            let cfg = PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: ws.path().to_path_buf(),
+                scope_paths,
+                session_temp_dir: None,
+                allow_in_place: true,
+                allow_network: false,
+                presets: PresetsConfig::default(),
+                mcp_allowlist: BTreeSet::new(),
+            };
+            let engine = PolicyEngine::new(cfg).expect("init");
+
+            for target in [".git/config", ".git/hooks/pre-commit", ".git/HEAD"] {
+                let err = engine
+                    .check_write(Path::new(target))
+                    .expect_err("git metadata write must be denied");
+                assert!(
+                    matches!(err, CoreError::SensitivePathBlocked { .. }),
+                    "expected SensitivePathBlocked for {target}, got {err:?}"
+                );
+            }
+        }
     }
 
     #[test]

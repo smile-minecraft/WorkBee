@@ -43,6 +43,8 @@ pub struct SessionTask {
     pub scope_paths: Vec<String>,
     /// Ceiling-clamped limits actually granted to the run.
     pub limits: EffectiveLimits,
+    /// Acceptance criteria for the dynamic `User #1` prompt.
+    pub acceptance: Vec<String>,
     /// Environment variables injected (shared build caches).
     pub env: std::collections::BTreeMap<String, String>,
     /// Worktree path when the session runs in an isolated worktree.
@@ -64,7 +66,11 @@ pub struct SessionMeter {
 }
 
 impl SessionMeter {
-    pub(crate) fn new() -> Self {
+    /// Creates a zeroed meter for one session.
+    ///
+    /// The broker owns these instances, but runners and tests may construct one when exercising
+    /// the [`SessionRunner`] seam directly.
+    pub fn new() -> Self {
         Self {
             steps: AtomicU32::new(0),
             exec_queue_wait_ms: AtomicU64::new(0),
@@ -120,6 +126,12 @@ impl SessionMeter {
             self.cache_hits.load(Ordering::Relaxed),
             self.cache_misses.load(Ordering::Relaxed),
         )
+    }
+}
+
+impl Default for SessionMeter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -340,6 +352,7 @@ mod tests {
             prompt: "do it".to_string(),
             model: None,
             skills: Vec::new(),
+            acceptance: Vec::new(),
             use_worktree: None,
             keep_worktree: None,
             max_steps: None,

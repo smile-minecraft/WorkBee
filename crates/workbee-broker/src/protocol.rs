@@ -118,7 +118,7 @@ impl<'de> Deserialize<'de> for Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestBody {
     /// [`method::SPAWN_SESSION`]
-    SpawnSession(SpawnSessionParams),
+    SpawnSession(Box<SpawnSessionParams>),
     /// [`method::GET_STATUS`]
     GetStatus(GetStatusParams),
     /// [`method::CANCEL_SESSION`]
@@ -157,9 +157,9 @@ impl RequestBody {
     pub fn from_method(method_name: &str, params: Value) -> Result<Self, BrokerError> {
         let parsed = match method_name {
             method::SPAWN_SESSION => {
-                Self::SpawnSession(serde_json::from_value(params).map_err(|err| {
+                Self::SpawnSession(Box::new(serde_json::from_value(params).map_err(|err| {
                     BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
-                })?)
+                })?))
             }
             method::GET_STATUS => {
                 Self::GetStatus(serde_json::from_value(params).map_err(|err| {
@@ -315,8 +315,29 @@ impl EventFrame {
 pub enum Event {
     /// A session changed state (`queued` -> `running` -> `finished`).
     SessionUpdate(Box<SessionStatus>),
+    /// One Agent Loop step produced progress for ACP/MCP consumers.
+    AgentProgress(Box<AgentProgress>),
     /// The broker is shutting down; subscribers should reconnect or spawn a new broker.
     BrokerShutdown(BrokerShutdown),
+}
+
+/// Per-step Agent Loop progress pushed through the broker event channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProgress {
+    /// Session the step belongs to.
+    pub session_id: String,
+    /// Telemetry run id generated at session start.
+    pub run_id: String,
+    /// One-based loop step index (`0` for lifecycle messages).
+    pub step: u32,
+    /// Stable phase name (`llm_request`, `tool_result`, `compaction`, `finished`).
+    pub phase: String,
+    /// Short, secret-free progress message.
+    pub message: String,
+    /// Set only on the terminal event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
 }
 
 /// Payload of [`Event::BrokerShutdown`].
@@ -383,6 +404,9 @@ pub struct SpawnTask {
     /// Explicit skills injected into the dynamic tail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Acceptance criteria injected into the dynamic `User #1` tail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance: Vec<String>,
     /// Whether an `editor` session runs inside an isolated git worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_worktree: Option<bool>,
@@ -848,6 +872,7 @@ mod tests {
             prompt: "inspect".to_string(),
             model: None,
             skills: Vec::new(),
+            acceptance: Vec::new(),
             use_worktree: None,
             keep_worktree: None,
             max_steps: None,
@@ -861,7 +886,7 @@ mod tests {
     fn request_roundtrips_camel_case_wire_shape() {
         let request = Request::new(
             7,
-            RequestBody::SpawnSession(SpawnSessionParams { task: task() }),
+            RequestBody::SpawnSession(Box::new(SpawnSessionParams { task: task() })),
         );
         let line = serde_json::to_string(&request).expect("serialize request");
         assert!(line.contains("\"protocolVersion\":1"));

@@ -252,7 +252,8 @@ impl BrokerClient {
         &mut self,
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
-        self.request(RequestBody::SpawnSession(params)).await
+        self.request(RequestBody::SpawnSession(Box::new(params)))
+            .await
     }
 
     /// Reads session state, optionally waiting for a settle condition.

@@ -187,6 +187,11 @@ impl Broker {
         &self.config.runtime
     }
 
+    /// Returns the broadcast channel carrying session and Agent progress events.
+    pub fn events(&self) -> &broadcast::Sender<EventFrame> {
+        &self.events
+    }
+
     /// Returns the shutdown token; cancelling it stops [`Broker::run`] gracefully.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
@@ -435,6 +440,9 @@ impl Broker {
                                 Event::SessionUpdate(status) => {
                                     filter.is_empty() || filter.contains(&status.session_id)
                                 }
+                                Event::AgentProgress(progress) => {
+                                    filter.is_empty() || filter.contains(&progress.session_id)
+                                }
                                 Event::BrokerShutdown(_) => true,
                             };
                             if matches && write_frame(&mut writer, &frame).await.is_err() {
@@ -485,7 +493,7 @@ impl Broker {
 
         let result = match request.body {
             RequestBody::SpawnSession(params) => self
-                .spawn_session(params)
+                .spawn_session(*params)
                 .await
                 .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
             RequestBody::GetStatus(params) => self
@@ -580,6 +588,7 @@ impl Broker {
             work_id: task.work_id.clone(),
             scope_paths: task.scope_paths.clone(),
             limits: effective.clone(),
+            acceptance: task.acceptance.clone(),
             env,
             worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
             branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
@@ -982,6 +991,9 @@ pub struct BrokerBuilder {
     config: BrokerConfig,
     runner: Option<Arc<dyn DynSessionRunner>>,
     probe: Option<Arc<dyn MemoryProbe>>,
+    scheduler: Option<Arc<Scheduler>>,
+    cache: Option<Arc<ReadCache>>,
+    events: Option<broadcast::Sender<EventFrame>>,
 }
 
 impl BrokerBuilder {
@@ -991,6 +1003,9 @@ impl BrokerBuilder {
             config,
             runner: None,
             probe: None,
+            scheduler: None,
+            cache: None,
+            events: None,
         }
     }
 
@@ -1000,28 +1015,50 @@ impl BrokerBuilder {
         self
     }
 
+    /// Installs a shared event channel so the runner can publish Agent progress frames.
+    pub fn event_sender(mut self, events: broadcast::Sender<EventFrame>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
     /// Installs a host memory probe (defaults to [`SysinfoProbe`]).
     pub fn memory_probe(mut self, probe: Arc<dyn MemoryProbe>) -> Self {
         self.probe = Some(probe);
         self
     }
 
+    /// Installs a pre-built scheduler so a runner can share its permits and counters.
+    pub fn scheduler(mut self, scheduler: Arc<Scheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
+    }
+
+    /// Installs a pre-built read cache so a runner can share RAM-only tool results.
+    pub fn cache(mut self, cache: Arc<ReadCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
     /// Finalises the broker.
     pub fn build(self) -> Result<Arc<Broker>, BrokerError> {
         let runner = self.runner.ok_or(BrokerError::RunnerUnavailable)?;
-        let probe = self
-            .probe
-            .unwrap_or_else(|| Arc::new(SysinfoProbe::default()));
-        let gate = Arc::new(RamGate::new(probe, self.config.limits.min_free_ram_ratio));
-        let scheduler = Arc::new(Scheduler::new(
-            self.config.limits.max_io_concurrency,
-            self.config.limits.max_exec_concurrency,
-            gate,
-        ));
-        let cache = Arc::new(ReadCache::new(self.config.cache_bytes));
+        let scheduler = self.scheduler.unwrap_or_else(|| {
+            let probe = self
+                .probe
+                .unwrap_or_else(|| Arc::new(SysinfoProbe::default()));
+            let gate = Arc::new(RamGate::new(probe, self.config.limits.min_free_ram_ratio));
+            Arc::new(Scheduler::new(
+                self.config.limits.max_io_concurrency,
+                self.config.limits.max_exec_concurrency,
+                gate,
+            ))
+        });
+        let cache = self
+            .cache
+            .unwrap_or_else(|| Arc::new(ReadCache::new(self.config.cache_bytes)));
         let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
         let (status_tx, _) = watch::channel(0);
-        let (events, _) = broadcast::channel(256);
+        let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
 
         let broker = Arc::new(Broker {
             config: self.config,
@@ -1172,6 +1209,7 @@ mod tests {
             prompt: prompt.to_string(),
             model: None,
             skills: Vec::new(),
+            acceptance: Vec::new(),
             use_worktree: None,
             keep_worktree: None,
             max_steps: None,

@@ -1,19 +1,22 @@
-//! Local Unix Domain Socket resource broker, dual semaphore scheduler, RAM gate, and worktree
-//! lifecycle manager.
+//! Local UDS broker, controlled Agent Loop runtime, dual semaphore scheduler, RAM gate, and
+//! worktree lifecycle manager.
 //!
 //! The public IPC contract lives in [`protocol`] so the ACP shim and the MCP server can depend on
 //! this crate without reaching into daemon internals.
 
+pub mod agent;
 pub mod broker;
 pub mod cache;
 pub mod client;
 pub mod error;
+pub mod llm;
 pub mod protocol;
 pub mod runtime;
 pub mod scheduler;
 pub mod session;
 pub mod worktree;
 
+pub use agent::{AgentLoopConfig, AgentLoopRunner};
 pub use broker::{
     Broker, BrokerBuilder, BrokerConfig, DEFAULT_CANCEL_GRACE, DEFAULT_SESSION_RETENTION,
     DEFAULT_WORKTREE_GC_INTERVAL, ENV_WORKBEE_RUNTIME_DIR,
@@ -21,6 +24,11 @@ pub use broker::{
 pub use cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp};
 pub use client::{BrokerClient, BrokerLauncher, BrokerSpawner, ProcessSpawner};
 pub use error::BrokerError;
+pub use llm::{
+    ApiKeyProvider, ChatCompletion, ChatMessage, EnvApiKeyProvider, LlmClient, LlmClientConfig,
+    LlmError, LlmUsage, ToolCall, ToolFunction, WORKBEE_LLM_API_KEY_ENV, WORKBEE_LLM_BASE_URL_ENV,
+    WORKBEE_LLM_MODEL_ENV,
+};
 pub use protocol::{Request, Response, ServerFrame};
 pub use runtime::{
     RuntimePaths, SINGLE_INSTANCE_LOCK_FILE_NAME, SOCKET_FILE_NAME, SingleInstanceLock,
