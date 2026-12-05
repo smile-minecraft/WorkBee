@@ -5,8 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/smile-minecraft/WorkBee#readme"
+readme = "../../README.md"
 description = "Single-binary CLI entrypoint for WorkBee (ACP stdio, Orchestrator MCP, Broker, init/doctor/gc)"
-homepage = "https://github.com/smile-minecraft/WorkBee/tree/main/crates/workbee-cli"
+keywords = ["acp", "mcp", "subagent", "sandbox", "ai-agent"]
+categories = ["command-line-utilities", "development-tools"]
 
 # `dist-workspace.toml` sets the workspace default to `dist = false` so the internal
 # `workbee-broker` daemon is never published as a second program; the shipped artifact re-executes
@@ -15,8 +18,9 @@ homepage = "https://github.com/smile-minecraft/WorkBee/tree/main/crates/workbee-
 # The package is named `workbee`, not `workbee-cli`, because cargo-dist derives the release name
 # from the package name: a package called `workbee-cli` produces `workbee-cli-installer.sh` and
 # `workbee-cli.rb`, which would not match the `workbee` commands documented in the README. The
-# directory stays `crates/workbee-cli/` so the workspace, the spec and the install-from-source
-# command keep working unchanged.
+# directory stays `crates/workbee-cli/` so the workspace and the install-from-source command keep
+# working unchanged. Each GitHub Release attaches the generated `workbee.rb` formula, and
+# `smile-minecraft/homebrew-tap` is maintained manually after each release.
 [package.metadata.dist]
 dist = true
 

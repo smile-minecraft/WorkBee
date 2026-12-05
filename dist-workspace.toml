@@ -11,11 +11,10 @@ members = [
 # of sync. Distribution is therefore deny-by-default at the workspace level, with the CLI crate
 # allow-listed through `[package.metadata.dist] dist = true` in its `Cargo.toml`.
 #
-# The Homebrew *formula* is built here (`installers` includes `homebrew`), but it is deliberately
-# not pushed to a tap: publishing needs a `HOMEBREW_TAP_TOKEN` secret that this repository does not
-# have, and `dist host` has no step that publishes a formula (`check`/`create`/`upload`/`release`/
-# `announce` only). Attaching the formula to the GitHub Release keeps the build honest while
-# leaving the tap push as a deliberate, human-authorized follow-up.
+# The Homebrew formula (`workbee.rb`) is generated and attached to each GitHub Release
+# (`installers` includes `homebrew`), while the Homebrew tap (`smile-minecraft/homebrew-tap`) is
+# maintained manually after each release. Keeping `tap` and `publish-jobs` unset avoids requiring
+# automated tap-push credentials in CI.
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
