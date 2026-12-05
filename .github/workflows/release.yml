@@ -1,0 +1,247 @@
+# Release pipeline for the `workbee` binary.
+#
+# The settings live in `dist-workspace.toml` (cargo-dist 0.28.0). This workflow is hand-written
+# because `cargo-dist` is not installed in the development environment, so it has **not** been run
+# against a real tag. Before the first release:
+#
+#   1. install cargo-dist 0.28.0,
+#   2. run `dist plan --tag=v0.1.0` and check the plan lists only the `workbee` app,
+#   3. run `dist generate --mode=ci` and replace this file with the generated one.
+#
+# Step 3 matters for the Homebrew tap: `publish-jobs = ["homebrew"]` in `dist-workspace.toml`
+# requires a generated `publish-homebrew-formula.yml` reusable workflow plus a `HOMEBREW_TAP_TOKEN`
+# secret. Neither exists yet, and `dist host` has no `--steps` value that publishes a formula
+# (`check`/`create`/`upload`/`release`/`announce` only), so this workflow deliberately stops at
+# announcing the GitHub Release. Publishing the tap is a separate, human-authorized step.
+#
+# Nothing here publishes on its own: the workflow only runs for `v*` tags or a manual dispatch, and
+# a manual dispatch validates the build without creating a release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # Plan: decide what to build, and fail early if the release does not consist of exactly one app.
+  # ---------------------------------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Derive the release tag
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            version="$(cargo metadata --no-deps --format-version 1 \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+            tag="v${version}"
+            echo "::notice::manual run: planning $tag without publishing"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.sh | sh
+          dist --version
+
+      - name: Plan the release
+        run: |
+          dist plan --tag="${{ steps.version.outputs.tag }}" -ojson > dist-plan.json
+          python3 - <<'PY'
+          import json, sys
+
+          # `dist plan -ojson` emits the dist-manifest.json schema: `releases[].app_name` and a
+          # `artifacts` map keyed by artifact id.
+          plan = json.load(open("dist-plan.json"))
+          releases = [r.get("app_name") for r in plan.get("releases", [])]
+          print("releases:", releases)
+          # The single-binary contract: one app, named `workbee`. A second app would mean the
+          # internal `workbee-broker` daemon leaked into the release.
+          if releases != ["workbee"]:
+              sys.exit(f"expected exactly one release named 'workbee', got {releases}")
+          artifacts = plan.get("artifacts", {})
+          kinds = {}
+          for artifact in artifacts.values():
+              kinds[artifact.get("kind")] = kinds.get(artifact.get("kind"), 0) + 1
+          print(f"{len(artifacts)} artifacts planned: {kinds}")
+          if not artifacts:
+              sys.exit("the plan produced no artifacts")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-plan
+          path: dist-plan.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # One archive per target. Each target is pinned to a runner that can actually build it: musl and
+  # aarch64 Linux cross-compilation need a matching cross toolchain, which only Linux runners have.
+  # ---------------------------------------------------------------------------------------------
+  build-local-artifacts:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          case "${{ matrix.target }}" in
+            aarch64-*)
+              sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+              echo "CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.sh | sh
+
+      - name: Build the target archives
+        run: |
+          dist build --tag="${{ needs.plan.outputs.tag }}" \
+            --artifacts=local --target=${{ matrix.target }} --no-local-paths
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ matrix.target }}
+          path: target/distrib/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Platform-independent artifacts: the shell installer and the SHA-256 sums.
+  # ---------------------------------------------------------------------------------------------
+  build-global-artifacts:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: artifacts-*
+          path: target/distrib
+          merge-multiple: true
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.sh | sh
+
+      - name: Build the installers
+        run: |
+          dist build --tag="${{ needs.plan.outputs.tag }}" \
+            --artifacts=global --no-local-paths
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-global
+          path: target/distrib/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Host: create the GitHub Release as a draft and upload every artifact plus `dist-manifest.json`.
+  # Leaving it as a draft is what makes publishing a deliberate follow-up action.
+  # ---------------------------------------------------------------------------------------------
+  host:
+    needs: [plan, build-local-artifacts, build-global-artifacts]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: artifacts-*
+          path: target/distrib
+          merge-multiple: true
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.sh | sh
+
+      - name: Create the draft release and upload artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dist host --steps=create,upload \
+            --tag="${{ needs.plan.outputs.tag }}" --no-local-paths
+
+  # ---------------------------------------------------------------------------------------------
+  # Announce: flip the draft release to published once every artifact is attached.
+  # ---------------------------------------------------------------------------------------------
+  announce:
+    needs: [plan, host]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.sh | sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dist host --steps=announce \
+            --tag="${{ needs.plan.outputs.tag }}" --no-local-paths

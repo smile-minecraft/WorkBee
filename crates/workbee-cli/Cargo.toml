@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Single-binary CLI entrypoint for WorkBee (ACP stdio, Orchestrator MCP, Broker, init/doctor/gc)"
+homepage = "https://github.com/smile-minecraft/WorkBee/tree/main/crates/workbee-cli"
+
+# `dist-workspace.toml` sets the workspace default to `dist = false` so the internal
+# `workbee-broker` daemon is never published as a second program; the shipped artifact re-executes
+# itself with `--broker` instead. This package is the one deliberate exception.
+[package.metadata.dist]
+dist = true
 
 [[bin]]
 name = "workbee"
@@ -37,9 +44,18 @@ path = "../../tests/swarm_stress.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
+workbee-acp.workspace = true
+workbee-broker.workspace = true
+workbee-core.workspace = true
+workbee-mcp.workspace = true
+workbee-sandbox.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true

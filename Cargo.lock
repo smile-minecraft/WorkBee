@@ -3321,6 +3321,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
+ "tracing",
  "tracing-subscriber",
  "workbee-acp",
  "workbee-broker",

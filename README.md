@@ -14,10 +14,112 @@ See [docs/workbee-v1-spec.md](docs/workbee-v1-spec.md) for the complete v1.0 eng
 - `crates/workbee-mcp`: Thin Orchestrator MCP server (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
 - `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee init`, `workbee doctor`, `workbee gc`).
 
+## Install
+
+WorkBee ships as **one executable**. That binary is both the client and the broker daemon: client
+modes start the daemon by re-executing *themselves* with `--broker`, so there is no second program
+to install, keep in sync, or find on `PATH`.
+
+| Route | Command | When it fits |
+| :--- | :--- | :--- |
+| Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | Everyday installs and `brew upgrade` |
+| Shell installer | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Clean Linux servers without Homebrew; installs into `$CARGO_HOME/bin` (or `~/.cargo/bin`) |
+| Cargo Binstall | `cargo binstall workbee` | Existing Rust toolchain, prebuilt binary |
+| From source | `cargo install --path crates/workbee-cli` | Tracking the latest changes |
+
+> Release artifacts are produced by the `Release` workflow (`.github/workflows/release.yml`) from
+> `dist-workspace.toml` (cargo-dist 0.28.0). That workflow has **not** been run against a real tag
+> yet, and the Homebrew tap publish step still needs a `HOMEBREW_TAP_TOKEN` secret, so treat the
+> three package-manager routes as untested until the first release is cut.
+
+## First run
+
+```sh
+# 1. Write ~/.config/workbee/config.toml and prepare the data directory.
+#    Pinning the data directory to an external disk is recommended; the mount is verified before
+#    anything is created, so an unmounted /Volumes/... path fails instead of filling the system disk.
+workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData
+
+# 2. Check what this host can actually do (sandbox backend, git, rg, config, data dir).
+workbee doctor
+```
+
+`workbee doctor` exits non-zero when a check fails, so it is usable as a pre-flight step in scripts.
+An unavailable OS sandbox is a hard failure: WorkBee is fail-closed by design.
+
+### Operator commands
+
+| Command | What it does |
+| :--- | :--- |
+| `workbee init [--data-dir <PATH>] [--force]` | Validates the data directory (including the macOS `/Volumes` mount check), then writes `config.toml`. An existing config is preserved unless `--force` is given. |
+| `workbee doctor` | Runs live diagnostics: sandbox backend, `git`, `rg`, the executable, `config.toml`, and the data directory. |
+| `workbee gc` | Reclaims stale worktrees, leaked spills, over-retention transcripts, and reports telemetry rotation state. Runs without a broker, so it works when the swarm is wedged. |
+
+## Mounting WorkBee
+
+### T3 Code (ACP agent)
+
+T3 Code talks ACP v1 over stdio. Point a custom agent at `workbee` **with no arguments**:
+
+```json
+{
+  "agents": {
+    "workbee": {
+      "command": "workbee",
+      "args": []
+    }
+  }
+}
+```
+
+The agent reports `agentInfo { name: "workbee", version }`, defaults every session to the
+fail-closed `scout` profile, streams per-step `session/update` progress, and honours
+`session/cancel` immediately. `_meta.workbee` accepts `profile`, `scopePaths`, `model`,
+`projectId`, `workId`, `skills`, `useWorktree`, `keepWorktree`, `maxSteps`, `maxContextTokens`, and
+`timeoutSecs`; every ceiling is clamped to `config.toml` and any narrowing is reported back in
+`_meta.telemetry.clampedFields`.
+
+### Claude Code / OpenCode / Codex / Pi (Orchestrator MCP)
+
+Orchestrator agents dispatch swarms through four MCP tools (`bee_spawn`, `bee_status`,
+`bee_cancel`, `bee_broker_info`). Use `workbee mcp`:
+
+```json
+{
+  "mcpServers": {
+    "workbee": {
+      "command": "workbee",
+      "args": ["mcp"],
+      "env": {
+        "WORKBEE_DATA_DIR": "/Volumes/YourExternalDrive/WorkBeeData"
+      }
+    }
+  }
+}
+```
+
+The MCP surface is deliberately fixed at those four tools: nothing that could edit configuration,
+widen the sandbox, or open the network is exposed.
+
+### Sharing one broker
+
+Every client — ACP or MCP, in any number of processes — talks to the same daemon for a runtime
+directory (`/tmp/workbee-<uid>` by default, or `WORKBEE_RUNTIME_DIR`). Start-up is arbitrated by
+`broker.lock`, so 20 concurrent clients start exactly **one** broker. Two protocol faces can drive
+the same broker at the same time without interfering.
+
+Run `workbee --broker` explicitly only to pre-warm the daemon or to supervise it under a process
+manager.
+
 ## Development
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo build --release --bin workbee
 ```
+
+`tests/swarm_stress.rs` drives the real `workbee` binary for the CLI smoke tests and starts 20
+concurrent clients against one broker to assert that only one daemon is launched, that the exec pool
+never exceeds `max_exec_concurrency`, and that ACP and MCP can share a broker.
