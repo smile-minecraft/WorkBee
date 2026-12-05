@@ -160,6 +160,11 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
          # data_dir is the single root for worktrees, spills, transcripts, and telemetry. Point it\n\
          # at an external volume to keep the system disk clean; an unmounted /Volumes/... path\n\
          # fails closed instead of creating directories on the system disk.\n\
+         #\n\
+         # [acp] sets what an ACP client that sends no `_meta.workbee` starts with. Launch flags\n\
+         # (--default-profile, --max-profile, --scope-to-cwd, --keep-worktree) override it per\n\
+         # registration. For editor turns over a generic client, set scope_to_cwd and\n\
+         # keep_worktree to true so writes are allowed under the cwd and survive the turn.\n\
          {body}"
     ))
 }

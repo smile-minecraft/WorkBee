@@ -3,11 +3,13 @@
 //! The crate has three layers:
 //!
 //! - [`options`] is the safety boundary: it parses `_meta.workbee`, applies the launch defaults
-//!   (`--default-profile`, `--max-profile`, `--scope-to-cwd`), rejects values the client may not
-//!   request, and clamps every ceiling to the local `config.toml`.
+//!   (`[acp]` in `config.toml`, overridden by `--default-profile`, `--max-profile`,
+//!   `--scope-to-cwd`, `--keep-worktree`), rejects values the client may not request, and clamps
+//!   every ceiling to the local `config.toml`.
 //! - [`config_options`] exposes `profile` and `budget` through standard
 //!   `session/set_config_option`; [`directive`] parses the narrowing-only
-//!   `<!-- workbee: {...} -->` prompt prefix.
+//!   `<!-- workbee: {...} -->` prompt directive; [`delivery`] tells the client in plain text where
+//!   an `editor` turn left its changes.
 //! - [`agent`] is the protocol face: it answers `initialize`, `session/new`, `session/prompt` and
 //!   `session/cancel` by driving one broker session per prompt turn.
 //! - [`shim`] is the process entry point: it starts the broker when needed and serves ACP over
@@ -17,6 +19,7 @@ pub use agent_client_protocol as protocol;
 
 pub mod agent;
 pub mod config_options;
+pub mod delivery;
 pub mod directive;
 pub mod error;
 pub mod mapping;
@@ -26,7 +29,9 @@ pub mod state;
 
 pub use agent::AcpAgent;
 pub use error::AcpError;
-pub use options::{AcpDefaults, META_KEY, ResolvedSession, SessionOptions, SessionSettings};
+pub use options::{
+    AcpDefaults, AcpOverrides, META_KEY, ResolvedSession, SessionOptions, SessionSettings,
+};
 pub use shim::StdioShim;
 pub use state::ConnectionState;
 

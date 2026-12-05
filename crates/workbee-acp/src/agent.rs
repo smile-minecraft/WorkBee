@@ -27,6 +27,7 @@ use workbee_broker::{BrokerClient, BrokerLauncher};
 use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
 
 use crate::config_options::{parse_config_change, session_config_options};
+use crate::delivery::{self, Delivery};
 use crate::error::{AcpError, supported_protocol_versions};
 use crate::mapping::{acp_stop_reason, idle_stop_reason, telemetry_meta};
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
@@ -424,6 +425,9 @@ async fn drive_running_turn(
     {
         send_text(connection, session_id, summary)?;
     }
+    if let Some(report) = editor_delivery_report(state, &status, resolved).await {
+        send_text(connection, session_id, &report)?;
+    }
     if state.subagents_enabled() {
         send_update(
             connection,
@@ -445,6 +449,31 @@ async fn drive_running_turn(
             &broker_session,
         )),
     )
+}
+
+/// Final message telling a generic client where an `editor` turn left its changes.
+async fn editor_delivery_report(
+    state: &ConnectionState,
+    status: &SessionStatus,
+    resolved: &ResolvedSession,
+) -> Option<String> {
+    let delivery = match (&status.worktree_path, resolved.keep_worktree) {
+        (Some(worktree), true) => {
+            let worktree = worktree.clone();
+            let base = status.base_commit.clone();
+            let changes = tokio::task::spawn_blocking(move || {
+                delivery::collect_changes(&worktree, base.as_deref())
+            })
+            .await
+            .unwrap_or_else(|err| {
+                delivery::WorktreeChanges::Unavailable(format!("change scan failed: {err}"))
+            });
+            Delivery::Kept { changes }
+        }
+        _ => Delivery::Discarded,
+    };
+    let ttl = state.config().storage.retention.stale_worktree_ttl_mins;
+    delivery::render(status, &delivery, ttl)
 }
 
 /// Streams broker events for `broker_session` until the session settles.
