@@ -377,6 +377,17 @@ impl AgentLoopRunner {
             home_dir: self.config.home_dir.clone(),
             timeout: Duration::from_secs(task.limits.timeout_secs.max(1)),
         });
+        let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
+        let llm_config = LlmClientConfig {
+            model: task
+                .model
+                .clone()
+                .unwrap_or_else(|| self.config.llm.model.clone()),
+            ..self.config.llm.clone()
+        };
+        let llm = LlmClient::with_api_key_provider(llm_config, Arc::clone(&self.keys))?;
+
+        // Started last so a session that cannot run never spawns server processes.
         let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
             &self.config.workbee.mcp,
             task.limits.profile,
@@ -388,15 +399,6 @@ impl AgentLoopRunner {
         let mcp_bridge = Arc::new(mcp_bridge);
         let engine = Arc::new(CodeModeEngine::new(policy, host, Arc::clone(&mcp_bridge)));
         let registry_fingerprint = registry_fingerprint(task.limits.profile, &engine);
-        let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
-        let llm_config = LlmClientConfig {
-            model: task
-                .model
-                .clone()
-                .unwrap_or_else(|| self.config.llm.model.clone()),
-            ..self.config.llm.clone()
-        };
-        let llm = LlmClient::with_api_key_provider(llm_config, Arc::clone(&self.keys))?;
 
         let user_message = dynamic.render();
         let messages = vec![
@@ -1116,6 +1118,12 @@ async fn connect_mcp_servers(
     for (name, server) in config.servers_for(profile) {
         if cancel.is_cancelled() {
             break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warnings.push(format!(
+                "MCP server '{name}' skipped: session deadline reached"
+            ));
+            continue;
         }
         let stdio = McpServerStdioConfig {
             name: name.clone(),

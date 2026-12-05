@@ -184,9 +184,17 @@ impl McpBridge {
     {
         let raw_server = server_name.into();
         let js_server = sanitize_js_ident(&raw_server);
-        if js_server.is_empty() {
+        // The server name is the first segment of every `"<server>.<tool>"` allowlist entry, so it
+        // must already be a plain identifier: anything that sanitizes differently or contains a
+        // `.` could make two different tools share one allowlist name.
+        if js_server.is_empty() || js_server != raw_server {
             return Err(CodeModeError::Mcp(format!(
-                "invalid MCP server name '{raw_server}'"
+                "invalid MCP server name '{raw_server}': use [A-Za-z_][A-Za-z0-9_]*"
+            )));
+        }
+        if self.servers.contains_key(&js_server) {
+            return Err(CodeModeError::Mcp(format!(
+                "MCP server '{raw_server}' is already connected"
             )));
         }
 
@@ -206,10 +214,17 @@ impl McpBridge {
         })?;
 
         let mut tools = BTreeMap::new();
+        let mut ambiguous = std::collections::BTreeSet::new();
         for tool in raw_tools {
             let raw_tool = tool.name.to_string();
             let js_tool = sanitize_js_ident(&raw_tool);
-            if js_tool.is_empty() {
+            if js_tool.is_empty() || ambiguous.contains(&js_tool) {
+                continue;
+            }
+            // Two upstream tools that sanitize to one JS name would be indistinguishable from the
+            // sandbox, so neither is exposed rather than letting list order pick one.
+            if tools.remove(&js_tool).is_some() {
+                ambiguous.insert(js_tool);
                 continue;
             }
             let kind = classify_mcp_tool(&raw_server, &tool, &tool_kind_overrides);
@@ -374,16 +389,15 @@ pub fn classify_mcp_tool(
     McpToolKind::Mutating
 }
 
-/// Evaluates [`PolicyEngine::check_mcp_tool`] against canonical names.
+/// Evaluates [`PolicyEngine::check_mcp_tool`] against the exact upstream name.
 ///
-/// For `Editor`, allows either `"<raw_server>.<raw_tool>"`, `"<js_server>.<js_tool>"`,
-/// or `"<raw_tool>"` to match `mcp_allowlist`.
+/// `editor` matches `mcp_allowlist` only on `"<server>.<raw_tool>"`. The bare tool name and the
+/// sanitized JS name are deliberately not accepted: a tool named `"docs.publish"` on another
+/// server, or a `"read-note"` that sanitizes to an allowed `read_note`, must not borrow an entry
+/// meant for a different tool.
 fn is_mcp_tool_allowed(policy: &PolicyEngine, tool: &DiscoveredMcpTool) -> bool {
-    let raw_qualified = format!("{}.{}", tool.raw_server, tool.raw_tool);
-    let js_qualified = format!("{}.{}", tool.js_server, tool.js_tool);
-    policy.check_mcp_tool(&raw_qualified, tool.kind).is_ok()
-        || policy.check_mcp_tool(&js_qualified, tool.kind).is_ok()
-        || policy.check_mcp_tool(&tool.raw_tool, tool.kind).is_ok()
+    let qualified = format!("{}.{}", tool.raw_server, tool.raw_tool);
+    policy.check_mcp_tool(&qualified, tool.kind).is_ok()
 }
 
 fn call_tool_result_to_json(

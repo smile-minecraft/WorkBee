@@ -287,7 +287,7 @@ Which tools a session sees depends on its profile:
 | `verifier` | Tools classified `verification` |
 | `editor` | Only tools named in that server's `editor_allow` |
 
-A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `search_tools` lists only the tools the session may call, and a call to anything else fails. Every MCP call counts toward the 12 host calls allowed per `execute_code`, and each call is bounded by the 10-second sandbox timeout.
+A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `editor_allow` entries must match the tool name the server reports exactly; they never match another server's tools or a different tool that maps to the same JavaScript name. Tool names that are not valid JavaScript identifiers are exposed with every other character replaced by `_` (`read-note` becomes `mcp.docs.read_note`), and when two tools on one server map to the same name, neither is exposed. `search_tools` lists only the tools the session may call, and a call to anything else fails. Every MCP call counts toward the 12 host calls allowed per `execute_code`, and each call is bounded by the 10-second sandbox timeout.
 
 Lifecycle and process environment:
 
