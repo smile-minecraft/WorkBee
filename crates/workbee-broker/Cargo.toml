@@ -8,6 +8,23 @@ repository.workspace = true
 description = "Local Unix Domain Socket resource broker, concurrency limiter, read cache, and worktree GC"
 
 [dependencies]
+workbee-core.workspace = true
+
+blake3.workspace = true
+chrono.workspace = true
+fs2.workspace = true
+lru.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,35 @@
-//! Local Unix Domain Socket resource broker, dual semaphore scheduler, RAM gate, and worktree lifecycle manager.
+//! Local Unix Domain Socket resource broker, dual semaphore scheduler, RAM gate, and worktree
+//! lifecycle manager.
+//!
+//! The public IPC contract lives in [`protocol`] so the ACP shim and the MCP server can depend on
+//! this crate without reaching into daemon internals.
+
+pub mod broker;
+pub mod cache;
+pub mod client;
+pub mod error;
+pub mod protocol;
+pub mod runtime;
+pub mod scheduler;
+pub mod session;
+pub mod worktree;
+
+pub use broker::{
+    Broker, BrokerBuilder, BrokerConfig, DEFAULT_CANCEL_GRACE, DEFAULT_SESSION_RETENTION,
+    DEFAULT_WORKTREE_GC_INTERVAL, ENV_WORKBEE_RUNTIME_DIR,
+};
+pub use cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp};
+pub use client::{BrokerClient, BrokerLauncher, BrokerSpawner, ProcessSpawner};
+pub use error::BrokerError;
+pub use protocol::{Request, Response, ServerFrame};
+pub use runtime::{
+    RuntimePaths, SINGLE_INSTANCE_LOCK_FILE_NAME, SOCKET_FILE_NAME, SingleInstanceLock,
+};
+pub use scheduler::{
+    ExecPermit, FixedMemoryProbe, IoPermit, MemoryProbe, RamGate, Scheduler, SysinfoProbe,
+};
+pub use session::{DynSessionRunner, SessionMeter, SessionRunner, SessionTask, resolve_limits};
+pub use worktree::{ManagedWorktree, WorktreeManager};
 
 /// Default maximum concurrent LLM/MCP I/O operations across the swarm.
 pub const DEFAULT_MAX_IO_CONCURRENCY: usize = 20;

@@ -53,6 +53,13 @@ landlock = "0.4"
 libc = "0.2"
 ulid = "3.0"
 
+# Broker runtime
+fs2 = "0.4"
+lru = "0.19"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+rustix = { version = "1.1", features = ["process"] }
+tracing = "0.1"
+
 # Testing
 tempfile = "3.27"
 

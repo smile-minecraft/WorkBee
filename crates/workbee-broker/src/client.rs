@@ -1,0 +1,380 @@
+//! IPC client and single-instance broker launcher shared by the ACP shim and MCP server.
+//!
+//! A shim never starts a second daemon when another shim is already bringing one up: spawning is
+//! serialised by the advisory lock on `<runtime_dir>/broker.lock`, and the lock is held until the
+//! socket accepts a connection.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+use crate::broker::ENV_WORKBEE_RUNTIME_DIR;
+use crate::error::BrokerError;
+use crate::protocol::{
+    BrokerInfoParams, BrokerInfoResult, CancelSessionParams, CancelSessionResult, EventFrame,
+    GetStatusParams, GetStatusResult, Request, RequestBody, ServerFrame, SpawnSessionParams,
+    SpawnSessionResult, SubscribeEventsParams, SubscribeEventsResult, encode_frame,
+};
+use crate::runtime::{RuntimePaths, SingleInstanceLock};
+
+/// Default budget for a spawned broker to start accepting connections.
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default interval between connection attempts while waiting for startup.
+pub const DEFAULT_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Strategy used by [`BrokerLauncher`] to start a daemon process.
+pub trait BrokerSpawner: fmt::Debug + Send + Sync {
+    /// Starts the daemon with `runtime` as its IPC endpoint.
+    fn spawn(&self, runtime: &RuntimePaths) -> Result<(), BrokerError>;
+}
+
+/// Default spawner that launches the `workbee-broker` executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpawner {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+impl ProcessSpawner {
+    /// Uses an explicit executable and argument list.
+    pub fn new(program: impl Into<PathBuf>, args: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().collect(),
+        }
+    }
+
+    /// Returns the executable path.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Returns the fixed arguments passed to the executable.
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+impl Default for ProcessSpawner {
+    fn default() -> Self {
+        Self::new("workbee-broker", [])
+    }
+}
+
+impl BrokerSpawner for ProcessSpawner {
+    fn spawn(&self, runtime: &RuntimePaths) -> Result<(), BrokerError> {
+        let child = Command::new(&self.program)
+            .args(&self.args)
+            .env(ENV_WORKBEE_RUNTIME_DIR, runtime.dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|source| {
+                BrokerError::SpawnFailed(format!("{}: {source}", self.program.display()))
+            })?;
+        // Dropping `Child` detaches it: the daemon owns its own lifetime and exits on idle.
+        drop(child);
+        Ok(())
+    }
+}
+
+/// Outcome of one serialized spawn attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnAttempt {
+    /// This caller started the daemon and must hold the lock until the socket is live.
+    Started,
+    /// A daemon is already reachable on the socket.
+    AlreadyRunning,
+    /// Another caller is starting the daemon; this caller must only wait for the socket.
+    Starting,
+}
+
+/// Starts a broker on demand and hands callers an IPC client.
+#[derive(Debug, Clone)]
+pub struct BrokerLauncher {
+    runtime: RuntimePaths,
+    spawner: Arc<dyn BrokerSpawner>,
+    startup_timeout: Duration,
+    poll_interval: Duration,
+}
+
+impl BrokerLauncher {
+    /// Uses the runtime paths from `WORKBEE_RUNTIME_DIR` (or `/tmp/workbee-<uid>`).
+    pub fn from_env() -> Self {
+        Self::new(crate::broker::runtime_paths_from_env())
+    }
+
+    /// Builds a launcher for `runtime` with the default process spawner.
+    pub fn new(runtime: RuntimePaths) -> Self {
+        Self {
+            runtime,
+            spawner: Arc::new(ProcessSpawner::default()),
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            poll_interval: DEFAULT_CONNECT_POLL_INTERVAL,
+        }
+    }
+
+    /// Injects a spawner (tests, embedded runtimes, alternate executables).
+    pub fn with_spawner(mut self, spawner: Arc<dyn BrokerSpawner>) -> Self {
+        self.spawner = spawner;
+        self
+    }
+
+    /// Overrides the startup timeout.
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    /// Overrides the connection poll interval.
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Returns the runtime paths used by this launcher.
+    pub fn runtime(&self) -> &RuntimePaths {
+        &self.runtime
+    }
+
+    /// Tries to become the single shim responsible for starting the daemon.
+    ///
+    /// The returned lock must stay alive until the socket accepts a connection; callers that
+    /// receive [`SpawnAttempt::Starting`] must not spawn again.
+    pub fn try_spawn(&self) -> Result<(SpawnAttempt, Option<SingleInstanceLock>), BrokerError> {
+        self.runtime.ensure_dir()?;
+        let Some(lock) = SingleInstanceLock::try_acquire(self.runtime.lock_path())? else {
+            return Ok((SpawnAttempt::Starting, None));
+        };
+        if self.runtime.socket_exists() {
+            self.runtime.remove_socket()?;
+        }
+        self.spawner.spawn(&self.runtime)?;
+        Ok((SpawnAttempt::Started, Some(lock)))
+    }
+
+    /// Connects to a live broker, starting one only when no shim has done so already.
+    pub async fn connect_or_spawn(&self) -> Result<BrokerClient, BrokerError> {
+        if let Ok(client) = BrokerClient::connect(&self.runtime).await {
+            return Ok(client);
+        }
+
+        let (_attempt, _lock) = self.try_spawn()?;
+        let deadline = Instant::now() + self.startup_timeout;
+        loop {
+            match BrokerClient::connect(&self.runtime).await {
+                Ok(client) => return Ok(client),
+                Err(BrokerError::NotRunning) => {}
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err(BrokerError::StartupTimeout(self.startup_timeout));
+            }
+            tokio::time::sleep(self.poll_interval).await;
+        }
+    }
+}
+
+/// Line-delimited JSON client for one UDS connection.
+#[derive(Debug)]
+pub struct BrokerClient {
+    reader: BufReader<OwnedReadHalf>,
+    stream: OwnedWriteHalf,
+    next_id: AtomicU64,
+    pending_events: VecDeque<EventFrame>,
+}
+
+impl BrokerClient {
+    /// Connects to the broker socket at `runtime`, failing when none is listening.
+    pub async fn connect(runtime: &RuntimePaths) -> Result<Self, BrokerError> {
+        let stream = UnixStream::connect(runtime.socket_path())
+            .await
+            .map_err(|_| BrokerError::NotRunning)?;
+        let (reader, stream) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(reader),
+            stream,
+            next_id: AtomicU64::new(1),
+            pending_events: VecDeque::new(),
+        })
+    }
+
+    /// Connects and spawns the broker when necessary.
+    pub async fn connect_or_spawn(launcher: &BrokerLauncher) -> Result<Self, BrokerError> {
+        launcher.connect_or_spawn().await
+    }
+
+    /// Sends one typed request and waits for its matching response.
+    pub async fn request<T: DeserializeOwned>(
+        &mut self,
+        body: RequestBody,
+    ) -> Result<T, BrokerError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = Request::new(id, body);
+        let frame = encode_frame(&request)?;
+        self.stream
+            .write_all(&frame)
+            .await
+            .map_err(|source| BrokerError::io("<broker socket>", source))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|source| BrokerError::io("<broker socket>", source))?;
+
+        loop {
+            match self.read_frame().await? {
+                ServerFrame::Response(response) if response.id == id => {
+                    return response.into_result();
+                }
+                ServerFrame::Response(other) => {
+                    return Err(BrokerError::Protocol(format!(
+                        "unexpected response id {} (expected {id})",
+                        other.id
+                    )));
+                }
+                ServerFrame::Event(event) => self.pending_events.push_back(event),
+            }
+        }
+    }
+
+    /// Starts one session and returns the admission receipt immediately.
+    pub async fn spawn_session(
+        &mut self,
+        params: SpawnSessionParams,
+    ) -> Result<SpawnSessionResult, BrokerError> {
+        self.request(RequestBody::SpawnSession(params)).await
+    }
+
+    /// Reads session state, optionally waiting for a settle condition.
+    pub async fn get_status(
+        &mut self,
+        params: GetStatusParams,
+    ) -> Result<GetStatusResult, BrokerError> {
+        self.request(RequestBody::GetStatus(params)).await
+    }
+
+    /// Cancels sessions and optionally removes their worktrees.
+    pub async fn cancel_session(
+        &mut self,
+        params: CancelSessionParams,
+    ) -> Result<CancelSessionResult, BrokerError> {
+        self.request(RequestBody::CancelSession(params)).await
+    }
+
+    /// Subscribes the current connection to session lifecycle events.
+    pub async fn subscribe_events(
+        &mut self,
+        params: SubscribeEventsParams,
+    ) -> Result<SubscribeEventsResult, BrokerError> {
+        self.request(RequestBody::SubscribeEvents(params)).await
+    }
+
+    /// Reads the broker's immutable status snapshot (never mutates broker state).
+    pub async fn broker_info(&mut self) -> Result<BrokerInfoResult, BrokerError> {
+        self.request(RequestBody::BrokerInfo(BrokerInfoParams {}))
+            .await
+    }
+
+    /// Returns the next buffered or streamed event frame.
+    pub async fn next_event(&mut self) -> Result<EventFrame, BrokerError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
+        loop {
+            if let ServerFrame::Event(event) = self.read_frame().await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    async fn read_frame(&mut self) -> Result<ServerFrame, BrokerError> {
+        let mut line = String::new();
+        let bytes = self
+            .reader
+            .read_line(&mut line)
+            .await
+            .map_err(|source| BrokerError::io("<broker socket>", source))?;
+        if bytes == 0 {
+            return Err(BrokerError::NotRunning);
+        }
+        crate::protocol::decode_server_frame(line.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir_in;
+
+    #[derive(Debug, Default)]
+    struct CountingSpawner {
+        calls: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl BrokerSpawner for CountingSpawner {
+        fn spawn(&self, _runtime: &RuntimePaths) -> Result<(), BrokerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(())
+        }
+    }
+
+    fn short_runtime() -> (tempfile::TempDir, RuntimePaths) {
+        let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        (tmp, runtime)
+    }
+
+    #[test]
+    fn concurrent_launchers_spawn_only_one_broker() {
+        let (_tmp, runtime) = short_runtime();
+        spawner_lock_probe(&runtime);
+    }
+
+    fn spawner_lock_probe(runtime: &RuntimePaths) {
+        let spawner = Arc::new(CountingSpawner {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(30),
+        });
+        let launcher = BrokerLauncher::new(runtime.clone()).with_spawner(spawner.clone());
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    // `try_spawn` is safe to call from many threads: the OS lock is the arbiter.
+                    let _ = launcher.try_spawn();
+                });
+            }
+        });
+        assert_eq!(spawner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn process_spawner_exposes_injected_command() {
+        let spawner = ProcessSpawner::new("/usr/bin/true", ["--flag".to_string()]);
+        assert_eq!(spawner.program(), Path::new("/usr/bin/true"));
+        assert_eq!(spawner.args(), ["--flag".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn connect_without_a_broker_reports_not_running() {
+        let (_tmp, runtime) = short_runtime();
+        runtime.ensure_dir().expect("runtime dir");
+        let err = BrokerClient::connect(&runtime)
+            .await
+            .expect_err("no listener");
+        assert!(matches!(err, BrokerError::NotRunning));
+    }
+}
