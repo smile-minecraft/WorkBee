@@ -3356,6 +3356,19 @@ dependencies = [
 [[package]]
 name = "workbee-mcp"
 version = "0.1.0"
+dependencies = [
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workbee-broker",
+ "workbee-core",
+]
 
 [[package]]
 name = "workbee-sandbox"

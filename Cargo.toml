@@ -29,6 +29,7 @@ workbee-mcp = { path = "crates/workbee-mcp" }
 # Protocol
 agent-client-protocol = { version = "5.6", default-features = false, features = ["stdio", "process", "schemars"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "client", "schemars", "transport-io", "transport-child-process", "transport-async-rw"] }
+schemars = "1.2"
 
 # Code Mode
 rquickjs = { version = "0.15", features = ["futures", "classes", "array-buffer"] }

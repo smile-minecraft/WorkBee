@@ -8,6 +8,19 @@ repository.workspace = true
 description = "Thin Orchestrator MCP stdio server for spawning, monitoring, and cancelling WorkBee sessions"
 
 [dependencies]
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+workbee-broker.workspace = true
+workbee-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-util.workspace = true
 
 [lints]
 workspace = true
