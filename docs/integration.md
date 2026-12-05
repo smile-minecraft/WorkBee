@@ -99,7 +99,7 @@ When `--scope-to-cwd` is enabled:
 - **Applies to `editor` without explicit `scopePaths`**: Both `cwd` and the repository root (`git rev-parse --show-toplevel`) are canonicalized. If `cwd` is the repository root, `scopePaths` is set to `["**"]`; if `cwd` is a subdirectory `<rel>`, `scopePaths` is set to `["<rel>/**"]`. `PolicyEngine` also canonicalizes write targets, blocking `..` traversal and symlinks pointing outside `cwd`.
 - **Requires a Git repository for `editor`**: Entering `editor` with `--scope-to-cwd` when `cwd` is not inside a Git work tree (or when the relative `cwd` contains glob metacharacters `* ? [ ] { } !` or non-UTF-8 characters) fails with an explicit error.
 - **Explicit `scopePaths` wins**: If `_meta.workbee.scopePaths` is supplied, `--scope-to-cwd` does not overwrite it.
-- **`scout` and `verifier` are unaffected**: Both remain read-only, keep empty `scopePaths`, and do not require `cwd` to be inside a Git repository.
+- **`scout` and `verifier` are unaffected**: The cwd lock applies only to `editor`; `scout` and `verifier` keep whatever `scopePaths` the client sent (they never write inside the workspace) and do not require `cwd` to be inside a Git repository.
 
 Over ACP, `editor` always runs inside an isolated Git worktree (`useWorktree: false` is rejected). `scout` and `verifier` never use worktrees; passing `useWorktree: true` or `keepWorktree: true` on `scout` or `verifier` is clamped to `false` and recorded in `_meta.telemetry.clampedFields`.
 
@@ -195,7 +195,7 @@ A directive's `scopePaths` can **only narrow** the session's existing write scop
 
 - Every requested entry must be a non-empty literal relative path, optionally ending in `/**` (leading `./` and trailing `/` are trimmed; glob metacharacters `* ? [ ] { } !`, absolute paths, `.`, and `..` segments are rejected). An empty array `[]` is rejected.
 - Every requested entry must fall under the session's active `scopePaths`—either matching an allowed entry verbatim, lying under `**`, or lying under `<literal-prefix>/**` (non-literal allowed patterns such as `src/**/*.rs` cannot be narrowed except by exact match).
-- An empty session scope (`scout`, `verifier`, or an `editor` session with no initial `scopePaths`) has no write scope to narrow, so any `scopePaths` directive is rejected.
+- An empty session scope (for example an `editor` session started without `scopePaths` or `--scope-to-cwd`) has no write scope to narrow, so any `scopePaths` directive is rejected.
 - A literal path or directory `dir` expands to `["dir", "dir/**"]` (unless `dir` already equals an allowed entry verbatim, or was passed as `dir/**`).
 - Validation is all-or-nothing: if any single entry fails, the entire `scopePaths` directive is ignored and recorded in `_meta.telemetry.ignoredDirectives`, leaving the session's original `scopePaths` intact.
 
