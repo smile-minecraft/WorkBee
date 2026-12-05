@@ -1,0 +1,652 @@
+//! Stable ACP v1 agent: `initialize`, `session/new`, `session/prompt`, `session/cancel`.
+//!
+//! The agent is a thin protocol face over the broker. It never runs the agent loop itself: one
+//! `session/prompt` admits one broker session, forwards every broker event as a `session/update`
+//! notification, and answers the turn with the broker's stop reason plus condensed telemetry.
+
+use std::sync::Arc;
+
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, IdleStateUpdate,
+    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RunningStateUpdate, SessionId, SessionNotification,
+    SessionUpdate, StateUpdate, SubagentUpdate, TextContent,
+};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{
+    Agent, Client, ConnectTo, Error as ProtocolError, RequestCancellation,
+};
+
+use workbee_broker::protocol::{
+    Event, GetStatusParams, SessionState, SessionStatus, SpawnSessionParams, SpawnTask,
+    SubscribeEventsParams, WaitMode,
+};
+use workbee_broker::{BrokerClient, BrokerLauncher};
+use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
+
+use crate::error::{AcpError, supported_protocol_versions};
+use crate::mapping::{acp_stop_reason, idle_stop_reason, telemetry_meta};
+use crate::options::{ResolvedSession, SessionOptions, resolve_session};
+use crate::state::ConnectionState;
+use crate::{AGENT_NAME, AGENT_VERSION};
+
+/// Stable ACP v1 agent bound to one connection's configuration and broker launcher.
+#[derive(Debug, Clone)]
+pub struct AcpAgent {
+    state: Arc<ConnectionState>,
+}
+
+impl AcpAgent {
+    /// Builds an agent that reaches the broker described by the process environment.
+    pub fn new(config: WorkbeeConfig) -> Self {
+        Self::with_launcher(config, BrokerLauncher::from_env())
+    }
+
+    /// Builds an agent with an explicit launcher (tests, embedded runtimes, alternate executables).
+    pub fn with_launcher(config: WorkbeeConfig, launcher: BrokerLauncher) -> Self {
+        Self {
+            state: Arc::new(ConnectionState::new(config, launcher)),
+        }
+    }
+
+    /// Loads `config.toml` and the runtime directory from the process environment.
+    pub fn from_env() -> Result<Self, CoreError> {
+        let loaded = WorkbeeConfig::load()?;
+        Ok(Self::new(loaded.config))
+    }
+
+    /// Returns the connection state shared with the handlers.
+    pub fn state(&self) -> &Arc<ConnectionState> {
+        &self.state
+    }
+
+    /// Serves ACP v1 over `transport` until the peer disconnects or the connection fails.
+    ///
+    /// With the `unstable_protocol_v2` feature the v1 implementation is wrapped in
+    /// [`agent_client_protocol::AgentProtocolRouter`], which selects a protocol version from the
+    /// first `initialize` request. Only the v1 slot is filled, so a v1 client sees exactly the v1
+    /// behaviour and a v2 request is rejected by the router.
+    pub async fn connect_to(
+        self,
+        transport: impl ConnectTo<Agent> + 'static,
+    ) -> Result<(), AcpError> {
+        let state = Arc::clone(&self.state);
+        // With the feature enabled the v1 implementation is registered in a protocol router that
+        // selects the protocol version from the first `initialize` request. Only the v1 slot is
+        // filled, so a v1 client sees exactly the v1 behaviour.
+        #[cfg(feature = "unstable_protocol_v2")]
+        let served = Agent
+            .protocol_router()
+            .with_v1(self.v1_service())
+            .connect_to(transport)
+            .await;
+        #[cfg(not(feature = "unstable_protocol_v2"))]
+        let served = self.v1_service().connect_to(transport).await;
+        release(&state, served).await
+    }
+
+    /// Builds the v1 agent implementation with every handler registered.
+    fn v1_service(self) -> impl ConnectTo<Client> + 'static {
+        let state = Arc::clone(&self.state);
+        let initialize_state = Arc::clone(&state);
+        let new_session_state = Arc::clone(&state);
+        let prompt_state = Arc::clone(&state);
+        let cancel_state = Arc::clone(&state);
+        let close_state = Arc::clone(&state);
+
+        Agent
+            .v1()
+            .name(AGENT_NAME)
+            .on_receive_request(
+                async move |request: InitializeRequest,
+                            responder: Responder<InitializeResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    initialize_state
+                        .set_subagent_capability(request.client_capabilities.subagents.is_some());
+                    let supported = supported_protocol_versions();
+                    // Only v1 is implemented, so an unknown or newer request is answered with the
+                    // highest version this agent speaks; the client decides whether to continue.
+                    let version = if supported.contains(&request.protocol_version) {
+                        request.protocol_version
+                    } else {
+                        supported[supported.len() - 1]
+                    };
+                    responder.respond(
+                        InitializeResponse::new(version)
+                            .agent_capabilities(AgentCapabilities::new())
+                            .agent_info(Implementation::new(AGENT_NAME, AGENT_VERSION)),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: NewSessionRequest,
+                            responder: Responder<NewSessionResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    match open_session(&new_session_state, &request) {
+                        Ok(session_id) => responder.respond(NewSessionResponse::new(session_id)),
+                        Err(err) => responder.respond_with_error(err.into_protocol_error()),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: PromptRequest,
+                            responder: Responder<PromptResponse>,
+                            connection: ConnectionTo<Client>| {
+                    let cancel = responder.cancellation();
+                    let state = Arc::clone(&prompt_state);
+                    // Admit the turn here, in the dispatch loop, not inside the spawned task: the
+                    // session's cancel token must exist before the next inbound message (a
+                    // `session/cancel`) is dispatched, or that cancel would find nothing to raise
+                    // and the run would continue to completion.
+                    let admitted = admit_turn(&state, &request);
+                    // The turn then runs in its own task so the dispatch loop keeps serving
+                    // `session/cancel` while the broker is streaming.
+                    connection.spawn(turn_prompt(
+                        state,
+                        request,
+                        admitted,
+                        responder,
+                        connection.clone(),
+                        cancel,
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: CancelNotification, _connection: ConnectionTo<Client>| {
+                    cancel_session(&cancel_state, &notification.session_id.0).await;
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_close(async move |_connection: ConnectionTo<Client>| {
+                // EOF or a dropped peer: never leave a broker run consuming tokens.
+                close_state.close();
+                match close_state.cancel_all().await {
+                    Ok(finished) if !finished.is_empty() => {
+                        tracing::info!(
+                            sessions = finished.len(),
+                            "cancelled broker sessions after the ACP connection closed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(
+                        error = %err,
+                        "failed to cancel broker sessions after the ACP connection closed"
+                    ),
+                }
+                Ok(())
+            })
+    }
+}
+
+/// Releases this connection's broker sessions once its ACP connection ended.
+///
+/// The SDK runs close callbacks on a clean EOF but not after a transport or handler error, so this
+/// backstop runs for every exit path. Cancellation is idempotent: an already settled session is
+/// reported as not cancelled and costs one IPC round trip.
+async fn release(
+    state: &ConnectionState,
+    served: Result<(), ProtocolError>,
+) -> Result<(), AcpError> {
+    state.close();
+    match state.cancel_all().await {
+        Ok(cancelled) if !cancelled.is_empty() => tracing::info!(
+            sessions = cancelled.len(),
+            "cancelled broker sessions after the ACP connection ended"
+        ),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
+            error = %err,
+            "failed to cancel broker sessions after the ACP connection ended"
+        ),
+    }
+    Ok(served?)
+}
+
+/// Validates a `session/new` request and registers the resulting ACP session.
+fn open_session(state: &ConnectionState, request: &NewSessionRequest) -> Result<String, AcpError> {
+    // The agent advertises no `sessionCapabilities`, so a request that needs one would otherwise
+    // be silently downgraded while the client believes it applied.
+    if !request.additional_directories.is_empty() {
+        return Err(AcpError::Options(
+            "additional workspace roots are not supported by this agent".to_string(),
+        ));
+    }
+    if request.system_prompt.is_some() {
+        return Err(AcpError::Options(
+            "system prompts are not supported by this agent".to_string(),
+        ));
+    }
+    let options = SessionOptions::from_meta(request.meta.as_ref())?;
+    let resolved = resolve_session(
+        &request.cwd,
+        &options,
+        request.mcp_servers.len(),
+        state.config(),
+    )?;
+    state.open_session(resolved)
+}
+
+/// Cancels whatever broker session `session_id` is currently driving.
+async fn cancel_session(state: &ConnectionState, session_id: &str) {
+    // Raise the turn's token first. The broker session id is only known after admission, so a
+    // client that cancels immediately after its prompt would otherwise be ignored and the run
+    // would continue to completion.
+    let Some(broker_session) = state.request_cancel(session_id) else {
+        return;
+    };
+    match state.cancel_broker_session(&broker_session).await {
+        Ok(cancelled) if cancelled.is_empty() => {
+            tracing::debug!(%broker_session, "broker session already settled");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
+            error = %err,
+            %broker_session,
+            "failed to cancel the broker session"
+        ),
+    }
+}
+
+/// Admits a prompt turn on the dispatch loop, before its task is spawned.
+///
+/// Returns the admission result so the spawned turn can report it without re-doing the work. The
+/// session's cancel token is created here, which is what makes a `session/cancel` arriving right
+/// after the prompt effective: notifications are dispatched in order, so the token already exists.
+fn admit_turn(
+    state: &ConnectionState,
+    request: &PromptRequest,
+) -> Result<(ResolvedSession, SpawnTask), AcpError> {
+    let session_id = request.session_id.0.to_string();
+    let prompt = prompt_text(&request.prompt)?;
+    state.begin_prompt(&session_id, prompt)
+}
+
+/// Runs one prompt turn and answers the pending `session/prompt` request.
+///
+/// The turn never escalates a delivery failure into a connection failure: a client that vanished
+/// while its prompt was streaming is a normal end of the connection, and the close callback
+/// releases the broker session.
+async fn turn_prompt(
+    state: Arc<ConnectionState>,
+    request: PromptRequest,
+    admitted: Result<(ResolvedSession, SpawnTask), AcpError>,
+    responder: Responder<PromptResponse>,
+    connection: ConnectionTo<Client>,
+    cancel: RequestCancellation,
+) -> Result<(), ProtocolError> {
+    let answer = match drive_turn(state, request, admitted, &connection, &cancel).await {
+        Ok(response) => responder.respond(response),
+        Err(err) => {
+            tracing::warn!(error = %err, "prompt turn failed");
+            responder.respond_with_error(err.into_protocol_error())
+        }
+    };
+    if let Err(err) = answer {
+        if agent_client_protocol::is_incoming_transport_closed(&err) {
+            tracing::debug!(error = %err, "prompt response dropped: the client already left");
+        } else {
+            tracing::warn!(error = %err, "prompt response could not be delivered");
+        }
+    }
+    Ok(())
+}
+
+async fn drive_turn(
+    state: Arc<ConnectionState>,
+    request: PromptRequest,
+    admitted: Result<(ResolvedSession, SpawnTask), AcpError>,
+    connection: &ConnectionTo<Client>,
+    cancel: &RequestCancellation,
+) -> Result<PromptResponse, AcpError> {
+    let session_id = request.session_id.0.to_string();
+    let (resolved, task) = admitted?;
+    let outcome =
+        drive_running_turn(&state, &session_id, task, &resolved, connection, cancel).await;
+    state.finish_prompt(&session_id);
+    outcome
+}
+
+async fn drive_running_turn(
+    state: &ConnectionState,
+    session_id: &str,
+    task: SpawnTask,
+    resolved: &ResolvedSession,
+    connection: &ConnectionTo<Client>,
+    cancel: &RequestCancellation,
+) -> Result<PromptResponse, AcpError> {
+    let mut control = state.connect_or_spawn().await?;
+    let spawn = control.spawn_session(SpawnSessionParams { task }).await?;
+    let broker_session = spawn.session_id.clone();
+    state.attach_broker_session(session_id, &broker_session)?;
+
+    // A cancel may have arrived while the broker was admitting the session. The token is raised in
+    // that case, and the run must be cancelled now that its broker id is known.
+    if state
+        .cancel_token(session_id)
+        .is_some_and(|token| token.is_cancelled())
+        && let Err(err) = state.cancel_broker_session(&broker_session).await
+    {
+        tracing::warn!(
+            error = %err,
+            %broker_session,
+            "failed to cancel a session whose cancel arrived before admission"
+        );
+    }
+
+    if state.subagents_enabled() {
+        send_update(
+            connection,
+            session_id,
+            subagent_update(
+                &broker_session,
+                StateUpdate::Running(RunningStateUpdate::new()),
+                Some(&resolved.cwd),
+            ),
+        )?;
+    }
+
+    let outcome = stream_turn(
+        state,
+        &mut control,
+        &broker_session,
+        session_id,
+        connection,
+        cancel,
+    )
+    .await;
+    let status = match outcome {
+        Ok(status) => status,
+        Err(err) => {
+            // The turn failed mid-run; release the broker session instead of letting it finish
+            // work nobody will read.
+            if let Err(cancel_err) = state.cancel_broker_session(&broker_session).await {
+                tracing::warn!(
+                    error = %cancel_err,
+                    %broker_session,
+                    "failed to cancel the broker session after a turn error"
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    let reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
+    if let Some(summary) = status.summary.as_deref()
+        && !summary.trim().is_empty()
+    {
+        send_text(connection, session_id, summary)?;
+    }
+    if state.subagents_enabled() {
+        send_update(
+            connection,
+            session_id,
+            subagent_update(
+                &broker_session,
+                StateUpdate::Idle(
+                    IdleStateUpdate::new().stop_reason(idle_stop_reason(acp_stop_reason(reason))),
+                ),
+                None,
+            ),
+        )?;
+    }
+
+    Ok(
+        PromptResponse::new(acp_stop_reason(reason)).meta(telemetry_meta(
+            &status,
+            resolved,
+            &broker_session,
+        )),
+    )
+}
+
+/// Streams broker events for `broker_session` until the session settles.
+async fn stream_turn(
+    state: &ConnectionState,
+    control: &mut BrokerClient,
+    broker_session: &str,
+    session_id: &str,
+    connection: &ConnectionTo<Client>,
+    cancel: &RequestCancellation,
+) -> Result<SessionStatus, AcpError> {
+    let mut events = state.connect().await?;
+    events
+        .subscribe_events(SubscribeEventsParams {
+            session_ids: vec![broker_session.to_string()],
+        })
+        .await?;
+
+    // Close the race between admission and subscription: the broker keeps a settled session in
+    // its table, so a start or finish broadcast before the subscription is recovered here.
+    let snapshot = control
+        .get_status(GetStatusParams {
+            session_ids: vec![broker_session.to_string()],
+            wait: false,
+            wait_mode: WaitMode::All,
+            wait_timeout_secs: None,
+        })
+        .await?;
+    if let Some(status) = snapshot.sessions.into_iter().next() {
+        forward_status(connection, session_id, &status)?;
+        if status.state.is_finished() {
+            return Ok(status);
+        }
+    }
+
+    let mut forwarded_cancel = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !forwarded_cancel => {
+                forwarded_cancel = true;
+                if let Err(err) = state.cancel_broker_session(broker_session).await {
+                    tracing::warn!(
+                        error = %err,
+                        %broker_session,
+                        "failed to cancel after a request cancellation"
+                    );
+                }
+            }
+            frame = events.next_event() => {
+                match frame?.event {
+                    Event::SessionUpdate(status) => {
+                        if status.session_id != broker_session {
+                            continue;
+                        }
+                        forward_status(connection, session_id, &status)?;
+                        if status.state.is_finished() {
+                            return Ok(*status);
+                        }
+                    }
+                    Event::AgentProgress(progress) => {
+                        if progress.session_id == broker_session {
+                            let text = if progress.step == 0 {
+                                format!("[{}] {}", progress.phase, progress.message)
+                            } else {
+                                format!(
+                                    "[{}] step {}: {}",
+                                    progress.phase, progress.step, progress.message
+                                )
+                            };
+                            send_text(connection, session_id, &text)?;
+                        }
+                    }
+                    Event::BrokerShutdown(shutdown) => {
+                        return Err(AcpError::Link(format!(
+                            "broker shut down ({:?}) while the session was running",
+                            shutdown.reason
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn subagent_update(
+    broker_session: &str,
+    state: StateUpdate,
+    cwd: Option<&std::path::Path>,
+) -> SessionUpdate {
+    let mut update = SubagentUpdate::new(SessionId::new(broker_session))
+        .title(format!("{AGENT_NAME} session"))
+        .description("workbee broker session".to_string())
+        .state(state);
+    if let Some(cwd) = cwd {
+        update = update.cwd(cwd.to_path_buf());
+    }
+    SessionUpdate::SubagentUpdate(update)
+}
+
+fn forward_status(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    status: &SessionStatus,
+) -> Result<(), AcpError> {
+    let text = match status.state {
+        SessionState::Queued => format!("{AGENT_NAME} session {} queued", status.session_id),
+        SessionState::Running => format!(
+            "{AGENT_NAME} session {} running ({}/{})",
+            status.session_id, status.steps, status.max_steps
+        ),
+        SessionState::Finished => match status.stop_reason {
+            Some(reason) => format!(
+                "{AGENT_NAME} session {} {}",
+                status.session_id,
+                reason_label(reason)
+            ),
+            None => format!("{AGENT_NAME} session {} finished", status.session_id),
+        },
+    };
+    send_text(connection, session_id, &text)
+}
+
+fn send_text(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    text: &str,
+) -> Result<(), AcpError> {
+    send_update(
+        connection,
+        session_id,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            text,
+        )))),
+    )
+}
+
+fn send_update(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    update: SessionUpdate,
+) -> Result<(), AcpError> {
+    connection.send_notification(SessionNotification::new(SessionId::new(session_id), update))?;
+    Ok(())
+}
+
+/// Flattens a prompt into the objective handed to the broker.
+fn prompt_text(blocks: &[ContentBlock]) -> Result<String, AcpError> {
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            ContentBlock::Text(text) => parts.push(text.text.clone()),
+            ContentBlock::ResourceLink(link) => parts.push(format!("{}: {}", link.name, link.uri)),
+            other => {
+                return Err(AcpError::Options(format!(
+                    "unsupported prompt content block '{}': this agent accepts text and \
+                     resource_link blocks",
+                    block_kind(other)
+                )));
+            }
+        }
+    }
+    let prompt = parts.join("\n");
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(AcpError::Options(
+            "prompt must contain at least one non-empty text block".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn block_kind(block: &ContentBlock) -> &'static str {
+    match block {
+        ContentBlock::Text(_) => "text",
+        ContentBlock::Image(_) => "image",
+        ContentBlock::Audio(_) => "audio",
+        ContentBlock::ResourceLink(_) => "resource_link",
+        ContentBlock::Resource(_) => "resource",
+        _ => "unknown",
+    }
+}
+
+/// Canonical wire label of a broker stop reason.
+fn reason_label(reason: BrokerStopReason) -> &'static str {
+    match reason {
+        BrokerStopReason::Completed => "completed",
+        BrokerStopReason::MaxSteps => "max_steps",
+        BrokerStopReason::Timeout => "timeout",
+        BrokerStopReason::LoopBreaker => "loop_breaker",
+        BrokerStopReason::Cancelled => "cancelled",
+        BrokerStopReason::PolicyDenied => "policy_denied",
+        BrokerStopReason::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use workbee_core::StopReason;
+
+    use super::*;
+
+    #[test]
+    fn prompt_text_joins_text_and_resource_links() {
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("fix the bug")),
+            ContentBlock::ResourceLink(agent_client_protocol::v1::schema::ResourceLink::new(
+                "spec",
+                "file:///spec.md",
+            )),
+        ];
+        assert_eq!(
+            prompt_text(&blocks).expect("prompt"),
+            "fix the bug\nspec: file:///spec.md"
+        );
+    }
+
+    #[test]
+    fn prompt_text_rejects_empty_and_unsupported_blocks() {
+        assert!(prompt_text(&[]).is_err());
+        assert!(prompt_text(&[ContentBlock::Text(TextContent::new("   "))]).is_err());
+        let image = ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
+            "aGk=",
+            "image/png",
+        ));
+        let err = prompt_text(&[image]).expect_err("images are not supported");
+        assert!(err.to_string().contains("image"));
+    }
+
+    #[test]
+    fn reason_labels_match_the_canonical_wire_values() {
+        for reason in [
+            StopReason::Completed,
+            StopReason::MaxSteps,
+            StopReason::Timeout,
+            StopReason::LoopBreaker,
+            StopReason::Cancelled,
+            StopReason::PolicyDenied,
+            StopReason::Failed,
+        ] {
+            assert_eq!(
+                json!(reason_label(reason)),
+                serde_json::to_value(reason).expect("serialize stop reason")
+            );
+        }
+    }
+}

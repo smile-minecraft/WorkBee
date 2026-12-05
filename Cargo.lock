@@ -3273,6 +3273,15 @@ name = "workbee-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "chrono",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workbee-broker",
+ "workbee-core",
 ]
 
 [[package]]
