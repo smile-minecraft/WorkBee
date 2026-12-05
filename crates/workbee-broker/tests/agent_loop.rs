@@ -39,6 +39,19 @@ enum MockResponse {
     Hang,
 }
 
+/// Read-only view of a [`MockLlmServer`]'s received requests, usable from another task.
+#[derive(Debug, Clone)]
+struct RequestProbe {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl RequestProbe {
+    /// Returns the requests received so far.
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
 /// Minimal HTTP/1.1 server replaying scripted responses, one per request.
 #[derive(Debug)]
 struct MockLlmServer {
@@ -164,6 +177,13 @@ impl MockLlmServer {
 
     fn requests(&self) -> Vec<Value> {
         self.requests.lock().expect("requests").clone()
+    }
+
+    /// Handle that can observe requests from another task without owning the server.
+    fn clone_for_probe(&self) -> RequestProbe {
+        RequestProbe {
+            requests: Arc::clone(&self.requests),
+        }
     }
 
     fn api_keys(&self) -> Vec<Option<String>> {
@@ -937,8 +957,21 @@ async fn cancelled_mid_stream_stops_with_cancelled() {
     let server = MockLlmServer::start(vec![MockResponse::Hang]).await;
     let cancel = CancellationToken::new();
     let trigger = cancel.clone();
+    let probe = Arc::new(server.clone_for_probe());
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait for the request to actually arrive instead of sleeping for a fixed 150 ms. A loaded
+        // CI runner can start the cancellation before the request lands, which made this assert
+        // `requests == 1` fail with `left: 0, right: 1` while the run itself behaved correctly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while probe.requests().is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let the stream be genuinely mid-flight before cancelling, so this still covers
+        // "cancelled mid-stream" rather than "cancelled before the first byte".
+        tokio::time::sleep(Duration::from_millis(10)).await;
         trigger.cancel();
     });
 
@@ -948,7 +981,11 @@ async fn cancelled_mid_stream_stops_with_cancelled() {
     .await;
     assert_eq!(reason, StopReason::Cancelled);
     assert_eq!(record.stop_reason, StopReason::Cancelled);
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "the cancellation must land after the single LLM request and before any retry"
+    );
 
     server.stop().await;
 }

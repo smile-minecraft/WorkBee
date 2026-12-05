@@ -8,7 +8,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use workbee_core::{CoreError, EnvOverrides, StorageLayout, WorkbeeConfig, expand_tilde};
+use workbee_core::{
+    CoreError, EnvOverrides, MountChecker, StorageLayout, SystemMountChecker, WorkbeeConfig,
+    expand_tilde,
+};
 
 /// Outcome of a successful `workbee init` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,20 @@ pub fn initialise(
     data_dir: Option<PathBuf>,
     force: bool,
 ) -> Result<InitOutcome, InitError> {
+    initialise_with_checker(env, data_dir, force, &SystemMountChecker)
+}
+
+/// Same as [`initialise`], with an injected mount checker.
+///
+/// The `/Volumes` guard is macOS-specific: on other platforms there is no external-volume concept
+/// to verify, so `SystemMountChecker` reports every path as mounted. Tests therefore inject a
+/// checker instead of depending on the host platform's behaviour.
+fn initialise_with_checker(
+    env: &EnvOverrides,
+    data_dir: Option<PathBuf>,
+    force: bool,
+    checker: &dyn MountChecker,
+) -> Result<InitOutcome, InitError> {
     let home = env.home_dir.as_deref().ok_or(InitError::MissingHomeDir)?;
     let config_path = resolve_config_path(env, home)?;
 
@@ -72,10 +89,12 @@ pub fn initialise(
     let requested = data_dir.unwrap_or_else(|| default_data_dir(env, home));
     // Validate before writing: an unmounted `/Volumes/...` path must fail without creating the
     // config file or any directory.
-    let layout = StorageLayout::resolve(
+    let layout = StorageLayout::resolve_with_checker(
         requested,
         config.storage.on_missing_data_dir,
         config.storage.retention.clone(),
+        checker,
+        Path::new(workbee_core::EPHEMERAL_FALLBACK_DIR),
     )
     .map_err(InitError::Core)?;
 
@@ -190,6 +209,7 @@ impl std::error::Error for InitError {}
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use workbee_core::{MissingDataDirPolicy, RetentionConfig};
 
     fn env_for(home: &Path) -> EnvOverrides {
         EnvOverrides {
@@ -229,19 +249,70 @@ mod tests {
         );
     }
 
+    /// Reports every volume as *not* mounted, so the `/Volumes` guard is reachable on any host.
+    #[derive(Debug)]
+    struct NeverMounted;
+
+    impl MountChecker for NeverMounted {
+        fn is_separate_mount(&self, _volume_mount_point: &Path) -> Result<bool, CoreError> {
+            Ok(false)
+        }
+    }
+
     #[test]
     fn unmounted_volume_fails_before_writing_anything() {
         let tmp = tempdir().expect("tmp");
         let home = tmp.path().join("home");
-        let unmounted = PathBuf::from("/Volumes/WorkBeeInitMissing-0123456789/WorkBeeData");
-        let err = initialise(&env_for(&home), Some(unmounted.clone()), false)
-            .expect_err("an unmounted volume must fail");
-        assert!(matches!(
-            err,
-            InitError::Core(CoreError::UnmountedVolume { .. })
-        ));
-        assert!(!home.join(".config/workbee/config.toml").exists());
+        let unmounted = tmp.path().join("WorkBeeData");
+        // `/Volumes/<Vol>/...` is what the guard inspects, so the injected path only needs that
+        // *shape*: the checker decides whether it is mounted.
+        let requested = PathBuf::from("/Volumes/WorkBeeInitMissing-0123456789/WorkBeeData");
+        let err = initialise_with_checker(
+            &env_for(&home),
+            Some(requested.clone()),
+            false,
+            &NeverMounted,
+        )
+        .expect_err("an unmounted volume must fail");
+        assert!(
+            matches!(err, InitError::Core(CoreError::UnmountedVolume { .. })),
+            "expected UnmountedVolume, got {err:?}"
+        );
+        assert!(
+            !home.join(".config/workbee/config.toml").exists(),
+            "a failed init must not write a config"
+        );
         assert!(!unmounted.exists());
+    }
+
+    #[test]
+    fn a_mounted_volume_is_not_rejected_by_the_guard() {
+        // The mirror case, so the failure test above cannot be passing merely because every
+        // `/Volumes` path is refused. This asserts the guard's *decision* instead of running init:
+        // actually creating directories under `/Volumes` is writable as root on a Linux runner but
+        // not on macOS, so doing so would make the test platform-dependent — the very defect being
+        // fixed here.
+        #[derive(Debug)]
+        struct AlwaysMounted;
+
+        impl MountChecker for AlwaysMounted {
+            fn is_separate_mount(&self, _volume_mount_point: &Path) -> Result<bool, CoreError> {
+                Ok(true)
+            }
+        }
+
+        let tmp = tempdir().expect("tmp");
+        let requested = PathBuf::from("/Volumes/WorkBeeInitPresent/WorkBeeData");
+        let layout = StorageLayout::resolve_with_checker(
+            requested.clone(),
+            MissingDataDirPolicy::Fail,
+            RetentionConfig::default(),
+            &AlwaysMounted,
+            &tmp.path().join("ephemeral"),
+        )
+        .expect("a mounted volume must pass the guard");
+        assert_eq!(layout.data_dir(), requested);
+        assert!(!layout.is_ephemeral_fallback());
     }
 
     #[test]
