@@ -3269,6 +3269,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
+name = "workbee"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "libc",
+ "rmcp",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "workbee-acp",
+ "workbee-broker",
+ "workbee-codemode",
+ "workbee-core",
+ "workbee-mcp",
+ "workbee-sandbox",
+]
+
+[[package]]
 name = "workbee-acp"
 version = "0.1.0"
 dependencies = [
@@ -3305,30 +3329,6 @@ dependencies = [
  "tracing",
  "workbee-codemode",
  "workbee-core",
- "workbee-sandbox",
-]
-
-[[package]]
-name = "workbee-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "libc",
- "rmcp",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
- "workbee-acp",
- "workbee-broker",
- "workbee-codemode",
- "workbee-core",
- "workbee-mcp",
  "workbee-sandbox",
 ]
 

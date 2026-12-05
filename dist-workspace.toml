@@ -5,13 +5,19 @@ members = [
 
 # Configuration for cargo-dist (cross-platform binary releases, shell installer, Homebrew formula).
 #
-# Only one artefact is published: the `workbee` binary from `workbee-cli`. The workspace also
-# builds `workbee-broker`, but that daemon is an internal implementation detail: the shipped binary
+# Only one artefact is published: the `workbee` binary. The workspace also builds
+# `workbee-broker`, but that daemon is an internal implementation detail: the shipped binary
 # re-executes *itself* with `--broker`, so publishing a second program would let the two drift out
-# of sync. Distribution is therefore deny-by-default at the workspace level, with `workbee-cli`
+# of sync. Distribution is therefore deny-by-default at the workspace level, with the CLI crate
 # allow-listed through `[package.metadata.dist] dist = true` in its `Cargo.toml`.
+#
+# The Homebrew *formula* is built here (`installers` includes `homebrew`), but it is deliberately
+# not pushed to a tap: publishing needs a `HOMEBREW_TAP_TOKEN` secret that this repository does not
+# have, and `dist host` has no step that publishes a formula (`check`/`create`/`upload`/`release`/
+# `announce` only). Attaching the formula to the GitHub Release keeps the build honest while
+# leaving the tap push as a deliberate, human-authorized follow-up.
 [dist]
-cargo-dist-version = "0.28.0"
+cargo-dist-version = "0.34.0"
 ci = "github"
 installers = ["shell", "homebrew"]
 targets = [
@@ -22,10 +28,11 @@ targets = [
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
 ]
-tap = "smile-minecraft/homebrew-tap"
-publish-jobs = ["homebrew"]
 install-path = "CARGO_HOME"
 install-updater = false
+# Pull requests plan the release without building the six targets, so a broken
+# dist config is caught in review instead of on the first tag.
+pr-run-mode = "plan"
 # Every package is excluded unless it opts back in. This is what keeps `workbee-broker` out of the
 # release without touching that crate's manifest.
 dist = false

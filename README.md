@@ -12,7 +12,7 @@ See [docs/workbee-v1-spec.md](docs/workbee-v1-spec.md) for the complete v1.0 eng
 - `crates/workbee-broker`: Local Unix Domain Socket broker, dual semaphores, RAM pressure gate, RAM-only read cache, Git worktree and GC manager.
 - `crates/workbee-acp`: Stable ACP v1 agent implementation, thin stdio shim, `subagent_update` streaming, and v2 router hook.
 - `crates/workbee-mcp`: Thin Orchestrator MCP server (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
-- `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee init`, `workbee doctor`, `workbee gc`).
+- `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee init`, `workbee doctor`, `workbee gc`). The crate is named `workbee` so cargo-dist releases an app called `workbee`; the directory keeps the `-cli` suffix for continuity.
 
 ## Install
 
@@ -27,10 +27,13 @@ to install, keep in sync, or find on `PATH`.
 | Cargo Binstall | `cargo binstall workbee` | Existing Rust toolchain, prebuilt binary |
 | From source | `cargo install --path crates/workbee-cli` | Tracking the latest changes |
 
-> Release artifacts are produced by the `Release` workflow (`.github/workflows/release.yml`) from
-> `dist-workspace.toml` (cargo-dist 0.28.0). That workflow has **not** been run against a real tag
-> yet, and the Homebrew tap publish step still needs a `HOMEBREW_TAP_TOKEN` secret, so treat the
-> three package-manager routes as untested until the first release is cut.
+> Release artifacts are produced by the `Release` workflow (`.github/workflows/release.yml`), which
+> cargo-dist **generates** from `dist-workspace.toml` (cargo-dist 0.34.0) — it is not hand-written,
+> and CI fails if the committed copy drifts from what `dist generate` produces. That workflow has
+> **not** been run against a real tag yet, so treat the three package-manager routes as untested
+> until the first release is cut. The formula (`workbee.rb`) is built and attached to the release,
+> but it is not pushed to a tap: that needs a `HOMEBREW_TAP_TOKEN` secret this repository does not
+> have, so `brew install smile-minecraft/tap/workbee` only works once someone publishes it.
 
 ## First run
 
