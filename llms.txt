@@ -1,0 +1,49 @@
+# WorkBee
+
+> Single-binary Rust ACP v1 agent and Orchestrator MCP server for high-concurrency subagent swarms, featuring fail-closed OS sandboxing (macOS Seatbelt, Linux Landlock/rlimit), embedded QuickJS-NG Code Mode, KV-cache prefix governance, and bounded external storage.
+
+WorkBee is shipped as one executable (`workbee`) whose client modes auto-start and share a single local Unix Domain Socket resource broker (`workbee --broker`) arbitrated by `broker.lock`. Release `v0.1.0` is published on GitHub Releases, and the Homebrew tap (`smile-minecraft/homebrew-tap`) is live and verified on macOS arm64 (shell installer, `cargo binstall`, Intel macOS, and Linux release artifacts are published but not yet verified on target hardware).
+
+## Install & Setup
+
+- Install via Homebrew (verified on macOS arm64): `brew install smile-minecraft/tap/workbee`
+- Install via shell installer (published in v0.1.0): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh | sh`
+- Install via Cargo Binstall: `cargo binstall workbee`
+- Build from source (Rust >= 1.95): `cargo install --path crates/workbee-cli`
+- Initialize configuration and verify the host: `workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData` (writes `~/.config/workbee/config.toml` or `$WORKBEE_CONFIG`; verifies macOS `/Volumes/...` mountpoints before creating files) followed by `workbee doctor`
+
+## CLI Commands & Mounting
+
+- `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), defaulting sessions to the fail-closed `scout` profile and clamping `_meta.workbee` fields against `config.toml`.
+- `workbee mcp`: Runs the thin Orchestrator MCP server over stdio exposing only four tools: `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
+- `workbee --broker`: Runs the local UDS broker daemon explicitly (normally auto-started via `broker.lock` under `/tmp/workbee-<uid>` or `$WORKBEE_RUNTIME_DIR`).
+- `workbee init [--data-dir <DATA_DIR>] [--force]`: Validates `data_dir` and writes `config.toml` (refusing to overwrite an existing config unless `--force` is given).
+- `workbee doctor`: Checks the OS sandbox backend, `git`, `rg`, executable, `config.toml`, and `data_dir`, exiting non-zero on blocking failures.
+- `workbee gc`: Reclaims stale worktrees, leaked spills, and expired transcripts, and reports telemetry rotation state without requiring a broker.
+- `workbee help [COMMAND]` / `-h` / `--help` / `-V` / `--version`: Displays CLI help or binary version.
+
+## Safety Boundaries
+
+- **Fail-closed profiles**: Sessions default to `scout` (read-only workspace, read-only presets, no network). `editor` writes require `scopePaths` inside an isolated Git worktree unless explicitly configured; `verifier` permits only allowlisted verification presets and temporary session storage.
+- **MCP surface lock**: `workbee mcp` uses strict deserialization (`deny_unknown_fields`) and exposes no tool to edit `config.toml`, widen the sandbox, or enable network access.
+- **OS & Code Mode sandboxing**: External commands run under macOS Seatbelt or Linux Landlock/`rlimit` with `process_group(0)` cleanup; agent tool calls route through `search_tools` and `execute_code` (`rquickjs`, pre-flight validated, 16 MiB memory cap, 10s interrupt timeout, 12 host calls max, 6 KB output spill).
+- **Host & disk ceilings**: Separate I/O (`max_io_concurrency = 20`) and exec (`max_exec_concurrency = 3`) pools, RAM pressure gate (`min_free_ram_ratio = 0.20`), and macOS `/Volumes/` mount checks prevent disk and RAM exhaustion.
+
+## Docs
+
+- [English README](https://github.com/smile-minecraft/WorkBee/blob/main/README.md): Main documentation covering features, installation, ACP/MCP client setup, configuration, workspace layout, and development commands.
+- [Traditional Chinese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.zh-TW.md): Full documentation in Traditional Chinese (Taiwan).
+- [Simplified Chinese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.zh-CN.md): Full documentation in Simplified Chinese.
+- [Japanese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ja.md): Full documentation in Japanese.
+- [Korean README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ko.md): Full documentation in Korean.
+- [WorkBee v0.1.0 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.0): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
+- [Homebrew Tap](https://github.com/smile-minecraft/homebrew-tap): Manually maintained Homebrew tap serving `brew install smile-minecraft/tap/workbee`.
+
+## Optional
+
+- [CLI Entrypoint](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-cli/src/main.rs): `clap` command definitions for `workbee`, `mcp`, `init`, `doctor`, `gc`, and `--broker`.
+- [Configuration & Precedence](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/config.rs): Default limits, `WORKBEE_CONFIG`, `WORKBEE_DATA_DIR`, retention ceilings, and `.workbee/RULES.md` settings.
+- [Policy Profiles](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/policy.rs): Definitions for `scout`, `editor`, and `verifier` execution boundaries.
+- [Orchestrator MCP Schema](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-mcp/src/schema.rs): Strict JSON schemas for `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
+- [ACP Session Options](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-acp/src/options.rs): `_meta.workbee` parsing, validation, and ceiling clamping.
+- [Release Packaging Config](https://github.com/smile-minecraft/WorkBee/blob/main/dist-workspace.toml): `cargo-dist` configuration generating the single-binary release workflow.
