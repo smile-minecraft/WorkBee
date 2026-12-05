@@ -555,63 +555,109 @@ struct ToolFunctionDelta {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RawUsage {
-    #[serde(alias = "input_tokens", alias = "prompt_tokens")]
     input: Option<u64>,
-    #[serde(alias = "cache_read_input_tokens")]
+    input_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    #[serde(rename = "cacheRead")]
+    cache_read_camel: Option<u64>,
     cache_read: Option<u64>,
-    #[serde(alias = "cache_creation_input_tokens")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(rename = "cacheWrite")]
+    cache_write_camel: Option<u64>,
     cache_write: Option<u64>,
-    #[serde(alias = "output_tokens", alias = "completion_tokens")]
+    cache_creation_input_tokens: Option<u64>,
     output: Option<u64>,
+    output_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
     prompt_tokens_details: Option<PromptTokenDetails>,
+    #[serde(rename = "promptTokensDetails")]
+    prompt_tokens_details_camel: Option<PromptTokenDetails>,
+    input_tokens_details: Option<PromptTokenDetails>,
     completion_tokens_details: Option<CompletionTokenDetails>,
+    #[serde(rename = "completionTokensDetails")]
+    completion_tokens_details_camel: Option<CompletionTokenDetails>,
+    output_tokens_details: Option<CompletionTokenDetails>,
 }
 
 impl RawUsage {
+    fn prompt_details_field(
+        &self,
+        pick: impl Fn(&PromptTokenDetails) -> Option<u64>,
+    ) -> Option<u64> {
+        [
+            self.prompt_tokens_details.as_ref(),
+            self.prompt_tokens_details_camel.as_ref(),
+            self.input_tokens_details.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(pick)
+    }
+
+    fn completion_details_field(
+        &self,
+        pick: impl Fn(&CompletionTokenDetails) -> Option<u64>,
+    ) -> Option<u64> {
+        [
+            self.completion_tokens_details.as_ref(),
+            self.completion_tokens_details_camel.as_ref(),
+            self.output_tokens_details.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(pick)
+    }
+
     fn input(&self) -> Option<u64> {
         self.input
-            .or_else(|| self.prompt_tokens_details.as_ref().and_then(|d| d.input))
+            .or(self.input_tokens)
+            .or(self.prompt_tokens)
+            .or_else(|| self.prompt_details_field(|d| d.input.or(d.input_tokens)))
     }
 
     fn cache_read(&self) -> Option<u64> {
-        self.cache_read.or_else(|| {
-            self.prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.cached_tokens)
-        })
+        self.cache_read_camel
+            .or(self.cache_read)
+            .or(self.cache_read_input_tokens)
+            .or_else(|| self.prompt_details_field(|d| d.cached_tokens.or(d.cached_tokens_camel)))
     }
 
     fn cache_write(&self) -> Option<u64> {
-        self.cache_write.or_else(|| {
-            self.prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.cache_creation_tokens)
-        })
+        self.cache_write_camel
+            .or(self.cache_write)
+            .or(self.cache_creation_input_tokens)
+            .or_else(|| {
+                self.prompt_details_field(|d| {
+                    d.cache_creation_tokens.or(d.cache_creation_tokens_camel)
+                })
+            })
     }
 
     fn output(&self) -> Option<u64> {
-        self.output.or_else(|| {
-            self.completion_tokens_details
-                .as_ref()
-                .and_then(|d| d.output)
-        })
+        self.output
+            .or(self.output_tokens)
+            .or(self.completion_tokens)
+            .or_else(|| self.completion_details_field(|d| d.output.or(d.output_tokens)))
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct PromptTokenDetails {
     input: Option<u64>,
+    input_tokens: Option<u64>,
     cached_tokens: Option<u64>,
+    #[serde(rename = "cachedTokens")]
+    cached_tokens_camel: Option<u64>,
     cache_creation_tokens: Option<u64>,
+    #[serde(rename = "cacheCreationTokens")]
+    cache_creation_tokens_camel: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CompletionTokenDetails {
     output: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -664,5 +710,28 @@ mod tests {
     fn done_sentinel_stops_stream_processing() {
         let mut state = StreamState::default();
         assert!(apply_sse_line("data: [DONE]", &mut state).expect("done"));
+    }
+
+    #[test]
+    fn sse_lines_accept_overlapping_usage_aliases_and_token_details() {
+        let mut state = StreamState::default();
+        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":120,"input_tokens":100,"cache_read_input_tokens":80,"cacheRead":80,"cache_creation_input_tokens":10,"cacheWrite":10,"completion_tokens":15,"output_tokens":15}}"#;
+        assert!(!apply_sse_line(line, &mut state).expect("parse overlapping aliases"));
+        let completion = state.finish();
+        assert_eq!(completion.usage.input, 100);
+        assert_eq!(completion.usage.cache_read, 80);
+        assert_eq!(completion.usage.cache_write, 10);
+        assert_eq!(completion.usage.output, 15);
+
+        let mut details_state = StreamState::default();
+        let details_line = r#"data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":50,"cache_creation_tokens":25},"completion_tokens_details":{"output":30}}}"#;
+        assert!(
+            !apply_sse_line(details_line, &mut details_state).expect("parse snake_case details")
+        );
+        let details_completion = details_state.finish();
+        assert_eq!(details_completion.usage.input, 200);
+        assert_eq!(details_completion.usage.cache_read, 50);
+        assert_eq!(details_completion.usage.cache_write, 25);
+        assert_eq!(details_completion.usage.output, 30);
     }
 }

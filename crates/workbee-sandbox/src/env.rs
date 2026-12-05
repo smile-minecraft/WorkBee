@@ -25,10 +25,12 @@ pub const INHERITED_ENV_KEYS: [&str; 10] = [
 ];
 
 /// Caller-provided environment keys accepted by [`crate::PresetRequest::env`].
-pub const ALLOWED_CALLER_ENV_KEYS: [&str; 6] = [
+pub const ALLOWED_CALLER_ENV_KEYS: [&str; 8] = [
     "CARGO_TARGET_DIR",
     "CARGO_INCREMENTAL",
     "CARGO_TERM_COLOR",
+    "SCCACHE_DIR",
+    "GOCACHE",
     "RUST_BACKTRACE",
     "RUST_LOG",
     "NO_COLOR",
@@ -105,5 +107,27 @@ mod tests {
             INHERITED_ENV_KEYS.contains(&k.as_str())
                 || ALLOWED_CALLER_ENV_KEYS.contains(&k.as_str())
         }));
+    }
+
+    #[test]
+    fn allows_shared_build_cache_env_keys() {
+        let caller = BTreeMap::from([
+            (
+                "CARGO_TARGET_DIR".to_string(),
+                "/tmp/cache/cargo-target".to_string(),
+            ),
+            ("CARGO_INCREMENTAL".to_string(), "1".to_string()),
+            ("SCCACHE_DIR".to_string(), "/tmp/cache/sccache".to_string()),
+            ("GOCACHE".to_string(), "/tmp/cache/go-build".to_string()),
+        ]);
+        let env = build_child_env(&caller).expect("shared build cache env keys must be allowed");
+        assert_eq!(
+            env.get("SCCACHE_DIR").map(String::as_str),
+            Some("/tmp/cache/sccache")
+        );
+        assert_eq!(
+            env.get("GOCACHE").map(String::as_str),
+            Some("/tmp/cache/go-build")
+        );
     }
 }

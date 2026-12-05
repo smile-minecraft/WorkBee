@@ -703,6 +703,75 @@ async fn reads_after_a_write_do_not_replay_stale_cache_entries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_patch_creates_new_file_and_missing_parent_dirs() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "await tools.applyPatch({ path: 'src/simple_new.txt', patch: '+first\\n+second' });\nawait tools.applyPatch({ path: 'src/nested/new_file.rs', patch: '--- /dev/null\\n+++ b/src/nested/new_file.rs\\n@@ -0,0 +1,2 @@\\n+pub fn hello() -> u32 { 1 }\\n+pub fn world() -> u32 { 2 }' });\nreturn 'created';"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_create_file",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let simple = std::fs::read_to_string(harness.root.join("src/simple_new.txt"))
+        .expect("simple_new.txt must exist");
+    assert_eq!(simple, "first\nsecond\n");
+
+    let nested = std::fs::read_to_string(harness.root.join("src/nested/new_file.rs"))
+        .expect("nested/new_file.rs must exist");
+    assert_eq!(
+        nested,
+        "pub fn hello() -> u32 { 1 }\npub fn world() -> u32 { 2 }\n"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn editor_run_preset_accepts_shared_build_cache_env_vars() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor.push("env".to_string());
+    let cache_env = workbee_broker::WorktreeManager::new(&harness.layout, true).build_cache_env();
+    let code = json!({"code": "return await tools.runPreset({ preset: 'env' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_build_cache_env",
+        CancellationToken::new(),
+        |task| {
+            task.limits.max_steps = 4;
+            task.env = cache_env.clone();
+        },
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_build_cache_env").join("\n");
+    assert!(outputs.contains("GOCACHE="), "{outputs}");
+    assert!(outputs.contains("SCCACHE_DIR="), "{outputs}");
+    assert!(outputs.contains("CARGO_TARGET_DIR="), "{outputs}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transcript_tool_rows_carry_the_tool_name() {
     let harness = Harness::new(TranscriptsMode::All);
     let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});

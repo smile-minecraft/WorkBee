@@ -49,6 +49,7 @@ pub struct LinuxCommandSpec<'a> {
     pub profile: PolicyProfile,
     pub canonical_workspace: &'a Path,
     pub canonical_tmp: Option<&'a Path>,
+    pub canonical_build_cache: Option<&'a Path>,
     pub program: &'a str,
     pub args: &'a [String],
     pub env: &'a BTreeMap<String, String>,
@@ -95,6 +96,7 @@ pub fn build_sandboxed_command(
         spec.profile,
         spec.canonical_workspace,
         spec.canonical_tmp,
+        spec.canonical_build_cache,
         caps.network_isolation.is_enforced(),
     )?);
 
@@ -123,6 +125,7 @@ fn prepare_landlock_ruleset(
     profile: PolicyProfile,
     canonical_workspace: &Path,
     canonical_tmp: Option<&Path>,
+    canonical_build_cache: Option<&Path>,
     enforce_net_v4: bool,
 ) -> Result<RulesetCreated, SandboxError> {
     let target_abi = ABI::V4;
@@ -203,6 +206,17 @@ fn prepare_landlock_ruleset(
                     .add_rule(PathBeneath::new(tmp_fd, rw_access))
                     .map_err(|e| {
                         SandboxError::PlatformSandbox(format!("landlock add tmp rule: {e}"))
+                    })?;
+            }
+
+            if let Some(cache) = canonical_build_cache {
+                let cache_fd = PathFd::new(cache).map_err(|e| {
+                    SandboxError::PlatformSandbox(format!("landlock open build cache: {e}"))
+                })?;
+                created = created
+                    .add_rule(PathBeneath::new(cache_fd, rw_access))
+                    .map_err(|e| {
+                        SandboxError::PlatformSandbox(format!("landlock add build cache rule: {e}"))
                     })?;
             }
         }
