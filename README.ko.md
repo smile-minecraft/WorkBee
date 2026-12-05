@@ -22,13 +22,12 @@ WorkBee는 고동시성 서브에이전트 스웜을 위해 설계된 경량 단
 
 WorkBee `v0.1.0`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.0)에 게시되었으며, macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)도 활성화되어 있습니다.
 
-> **검증 현황**: Homebrew 설치(`brew install smile-minecraft/tap/workbee`) 및 `brew test`는 macOS arm64 실제 환경에서 검증되었습니다. 셸 인스톨러, `cargo binstall`, Intel macOS(`x86_64-apple-darwin`), Linux 릴리스 아티팩트는 `v0.1.0`에 포함되어 배포되었으나 대상 하드웨어에서의 실기 검증은 아직 완료되지 않았습니다.
+> **검증 현황**: Homebrew 설치(`brew install smile-minecraft/tap/workbee`) 및 `brew test`는 macOS arm64 실제 환경에서 검증되었습니다. 셸 인스톨러, Intel macOS(`x86_64-apple-darwin`), Linux 릴리스 아티팩트는 `v0.1.0`에 포함되어 배포되었으나 대상 하드웨어에서의 실기 검증은 아직 완료되지 않았습니다.
 
 | 설치 경로 | 명령어 | 적합한 경우 |
 | :--- | :--- | :--- |
 | Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | 일반 설치 및 `brew upgrade` (macOS arm64 검증 완료) |
 | 셸 인스톨러 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew가 없는 깨끗한 Linux 또는 macOS 호스트; `$CARGO_HOME/bin`(또는 `~/.cargo/bin`)에 설치 |
-| Cargo Binstall | `cargo binstall workbee` | 기존 Rust 도구 체인에서 사전 빌드 바이너리 사용 |
 | 소스에서 빌드 | `cargo install --path crates/workbee-cli` | 체크아웃된 저장소에서 로컬 빌드 (Rust `>= 1.95` 필요) |
 
 > 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 각 릴리스에는 `workbee.rb`가 첨부되며, `smile-minecraft/homebrew-tap`(`Formula/workbee.rb`)은 릴리스 후 수동으로 유지 관리됩니다.

@@ -22,13 +22,12 @@ WorkBee is a lightweight, single-binary Rust ACP agent and Orchestrator MCP serv
 
 WorkBee `v0.1.0` is published on [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.0) with prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), along with `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`. The Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) is live.
 
-> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, `cargo binstall`, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.1.0`, but have not yet been verified on target hardware.
+> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.1.0`, but have not yet been verified on target hardware.
 
 | Route | Command | When it fits |
 | :--- | :--- | :--- |
 | Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | Everyday installs and `brew upgrade` (verified on macOS arm64) |
 | Shell installer | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Clean Linux or macOS hosts without Homebrew; installs into `$CARGO_HOME/bin` (or `~/.cargo/bin`) |
-| Cargo Binstall | `cargo binstall workbee` | Existing Rust toolchain using prebuilt release artifacts |
 | From source | `cargo install --path crates/workbee-cli` | Building locally from a checked-out repo (requires Rust `>= 1.95`) |
 
 > Release artifacts are produced by `.github/workflows/release.yml`, which `cargo-dist` (`0.34.0`) generates from `dist-workspace.toml`. CI checks that the committed workflow stays in sync via `dist generate --mode=ci --check`. Each release attaches `workbee.rb`, and `smile-minecraft/homebrew-tap` (`Formula/workbee.rb`) is maintained manually after each release.

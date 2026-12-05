@@ -22,13 +22,12 @@ WorkBee は、高並列なサブエージェント群（swarm）向けに設計�
 
 WorkBee `v0.1.0` は [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.0) で公開されており、macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）および Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）向けビルド済みバイナリと、`workbee-installer.sh`、`workbee.rb`、`sha256.sum` を同梱しています。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) も公開済みです。
 
-> **検証状況について**: Homebrew インストール（`brew install smile-minecraft/tap/workbee`）および `brew test` は macOS arm64 実機で検証済みです。シェルインストーラー、`cargo binstall`、Intel macOS（`x86_64-apple-darwin`）、Linux 用バイナリは `v0.1.0` で配布されていますが、実機での動作検証は未実施です。
+> **検証状況について**: Homebrew インストール（`brew install smile-minecraft/tap/workbee`）および `brew test` は macOS arm64 実機で検証済みです。シェルインストーラー、Intel macOS（`x86_64-apple-darwin`）、Linux 用バイナリは `v0.1.0` で配布されていますが、実機での動作検証は未実施です。
 
 | 導入方法 | コマンド | 適した用途 |
 | :--- | :--- | :--- |
 | Homebrew（macOS / Linuxbrew） | `brew install smile-minecraft/tap/workbee` | 日常的な導入と `brew upgrade`（macOS arm64 で検証済み） |
 | シェルインストーラー | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew のないクリーンな Linux / macOS 環境；`$CARGO_HOME/bin`（または `~/.cargo/bin`）へ導入 |
-| Cargo Binstall | `cargo binstall workbee` | 既存の Rust ツールチェーンでビルド済みバイナリを導入 |
 | ソースからビルド | `cargo install --path crates/workbee-cli` | チェックアウト済みリポジトリからローカルビルド（Rust `>= 1.95` が必要） |
 
 > リリース成果物は `dist-workspace.toml` から `cargo-dist`（`0.34.0`）が生成する `.github/workflows/release.yml` によって作成され、CI は `dist generate --mode=ci --check` でワークフローの整合性を検証します。各リリースには `workbee.rb` が添付され、`smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）はリリース後に手動で更新されます。

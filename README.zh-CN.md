@@ -22,13 +22,12 @@ WorkBee 是一个单可执行文件的轻量级 Rust ACP 代理与 Orchestrator 
 
 WorkBee `v0.1.0` 已在 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.0) 发布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）预编译二进制包，以及 `workbee-installer.sh`、`workbee.rb` 和 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 也已上线。
 
-> **验证状态说明**：目前已在 macOS arm64 真机验证通过 Homebrew 安装（`brew install smile-minecraft/tap/workbee`）与 `brew test`。Shell 安装脚本、`cargo binstall`、Intel macOS（`x86_64-apple-darwin`）及 Linux 发布包均已随 `v0.1.0` 发布，但尚未在对应目标硬件上完成实机验证。
+> **验证状态说明**：目前已在 macOS arm64 真机验证通过 Homebrew 安装（`brew install smile-minecraft/tap/workbee`）与 `brew test`。Shell 安装脚本、Intel macOS（`x86_64-apple-darwin`）及 Linux 发布包均已随 `v0.1.0` 发布，但尚未在对应目标硬件上完成实机验证。
 
 | 安装方式 | 命令 | 适用场景 |
 | :--- | :--- | :--- |
 | Homebrew（macOS / Linuxbrew） | `brew install smile-minecraft/tap/workbee` | 日常安装与 `brew upgrade`（已在 macOS arm64 验证通过） |
 | Shell 安装脚本 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | 未安装 Homebrew 的纯净 Linux 或 macOS 主机；安装到 `$CARGO_HOME/bin`（或 `~/.cargo/bin`） |
-| Cargo Binstall | `cargo binstall workbee` | 已有 Rust 工具链且希望直接获取预编译二进制 |
 | 从源码安装 | `cargo install --path crates/workbee-cli` | 从本地仓库编译安装（需要 Rust `>= 1.95`） |
 
 > 发布产物由 `.github/workflows/release.yml` 生成，该工作流由 `cargo-dist`（`0.34.0`）根据 `dist-workspace.toml` 自动生成，CI 会通过 `dist generate --mode=ci --check` 校验配置一致性。每次发布均附带 `workbee.rb`，`smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）会在发布后手动维护更新。
