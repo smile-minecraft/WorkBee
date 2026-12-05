@@ -531,6 +531,10 @@ impl Broker {
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
         let task = params.task;
+        // MCP and ACP validate tags at their boundary; the broker re-checks so a raw IPC client
+        // cannot admit a run whose telemetry record would later be refused.
+        workbee_core::validate_tags(&task.tags)
+            .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
         let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         let session_id = workbee_core::generate_session_id();
 
@@ -569,13 +573,18 @@ impl Broker {
             session_id.clone(),
             effective.profile,
             effective.clone(),
+            task.project_id.clone(),
             task.work_id.clone(),
+            task.tags.clone(),
             task.cwd.clone(),
         );
         record.cancel = cancel.clone();
         record.meter = Arc::clone(&meter);
         record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
         record.branch_name = worktree.as_ref().map(|worktree| worktree.branch.clone());
+        record.base_commit = worktree
+            .as_ref()
+            .and_then(|worktree| worktree.base_commit.clone());
         let state = record.state;
 
         let session_task = SessionTask {
@@ -586,12 +595,16 @@ impl Broker {
             model: task.model.clone(),
             project_id: task.project_id.clone(),
             work_id: task.work_id.clone(),
+            tags: task.tags.clone(),
             scope_paths: task.scope_paths.clone(),
             limits: effective.clone(),
             acceptance: task.acceptance.clone(),
             env,
             worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
             branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
+            base_commit: worktree
+                .as_ref()
+                .and_then(|worktree| worktree.base_commit.clone()),
             cancel: cancel.clone(),
         };
 
@@ -689,7 +702,6 @@ impl Broker {
             self.broadcast_session(&entry.record);
             worktree
         };
-
         if let Some((path, repo_root)) = worktree {
             let manager = self.worktrees.clone();
             let _ =
@@ -1105,6 +1117,7 @@ mod tests {
     };
     use crate::scheduler::FixedMemoryProbe;
     use crate::session::SessionRunner;
+    use crate::worktree::head_sha;
 
     #[derive(Debug)]
     struct FakeRunner;
@@ -1133,6 +1146,9 @@ mod tests {
                     summary: Some("cancelled while running".to_string()),
                     telemetry_summary: None,
                 });
+            }
+            if task.prompt == "commit" {
+                commit_all(&task.working_dir);
             }
             Ok(SessionOutcome::completed(2, "completed by test"))
         }
@@ -1216,6 +1232,7 @@ mod tests {
             timeout_secs: None,
             max_context_tokens: None,
             branch_name: None,
+            tags: workbee_core::Tags::new(),
         }
     }
 
@@ -1260,6 +1277,22 @@ mod tests {
         std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
         run(&["add", "."]);
         run(&["commit", "--quiet", "-m", "initial"]);
+    }
+
+    /// Commits one file in `dir` so the session worktree advances its `HEAD`.
+    fn commit_all(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::write(dir.join("work.txt"), "work\n").expect("write work");
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "session work"]);
     }
 
     #[tokio::test]
@@ -1421,6 +1454,117 @@ mod tests {
             .await
             .expect("status after cancel");
         assert_eq!(status.sessions[0].stop_reason, Some(StopReason::Cancelled));
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_invalid_tags_before_admission() {
+        let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let mut test = TestBroker::start().await;
+        let mut task = spawn_task("fast", tmp.path(), None);
+        task.tags = workbee_core::Tags::from([("bad key".to_string(), "x".to_string())]);
+        let err = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect_err("invalid tags must be refused at admission");
+        assert!(err.to_string().contains("bad key"), "{err}");
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn editor_worktree_reports_base_and_only_a_moved_completed_commit() {
+        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo = repo_tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let mut test = TestBroker::start().await;
+
+        let mut unchanged = spawn_task("fast", &repo, Some(PolicyProfile::Editor));
+        unchanged.use_worktree = Some(true);
+        unchanged.keep_worktree = Some(true);
+        unchanged.work_id = Some("W-base".to_string());
+        unchanged.tags = workbee_core::Tags::from([
+            ("pr".to_string(), "7".to_string()),
+            ("workId".to_string(), "W-from-tag".to_string()),
+        ]);
+        let unchanged_session = test
+            .client
+            .spawn_session(SpawnSessionParams { task: unchanged })
+            .await
+            .expect("spawn untouched editor session");
+
+        let mut committed = spawn_task("commit", &repo, Some(PolicyProfile::Editor));
+        committed.use_worktree = Some(true);
+        committed.keep_worktree = Some(true);
+        let committed_session = test
+            .client
+            .spawn_session(SpawnSessionParams { task: committed })
+            .await
+            .expect("spawn committing editor session");
+
+        let ids = vec![
+            unchanged_session.session_id.clone(),
+            committed_session.session_id.clone(),
+        ];
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: ids.clone(),
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("status");
+        let by_id: std::collections::BTreeMap<_, _> = status
+            .sessions
+            .iter()
+            .map(|session| (session.session_id.clone(), session))
+            .collect();
+
+        let untouched = by_id.get(&ids[0]).expect("untouched session");
+        let base = untouched.base_commit.clone().expect("base commit");
+        assert_eq!(base.len(), 40, "base commit is a full SHA: {base}");
+        assert_eq!(untouched.completed_commit, None, "HEAD never moved");
+        assert_eq!(untouched.work_id.as_deref(), Some("W-base"));
+        assert_eq!(untouched.tags.get("pr").map(String::as_str), Some("7"));
+        assert_eq!(
+            untouched.tags.get("workId").map(String::as_str),
+            Some("W-from-tag"),
+            "tags are echoed verbatim, never rewritten"
+        );
+        assert!(untouched.telemetry_summary.is_some());
+
+        let finished = by_id.get(&ids[1]).expect("committed session");
+        assert_ne!(finished.base_commit, finished.completed_commit);
+        let completed = finished.completed_commit.clone().expect("completed commit");
+        assert_eq!(completed.len(), 40, "completed commit is a full SHA");
+        assert_eq!(
+            completed,
+            head_sha(finished.worktree_path.as_deref().expect("worktree"))
+                .expect("worktree head")
+                .expect("head")
+        );
+
+        // A scout session never gets a worktree, so neither commit field is ever set.
+        let scout = spawn(&mut test.client, "fast", Path::new("/repo"), None).await;
+        let scout_status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![scout.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("scout status");
+        assert_eq!(scout_status.sessions[0].base_commit, None);
+        assert_eq!(scout_status.sessions[0].completed_commit, None);
+        assert!(scout_status.sessions[0].tags.is_empty());
+        assert_eq!(scout_status.sessions[0].project_id, None);
 
         test.stop().await;
     }

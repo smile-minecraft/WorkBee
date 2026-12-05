@@ -42,7 +42,7 @@ use crate::llm::{
 use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
 use crate::scheduler::Scheduler;
 use crate::session::{SessionMeter, SessionRunner, SessionTask};
-use crate::worktree::head_sha;
+use crate::worktree::{completed_commit, head_sha};
 
 /// Configuration shared by every session created by one [`AgentLoopRunner`].
 #[derive(Debug, Clone)]
@@ -232,6 +232,12 @@ impl AgentLoopRunner {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             branch_name: task.branch_name.clone(),
+            base_commit: task.base_commit.clone(),
+            completed_commit: task
+                .worktree_path
+                .as_deref()
+                .and_then(|path| completed_commit(path, task.base_commit.as_deref())),
+            tags: task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
             model: task
@@ -885,6 +891,13 @@ impl AgentSession {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             branch_name: self.task.branch_name.clone(),
+            base_commit: self.task.base_commit.clone(),
+            completed_commit: self
+                .task
+                .worktree_path
+                .as_deref()
+                .and_then(|path| completed_commit(path, self.task.base_commit.as_deref())),
+            tags: self.task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
             model: self.llm.config().model.clone(),
@@ -949,6 +962,12 @@ impl AgentSession {
                 ram_throttle_ms: self.meter.ram_throttle_ms(),
                 broker_read_cache_hits: hits,
                 broker_read_cache_misses: misses,
+                tokens: TokenMetrics {
+                    input: self.tokens.input,
+                    cache_read: self.tokens.cache_read,
+                    cache_write: self.tokens.cache_write,
+                    output: self.tokens.output,
+                },
             }),
         };
 

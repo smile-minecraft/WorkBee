@@ -55,6 +55,7 @@ mod tests {
             timeout_secs: None,
             max_context_tokens: None,
             branch_name: None,
+            tags: workbee_core::Tags::new(),
         }
     }
 
@@ -255,6 +256,97 @@ mod tests {
             validated.spawn_task.branch_name.as_deref(),
             Some("workbee/feature_1.2-x")
         );
+    }
+
+    #[test]
+    fn spawn_tags_are_validated_and_tracking_ids_promoted() {
+        let dir = tempdir().expect("tempdir");
+        let config = WorkbeeConfig::default();
+
+        let mut tagged = base_task(dir.path());
+        tagged.tags = [
+            ("workId".to_string(), "W-from-tag".to_string()),
+            ("projectId".to_string(), "proj-from-tag".to_string()),
+            ("pr".to_string(), "42".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let validated = validate_and_clamp_spawn_task(tagged, &config).expect("tags accepted");
+        assert_eq!(
+            validated.spawn_task.work_id.as_deref(),
+            Some("W-from-tag"),
+            "an empty first-class workId is promoted from the tag"
+        );
+        assert_eq!(
+            validated.spawn_task.project_id.as_deref(),
+            Some("proj-from-tag")
+        );
+        assert_eq!(
+            validated.spawn_task.tags.get("pr").map(String::as_str),
+            Some("42"),
+            "tags stay intact for telemetry"
+        );
+
+        let mut conflicted = base_task(dir.path());
+        conflicted.work_id = Some("W-first".to_string());
+        conflicted.tags = [("workId".to_string(), "W-tag".to_string())]
+            .into_iter()
+            .collect();
+        let validated = validate_and_clamp_spawn_task(conflicted, &config).expect("tags accepted");
+        assert_eq!(
+            validated.spawn_task.work_id.as_deref(),
+            Some("W-first"),
+            "a first-class id always wins over a conflicting tag"
+        );
+        assert_eq!(
+            validated.spawn_task.tags.get("workId").map(String::as_str),
+            Some("W-tag")
+        );
+
+        let mut invalid = base_task(dir.path());
+        invalid.tags = [("bad key".to_string(), "v".to_string())]
+            .into_iter()
+            .collect();
+        let err = validate_and_clamp_spawn_task(invalid, &config).expect_err("invalid tag key");
+        assert!(matches!(err, McpServerError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("bad key"), "{err}");
+
+        let mut control_value = base_task(dir.path());
+        control_value.tags = [("note".to_string(), "bad\nvalue".to_string())]
+            .into_iter()
+            .collect();
+        let err =
+            validate_and_clamp_spawn_task(control_value, &config).expect_err("control characters");
+        assert!(err.to_string().contains("'note'"), "{err}");
+
+        let mut too_many = base_task(dir.path());
+        too_many.tags = (0..=workbee_core::MAX_TAGS)
+            .map(|index| (format!("k{index}"), "v".to_string()))
+            .collect();
+        let err = validate_and_clamp_spawn_task(too_many, &config).expect_err("tag ceiling");
+        assert!(err.to_string().contains("exceed the limit of 32"), "{err}");
+    }
+
+    #[test]
+    fn spawn_batch_rejects_a_batch_with_one_invalid_tags_entry() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = WorkbeeConfig::default();
+        config.limits.max_io_concurrency = 4;
+
+        let mut bad = base_task(dir.path());
+        bad.tags = [(
+            "k".repeat(workbee_core::MAX_TAG_KEY_LEN + 1),
+            "v".to_string(),
+        )]
+        .into_iter()
+        .collect();
+
+        let err = validate_spawn_batch(vec![base_task(dir.path()), bad], &config)
+            .expect_err("one bad entry rejects the batch");
+        match err {
+            McpServerError::InvalidInput(msg) => assert!(msg.starts_with("tasks[1]:"), "{msg}"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

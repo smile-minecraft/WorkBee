@@ -4,6 +4,7 @@
 //! fields (such as `allowInPlace`, `allowNetwork`, or config mutation keys) are rejected
 //! deterministically at deserialization time.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use workbee_broker::protocol::{EffectiveLimits, SessionState, WaitMode};
-use workbee_core::PolicyProfile;
+use workbee_core::{PolicyProfile, Tags};
 
 use crate::ORCHESTRATOR_TOOLS;
 
@@ -124,6 +125,12 @@ pub struct BeeSpawnTaskInput {
     /// Optional explicit git branch name for an `editor` worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// Opaque orchestration tags forwarded verbatim to telemetry and `bee_status`.
+    ///
+    /// `workId`/`projectId` tags are promoted into the first-class fields only when those are
+    /// omitted; a conflicting first-class value always wins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: Tags,
 }
 
 /// Non-blocking admission receipt returned per task by `bee_spawn`.
@@ -135,6 +142,12 @@ pub struct BeeSpawnItem {
     /// Echoed external work identifier, when provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Echoed external project identifier, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Echoed opaque orchestration tags, when provided.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: Tags,
     /// Isolated worktree path when created for an `editor` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<PathBuf>,

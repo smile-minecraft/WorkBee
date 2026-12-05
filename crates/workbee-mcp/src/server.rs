@@ -96,6 +96,8 @@ impl OrchestratorMcpServer {
         let mut client = self.connect_broker().await?;
         let mut items: Vec<BeeSpawnItem> = Vec::with_capacity(validated.len());
         for entry in validated {
+            let project_id = entry.spawn_task.project_id.clone();
+            let tags = entry.spawn_task.tags.clone();
             let admitted = client
                 .spawn_session(SpawnSessionParams {
                     task: entry.spawn_task,
@@ -113,6 +115,8 @@ impl OrchestratorMcpServer {
             items.push(BeeSpawnItem {
                 session_id: receipt.session_id,
                 work_id: receipt.work_id,
+                project_id,
+                tags,
                 worktree_path: receipt.worktree_path,
                 branch_name: receipt.branch_name,
                 state: receipt.state,

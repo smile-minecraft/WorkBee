@@ -12,6 +12,7 @@ pub mod policy;
 pub mod prompt;
 pub mod spill;
 pub mod storage;
+pub mod tags;
 pub mod telemetry;
 pub mod transcript;
 
@@ -43,6 +44,9 @@ pub use spill::{
 pub use storage::{
     EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
     extract_macos_volume_root,
+};
+pub use tags::{
+    MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, MAX_TAGS, Tags, promote_tracking_ids, validate_tags,
 };
 pub use telemetry::{
     CacheMetrics, CodeModeMetrics, GuardrailMetrics, RunTelemetry, TelemetryAppendResult,

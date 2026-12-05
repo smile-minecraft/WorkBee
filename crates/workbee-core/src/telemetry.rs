@@ -3,6 +3,7 @@
 //! Field names, casing, ID formats, and rotation semantics match `.project-doc/workbee-v1-spec.md`
 //! §8.2 and §10.1 verbatim.
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use ulid::Ulid;
 
 use crate::config::RetentionConfig;
 use crate::error::CoreError;
+use crate::tags::Tags;
 use crate::{PolicyProfile, SCHEMA_VERSION, StopReason};
 
 /// Generates a globally unique `runId` in canonical `wb_<ULID>` format.
@@ -57,6 +59,15 @@ pub struct RunTelemetry {
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// `HEAD` of the worktree when the session started; `None` outside a worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// `HEAD` when the session ended, only when it differs from [`Self::base_commit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_commit: Option<String>,
+    /// Opaque orchestration tags forwarded verbatim from the caller.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: Tags,
     pub harness: String,
     pub harness_version: String,
     pub model: String,
@@ -95,6 +106,7 @@ impl RunTelemetry {
                 self.prompt_prefix_hash
             )));
         }
+        crate::tags::validate_tags(&self.tags)?;
         Ok(())
     }
 }
@@ -367,6 +379,124 @@ mod tests {
     }
 
     #[test]
+    fn legacy_records_without_tags_or_commit_fields_still_deserialize() {
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "runId": "wb_01J00000000000000000000000",
+            "sessionId": "sess_01J00000000000000000000000",
+            "projectRoot": "/repo",
+            "harness": "workbee",
+            "harnessVersion": "0.1.0",
+            "model": "fast-model",
+            "profile": "scout",
+            "promptPrefixHash": format!("blake3:{}", "b".repeat(64)),
+            "startedAt": "2026-12-05T05:00:00Z",
+            "endedAt": "2026-12-05T05:00:01Z",
+            "durationMs": 1,
+            "stopReason": "completed",
+            "steps": 0,
+            "maxSteps": 10,
+            "tokens": {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0},
+            "cache": {
+                "hitRate": 0.0,
+                "prefixDriftCount": 0,
+                "brokerReadCacheHits": 0,
+                "brokerReadCacheMisses": 0
+            },
+            "codeMode": {
+                "searchCalls": 0,
+                "execCalls": 0,
+                "preflightRejects": 0,
+                "sandboxOomKills": 0,
+                "sandboxTimeouts": 0,
+                "hostCallsTotal": 0,
+                "outputSpillCount": 0
+            },
+            "guardrails": {
+                "policyDenies": 0,
+                "loopBreakerTrips": 0,
+                "compactionCount": 0,
+                "execQueueWaitMs": 0,
+                "ramThrottleMs": 0
+            }
+        });
+
+        let parsed: RunTelemetry = serde_json::from_value(legacy).expect("legacy record parses");
+        parsed.validate().expect("legacy record stays valid");
+        assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+        assert!(parsed.tags.is_empty());
+        assert_eq!(parsed.base_commit, None);
+        assert_eq!(parsed.completed_commit, None);
+
+        let reserialized = serde_json::to_value(&parsed).expect("serialize");
+        let object = reserialized.as_object().expect("object");
+        assert!(!object.contains_key("tags"), "empty tags are omitted");
+        assert!(!object.contains_key("baseCommit"));
+        assert!(!object.contains_key("completedCommit"));
+    }
+
+    #[test]
+    fn tags_and_commit_fields_roundtrip_when_present() {
+        let mut record: RunTelemetry = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "runId": "wb_01J00000000000000000000000",
+            "sessionId": "sess_01J00000000000000000000000",
+            "projectRoot": "/repo",
+            "harness": "workbee",
+            "harnessVersion": "0.1.0",
+            "model": "fast-model",
+            "profile": "editor",
+            "promptPrefixHash": format!("blake3:{}", "c".repeat(64)),
+            "startedAt": "2026-12-05T05:00:00Z",
+            "endedAt": "2026-12-05T05:00:01Z",
+            "durationMs": 1,
+            "stopReason": "completed",
+            "steps": 1,
+            "maxSteps": 10,
+            "tokens": {"input": 1, "cacheRead": 0, "cacheWrite": 0, "output": 1},
+            "cache": {
+                "hitRate": 0.0,
+                "prefixDriftCount": 0,
+                "brokerReadCacheHits": 0,
+                "brokerReadCacheMisses": 0
+            },
+            "codeMode": {
+                "searchCalls": 0,
+                "execCalls": 0,
+                "preflightRejects": 0,
+                "sandboxOomKills": 0,
+                "sandboxTimeouts": 0,
+                "hostCallsTotal": 0,
+                "outputSpillCount": 0
+            },
+            "guardrails": {
+                "policyDenies": 0,
+                "loopBreakerTrips": 0,
+                "compactionCount": 0,
+                "execQueueWaitMs": 0,
+                "ramThrottleMs": 0
+            }
+        }))
+        .expect("baseline record");
+        record.tags.insert("workId".to_string(), "W-1".to_string());
+        record.tags.insert("pr".to_string(), "42".to_string());
+        record.base_commit = Some("a".repeat(40));
+        record.completed_commit = Some("b".repeat(40));
+        record.validate().expect("valid tags");
+
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(value["tags"]["pr"], "42");
+        assert_eq!(value["tags"]["workId"], "W-1");
+        assert_eq!(value["baseCommit"], "a".repeat(40));
+        let roundtripped: RunTelemetry = serde_json::from_value(value).expect("parse");
+        assert_eq!(roundtripped, record);
+
+        let mut invalid = record;
+        invalid.tags.insert("bad key".to_string(), "v".to_string());
+        assert!(invalid.validate().is_err(), "invalid tags fail validation");
+    }
+
+    #[test]
     fn generated_run_id_and_hash_validators() {
         let id = generate_run_id();
         assert!(id.starts_with("wb_"));
@@ -400,6 +530,9 @@ mod tests {
             project_root: "/repo".to_string(),
             worktree_path: None,
             branch_name: None,
+            base_commit: None,
+            completed_commit: None,
+            tags: BTreeMap::new(),
             harness: "workbee".to_string(),
             harness_version: "0.1.0".to_string(),
             model: "fast-model".to_string(),

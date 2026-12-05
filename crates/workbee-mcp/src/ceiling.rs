@@ -7,7 +7,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use workbee_broker::protocol::{CancelSessionParams, GetStatusParams, SpawnTask};
-use workbee_core::{PolicyProfile, WorkbeeConfig};
+use workbee_core::{PolicyProfile, WorkbeeConfig, promote_tracking_ids, validate_tags};
 
 use crate::error::McpServerError;
 use crate::schema::{BeeCancelInput, BeeSpawnTaskInput, BeeStatusInput};
@@ -39,6 +39,13 @@ pub fn validate_and_clamp_spawn_task(
     validate_scope_paths(&input.scope_paths)?;
     if let Some(branch) = &input.branch_name {
         validate_branch_name(branch)?;
+    }
+    validate_tags(&input.tags).map_err(|err| McpServerError::InvalidInput(err.to_string()))?;
+
+    let mut project_id = normalize_optional_string(input.project_id);
+    let mut work_id = normalize_optional_string(input.work_id);
+    for warning in promote_tracking_ids(&mut work_id, &mut project_id, &input.tags) {
+        tracing::warn!(target: "workbee::mcp", "{warning}");
     }
 
     let mut clamped = Vec::new();
@@ -110,8 +117,8 @@ pub fn validate_and_clamp_spawn_task(
     };
 
     let spawn_task = SpawnTask {
-        project_id: normalize_optional_string(input.project_id),
-        work_id: normalize_optional_string(input.work_id),
+        project_id,
+        work_id,
         cwd,
         profile: Some(profile),
         scope_paths: input.scope_paths,
@@ -125,6 +132,7 @@ pub fn validate_and_clamp_spawn_task(
         timeout_secs: Some(timeout_secs),
         max_context_tokens: Some(max_context_tokens),
         branch_name: normalize_optional_string(input.branch_name),
+        tags: input.tags,
     };
 
     Ok(ValidatedSpawnTask {

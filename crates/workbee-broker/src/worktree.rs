@@ -38,6 +38,8 @@ pub struct ManagedWorktree {
     pub branch: String,
     /// Repository the worktree was linked from.
     pub repo_root: PathBuf,
+    /// `HEAD` of the repository recorded when the worktree was created.
+    pub base_commit: Option<String>,
     /// Environment injected for shared build caches.
     pub env: BTreeMap<String, String>,
 }
@@ -147,11 +149,16 @@ impl WorktreeManager {
             std::fs::create_dir_all(target).map_err(|source| BrokerError::io(target, source))?;
         }
 
+        // `worktree add ... HEAD` starts the worktree at the repository's current commit, so that
+        // commit is the base every later `completedCommit` comparison is made against.
+        let base_commit = head_sha(&repo)?;
+
         Ok(ManagedWorktree {
             session_id: session_id.to_string(),
             path,
             branch: branch.to_string(),
             repo_root: repo,
+            base_commit,
             env,
         })
     }
@@ -263,6 +270,21 @@ pub fn head_sha(repo_root: &Path) -> Result<Option<String>, BrokerError> {
         // back to the filesystem mtime in both cases.
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// Returns the `HEAD` of `worktree_path` when it moved away from `base_commit`.
+///
+/// `completedCommit` only reports work the session actually committed: an unchanged `HEAD` (or a
+/// session that never ran in a worktree) yields `None`, and WorkBee never commits on its own.
+pub fn completed_commit(worktree_path: &Path, base_commit: Option<&str>) -> Option<String> {
+    if !worktree_path.is_dir() {
+        return None;
+    }
+    let head = head_sha(worktree_path).ok().flatten()?;
+    if base_commit.is_some_and(|base| base == head) {
+        return None;
+    }
+    Some(head)
 }
 
 /// Returns the canonical repository root for `path` when it lives inside a git work tree.
@@ -435,6 +457,12 @@ mod tests {
             worktree.env.get("CARGO_TARGET_DIR").map(String::as_str),
             Some(manager.cargo_target_dir().to_string_lossy().as_ref())
         );
+        assert_eq!(
+            worktree.base_commit,
+            head_sha(&repo).expect("repo head"),
+            "the worktree base is the repository HEAD at creation time"
+        );
+        assert!(worktree.base_commit.is_some());
         assert!(manager.cargo_target_dir().is_dir(), "cache dir is prepared");
         assert_eq!(
             linked_repo_root(&worktree.path).as_deref(),
@@ -566,5 +594,57 @@ mod tests {
             .create(&repo, "sess_01JDUP", "workbee/dup-2")
             .expect_err("duplicate must fail");
         assert!(matches!(err, BrokerError::Worktree(_)));
+    }
+
+    #[test]
+    fn completed_commit_reports_only_a_moved_head() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let (manager, _layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JCOMMIT", "workbee/commit")
+            .expect("create worktree");
+        let base = worktree.base_commit.clone().expect("base commit");
+
+        assert_eq!(
+            completed_commit(&worktree.path, Some(&base)),
+            None,
+            "an untouched worktree has no completed commit"
+        );
+
+        std::fs::write(worktree.path.join("change.txt"), "work\n").expect("write change");
+        assert_eq!(
+            completed_commit(&worktree.path, Some(&base)),
+            None,
+            "uncommitted changes are not reported as a completed commit"
+        );
+
+        for args in [
+            ["add", "."].as_slice(),
+            ["commit", "--quiet", "-m", "work"].as_slice(),
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&worktree.path)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let moved = completed_commit(&worktree.path, Some(&base)).expect("moved head");
+        assert_ne!(moved, base);
+        assert_eq!(
+            Some(&moved),
+            head_sha(&worktree.path).expect("worktree head").as_ref()
+        );
+        assert_eq!(
+            completed_commit(tmp.path(), Some(&base)),
+            None,
+            "a non-git path never reports a completed commit"
+        );
     }
 }

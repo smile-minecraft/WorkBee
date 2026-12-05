@@ -235,6 +235,7 @@ mod tests {
             model: None,
             project_id: None,
             work_id: None,
+            tags: std::collections::BTreeMap::new(),
             scope_paths: Vec::new(),
             limits: workbee_broker::protocol::EffectiveLimits {
                 profile: workbee_core::PolicyProfile::Scout,
@@ -249,6 +250,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             worktree_path: None,
             branch_name: None,
+            base_commit: None,
             cancel: CancellationToken::new(),
         }
     }
