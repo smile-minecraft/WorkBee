@@ -113,6 +113,7 @@ WorkBee 本身零外部依賴，不會讀寫任何外部工單系統的資料庫
 - `WORKBEE_RUNTIME_DIR` 可覆寫 `broker.sock` 與 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE` 與 `WORKBEE_SCOPE_TO_CWD` 可設定 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`）。
 - `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/4`、`1/2`、`1x`），且一律夾限在 `[limits]` 內。
+- `config.toml` 的 `[mcp.servers.<name>]` 讓工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 呼叫該 stdio MCP 伺服器的工具，並依角色過濾。只有本機管理者能宣告伺服器，詳見[下游 MCP 伺服器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 專案根目錄下的 `.workbee/RULES.md` 可放精簡的專案規則，並依內容雜湊納入共用前綴（上限 1,500 tokens）。預設不會自動把 `AGENTS.md` 或 `skills/` 目錄載入共用前綴。
 
 ## Workspace 結構

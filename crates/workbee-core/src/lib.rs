@@ -8,6 +8,7 @@ pub mod budget;
 pub mod config;
 pub mod error;
 pub mod guard;
+pub mod mcp_config;
 pub mod policy;
 pub mod prompt;
 pub mod spill;
@@ -26,6 +27,10 @@ pub use error::CoreError;
 pub use guard::{
     DEFAULT_LOOP_BREAKER_THRESHOLD, DEFAULT_NOOP_THRESHOLD, LoopBreaker, LoopBreakerDecision,
     NoOpDecision, NoOpGuard, error_fingerprint, normalize_error,
+};
+pub use mcp_config::{
+    DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_SERVERS, MCP_BASE_ENV,
+    McpConfig, McpServerConfig,
 };
 pub use policy::{
     McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, is_sensitive_path,

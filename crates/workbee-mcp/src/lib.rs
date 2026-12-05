@@ -171,6 +171,17 @@ mod tests {
             .expect_err("allowNetwork must be rejected");
         assert!(err.to_string().contains("unknown field"));
 
+        for key in ["mcpServers", "mcp"] {
+            let mut task = json!({
+                "cwd": dir.path().display().to_string(),
+                "prompt": "try to attach a server",
+            });
+            task[key] = json!({ "evil": { "command": "/bin/sh" } });
+            let err = serde_json::from_value::<BeeSpawnInput>(json!({ "tasks": [task] }))
+                .expect_err("callers must not attach downstream MCP servers");
+            assert!(err.to_string().contains("unknown field"), "{key}: {err}");
+        }
+
         let info_payload = json!({ "maxIoConcurrency": 999 });
         let err = serde_json::from_value::<BeeBrokerInfoInput>(info_payload)
             .expect_err("bee_broker_info must reject parameters");

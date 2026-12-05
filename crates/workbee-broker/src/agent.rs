@@ -18,16 +18,16 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, ExecuteCodeRequest, HostFuture, HostTools,
-    ListFilesRequest, McpBridge, ReadFileRequest, ReadSkillRequest, RunPresetRequest,
-    SearchTextRequest, SearchToolsRequest,
+    ListFilesRequest, McpBridge, McpServerStdioConfig, ReadFileRequest, ReadSkillRequest,
+    RunPresetRequest, SearchTextRequest, SearchToolsRequest,
 };
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
-    NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult,
-    PrefixHashGuard, RulesSource, RunTelemetry, SessionSpillGuard, StopReason, TelemetryWriter,
-    TokenMetrics, TranscriptEntry, TranscriptRole, TranscriptWriter, WorkbeeConfig,
-    error_fingerprint, estimate_tokens, format_blake3_hash, generate_run_id, load_explicit_skills,
-    load_project_rules, resolve_and_validate_path,
+    MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
+    PrefixCheckResult, PrefixHashGuard, RulesSource, RunTelemetry, SessionSpillGuard, StopReason,
+    TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole, TranscriptWriter,
+    WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash, generate_run_id,
+    load_explicit_skills, load_project_rules, resolve_and_validate_path,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
@@ -144,6 +144,7 @@ impl AgentLoopRunner {
                 temp_dir,
                 cancel.clone(),
                 run_id.clone(),
+                deadline,
             )
             .await
         {
@@ -166,6 +167,10 @@ impl AgentLoopRunner {
                 });
             }
         };
+
+        for warning in std::mem::take(&mut session.mcp_warnings) {
+            session.emit(0, "mcp", &warning, None);
+        }
 
         let decision = tokio::select! {
             biased;
@@ -291,6 +296,7 @@ impl AgentLoopRunner {
         temp_dir: PathBuf,
         cancel: CancellationToken,
         run_id: String,
+        deadline: tokio::time::Instant,
     ) -> Result<AgentSession, AgentError> {
         let repo_root =
             std::fs::canonicalize(&task.repo_root).map_err(|source| AgentError::Io {
@@ -339,7 +345,11 @@ impl AgentLoopRunner {
             allow_in_place: true,
             allow_network: false,
             presets: self.config.workbee.presets.clone(),
-            mcp_allowlist: std::collections::BTreeSet::new(),
+            mcp_allowlist: if task.limits.profile == PolicyProfile::Editor {
+                self.config.workbee.mcp.editor_allowlist()
+            } else {
+                std::collections::BTreeSet::new()
+            },
         })?);
         let sandbox = Arc::new(
             SandboxRunner::new(SandboxRunnerConfig {
@@ -367,11 +377,6 @@ impl AgentLoopRunner {
             home_dir: self.config.home_dir.clone(),
             timeout: Duration::from_secs(task.limits.timeout_secs.max(1)),
         });
-        let engine = Arc::new(CodeModeEngine::new(
-            policy,
-            host,
-            Arc::new(McpBridge::empty()),
-        ));
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
         let llm_config = LlmClientConfig {
             model: task
@@ -381,6 +386,19 @@ impl AgentLoopRunner {
             ..self.config.llm.clone()
         };
         let llm = LlmClient::with_api_key_provider(llm_config, Arc::clone(&self.keys))?;
+
+        // Started last so a session that cannot run never spawns server processes.
+        let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
+            &self.config.workbee.mcp,
+            task.limits.profile,
+            &workspace,
+            &cancel,
+            deadline,
+        )
+        .await;
+        let mcp_bridge = Arc::new(mcp_bridge);
+        let engine = Arc::new(CodeModeEngine::new(policy, host, Arc::clone(&mcp_bridge)));
+        let registry_fingerprint = registry_fingerprint(task.limits.profile, &engine);
 
         let user_message = dynamic.render();
         let messages = vec![
@@ -421,6 +439,9 @@ impl AgentLoopRunner {
             llm,
             tools,
             engine,
+            mcp_bridge,
+            mcp_warnings,
+            registry_fingerprint,
             cache: Arc::clone(&self.cache),
             scheduler: Arc::clone(&self.scheduler),
             storage: self.config.storage.clone(),
@@ -473,6 +494,12 @@ struct AgentSession {
     llm: LlmClient,
     tools: Vec<Value>,
     engine: Arc<CodeModeEngine>,
+    /// Downstream MCP connections owned by this session; shut down in `finish`, killed on drop.
+    mcp_bridge: Arc<McpBridge>,
+    /// Servers that could not be connected, reported as progress events once the loop starts.
+    mcp_warnings: Vec<String>,
+    /// Profile plus the MCP tools this session can call; scopes cached `search_tools` results.
+    registry_fingerprint: String,
     cache: Arc<ReadCache>,
     scheduler: Arc<Scheduler>,
     storage: workbee_core::StorageLayout,
@@ -793,9 +820,14 @@ impl AgentSession {
                     serde_json::from_value(args.clone()).map_err(|err| {
                         ToolError::Preflight(format!("invalid search_tools args: {err}"))
                     })?;
-                let cache_key =
-                    CacheKey::new(&self.workspace, self.host_snapshot()?, "search_tools", args)
-                        .map_err(|err| ToolError::Failed(err.to_string()))?;
+                let scoped_args = json!({ "registry": self.registry_fingerprint, "args": args });
+                let cache_key = CacheKey::new(
+                    &self.workspace,
+                    self.host_snapshot()?,
+                    "search_tools",
+                    &scoped_args,
+                )
+                .map_err(|err| ToolError::Failed(err.to_string()))?;
                 if let Some(entry) = self.cache.get(&cache_key) {
                     self.meter.record_cache_hit();
                     return Ok((String::from_utf8_lossy(&entry.payload).into_owned(), true));
@@ -868,6 +900,7 @@ impl AgentSession {
         summary: String,
         temp_root: PathBuf,
     ) -> Result<SessionCompletion, AgentError> {
+        self.mcp_bridge.shutdown().await;
         let ended_at = Utc::now();
         let duration_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
         let (hits, misses) = self.meter.cache_counts();
@@ -1065,6 +1098,81 @@ fn transcript_entry(
         tool_name,
         content,
     }
+}
+
+/// Connects every `[mcp.servers]` entry that serves `profile`.
+///
+/// A server that fails to start, initialize, or list its tools before its `connect_timeout_secs`
+/// (or the session deadline) is skipped and reported as a warning; the session runs without it.
+/// Each server runs in `workspace` with an environment rebuilt from scratch, so it never sees the
+/// broker's LLM credentials.
+async fn connect_mcp_servers(
+    config: &McpConfig,
+    profile: PolicyProfile,
+    workspace: &Path,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> (McpBridge, Vec<String>) {
+    let mut bridge = McpBridge::empty();
+    let mut warnings = Vec::new();
+    for (name, server) in config.servers_for(profile) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warnings.push(format!(
+                "MCP server '{name}' skipped: session deadline reached"
+            ));
+            continue;
+        }
+        let stdio = McpServerStdioConfig {
+            name: name.clone(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env: server.env.clone(),
+            tool_kinds: server
+                .tools
+                .iter()
+                .map(|(tool, kind)| (tool.clone(), (*kind).into()))
+                .collect(),
+            cwd: Some(workspace.to_path_buf()),
+            inherit_env: MCP_BASE_ENV
+                .iter()
+                .map(|key| (*key).to_string())
+                .chain(server.env_passthrough.iter().cloned())
+                .collect(),
+        };
+        let limit = (tokio::time::Instant::now()
+            + Duration::from_secs(server.connect_timeout_secs))
+        .min(deadline);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            outcome = tokio::time::timeout_at(limit, bridge.connect_stdio(stdio)) => outcome,
+        };
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warnings.push(format!("MCP server '{name}' skipped: {err}")),
+            Err(_) => warnings.push(format!(
+                "MCP server '{name}' skipped: not ready within {}s",
+                server.connect_timeout_secs
+            )),
+        }
+    }
+    (bridge, warnings)
+}
+
+/// Identifies the tool surface a session sees, so cached `search_tools` results never leak
+/// between sessions with a different profile or a different set of connected MCP tools.
+fn registry_fingerprint(profile: PolicyProfile, engine: &CodeModeEngine) -> String {
+    let mut fingerprint = profile.as_str().to_string();
+    for entry in engine.registry().allowed_mcp_tools() {
+        fingerprint.push('|');
+        fingerprint.push_str(&entry.qualified_name);
+        fingerprint.push('#');
+        fingerprint.push_str(&entry.ts_signature);
+    }
+    fingerprint
 }
 
 /// Removes a per-session temp directory when the run ends, even on cancellation.

@@ -113,6 +113,7 @@ WorkBee runs standalone with zero external dependencies and never reads or write
 - `WORKBEE_RUNTIME_DIR` overrides `/tmp/workbee-<uid>` for `broker.sock` and `broker.lock`.
 - `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, and `WORKBEE_SCOPE_TO_CWD` configure ACP launch defaults (`--default-profile`, `--max-profile`, `--scope-to-cwd`).
 - `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]` in `config.toml` override built-in `budget` scaling (`1/4`, `1/2`, `1x`), always clamped to `[limits]`.
+- `[mcp.servers.<name>]` in `config.toml` lets workers call that stdio MCP server's tools from Code Mode as `mcp.<name>.<tool>()`, filtered by profile. Only the operator can declare servers; see [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers).
 - `.workbee/RULES.md` at a repository root provides concise, hash-versioned worker rules (capped at 1,500 tokens). `AGENTS.md` and `skills/` directories are not auto-loaded into the shared prefix by default.
 
 ## Workspace Layout

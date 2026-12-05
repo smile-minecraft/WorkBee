@@ -113,6 +113,7 @@ WorkBee 自身零外部依赖，不会读写任何外部工单系统数据库。
 - `WORKBEE_RUNTIME_DIR` 覆盖存放 `broker.sock` 和 `broker.lock` 的 `/tmp/workbee-<uid>`。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE` 与 `WORKBEE_SCOPE_TO_CWD` 用于配置 ACP 启动默认值（对应 `--default-profile`、`--max-profile`、`--scope-to-cwd`）。
 - `config.toml` 中的 `[budgets.quick]`、`[budgets.standard]` 与 `[budgets.deep]` 可覆盖内置预算比例（`1/4`、`1/2`、`1x`），且始终受 `[limits]` 夹限。
+- `config.toml` 中的 `[mcp.servers.<name>]` 让工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 调用该 stdio MCP 服务器的工具，并按角色过滤。只有本机管理员能声明服务器，详见[下游 MCP 服务器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 仓库根目录的 `.workbee/RULES.md` 用于提供简明且带哈希版本的工蜂规则（上限 1,500 tokens）。默认不会自动将 `AGENTS.md` 或 `skills/` 目录载入共享前缀。
 
 ## Workspace 结构

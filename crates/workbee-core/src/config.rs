@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::PolicyProfile;
 use crate::budget::BudgetsConfig;
 use crate::error::CoreError;
+use crate::mcp_config::McpConfig;
 
 /// Environment variable overriding `storage.data_dir`.
 pub const ENV_WORKBEE_DATA_DIR: &str = "WORKBEE_DATA_DIR";
@@ -50,6 +51,7 @@ pub struct WorkbeeConfig {
     pub rules: RulesConfig,
     pub storage: StorageConfig,
     pub presets: PresetsConfig,
+    pub mcp: McpConfig,
 }
 
 /// Resource and execution ceilings (`[limits]`).
@@ -257,6 +259,7 @@ impl WorkbeeConfig {
             _ => WorkbeeConfig::default(),
         };
         config.budgets.validate()?;
+        config.mcp.validate()?;
 
         let raw_data_dir = resolve_raw_data_dir(&config, env)?;
         Ok(LoadedConfig {

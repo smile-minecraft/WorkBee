@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::process::Stdio;
 
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use rmcp::service::{RoleClient, RunningService};
@@ -37,6 +39,13 @@ pub struct McpServerStdioConfig {
     /// `"<server>.<tool>"` or `"<tool>"`.
     #[serde(default)]
     pub tool_kinds: BTreeMap<String, McpToolKindConfig>,
+    /// Working directory for the server process. `None` keeps the caller's directory.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Names of caller environment variables copied into the server when set. The server never
+    /// inherits anything else: its environment starts empty, then gets these, then `env`.
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
 }
 
 /// Serializable mirror of [`workbee_core::McpToolKind`] for config files and test fixtures.
@@ -46,6 +55,16 @@ pub enum McpToolKindConfig {
     ReadOnly,
     Verification,
     Mutating,
+}
+
+impl From<McpToolKind> for McpToolKindConfig {
+    fn from(value: McpToolKind) -> Self {
+        match value {
+            McpToolKind::ReadOnly => McpToolKindConfig::ReadOnly,
+            McpToolKind::Verification => McpToolKindConfig::Verification,
+            McpToolKind::Mutating => McpToolKindConfig::Mutating,
+        }
+    }
 }
 
 impl From<McpToolKindConfig> for McpToolKind {
@@ -111,21 +130,37 @@ impl McpBridge {
     }
 
     /// Connects to a downstream MCP server over stdio using `rmcp`'s [`TokioChildProcess`].
+    ///
+    /// The child starts from an empty environment (plus `inherit_env` and `env`) so it never
+    /// sees the caller's credentials, its stderr is discarded, and it is killed when the bridge
+    /// shuts down or is dropped.
     pub async fn connect_stdio(
         &mut self,
         config: McpServerStdioConfig,
     ) -> Result<(), CodeModeError> {
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args);
+        cmd.args(&config.args).env_clear();
+        for key in &config.inherit_env {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
-        let transport = TokioChildProcess::new(cmd).map_err(|err| {
-            CodeModeError::Mcp(format!(
-                "failed to spawn MCP server '{}': {err}",
-                config.name
-            ))
-        })?;
+        if let Some(cwd) = &config.cwd {
+            cmd.current_dir(cwd);
+        }
+        let transport = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|(transport, _stderr)| transport)
+            .map_err(|err| {
+                CodeModeError::Mcp(format!(
+                    "failed to spawn MCP server '{}': {err}",
+                    config.name
+                ))
+            })?;
         let overrides: BTreeMap<String, McpToolKind> = config
             .tool_kinds
             .into_iter()
@@ -149,9 +184,17 @@ impl McpBridge {
     {
         let raw_server = server_name.into();
         let js_server = sanitize_js_ident(&raw_server);
-        if js_server.is_empty() {
+        // The server name is the first segment of every `"<server>.<tool>"` allowlist entry, so it
+        // must already be a plain identifier: anything that sanitizes differently or contains a
+        // `.` could make two different tools share one allowlist name.
+        if js_server.is_empty() || js_server != raw_server {
             return Err(CodeModeError::Mcp(format!(
-                "invalid MCP server name '{raw_server}'"
+                "invalid MCP server name '{raw_server}': use [A-Za-z_][A-Za-z0-9_]*"
+            )));
+        }
+        if self.servers.contains_key(&js_server) {
+            return Err(CodeModeError::Mcp(format!(
+                "MCP server '{raw_server}' is already connected"
             )));
         }
 
@@ -171,10 +214,17 @@ impl McpBridge {
         })?;
 
         let mut tools = BTreeMap::new();
+        let mut ambiguous = std::collections::BTreeSet::new();
         for tool in raw_tools {
             let raw_tool = tool.name.to_string();
             let js_tool = sanitize_js_ident(&raw_tool);
-            if js_tool.is_empty() {
+            if js_tool.is_empty() || ambiguous.contains(&js_tool) {
+                continue;
+            }
+            // Two upstream tools that sanitize to one JS name would be indistinguishable from the
+            // sandbox, so neither is exposed rather than letting list order pick one.
+            if tools.remove(&js_tool).is_some() {
+                ambiguous.insert(js_tool);
                 continue;
             }
             let kind = classify_mcp_tool(&raw_server, &tool, &tool_kind_overrides);
@@ -339,16 +389,15 @@ pub fn classify_mcp_tool(
     McpToolKind::Mutating
 }
 
-/// Evaluates [`PolicyEngine::check_mcp_tool`] against canonical names.
+/// Evaluates [`PolicyEngine::check_mcp_tool`] against the exact upstream name.
 ///
-/// For `Editor`, allows either `"<raw_server>.<raw_tool>"`, `"<js_server>.<js_tool>"`,
-/// or `"<raw_tool>"` to match `mcp_allowlist`.
+/// `editor` matches `mcp_allowlist` only on `"<server>.<raw_tool>"`. The bare tool name and the
+/// sanitized JS name are deliberately not accepted: a tool named `"docs.publish"` on another
+/// server, or a `"read-note"` that sanitizes to an allowed `read_note`, must not borrow an entry
+/// meant for a different tool.
 fn is_mcp_tool_allowed(policy: &PolicyEngine, tool: &DiscoveredMcpTool) -> bool {
-    let raw_qualified = format!("{}.{}", tool.raw_server, tool.raw_tool);
-    let js_qualified = format!("{}.{}", tool.js_server, tool.js_tool);
-    policy.check_mcp_tool(&raw_qualified, tool.kind).is_ok()
-        || policy.check_mcp_tool(&js_qualified, tool.kind).is_ok()
-        || policy.check_mcp_tool(&tool.raw_tool, tool.kind).is_ok()
+    let qualified = format!("{}.{}", tool.raw_server, tool.raw_tool);
+    policy.check_mcp_tool(&qualified, tool.kind).is_ok()
 }
 
 fn call_tool_result_to_json(

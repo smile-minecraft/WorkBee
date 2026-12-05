@@ -260,9 +260,49 @@ Each finished run appends a single JSON line (`schemaVersion: 1`) to `<data_dir>
 
 ---
 
+## Downstream MCP Servers in Code Mode (`[mcp.servers]`)
+
+Workers call tools from inside the Code Mode sandbox. Besides the built-in `tools.*` functions, a script can call downstream MCP tools as `mcp.<server>.<tool>(args)` when the operator declares the server in `config.toml`. Nothing else can add a server: ACP `mcpServers`, `bee_spawn` arguments (rejected as unknown fields), and prompt directives have no way to attach one.
+
+```toml
+[mcp.servers.docs]
+command = "/usr/local/bin/docs-mcp"   # stdio MCP server; resolved through PATH if not absolute
+args = ["--stdio"]
+env = { DOCS_REGION = "eu" }          # literal variables for the server
+env_passthrough = ["DOCS_TOKEN"]      # copied from the broker environment when set
+profiles = ["scout", "editor"]        # sessions that connect; omitted means all three
+editor_allow = ["publish"]            # the only tools an editor session may call
+connect_timeout_secs = 10             # 1-60, default 10
+
+[mcp.servers.docs.tools]
+lookup = "read_only"                  # read_only | verification | mutating
+publish = "mutating"
+```
+
+Which tools a session sees depends on its profile:
+
+| Profile | Callable MCP tools |
+| --- | --- |
+| `scout` | Tools classified `read_only` |
+| `verifier` | Tools classified `verification` |
+| `editor` | Only tools named in that server's `editor_allow` |
+
+A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `editor_allow` entries must match the tool name the server reports exactly; they never match another server's tools or a different tool that maps to the same JavaScript name. Tool names that are not valid JavaScript identifiers are exposed with every other character replaced by `_` (`read-note` becomes `mcp.docs.read_note`), and when two tools on one server map to the same name, neither is exposed. `search_tools` lists only the tools the session may call, and a call to anything else fails. Every MCP call counts toward the 12 host calls allowed per `execute_code`, and each call is bounded by the 10-second sandbox timeout.
+
+Lifecycle and process environment:
+
+- Each session starts its own server processes when it begins and shuts them down when it ends. The processes are killed if the session is cancelled or times out.
+- A server runs with the session's workspace as its working directory. Its environment starts empty and receives only `PATH`, `HOME`, `TMPDIR`, the `env_passthrough` variables, and `env`. The broker's LLM API key is not passed. Server stderr is discarded.
+- If a server cannot start, finish the MCP handshake, or list its tools within `connect_timeout_secs` (or before the session deadline), the session runs without it and emits an `agentProgress` event with `phase: "mcp"` naming the skipped server.
+- WorkBee validates the `[mcp]` table at startup and refuses to start on invalid server names, empty commands, unknown fields or tool classes, an empty `profiles` list, `editor_allow` on a server whose `profiles` excludes `editor`, or more than 8 servers.
+
+Trust boundary: downstream servers run as ordinary host processes, outside the OS sandbox that confines `tools.runPreset`. WorkBee only decides which tools a worker may call, not what those tools do. Declare only servers you trust as much as the broker itself, and keep `mutating` tools out of `editor_allow` unless you intend workers to use them.
+
+---
+
 ## Security Boundaries
 
 - **Fail-closed default**: ACP sessions without `--default-profile`, `_meta.workbee.profile`, or `session/set_config_option` always start in read-only `scout`.
-- **Client `mcpServers` are never proxied**: Any `mcpServers` entries passed in ACP `session/new` are counted in `_meta.telemetry.mcpServers` for observability only; the sandboxed worker continues to expose only the broker's fixed preset allowlist (`search_tools` and `execute_code`).
+- **Client `mcpServers` are never proxied**: Any `mcpServers` entries passed in ACP `session/new` are counted in `_meta.telemetry.mcpServers` for observability only. The model still sees only `search_tools` and `execute_code`, and the only downstream MCP servers a worker can reach are those the operator declared under `[mcp.servers]`.
 - **Non-escalating prompts**: `<!-- workbee: {...} -->` directives can only attach tracking metadata, request bounded explicit `skills`, or narrow an already non-empty `scopePaths`.
 - **No extra disk state**: Telemetry and transcripts stay inside `<data_dir>` under existing retention limits.

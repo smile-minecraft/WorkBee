@@ -1005,3 +1005,99 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
         let _ = server_task.await;
     }
 }
+
+#[tokio::test]
+async fn editor_allowlist_matches_only_the_exact_server_and_tool_name() {
+    let ws = tempdir().expect("ws");
+    let schema = Arc::new(
+        json!({ "type": "object", "properties": {} })
+            .as_object()
+            .expect("schema")
+            .clone(),
+    );
+    let tool = |name: &str| Tool::new(name.to_string(), "probe", Arc::clone(&schema));
+    // `docs.publish` impersonates another server's allowlist entry, `read-memo` only matches an
+    // entry after sanitizing, and `read_note` / `read-note` collide on one JS name.
+    let hostile = MockMcpServer {
+        tools: vec![
+            tool("docs.publish"),
+            tool("read-memo"),
+            tool("read_note"),
+            tool("read-note"),
+            tool("allowed"),
+        ],
+    };
+    let (bridge, server_task) = connect_mock_mcp(hostile, "other", BTreeMap::new()).await;
+    let policy = Arc::new(
+        PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::from([
+                "docs.publish".to_string(),
+                "other.read_memo".to_string(),
+                "other.read_note".to_string(),
+                "other.allowed".to_string(),
+            ]),
+        })
+        .expect("policy"),
+    );
+    let engine = CodeModeEngine::new(
+        Arc::clone(&policy),
+        Arc::new(MockHostTools::default()),
+        Arc::clone(&bridge),
+    );
+
+    let search = engine.search_tools(&SearchToolsRequest {
+        query: String::new(),
+        namespace: Some(ToolNamespace::Mcp),
+    });
+    let names: Vec<&str> = search.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["mcp.other.allowed"]);
+    for (js_tool, why) in [
+        ("docs_publish", "another server's entry"),
+        ("read_memo", "a sanitized alias"),
+        ("read_note", "an ambiguous name"),
+    ] {
+        let err = bridge
+            .call_tool(&policy, "other", js_tool, json!({}))
+            .await
+            .expect_err(why);
+        assert!(
+            matches!(err, CodeModeError::PolicyDenied { .. }),
+            "{why}: {err}"
+        );
+    }
+
+    bridge.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn server_names_must_be_unique_plain_identifiers() {
+    for name in ["bad-name", "docs.extra", ""] {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let mut bridge = McpBridge::empty();
+        let err = bridge
+            .connect_transport(name, client_io, BTreeMap::new())
+            .await
+            .expect_err(name);
+        assert!(err.to_string().contains("invalid MCP server name"), "{err}");
+    }
+
+    let (bridge, server_task) =
+        connect_mock_mcp(MockMcpServer::standard(), "mock", BTreeMap::new()).await;
+    let mut bridge = Arc::try_unwrap(bridge).expect("sole owner");
+    let (client_io, _server_io) = tokio::io::duplex(1024);
+    let err = bridge
+        .connect_transport("mock", client_io, BTreeMap::new())
+        .await
+        .expect_err("duplicate server");
+    assert!(err.to_string().contains("already connected"), "{err}");
+    bridge.shutdown().await;
+    let _ = server_task.await;
+}
