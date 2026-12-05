@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3 - 2026-12-06
+
+### Fixed
+
+- **Overlapping LLM usage aliases.** `RawUsage` now deserializes each token usage key (`input`, `input_tokens`, `prompt_tokens`, `cacheRead`, `cache_read`, `cache_read_input_tokens`, `cacheWrite`, `cache_write`, `cache_creation_input_tokens`, `output`, `output_tokens`, `completion_tokens`) into independent fields before merging, preventing `duplicate field 'input'` errors when upstream proxies return multiple aliases together. Snake-case and camelCase `prompt_tokens_details` / `completion_tokens_details` are also parsed reliably.
+- **Shared build caches in `runPreset`.** Added `SCCACHE_DIR` and `GOCACHE` to the sandbox environment allowlist and granted `Editor` sandboxes (macOS Seatbelt and Linux Landlock) write access to the broker-configured `build_cache_dir` when `share_build_caches = true`, while keeping `Scout` and `Verifier` strictly restricted.
+- **New-file creation in `tools.applyPatch`.** `applyPatch` now treats `NotFound` as an empty base file, creates missing parent directories inside validated `scopePaths`, and skips leading unified diff file headers (`diff --git`, `index`, `---` / `+++`) before hunk application.
+
 ## 0.1.2 - 2026-12-06
 
 ### Added
