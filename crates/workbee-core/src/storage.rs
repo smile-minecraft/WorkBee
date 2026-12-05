@@ -1,6 +1,6 @@
 //! External-volume mountpoint safety, storage layout, and retention GC.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §8:
+//! Enforces `.project-doc/workbee-v1-spec.md` §8:
 //! - Strictly separates IPC `runtime_dir` (`/tmp/workbee-<uid>/`) from `data_dir`.
 //! - On macOS, any `/Volumes/<Vol>/...` `data_dir` is validated via `libc::statfs` to ensure
 //!   `f_mntonname != "/"` before any directory creation occurs.

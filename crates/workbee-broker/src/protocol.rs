@@ -11,7 +11,7 @@
 //!
 //! Every request, response, and pushed event carries [`PROTOCOL_VERSION`]. Field names are
 //! `camelCase` and mirror the `bee_spawn` / `bee_status` / `bee_cancel` / `bee_broker_info`
-//! contracts in `docs/workbee-v1-spec.md` §3.2 so the MCP layer can forward them verbatim.
+//! contracts in `.project-doc/workbee-v1-spec.md` §3.2 so the MCP layer can forward them verbatim.
 
 use std::path::PathBuf;
 

@@ -1,6 +1,6 @@
 //! RAM-only read cache for read-only tool results.
 //!
-//! `docs/workbee-v1-spec.md` §6.2 caps the cache at 64 MiB and requires the key
+//! `.project-doc/workbee-v1-spec.md` §6.2 caps the cache at 64 MiB and requires the key
 //! `(repo_root, head_sha_or_mtime, tool_name, canonical_args_hash)`. Nothing is ever written to
 //! disk, so the cache cannot leak repository content into `data_dir`.
 

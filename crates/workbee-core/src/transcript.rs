@@ -1,6 +1,6 @@
 //! WorkBee Transcript JSONL v1 shared contract with SmileWork v0.5 and conditional writer.
 //!
-//! Field names and `transcripts_mode` persistence rules match `docs/workbee-v1-spec.md` §10.2.
+//! Field names and `transcripts_mode` persistence rules match `.project-doc/workbee-v1-spec.md` §10.2.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};

@@ -1,6 +1,6 @@
 //! `RunTelemetry` v1 shared contract with SmileWork v0.5 and atomic log rotation writer.
 //!
-//! Field names, casing, ID formats, and rotation semantics match `docs/workbee-v1-spec.md`
+//! Field names, casing, ID formats, and rotation semantics match `.project-doc/workbee-v1-spec.md`
 //! §8.2 and §10.1 verbatim.
 
 use std::fs::OpenOptions;

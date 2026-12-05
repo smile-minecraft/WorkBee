@@ -1,6 +1,6 @@
 //! Output spill protection (> 6 KB) with automatic `Drop`-based session cleanup.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §6.2 & §8.2:
+//! Enforces `.project-doc/workbee-v1-spec.md` §6.2 & §8.2:
 //! - Tool outputs exceeding 6 KB are spilled to `<data_dir>/spills/<sessionId>/`.
 //! - Only the first 25 lines, total byte count, and spill file path are returned inline.
 //! - [`SessionSpillGuard`] deletes the entire `<data_dir>/spills/<sessionId>/` directory on `Drop`.

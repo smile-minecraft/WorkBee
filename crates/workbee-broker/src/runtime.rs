@@ -2,7 +2,7 @@
 //!
 //! The runtime directory is deliberately independent of `data_dir`: Unix Domain Socket paths are
 //! limited to 104 bytes on macOS and exFAT does not support sockets, so the socket never lives on
-//! an external drive (`docs/workbee-v1-spec.md` §8.2).
+//! an external drive (`.project-doc/workbee-v1-spec.md` §8.2).
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};

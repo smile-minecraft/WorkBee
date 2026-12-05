@@ -1,6 +1,6 @@
 //! Fail-closed permission profiles, path canonicalization guard, and preset allowlists.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §4.1 and §4.2 at the Rust host boundary.
+//! Enforces `.project-doc/workbee-v1-spec.md` §4.1 and §4.2 at the Rust host boundary.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};

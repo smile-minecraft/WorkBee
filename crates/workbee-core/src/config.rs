@@ -1,6 +1,6 @@
 //! Configuration loading and `data_dir` precedence resolution.
 //!
-//! All fields have deterministic defaults aligned with `docs/workbee-v1-spec.md` §8.1.
+//! All fields have deterministic defaults aligned with `.project-doc/workbee-v1-spec.md` §8.1.
 //! Missing config files fall back cleanly to defaults.
 
 use std::path::{Path, PathBuf};
