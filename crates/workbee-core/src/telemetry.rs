@@ -497,7 +497,8 @@ mod tests {
     }
 
     #[test]
-    fn generated_run_id_and_hash_validators() {        let id = generate_run_id();
+    fn generated_run_id_and_hash_validators() {
+        let id = generate_run_id();
         assert!(id.starts_with("wb_"));
         assert!(is_valid_run_id(&id));
         assert!(!is_valid_run_id("bad_123"));

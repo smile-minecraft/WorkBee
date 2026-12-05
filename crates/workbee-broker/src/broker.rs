@@ -1551,7 +1551,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_info_is_read_only_and_repeatable() {        let mut test = TestBroker::start().await;
+    async fn broker_info_is_read_only_and_repeatable() {
+        let mut test = TestBroker::start().await;
         let before: Value =
             serde_json::to_value(test.client.broker_info().await.expect("broker info #1"))
                 .expect("json #1");

@@ -334,9 +334,12 @@ mod tests {
         config.limits.max_io_concurrency = 4;
 
         let mut bad = base_task(dir.path());
-        bad.tags = [("k".repeat(workbee_core::MAX_TAG_KEY_LEN + 1), "v".to_string())]
-            .into_iter()
-            .collect();
+        bad.tags = [(
+            "k".repeat(workbee_core::MAX_TAG_KEY_LEN + 1),
+            "v".to_string(),
+        )]
+        .into_iter()
+        .collect();
 
         let err = validate_spawn_batch(vec![base_task(dir.path()), bad], &config)
             .expect_err("one bad entry rejects the batch");

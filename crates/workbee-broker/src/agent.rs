@@ -896,9 +896,7 @@ impl AgentSession {
                 .task
                 .worktree_path
                 .as_deref()
-                .and_then(|path| {
-                    completed_commit(path, self.task.base_commit.as_deref())
-                }),
+                .and_then(|path| completed_commit(path, self.task.base_commit.as_deref())),
             tags: self.task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),

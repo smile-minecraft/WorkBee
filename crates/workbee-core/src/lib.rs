@@ -45,13 +45,13 @@ pub use storage::{
     EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
     extract_macos_volume_root,
 };
+pub use tags::{
+    MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, MAX_TAGS, Tags, promote_tracking_ids, validate_tags,
+};
 pub use telemetry::{
     CacheMetrics, CodeModeMetrics, GuardrailMetrics, RunTelemetry, TelemetryAppendResult,
     TelemetryWriter, TokenMetrics, generate_run_id, generate_session_id, is_valid_blake3_hash,
     is_valid_run_id,
-};
-pub use tags::{
-    MAX_TAGS, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, Tags, promote_tracking_ids, validate_tags,
 };
 pub use transcript::{TranscriptEntry, TranscriptWriter, should_persist_transcript};
 

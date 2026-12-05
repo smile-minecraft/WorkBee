@@ -580,7 +580,8 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_creation_is_rejected() {        let tmp = tempdir().expect("tmp");
+    fn duplicate_creation_is_rejected() {
+        let tmp = tempdir().expect("tmp");
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         init_repo(&repo);

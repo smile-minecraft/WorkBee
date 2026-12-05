@@ -19,23 +19,105 @@ use tempfile::{TempDir, tempdir_in};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use workbee_broker::protocol::{EffectiveLimits, SessionOutcome};
+use workbee_broker::protocol::{EffectiveLimits, SessionOutcome, SessionTelemetrySummary};
 use workbee_broker::session::{SessionMeter, SessionRunner, SessionTask};
+use workbee_broker::worktree::completed_commit;
 use workbee_broker::{
     Broker, BrokerClient, BrokerConfig, BrokerError, BrokerLauncher, BrokerSpawner,
     FixedMemoryProbe, RuntimePaths,
 };
 use workbee_core::{
-    MissingDataDirPolicy, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
+    CacheMetrics, CodeModeMetrics, GuardrailMetrics, MissingDataDirPolicy, RetentionConfig,
+    RunTelemetry, SCHEMA_VERSION, StopReason, StorageLayout, TelemetryWriter, TokenMetrics,
+    WorkbeeConfig, generate_run_id,
 };
 use workbee_mcp::{ORCHESTRATOR_TOOLS, OrchestratorMcpServer};
 
 const STEP: Duration = Duration::from_secs(10);
 
-/// Deterministic runner: `hold` blocks until cancelled, anything else completes immediately.
-#[derive(Debug, Default)]
+/// Deterministic runner: `hold` blocks until cancelled, `telemetry` commits and records, anything
+/// else completes immediately.
+#[derive(Debug)]
 struct ScriptedRunner {
     observed: Mutex<Vec<(String, EffectiveLimits)>>,
+    telemetry_path: PathBuf,
+}
+
+impl ScriptedRunner {
+    fn new(telemetry_path: PathBuf) -> Self {
+        Self {
+            observed: Mutex::new(Vec::new()),
+            telemetry_path,
+        }
+    }
+
+    /// Commits inside the worktree, then appends a v1 record exactly as the agent loop does.
+    ///
+    /// The broker's only telemetry writer is `AgentLoopRunner`, which needs an LLM endpoint this
+    /// suite must never start, so the runner writes through the same `TelemetryWriter` the agent
+    /// loop uses: the on-disk contract stays real while the test stays deterministic.
+    fn record_and_complete(&self, task: &SessionTask) -> Result<SessionOutcome, BrokerError> {
+        let worktree = task.worktree_path.as_deref();
+        if let Some(worktree) = worktree {
+            commit_all(worktree);
+        }
+        let now = chrono::Utc::now();
+        let tokens = TokenMetrics {
+            input: 11,
+            cache_read: 2,
+            cache_write: 1,
+            output: 5,
+        };
+        let record = RunTelemetry {
+            schema_version: SCHEMA_VERSION,
+            run_id: generate_run_id(),
+            session_id: task.session_id.clone(),
+            project_id: task.project_id.clone(),
+            work_id: task.work_id.clone(),
+            project_root: task.repo_root.to_string_lossy().into_owned(),
+            worktree_path: worktree.map(|path| path.to_string_lossy().into_owned()),
+            branch_name: task.branch_name.clone(),
+            base_commit: task.base_commit.clone(),
+            completed_commit: worktree
+                .and_then(|path| completed_commit(path, task.base_commit.as_deref())),
+            tags: task.tags.clone(),
+            harness: "workbee".to_string(),
+            harness_version: env!("CARGO_PKG_VERSION").to_string(),
+            model: task
+                .model
+                .clone()
+                .unwrap_or_else(|| "scripted-model".to_string()),
+            profile: task.limits.profile,
+            prompt_prefix_hash: format!("blake3:{}", "0".repeat(64)),
+            started_at: now,
+            ended_at: now,
+            duration_ms: 0,
+            stop_reason: StopReason::Completed,
+            steps: 1,
+            max_steps: task.limits.max_steps,
+            tokens,
+            cache: CacheMetrics::default(),
+            code_mode: CodeModeMetrics::default(),
+            guardrails: GuardrailMetrics::default(),
+        };
+        TelemetryWriter::new(self.telemetry_path.clone(), &RetentionConfig::default())
+            .append(&record)?;
+        Ok(SessionOutcome {
+            stop_reason: StopReason::Completed,
+            steps: 1,
+            summary: Some(format!("done: {}", task.prompt)),
+            telemetry_summary: Some(SessionTelemetrySummary {
+                steps: 1,
+                max_steps: task.limits.max_steps,
+                duration_ms: 0,
+                exec_queue_wait_ms: 0,
+                ram_throttle_ms: 0,
+                broker_read_cache_hits: 0,
+                broker_read_cache_misses: 0,
+                tokens,
+            }),
+        })
+    }
 }
 
 impl SessionRunner for ScriptedRunner {
@@ -57,6 +139,9 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("cancelled by orchestrator".to_string()),
                 telemetry_summary: None,
             });
+        }
+        if task.prompt == "telemetry" {
+            return self.record_and_complete(&task);
         }
         Ok(SessionOutcome::completed(
             1,
@@ -100,6 +185,7 @@ struct Harness {
     server_task: JoinHandle<()>,
     runner: Arc<ScriptedRunner>,
     spawner: Arc<CountingSpawner>,
+    data_dir: PathBuf,
     tmp: TempDir,
 }
 
@@ -114,6 +200,7 @@ impl Harness {
         )
         .expect("resolve data dir");
         layout.ensure_dirs().expect("ensure data dirs");
+        let data_dir = layout.data_dir().to_path_buf();
 
         let config = strict_config();
         let broker_config = BrokerConfig::new(layout)
@@ -122,7 +209,7 @@ impl Harness {
             .with_idle_timeout(None)
             .with_worktree_gc_interval(None)
             .with_ram_check_interval(Duration::from_secs(3600));
-        let runner = Arc::new(ScriptedRunner::default());
+        let runner = Arc::new(ScriptedRunner::new(data_dir.join("telemetry.jsonl")));
         let broker = Broker::builder(broker_config)
             .runner(Arc::clone(&runner) as _)
             .memory_probe(Arc::new(FixedMemoryProbe::new(0.75)))
@@ -154,6 +241,7 @@ impl Harness {
             server_task,
             runner,
             spawner,
+            data_dir,
             tmp,
         }
     }
@@ -299,6 +387,22 @@ fn init_repo(dir: &Path) {
 
 fn path_str(path: &Path) -> String {
     path.to_str().expect("utf-8 test path").to_string()
+}
+
+/// Commits one file in `dir` so a session worktree advances its `HEAD`.
+fn commit_all(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    std::fs::write(dir.join("work.txt"), "work\n").expect("write work");
+    run(&["add", "."]);
+    run(&["commit", "--quiet", "-m", "session work"]);
 }
 
 fn session_ids(spawned: &Value) -> Vec<String> {
@@ -881,4 +985,167 @@ async fn broker_info_is_a_read_only_capacity_snapshot() {
     }
 
     harness.stop().await;
+}
+
+/// Environment marker the parent half uses to hand a pristine temp `HOME` to the child half.
+const PRISTINE_HOME_ENV: &str = "WORKBEE_TEST_PRISTINE_HOME";
+
+/// Spawn → status → `telemetry.jsonl` must work with no WorkBee or SmileWork configuration at all.
+///
+/// The test re-executes itself with a cleared environment and a throwaway `HOME`, so nothing from
+/// the developer machine (a real `~/.config/workbee`, SmileWork tokens, or a stale data dir) can
+/// influence the run. A child process is used instead of `set_var` because process-wide environment
+/// mutation is unsafe in the 2024 edition and would race every other test in this binary.
+#[tokio::test]
+async fn spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_home() {
+    if let Some(home) = std::env::var_os(PRISTINE_HOME_ENV) {
+        assert_spawn_status_and_telemetry(PathBuf::from(home)).await;
+        return;
+    }
+
+    let tmp = tempdir_in("/tmp").expect("short /tmp dir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("pristine home");
+    let output = Command::new(std::env::current_exe().expect("current test binary"))
+        .args([
+            "--exact",
+            "spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_home",
+            "--test-threads",
+            "1",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env(PRISTINE_HOME_ENV, &home)
+        .output()
+        .expect("re-exec the integration test under a pristine environment");
+    assert!(
+        output.status.success(),
+        "the child run under a pristine HOME failed:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child must actually run the hermetic test, not filter it out:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        std::fs::read_dir(&home).expect("pristine home").count(),
+        0,
+        "nothing may be created under HOME: no WorkBee data and no SmileWork config is needed"
+    );
+}
+
+/// Child half of [`spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_home`].
+async fn assert_spawn_status_and_telemetry(home: PathBuf) {
+    assert_eq!(
+        std::env::var_os("HOME").as_deref(),
+        Some(home.as_os_str()),
+        "the child must run with the pristine temp HOME"
+    );
+    assert_eq!(
+        std::fs::read_dir(&home).expect("pristine home").count(),
+        0,
+        "the child starts with an empty HOME"
+    );
+
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+
+    let spawned = harness
+        .call_ok(
+            "bee_spawn",
+            json!({
+                "tasks": [{
+                    "cwd": path_str(&repo),
+                    "prompt": "telemetry",
+                    "profile": "editor",
+                    "scopePaths": ["src/**"],
+                    "keepWorktree": true,
+                    "tags": { "workId": "W-e2e", "projectId": "proj-e2e", "pr": "42" }
+                }]
+            }),
+        )
+        .await;
+    let receipt = &spawned.as_array().expect("bee_spawn returns an array")[0];
+    assert_eq!(
+        receipt["workId"], "W-e2e",
+        "an empty first-class workId is promoted from the tag"
+    );
+    assert_eq!(receipt["projectId"], "proj-e2e");
+    assert_eq!(receipt["tags"]["pr"], "42");
+    let mut ids = session_ids(&spawned);
+    let id = ids.remove(0);
+    let worktree = PathBuf::from(receipt["worktreePath"].as_str().expect("editor worktree"));
+    assert!(worktree.is_dir(), "the editor session runs in a worktree");
+
+    let status = harness
+        .call_ok(
+            "bee_status",
+            json!({
+                "sessionIds": [id.clone()],
+                "wait": true,
+                "waitMode": "all",
+                "waitTimeoutSecs": 10
+            }),
+        )
+        .await;
+    let session = {
+        let mut sessions = sessions_by_id(&status);
+        sessions.remove(&id).expect("session status")
+    };
+    assert_eq!(session["sessionId"], id.as_str());
+    assert_eq!(session["state"], "finished");
+    assert_eq!(session["profile"], "editor");
+    assert_eq!(session["worktreePath"], receipt["worktreePath"]);
+    assert_eq!(session["projectId"], "proj-e2e");
+    assert_eq!(session["workId"], "W-e2e");
+    assert_eq!(
+        session["tags"],
+        json!({ "pr": "42", "projectId": "proj-e2e", "workId": "W-e2e" }),
+        "tags are echoed verbatim next to the promoted ids"
+    );
+    let base = session["baseCommit"]
+        .as_str()
+        .expect("worktree session reports its base commit")
+        .to_string();
+    let completed = session["completedCommit"]
+        .as_str()
+        .expect("the runner committed, so the session reports a completed commit")
+        .to_string();
+    assert_ne!(
+        completed, base,
+        "completedCommit only appears once HEAD moved"
+    );
+    assert_eq!(completed.len(), 40, "commits are full SHAs: {completed}");
+    assert_eq!(session["telemetrySummary"]["tokens"]["input"], 11);
+    assert_eq!(session["telemetrySummary"]["tokens"]["output"], 5);
+
+    // The same opaque tags must reach the on-disk v1 record, not just the MCP reply.
+    let telemetry = std::fs::read_to_string(harness.data_dir.join("telemetry.jsonl"))
+        .expect("the telemetry writer appended a record");
+    let records: Vec<Value> = telemetry
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("telemetry.jsonl is line-delimited JSON"))
+        .collect();
+    let record = records
+        .iter()
+        .find(|record| record["sessionId"].as_str() == Some(id.as_str()))
+        .expect("one record per run");
+    assert_eq!(record["schemaVersion"], 1);
+    assert_eq!(record["tags"]["pr"], "42");
+    assert_eq!(record["tags"]["workId"], "W-e2e");
+    assert_eq!(record["projectId"], "proj-e2e");
+    assert_eq!(record["workId"], "W-e2e");
+    assert_eq!(record["baseCommit"], base.as_str());
+    assert_eq!(record["completedCommit"], completed.as_str());
+    assert_eq!(record["tokens"]["input"], 11);
+
+    harness.stop().await;
+    assert_eq!(
+        std::fs::read_dir(&home).expect("pristine home").count(),
+        0,
+        "the whole run neither needed nor wrote anything under HOME"
+    );
 }
