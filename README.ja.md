@@ -72,7 +72,7 @@ T3 Code は stdio 経由で ACP v1 を話します。引数なしの `workbee` �
 }
 ```
 
-エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定プロファイルをフェイルクローズな `scout` に設定して、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します。汎用 ACP クライアントでは、`--default-profile`・`--max-profile`・`--scope-to-cwd`（または環境変数 `WORKBEE_DEFAULT_PROFILE`・`WORKBEE_MAX_PROFILE`・`WORKBEE_SCOPE_TO_CWD`）を使ってロール別の登録を作成したり、`session/set_config_option` で `profile` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、先頭の非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます。`_meta.workbee` は `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
+エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定プロファイルをフェイルクローズな `scout` に設定して、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します。汎用 ACP クライアントの起動既定値は `config.toml` の `[acp]` セクション（`default_profile`・`max_profile`・`scope_to_cwd`・`keep_worktree`）で設定し、`--default-profile`・`--max-profile`・`--scope-to-cwd`・`--keep-worktree`（または環境変数 `WORKBEE_DEFAULT_PROFILE`・`WORKBEE_MAX_PROFILE`・`WORKBEE_SCOPE_TO_CWD`・`WORKBEE_KEEP_WORKTREE`）で登録ごとに上書きしてロール別の登録を作成したり、`session/set_config_option` で `profile` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、独立した行に置いた非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます（オーケストレーターが前置きを追加しても有効です）。`editor` の各ターン終了時には、保持された worktree・ブランチ・コミット・変更ファイルをプレーンテキストでも報告します。`_meta.workbee` は `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
 
 `workbee-scout` / `workbee-verifier` / `workbee-editor` の登録例、単一登録での動的切り替え、ディレクティブの絞り込み規則、ACP と `bee_spawn` MCP の使い分けについては、英語の[統合ガイド](docs/integration.md)を参照してください。
 
@@ -111,7 +111,7 @@ WorkBee は外部依存のない単体エンジンであり、外部トラッカ
 - `WORKBEE_CONFIG` は既定の設定ファイルパス（`~/.config/workbee/config.toml`）を上書きします。
 - `WORKBEE_DATA_DIR` は `config.toml` の `storage.data_dir` を上書きします（どちらも未指定時は `~/.workbee`）。
 - `WORKBEE_RUNTIME_DIR` は `broker.sock` と `broker.lock` が置かれる `/tmp/workbee-<uid>` を上書きします。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` は ACP 起動時の既定値（`--default-profile`、`--max-profile`、`--scope-to-cwd`）を指定します。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree` と同じ）。
 - `config.toml` の `[budgets.quick]`、`[budgets.standard]`、`[budgets.deep]` で既定の予算比率（`1/4`、`1/2`、`1x`）を上書きできます（常に `[limits]` の上限以下にクランプされます）。
 - `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み）。サーバーを宣言できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
 - リポジトリ直下の `.workbee/RULES.md` に簡潔なワーカー向けルールを置くと、ハッシュでバージョン管理されて共有プレフィックスへ組み込まれます（上限 1,500 トークン）。`AGENTS.md` や `skills/` ディレクトリは既定では自動読み込みされません。

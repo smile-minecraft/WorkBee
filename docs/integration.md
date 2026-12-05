@@ -17,17 +17,91 @@ One `workbee` binary exposes both protocol faces over stdio and routes both to t
 
 ## Registering WorkBee in T3 Code (ACP)
 
-### ACP Launch Flags and Environment Variables
+### ACP Launch Defaults: `[acp]`, Flags, and Environment Variables
 
-The following flags and environment variables apply **only in ACP mode** (running `workbee` with no subcommand):
+These settings apply **only in ACP mode** (running `workbee` with no subcommand). Each one can be set in three places, and the first one present wins:
 
-| Flag | Environment variable | Default | Behaviour |
-| :--- | :--- | :--- | :--- |
-| `--default-profile <PROFILE>` | `WORKBEE_DEFAULT_PROFILE` | unset (`scout`) | Starting profile (`scout`, `verifier`, or `editor`) when `session/new` specifies neither `session/set_config_option` nor `_meta.workbee.profile`. Unset sessions fail closed to `scout`. |
-| `--max-profile <PROFILE>` | `WORKBEE_MAX_PROFILE` | `editor` | Highest profile (`scout`, `verifier`, or `editor`) any session on this process may reach. Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`. |
-| `--scope-to-cwd` | `WORKBEE_SCOPE_TO_CWD` | `false` | When truthy (`true`/`1`/`yes`; `false`/`0`/`no` disable it, any other value refuses to start), locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
+1. the launch flag (for example `--keep-worktree`),
+2. its environment variable (for example `WORKBEE_KEEP_WORKTREE`),
+3. the `[acp]` section of `config.toml` (`~/.config/workbee/config.toml`, or the file named by `WORKBEE_CONFIG`).
 
-Privilege order is `scout < verifier < editor`. If `--default-profile` exceeds `--max-profile`, `workbee` exits with a startup error before accepting ACP requests.
+| `[acp]` key | Flag | Environment variable | Default | Behaviour |
+| :--- | :--- | :--- | :--- | :--- |
+| `default_profile` | `--default-profile <PROFILE>` | `WORKBEE_DEFAULT_PROFILE` | `scout` | Starting profile (`scout`, `verifier`, or `editor`) when `session/new` specifies neither `session/set_config_option` nor `_meta.workbee.profile`. |
+| `max_profile` | `--max-profile <PROFILE>` | `WORKBEE_MAX_PROFILE` | `editor` | Highest profile any session on this process may reach. Bounds the default profile, `_meta.workbee.profile`, and `session/set_config_option`. |
+| `scope_to_cwd` | `--scope-to-cwd[=BOOL]` | `WORKBEE_SCOPE_TO_CWD` | `false` | Locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
+| `keep_worktree` | `--keep-worktree[=BOOL]` | `WORKBEE_KEEP_WORKTREE` | `false` | Keeps the `editor` worktree after each turn so the caller can review and merge the changes. `_meta.workbee.keepWorktree`, when sent, still wins for that session. |
+
+A bare boolean flag means `true`; `--scope-to-cwd=false` or `--keep-worktree=false` turns a setting from `config.toml` off for one registration. Boolean environment variables accept `true`/`1`/`yes` and `false`/`0`/`no`; any other value refuses to start.
+
+Privilege order is `scout < verifier < editor`. If the resolved default profile exceeds the resolved max profile, `workbee` exits with a startup error before accepting ACP requests.
+
+A complete `config.toml` for a machine whose generic ACP client should be able to edit files looks like this (`workbee init` writes the same sections with their defaults; only `[acp]` and `[presets]` differ here):
+
+```toml
+[limits]
+max_io_concurrency = 20
+max_exec_concurrency = 3
+min_free_ram_ratio = 0.2
+default_max_steps = 16
+scout_max_steps = 10
+default_timeout_secs = 180
+max_context_tokens = 32000
+
+[rules]
+rules_file = ".workbee/RULES.md"
+rules_max_tokens = 1500
+fallback_agents_md = false
+skill_dirs = ["~/.claude/skills", ".claude/skills"]
+max_explicit_skills = 2
+
+[storage]
+data_dir = "/Volumes/YourExternalDrive/WorkBeeData"
+on_missing_data_dir = "fail"
+share_build_caches = true
+
+[storage.retention]
+transcripts_mode = "failures_only"
+transcripts_max_mb = 50
+transcripts_max_days = 7
+telemetry_max_mb = 10
+telemetry_max_backups = 1
+# Kept editor worktrees are reclaimed after this many minutes; raise it if reviews take longer.
+stale_worktree_ttl_mins = 240
+
+[presets]
+# Commands editor and verifier sessions may run. Empty lists mean "edit only, run nothing".
+editor = ["git status", "git diff", "cargo test", "bun test"]
+verifier = ["git status", "git diff", "cargo test", "bun test"]
+
+[acp]
+# Sessions still start read-only; the client switches to editor with session/set_config_option.
+default_profile = "scout"
+max_profile = "editor"
+# Editor writes are allowed under the session cwd and survive the turn.
+scope_to_cwd = true
+keep_worktree = true
+```
+
+With this file, a registration needs no flags or environment variables at all. Flags are only needed to make one registration differ from `config.toml`, as in the role-based example below.
+
+### Where `editor` Changes End Up
+
+Over ACP, `editor` always runs in an isolated Git worktree under `<data_dir>/worktrees/`, never in the client's checkout. WorkBee never commits on its own. After every `editor` turn the agent sends a final plain-text message, after the model's summary, so clients that ignore `_meta` still see the outcome:
+
+```text
+WorkBee editor result (changes are kept in a git worktree):
+- worktree: /Volumes/YourExternalDrive/WorkBeeData/worktrees/sess_01J...
+- branch: workbee/sess_01J...
+- base commit: 80c058cfee70...
+- completed commit: none (changes are not committed)
+- changed files vs base (2; M modified, A added, D deleted, ? untracked):
+  M src/auth.rs
+  ? src/auth_tests.rs
+Review, commit, or merge from that worktree; WorkBee reclaims it after 240 minutes.
+```
+
+The changed-file list covers commits the worker made, uncommitted edits, deletions, and untracked files (up to 50 lines). The same location is in `_meta.telemetry` (`worktreePath`, `branchName`, `baseCommit`, `completedCommit`). When the worktree is **not** kept, the message says so instead: the worktree was removed with the turn and its changes were discarded, with a pointer to `--keep-worktree` / `[acp] keep_worktree`.
 
 ### Role-Based Registration (`workbee-scout`, `workbee-editor`, `workbee-verifier`)
 
@@ -52,7 +126,7 @@ Because generic ACP orchestrators do not send WorkBee-specific `_meta.workbee` f
     },
     "workbee-editor": {
       "command": "workbee",
-      "args": ["--default-profile", "editor", "--scope-to-cwd"],
+      "args": ["--default-profile", "editor", "--scope-to-cwd", "--keep-worktree"],
       "env": {
         "WORKBEE_DATA_DIR": "/Volumes/YourExternalDrive/WorkBeeData"
       }
@@ -61,18 +135,18 @@ Because generic ACP orchestrators do not send WorkBee-specific `_meta.workbee` f
 }
 ```
 
-The same roles can be configured via `env` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`) instead of CLI `args`.
+The same roles can be configured via `env` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`) instead of CLI `args`. If `[acp]` in `config.toml` already sets `scope_to_cwd` and `keep_worktree`, the editor entry only needs `--default-profile editor`.
 
 ### Single Dynamic Registration (`session/set_config_option`)
 
-If you prefer a single registration and want to switch roles and execution budgets per session via ACP `session/set_config_option`, register `workbee` with its default ceiling (`--max-profile` defaults to `editor`), optionally adding `--scope-to-cwd` so switching to `editor` locks writes to the session `cwd`:
+If you prefer a single registration and want to switch roles and execution budgets per session via ACP `session/set_config_option`, register `workbee` with its default ceiling (`max_profile` defaults to `editor`). Add `--scope-to-cwd` and `--keep-worktree` (or set them under `[acp]` in `config.toml`, and drop the `args`) so switching to `editor` can write under the session `cwd` and keeps the result:
 
 ```json
 {
   "agents": {
     "workbee": {
       "command": "workbee",
-      "args": ["--scope-to-cwd"],
+      "args": ["--scope-to-cwd", "--keep-worktree"],
       "env": {
         "WORKBEE_DATA_DIR": "/Volumes/YourExternalDrive/WorkBeeData"
       }
@@ -81,7 +155,7 @@ If you prefer a single registration and want to switch roles and execution budge
 }
 ```
 
-Each session still starts fail-closed in `scout`, and the client can switch `profile` up to `--max-profile` (or adjust `budget`) before starting a turn. Without `--scope-to-cwd` or `_meta.workbee.scopePaths`, `editor` starts with an empty write allowlist and denies all writes fail-closed.
+Each session still starts fail-closed in `scout`, and the client can switch `profile` up to the max profile (or adjust `budget`) before starting a turn. Without `scope_to_cwd` or `_meta.workbee.scopePaths`, `editor` starts with an empty write allowlist and denies all writes fail-closed. Without `keep_worktree` (or `_meta.workbee.keepWorktree`), the editor's changes are discarded when the turn ends.
 
 ### Profile Precedence and `--scope-to-cwd` Semantics
 
@@ -89,7 +163,7 @@ Effective profile resolution follows strict precedence:
 
 1. `session/set_config_option` (`profile`)
 2. `_meta.workbee.profile`
-3. `--default-profile` / `WORKBEE_DEFAULT_PROFILE`
+3. `--default-profile` / `WORKBEE_DEFAULT_PROFILE` / `[acp] default_profile`
 4. `scout` (fail-closed fallback)
 
 Any source requesting a profile higher than `--max-profile` is rejected with an error.
@@ -162,9 +236,9 @@ Rules for overrides and clamping:
 
 ---
 
-## Leading Prompt Directives (`<!-- workbee: {...} -->`)
+## Prompt Directives (`<!-- workbee: {...} -->`)
 
-Generic ACP orchestrators that cannot populate `_meta.workbee` can attach per-task tracking metadata or tighten `scopePaths` using a leading HTML comment at the very start of the prompt (optional leading whitespace is allowed; single-line or multi-line; total size up to **8 KiB / 8,192 bytes**, including `<!--` and `-->`):
+Generic ACP orchestrators that cannot populate `_meta.workbee` can attach per-task tracking metadata or tighten `scopePaths` with an HTML comment in the prompt. The comment does not have to be the first thing in the prompt, because orchestrators often prepend their own instructions, but `<!--` must open a line (only whitespace before it) and must sit outside ```` ``` ```` or `~~~` fenced code blocks. It can be single-line or multi-line, up to **8 KiB / 8,192 bytes** including `<!--` and `-->`:
 
 ```markdown
 <!-- workbee: {
@@ -179,7 +253,8 @@ Investigate token refresh edge cases under src/auth and add unit tests.
 
 ### Parsing and Non-Escalation Rules
 
-- **Parsed per turn and stripped**: WorkBee parses the directive at the start of every `session/prompt` turn and strips it before sending the prompt text to the model. A prompt that contains only the directive (with no remaining text) is rejected. Only the first leading directive is consumed.
+- **Parsed per turn and stripped**: WorkBee parses the directive on every `session/prompt` turn and strips it before sending the prompt text to the model; the text before and after it is kept. A prompt that contains only the directive (with no remaining text) is rejected.
+- **Only the first candidate counts**: The first line-opening `<!-- workbee:` outside a code fence is the directive. Later ones stay plain text, and a comment that does not open a line (`do it <!-- workbee: {} -->`) is never a directive. Examples quoted inside fenced code blocks are never applied.
 - **Malformed or oversized comments stay plain text**: Invalid JSON, non-object JSON, unterminated `<!-- workbee: ...`, or directives exceeding 8 KiB are left untouched in the prompt as plain text, logged as warnings, and reported as `"directive: <reason>"` in `_meta.telemetry.ignoredDirectives`; they never abort the turn or grant permissions.
 - **Allowed fields (5 only)**: `tags`, `workId`, `projectId`, `skills`, `scopePaths`.
 - **Ignored fields**: Every other field—including `profile`, `maxSteps`, `timeoutSecs`, `maxContextTokens`, `useWorktree`, `keepWorktree`, and `model`—as well as any allowed field with an invalid type or value is ignored and recorded as `"<field>: <reason>"` in `_meta.telemetry.ignoredDirectives`.

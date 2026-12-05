@@ -13,7 +13,7 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 
 ## CLI Commands & Mounting
 
-- `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), supporting `--default-profile`, `--max-profile`, and `--scope-to-cwd` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`), standard `session/set_config_option` (`profile` / `budget`), non-escalating leading `<!-- workbee: {...} -->` directives, and `_meta.workbee` clamping against `config.toml`.
+- `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), with launch defaults from `[acp]` in `config.toml` (`default_profile`, `max_profile`, `scope_to_cwd`, `keep_worktree`) overridable by `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`), standard `session/set_config_option` (`profile` / `budget`), non-escalating line-opening `<!-- workbee: {...} -->` directives, a plain-text hand-off naming the kept `editor` worktree and changed files, and `_meta.workbee` clamping against `config.toml`.
 - `workbee mcp`: Runs the thin Orchestrator MCP server over stdio exposing only four tools: `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
 - `workbee --broker`: Runs the local UDS broker daemon explicitly (normally auto-started via `broker.lock` under `/tmp/workbee-<uid>` or `$WORKBEE_RUNTIME_DIR`).
 - `workbee init [--data-dir <DATA_DIR>] [--force]`: Validates `data_dir` and writes `config.toml` (refusing to overwrite an existing config unless `--force` is given).
