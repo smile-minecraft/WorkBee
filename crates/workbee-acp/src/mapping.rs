@@ -151,8 +151,8 @@ mod tests {
             project_id: None,
             worktree_path: Some(PathBuf::from("/tmp/worktree")),
             branch_name: Some("workbee/sess_test".to_string()),
-            base_commit: None,
-            completed_commit: None,
+            base_commit: Some("a".repeat(40)),
+            completed_commit: Some("b".repeat(40)),
             tags: workbee_core::Tags::new(),
             summary: Some("stopped at the step ceiling".to_string()),
             telemetry_summary: Some(SessionTelemetrySummary {
@@ -163,7 +163,12 @@ mod tests {
                 ram_throttle_ms: 0,
                 broker_read_cache_hits: 2,
                 broker_read_cache_misses: 1,
-                tokens: Default::default(),
+                tokens: workbee_core::TokenMetrics {
+                    input: 100,
+                    cache_read: 40,
+                    cache_write: 10,
+                    output: 7,
+                },
             }),
             cancel_requested: false,
         }
@@ -176,9 +181,9 @@ mod tests {
             budget: workbee_core::Budget::Deep,
             scope_paths: vec!["src/**".to_string()],
             model: None,
-            project_id: None,
-            work_id: None,
-            tags: workbee_core::Tags::new(),
+            project_id: Some("P-1".to_string()),
+            work_id: Some("W-1".to_string()),
+            tags: workbee_core::Tags::from([("team".to_string(), "core".to_string())]),
             skills: Vec::new(),
             use_worktree: true,
             keep_worktree: false,
@@ -186,7 +191,7 @@ mod tests {
             timeout_secs: 30,
             max_context_tokens: 2_000,
             clamped: vec!["maxSteps".to_string()],
-            ignored_directives: Vec::new(),
+            ignored_directives: vec!["profile: not settable from a prompt directive".to_string()],
             mcp_servers: 1,
         }
     }
@@ -236,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_meta_carries_counters_and_worktree() {
+    fn telemetry_meta_carries_counters_tracking_and_worktree() {
         let meta = telemetry_meta(&status(), &resolved(), "sess_test");
         assert_eq!(
             serde_json::Value::Object(meta),
@@ -255,8 +260,16 @@ mod tests {
                     "ramThrottleMs": 0,
                     "cacheHits": 2,
                     "cacheMisses": 1,
+                    "tokens": { "input": 100, "cacheRead": 40, "cacheWrite": 10, "output": 7 },
+                    "budget": "deep",
                     "clampedFields": ["maxSteps"],
+                    "ignoredDirectives": ["profile: not settable from a prompt directive"],
                     "mcpServers": 1,
+                    "workId": "W-1",
+                    "projectId": "P-1",
+                    "tags": { "team": "core" },
+                    "baseCommit": "a".repeat(40),
+                    "completedCommit": "b".repeat(40),
                     "worktreePath": "/tmp/worktree",
                     "branchName": "workbee/sess_test"
                 }

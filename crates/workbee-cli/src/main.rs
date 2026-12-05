@@ -52,7 +52,12 @@ struct Cli {
     ///
     /// Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`.
     /// Pass `scout` to register a strictly read-only agent.
-    #[arg(long, value_enum, env = "WORKBEE_MAX_PROFILE", default_value = "editor")]
+    #[arg(
+        long,
+        value_enum,
+        env = "WORKBEE_MAX_PROFILE",
+        default_value = "editor"
+    )]
     max_profile: ProfileFlag,
 
     /// ACP mode only: lock `editor` writes to the session `cwd` when no `scopePaths` are given.
@@ -145,6 +150,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs one async mode on a multi-threaded runtime sized for the swarm ceilings.
+fn run_async(mode: impl std::future::Future<Output = ExitCode>) -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(mode),
+        Err(err) => {
+            eprintln!("workbee: could not start the async runtime: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,19 +212,5 @@ mod tests {
     #[test]
     fn unknown_profiles_are_rejected_by_the_parser() {
         assert!(Cli::try_parse_from(["workbee", "--default-profile", "admin"]).is_err());
-    }
-}
-
-/// Runs one async mode on a multi-threaded runtime sized for the swarm ceilings.
-fn run_async(mode: impl std::future::Future<Output = ExitCode>) -> ExitCode {
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(mode),
-        Err(err) => {
-            eprintln!("workbee: could not start the async runtime: {err}");
-            ExitCode::FAILURE
-        }
     }
 }

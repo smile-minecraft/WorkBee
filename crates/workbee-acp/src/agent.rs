@@ -140,11 +140,11 @@ impl AcpAgent {
                             responder: Responder<NewSessionResponse>,
                             _connection: ConnectionTo<Client>| {
                     match open_session(&new_session_state, &request) {
-                        Ok((session_id, resolved)) => responder.respond(
-                            NewSessionResponse::new(session_id).config_options(
+                        Ok((session_id, resolved)) => {
+                            responder.respond(NewSessionResponse::new(session_id).config_options(
                                 session_config_options(&resolved, new_session_state.defaults()),
-                            ),
-                        ),
+                            ))
+                        }
                         Err(err) => responder.respond_with_error(err.into_protocol_error()),
                     }
                 },

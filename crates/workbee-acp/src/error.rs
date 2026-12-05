@@ -21,6 +21,10 @@ pub enum AcpError {
     #[error("invalid `_meta.workbee` options: {0}")]
     Options(String),
 
+    /// The process launch flags (`--default-profile`, `--max-profile`) contradict each other.
+    #[error("invalid ACP launch flags: {0}")]
+    LaunchFlags(String),
+
     /// A request named a session this connection does not own.
     #[error("unknown session: {0}")]
     UnknownSession(String),
@@ -51,6 +55,9 @@ impl AcpError {
     pub fn into_protocol_error(self) -> ProtocolError {
         match self {
             Self::Options(message) => {
+                ProtocolError::invalid_params().data(serde_json::Value::from(message))
+            }
+            Self::LaunchFlags(message) => {
                 ProtocolError::invalid_params().data(serde_json::Value::from(message))
             }
             Self::UnknownSession(id) => ProtocolError::from(SchemaError::session_not_found(id)),

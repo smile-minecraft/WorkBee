@@ -72,7 +72,7 @@ impl AcpDefaults {
         if let Some(profile) = default_profile
             && !profile.is_within(max_profile)
         {
-            return Err(AcpError::Options(format!(
+            return Err(AcpError::LaunchFlags(format!(
                 "--default-profile {} exceeds --max-profile {}",
                 profile.as_str(),
                 max_profile.as_str()
@@ -183,7 +183,6 @@ impl ResolvedSession {
             timeout_secs: Some(self.timeout_secs),
             max_context_tokens: Some(self.max_context_tokens),
             branch_name: None,
-            tags: workbee_core::Tags::new(),
         }
     }
 }
@@ -402,7 +401,9 @@ pub fn cwd_scope(cwd: &Path) -> Result<Vec<String>, AcpError> {
             cwd.display()
         ))
     };
-    let root = git_toplevel(cwd).map_err(|_| not_a_repo())?.ok_or_else(not_a_repo)?;
+    let root = git_toplevel(cwd)
+        .map_err(|_| not_a_repo())?
+        .ok_or_else(not_a_repo)?;
     let relative = cwd.strip_prefix(&root).map_err(|_| {
         AcpError::Options(format!(
             "cwd '{}' resolves outside its repository root '{}'",
@@ -588,7 +589,10 @@ fn validate_cwd(raw: &Path) -> Result<PathBuf, AcpError> {
     })
 }
 
-pub(crate) fn validate_skills(skills: &[String], max_explicit_skills: usize) -> Result<(), AcpError> {
+pub(crate) fn validate_skills(
+    skills: &[String],
+    max_explicit_skills: usize,
+) -> Result<(), AcpError> {
     if skills.len() > max_explicit_skills {
         return Err(AcpError::Options(format!(
             "requested {} explicit skills, exceeding the config ceiling of {max_explicit_skills}",
@@ -666,8 +670,7 @@ mod tests {
     #[test]
     fn absent_meta_defaults_to_scout_with_ceiling_values() {
         let cwd = std::env::temp_dir();
-        let resolved =
-            resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
+        let resolved = resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
         assert!(!resolved.use_worktree);
         assert!(!resolved.keep_worktree);
@@ -714,9 +717,8 @@ mod tests {
         assert_eq!(resolved.max_steps, 6);
         assert_eq!(resolved.mcp_servers, 2);
 
-        let rejected =
-            resolve(&cwd, &options_with_use_worktree(false), 0)
-                .expect_err("in-place editor must be rejected");
+        let rejected = resolve(&cwd, &options_with_use_worktree(false), 0)
+            .expect_err("in-place editor must be rejected");
         assert!(rejected.to_string().contains("isolated git worktree"));
     }
 
@@ -763,8 +765,7 @@ mod tests {
                 scope_paths: scope,
                 ..SessionOptions::default()
             };
-            let err = resolve(&cwd, &options, 0)
-                .expect_err("scope path must be rejected");
+            let err = resolve(&cwd, &options, 0).expect_err("scope path must be rejected");
             assert!(err.to_string().contains("scopePaths"));
         }
     }
@@ -782,12 +783,8 @@ mod tests {
 
     #[test]
     fn relative_cwd_is_rejected() {
-        let err = resolve(Path::new("relative/path"),
-            &SessionOptions::default(),
-            0,
-            &strict_config(),
-        )
-        .expect_err("relative cwd must be rejected");
+        let err = resolve(Path::new("relative/path"), &SessionOptions::default(), 0)
+            .expect_err("relative cwd must be rejected");
         assert!(err.to_string().contains("must be an absolute path"));
     }
 
@@ -856,7 +853,11 @@ mod tests {
     #[test]
     fn profile_precedence_and_ceiling_cover_meta_and_config_options() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let verifier_default = defaults(Some(PolicyProfile::Verifier), PolicyProfile::Verifier, false);
+        let verifier_default = defaults(
+            Some(PolicyProfile::Verifier),
+            PolicyProfile::Verifier,
+            false,
+        );
         let cwd = tmp.path();
 
         let resolved = resolve_with(
@@ -869,9 +870,13 @@ mod tests {
         assert_eq!(resolved.profile, PolicyProfile::Verifier);
 
         let meta_scout = options(json!({ "profile": "scout" }));
-        let resolved =
-            resolve_with(cwd, &meta_scout, SessionSettings::default(), &verifier_default)
-                .expect("meta wins over the default");
+        let resolved = resolve_with(
+            cwd,
+            &meta_scout,
+            SessionSettings::default(),
+            &verifier_default,
+        )
+        .expect("meta wins over the default");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
 
         let switched = SessionSettings {
@@ -883,8 +888,13 @@ mod tests {
         assert_eq!(resolved.profile, PolicyProfile::Verifier);
 
         let meta_editor = options(json!({ "profile": "editor" }));
-        let err = resolve_with(cwd, &meta_editor, SessionSettings::default(), &verifier_default)
-            .expect_err("meta cannot exceed --max-profile");
+        let err = resolve_with(
+            cwd,
+            &meta_editor,
+            SessionSettings::default(),
+            &verifier_default,
+        )
+        .expect_err("meta cannot exceed --max-profile");
         assert!(err.to_string().contains("--max-profile"));
 
         let escalate = SessionSettings {
@@ -903,9 +913,13 @@ mod tests {
             budget: Budget::Quick,
             ..SessionSettings::default()
         };
-        let resolved =
-            resolve_with(&cwd, &SessionOptions::default(), quick, &AcpDefaults::default())
-                .expect("ok");
+        let resolved = resolve_with(
+            &cwd,
+            &SessionOptions::default(),
+            quick,
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
         // strict_config: scout ceiling 4 steps, 30 s, 2 000 tokens; quick is a quarter.
         assert_eq!(resolved.budget, Budget::Quick);
         assert_eq!(resolved.max_steps, 1);
@@ -965,14 +979,24 @@ mod tests {
         assert_eq!(resolved.profile, PolicyProfile::Editor);
         assert_eq!(resolved.scope_paths, ["pkg/**".to_string()]);
 
-        let root = resolve_with(&repo, &SessionOptions::default(), SessionSettings::default(), &editor)
-            .expect("ok");
+        let root = resolve_with(
+            &repo,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &editor,
+        )
+        .expect("ok");
         assert_eq!(root.scope_paths, ["**".to_string()]);
 
         // An explicit scope is never replaced by the cwd lock.
         let explicit = options(json!({ "scopePaths": ["pkg/src/**"] }));
-        let resolved = resolve_with(&repo.join("pkg"), &explicit, SessionSettings::default(), &editor)
-            .expect("ok");
+        let resolved = resolve_with(
+            &repo.join("pkg"),
+            &explicit,
+            SessionSettings::default(),
+            &editor,
+        )
+        .expect("ok");
         assert_eq!(resolved.scope_paths, ["pkg/src/**".to_string()]);
 
         let engine = PolicyEngine::new(PolicyConfig {
@@ -1001,13 +1025,26 @@ mod tests {
     fn scope_to_cwd_outside_a_git_repository_fails_for_editor_only() {
         let tmp = tempfile::tempdir().expect("tmp");
         let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
-        let err = resolve_with(tmp.path(), &SessionOptions::default(), SessionSettings::default(), &editor)
-            .expect_err("editor outside git must fail");
-        assert!(err.to_string().contains("not inside a git work tree"), "{err}");
+        let err = resolve_with(
+            tmp.path(),
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &editor,
+        )
+        .expect_err("editor outside git must fail");
+        assert!(
+            err.to_string().contains("not inside a git work tree"),
+            "{err}"
+        );
 
         let scout = defaults(None, PolicyProfile::Editor, true);
-        let resolved = resolve_with(tmp.path(), &SessionOptions::default(), SessionSettings::default(), &scout)
-            .expect("scout does not need a repository");
+        let resolved = resolve_with(
+            tmp.path(),
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &scout,
+        )
+        .expect("scout does not need a repository");
         assert!(resolved.scope_paths.is_empty());
     }
 }

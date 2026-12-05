@@ -22,11 +22,13 @@ use workbee_acp::protocol as acp;
 use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, InitializeRequest, McpServer,
-    McpServerStdio, Meta, NewSessionRequest, PromptRequest, PromptResponse, SessionId,
-    SessionNotification, SessionUpdate, StateUpdate, SubagentUpdate, TextContent,
+    McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate,
+    TextContent,
 };
 use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
-use workbee_acp::{AGENT_NAME, AGENT_VERSION, AcpAgent, AcpError, StdioShim};
+use workbee_acp::{AGENT_NAME, AGENT_VERSION, AcpAgent, AcpDefaults, AcpError, StdioShim};
 
 use workbee_broker::protocol::{
     AgentProgress, EffectiveLimits, Event, EventFrame, GetStatusParams, SessionOutcome,
@@ -68,6 +70,10 @@ struct ObservedRun {
     session_id: String,
     prompt: String,
     limits: EffectiveLimits,
+    scope_paths: Vec<String>,
+    work_id: Option<String>,
+    project_id: Option<String>,
+    tags: workbee_core::Tags,
 }
 
 /// Deterministic runner: `hold` blocks until cancelled, anything else completes.
@@ -110,6 +116,10 @@ impl ScriptedRunner {
                 session_id: task.session_id.clone(),
                 prompt: task.prompt.clone(),
                 limits: task.limits.clone(),
+                scope_paths: task.scope_paths.clone(),
+                work_id: task.work_id.clone(),
+                project_id: task.project_id.clone(),
+                tags: task.tags.clone(),
             });
         self.started.notify_one();
     }
@@ -133,6 +143,10 @@ impl ScriptedRunner {
             .first()
             .cloned()
             .expect("the runner never started a session")
+    }
+
+    fn observed_runs(&self) -> Vec<ObservedRun> {
+        self.observed.lock().expect("observed lock").clone()
     }
 
     fn cancelled_sessions(&self) -> Vec<String> {
@@ -330,6 +344,11 @@ impl Harness {
 
     fn agent(&self) -> AcpAgent {
         AcpAgent::with_launcher(self.config.clone(), self.launcher())
+    }
+
+    /// Agent started with launch flags, as `workbee --default-profile ... --max-profile ...`.
+    fn agent_with(&self, defaults: AcpDefaults) -> AcpAgent {
+        self.agent().with_defaults(defaults)
     }
 
     fn spawn_calls(&self) -> usize {
@@ -1268,6 +1287,384 @@ async fn a_later_turn_cancels_its_own_broker_session_not_the_previous_one() {
         Some(StopReason::Completed),
         "the first run must be untouched by the second turn's cancel"
     );
+
+    harness.stop().await;
+}
+
+/// Connects a plain ACP client (no subagent capability) to `agent` and runs `script`.
+macro_rules! with_client {
+    ($agent:expr, |$cx:ident| $body:expr) => {{
+        let agent = $agent;
+        let (agent_end, client_end) = Channel::duplex();
+        let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+        let client = Client.v1().on_receive_notification(
+            async move |_notification: SessionNotification, _cx: ConnectionTo<Agent>| Ok(()),
+            acp::on_receive_notification!(),
+        );
+        let result = timeout(
+            STEP,
+            client.connect_with(client_end, async move |$cx: ConnectionTo<Agent>| {
+                $cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                $body
+            }),
+        )
+        .await
+        .expect("ACP client script must finish")
+        .expect("ACP client connection must succeed");
+        timeout(STEP, agent_task)
+            .await
+            .expect("agent must stop after the client disconnects")
+            .expect("agent task must join")
+            .expect("agent connection must end cleanly");
+        result
+    }};
+}
+
+fn text_prompt(session_id: &SessionId, text: &str) -> PromptRequest {
+    PromptRequest::new(
+        session_id.clone(),
+        vec![ContentBlock::Text(TextContent::new(text))],
+    )
+}
+
+/// `(current value, selectable values)` of one select config option.
+fn select_option(options: &[SessionConfigOption], id: &str) -> (String, Vec<String>) {
+    let option = options
+        .iter()
+        .find(|option| option.id.0.as_ref() == id)
+        .unwrap_or_else(|| panic!("config option {id} missing: {options:?}"));
+    let SessionConfigKind::Select(select) = &option.kind else {
+        panic!("config option {id} must be a select");
+    };
+    let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
+        panic!("config option {id} must be ungrouped");
+    };
+    (
+        select.current_value.0.to_string(),
+        choices
+            .iter()
+            .map(|choice| choice.value.0.to_string())
+            .collect(),
+    )
+}
+
+fn new_session_options(session: &NewSessionResponse) -> Vec<SessionConfigOption> {
+    session
+        .config_options
+        .clone()
+        .expect("session/new must advertise config options")
+}
+
+#[tokio::test]
+async fn a_generic_client_without_flags_or_meta_fails_closed_to_scout() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let runner = Arc::clone(&harness.runner);
+
+    let (session, response) = with_client!(harness.agent(), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(workspace))
+            .block_task()
+            .await?;
+        let response = cx
+            .send_request(text_prompt(&session.session_id, "look around"))
+            .block_task()
+            .await?;
+        Ok::<_, acp::Error>((session, response))
+    });
+
+    let options = new_session_options(&session);
+    assert_eq!(
+        select_option(&options, "profile"),
+        (
+            "scout".to_string(),
+            vec!["scout".into(), "verifier".into(), "editor".into()]
+        )
+    );
+    assert_eq!(
+        select_option(&options, "budget"),
+        (
+            "deep".to_string(),
+            vec!["quick".into(), "standard".into(), "deep".into()]
+        )
+    );
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
+    assert!(!observed.limits.use_worktree);
+    assert!(observed.scope_paths.is_empty());
+
+    // Without any external tracker the summary carries no tracking placeholders.
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["profile"], json!("scout"));
+    for absent in [
+        "workId",
+        "projectId",
+        "tags",
+        "completedCommit",
+        "baseCommit",
+    ] {
+        assert!(
+            telemetry.get(absent).is_none(),
+            "{absent} must be omitted: {telemetry}"
+        );
+    }
+    assert_eq!(telemetry["ignoredDirectives"], json!([]));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    std::fs::create_dir_all(repo.join("pkg")).expect("pkg dir");
+    let plain = harness.workspace();
+    let runner = Arc::clone(&harness.runner);
+    let defaults = AcpDefaults::new(Some(PolicyProfile::Editor), PolicyProfile::Editor, true)
+        .expect("defaults");
+
+    let (response, outside_git) = with_client!(harness.agent_with(defaults), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(repo.join("pkg")))
+            .block_task()
+            .await?;
+        let response = cx
+            .send_request(text_prompt(&session.session_id, "edit the package"))
+            .block_task()
+            .await?;
+        let outside_git = cx
+            .send_request(NewSessionRequest::new(plain))
+            .block_task()
+            .await
+            .expect_err("editor outside a git repository must be refused");
+        Ok::<_, acp::Error>((response, outside_git))
+    });
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
+    assert!(observed.limits.use_worktree);
+    assert_eq!(observed.scope_paths, ["pkg/**".to_string()]);
+    assert_eq!(telemetry(&response)["profile"], json!("editor"));
+    assert!(
+        format!("{outside_git:?}").contains("not inside a git work tree"),
+        "unexpected error: {outside_git:?}"
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn set_config_option_switches_profile_and_budget_under_max_profile() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let runner = Arc::clone(&harness.runner);
+    let defaults = AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
+
+    let (session, switched, budget, escalate, meta_escalate, response) =
+        with_client!(harness.agent_with(defaults), |cx| {
+            let session = cx
+                .send_request(NewSessionRequest::new(workspace.clone()))
+                .block_task()
+                .await?;
+            let id = session.session_id.clone();
+            let switched = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "profile",
+                    "verifier",
+                ))
+                .block_task()
+                .await?;
+            let budget = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "budget",
+                    "quick",
+                ))
+                .block_task()
+                .await?;
+            let escalate = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "profile",
+                    "editor",
+                ))
+                .block_task()
+                .await
+                .expect_err("editor exceeds --max-profile verifier");
+            let meta_escalate = cx
+                .send_request(
+                    NewSessionRequest::new(workspace)
+                        .meta(workbee_meta(json!({ "profile": "editor" }))),
+                )
+                .block_task()
+                .await
+                .expect_err("_meta.workbee.profile is bounded by --max-profile too");
+            let response = cx
+                .send_request(text_prompt(&id, "verify"))
+                .block_task()
+                .await?;
+            Ok::<_, acp::Error>((session, switched, budget, escalate, meta_escalate, response))
+        });
+
+    assert_eq!(
+        select_option(&new_session_options(&session), "profile").1,
+        vec!["scout".to_string(), "verifier".to_string()]
+    );
+    assert_eq!(
+        select_option(&switched.config_options, "profile").0,
+        "verifier"
+    );
+    assert_eq!(select_option(&budget.config_options, "budget").0, "quick");
+    assert_eq!(
+        select_option(&budget.config_options, "profile").0,
+        "verifier"
+    );
+    for err in [&escalate, &meta_escalate] {
+        assert!(
+            format!("{err:?}").contains("--max-profile"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.limits.profile, PolicyProfile::Verifier);
+    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is a quarter.
+    assert_eq!(observed.limits.max_steps, 2);
+    assert_eq!(observed.limits.timeout_secs, 8);
+    assert_eq!(observed.limits.max_context_tokens, 500);
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["budget"], json!("quick"));
+    assert_eq!(telemetry["profile"], json!("verifier"));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_directives_set_tracking_narrow_scope_and_never_reach_the_model() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    let runner = Arc::clone(&harness.runner);
+    let meta = workbee_meta(json!({ "profile": "editor", "scopePaths": ["src/**"] }));
+
+    let (first, second) = with_client!(harness.agent(), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(repo).meta(meta))
+            .block_task()
+            .await?;
+        let first = cx
+            .send_request(text_prompt(
+                &session.session_id,
+                "<!-- workbee: {\"tags\":{\"workId\":\"SW-42\",\"team\":\"core\"},\
+                 \"scopePaths\":[\"src/auth\"],\"skills\":[\"rust-idioms\"],\
+                 \"projectId\":\"P-7\",\"maxSteps\":999,\"timeoutSecs\":9999} -->\nFix the login bug.",
+            ))
+            .block_task()
+            .await?;
+        let second = cx
+            .send_request(text_prompt(&session.session_id, "Now add a test."))
+            .block_task()
+            .await?;
+        Ok::<_, acp::Error>((first, second))
+    });
+
+    let runs = runner.observed_runs();
+    assert_eq!(runs.len(), 2);
+    let (turn1, turn2) = (&runs[0], &runs[1]);
+    assert_eq!(turn1.prompt, "Fix the login bug.");
+    assert!(!turn1.prompt.contains("workbee"));
+    assert_eq!(turn1.limits.profile, PolicyProfile::Editor);
+    assert_eq!(
+        turn1.limits.max_steps, 6,
+        "maxSteps from a directive is ignored"
+    );
+    assert_eq!(
+        turn1.limits.timeout_secs, 30,
+        "timeoutSecs from a directive is ignored"
+    );
+    assert_eq!(turn1.limits.skills, ["rust-idioms".to_string()]);
+    assert_eq!(
+        turn1.scope_paths,
+        ["src/auth".to_string(), "src/auth/**".to_string()]
+    );
+    assert_eq!(turn1.work_id.as_deref(), Some("SW-42"));
+    assert_eq!(turn1.project_id.as_deref(), Some("P-7"));
+    assert_eq!(turn1.tags.get("team").map(String::as_str), Some("core"));
+
+    let telemetry1 = telemetry(&first);
+    assert_eq!(telemetry1["workId"], json!("SW-42"));
+    assert_eq!(
+        telemetry1["tags"],
+        json!({ "team": "core", "workId": "SW-42" })
+    );
+    let mut ignored: Vec<String> = telemetry1["ignoredDirectives"]
+        .as_array()
+        .expect("ignoredDirectives array")
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .unwrap_or_default()
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    ignored.sort();
+    assert_eq!(ignored, ["maxSteps", "timeoutSecs"]);
+
+    // Tracking persists; the per-turn scope narrowing and skills do not.
+    assert_eq!(turn2.prompt, "Now add a test.");
+    assert_eq!(turn2.work_id.as_deref(), Some("SW-42"));
+    assert_eq!(turn2.project_id.as_deref(), Some("P-7"));
+    assert_eq!(turn2.tags.get("team").map(String::as_str), Some("core"));
+    assert_eq!(turn2.scope_paths, ["src/**".to_string()]);
+    assert!(turn2.limits.skills.is_empty());
+    assert_eq!(telemetry(&second)["workId"], json!("SW-42"));
+    assert_eq!(telemetry(&second)["ignoredDirectives"], json!([]));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_directives_cannot_escalate_profile_or_widen_scope() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let runner = Arc::clone(&harness.runner);
+    let meta = workbee_meta(json!({ "scopePaths": ["docs/**"] }));
+
+    let response = with_client!(harness.agent(), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(workspace).meta(meta))
+            .block_task()
+            .await?;
+        cx.send_request(text_prompt(
+            &session.session_id,
+            "<!-- workbee: {\"profile\":\"editor\",\"useWorktree\":true,\
+             \"scopePaths\":[\"../outside\", \"src\"]} --> escalate please",
+        ))
+        .block_task()
+        .await
+    });
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.prompt, "escalate please");
+    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
+    assert!(!observed.limits.use_worktree);
+    assert_eq!(observed.scope_paths, ["docs/**".to_string()]);
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["profile"], json!("scout"));
+    let ignored = telemetry["ignoredDirectives"].to_string();
+    for field in ["profile", "useWorktree", "scopePaths"] {
+        assert!(
+            ignored.contains(field),
+            "{field} must be reported as ignored: {ignored}"
+        );
+    }
 
     harness.stop().await;
 }

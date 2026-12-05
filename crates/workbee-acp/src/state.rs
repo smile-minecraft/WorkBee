@@ -12,8 +12,7 @@ use workbee_core::{Budget, PolicyProfile, WorkbeeConfig};
 use crate::directive::{PromptDirective, narrow_scope, parse_prompt};
 use crate::error::AcpError;
 use crate::options::{
-    AcpDefaults, ResolvedSession, SessionOptions, SessionSettings, resolve_session,
-    validate_skills,
+    AcpDefaults, ResolvedSession, SessionOptions, SessionSettings, resolve_session, validate_skills,
 };
 
 /// Everything `session/new` asked for, kept raw so every later change re-runs the full
@@ -108,7 +107,11 @@ impl ConnectionState {
     }
 
     /// Validates a `session/new` request and returns its resolved settings.
-    pub fn resolve(&self, request: &SessionRequest, settings: SessionSettings) -> Result<ResolvedSession, AcpError> {
+    pub fn resolve(
+        &self,
+        request: &SessionRequest,
+        settings: SessionSettings,
+    ) -> Result<ResolvedSession, AcpError> {
         resolve_session(
             &request.cwd,
             &request.options,
@@ -243,7 +246,11 @@ impl ConnectionState {
     }
 
     /// Applies a parsed directive: tracking fields persist on the session, the rest is per turn.
-    fn apply_directive(&self, entry: &mut SessionEntry, directive: PromptDirective) -> ResolvedSession {
+    fn apply_directive(
+        &self,
+        entry: &mut SessionEntry,
+        directive: PromptDirective,
+    ) -> ResolvedSession {
         let mut ignored = directive.ignored;
 
         let has_tracking = !directive.tags.is_empty()
@@ -536,9 +543,15 @@ mod tests {
         assert_eq!(task.profile, Some(PolicyProfile::Scout));
         assert_eq!(task.work_id.as_deref(), Some("SW-42"));
         assert_eq!(task.tags.get("team").map(String::as_str), Some("core"));
-        assert_eq!(task.scope_paths, ["src/auth".to_string(), "src/auth/**".to_string()]);
+        assert_eq!(
+            task.scope_paths,
+            ["src/auth".to_string(), "src/auth/**".to_string()]
+        );
         assert_eq!(task.skills, ["base".to_string(), "rust-idioms".to_string()]);
-        assert_eq!(task.max_steps, Some(WorkbeeConfig::default().limits.scout_max_steps));
+        assert_eq!(
+            task.max_steps,
+            Some(WorkbeeConfig::default().limits.scout_max_steps)
+        );
         let mut ignored: Vec<&str> = turn
             .ignored_directives
             .iter()
@@ -584,7 +597,10 @@ mod tests {
 
         // Invalid tags are ignored instead of failing the turn, and earlier tags survive.
         let (turn, task) = state
-            .begin_prompt(&session, "<!-- workbee: {\"tags\":{\"bad key\":\"x\"}} --> go".to_string())
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"tags\":{\"bad key\":\"x\"}} --> go".to_string(),
+            )
             .expect("begin");
         assert!(task.tags.is_empty());
         assert!(turn.ignored_directives[0].starts_with("tags:"));
@@ -604,8 +620,7 @@ mod tests {
     fn config_changes_re_resolve_and_respect_the_profile_ceiling() {
         let tmp = tempdir_in("/tmp").expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
-        let defaults =
-            AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
+        let defaults = AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
         let state = ConnectionState::with_defaults(
             WorkbeeConfig::default(),
             BrokerLauncher::new(runtime),
@@ -627,10 +642,16 @@ mod tests {
         let budget = state
             .set_config(&session, ConfigChange::Budget(Budget::Quick))
             .expect("budget");
-        assert_eq!(budget.profile, PolicyProfile::Verifier, "a rejected change is not applied");
+        assert_eq!(
+            budget.profile,
+            PolicyProfile::Verifier,
+            "a rejected change is not applied"
+        );
         assert_eq!(budget.budget, Budget::Quick);
 
-        state.begin_prompt(&session, "hi".to_string()).expect("begin");
+        state
+            .begin_prompt(&session, "hi".to_string())
+            .expect("begin");
         assert!(matches!(
             state.set_config(&session, ConfigChange::Budget(Budget::Deep)),
             Err(AcpError::PromptInProgress(_))

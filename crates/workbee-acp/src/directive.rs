@@ -236,7 +236,10 @@ pub fn narrow_scope(allowed: &[String], requested: &[String]) -> Result<Vec<Stri
 fn literal_base(entry: &str) -> Result<String, String> {
     let trimmed = entry.trim();
     let base = trimmed.strip_suffix("/**").unwrap_or(trimmed);
-    let base = base.strip_prefix("./").unwrap_or(base).trim_end_matches('/');
+    let base = base
+        .strip_prefix("./")
+        .unwrap_or(base)
+        .trim_end_matches('/');
     if base.is_empty() || base.contains('\0') {
         return Err(format!("'{entry}' is not a literal relative path"));
     }
@@ -292,7 +295,10 @@ mod tests {
         assert_eq!(parsed.text, "Fix the login bug.");
         assert!(parsed.warnings.is_empty());
         let directive = parsed.directive.expect("directive");
-        assert_eq!(directive.tags.get("workId").map(String::as_str), Some("SW-42"));
+        assert_eq!(
+            directive.tags.get("workId").map(String::as_str),
+            Some("SW-42")
+        );
         assert_eq!(directive.scope_paths, Some(strings(&["src/auth"])));
         assert_eq!(directive.skills, strings(&["rust-idioms"]));
         assert!(directive.ignored.is_empty());
@@ -326,7 +332,13 @@ mod tests {
         ignored.sort_unstable();
         assert_eq!(
             ignored,
-            ["maxContextTokens", "maxSteps", "profile", "timeoutSecs", "useWorktree"]
+            [
+                "maxContextTokens",
+                "maxSteps",
+                "profile",
+                "timeoutSecs",
+                "useWorktree"
+            ]
         );
     }
 
@@ -354,7 +366,10 @@ mod tests {
             assert!(parsed.directive.is_none());
             assert_eq!(parsed.warnings.len(), 1, "{prompt}");
         }
-        for prompt in ["<!-- just a comment --> do it", "do it <!-- workbee: {} -->"] {
+        for prompt in [
+            "<!-- just a comment --> do it",
+            "do it <!-- workbee: {} -->",
+        ] {
             let parsed = parse_prompt(prompt);
             assert_eq!(parsed.text, prompt);
             assert!(parsed.directive.is_none());
