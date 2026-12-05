@@ -20,9 +20,9 @@ WorkBee is a lightweight, single-binary Rust ACP agent and Orchestrator MCP serv
 
 ### Install
 
-WorkBee `v0.1.1` is published on [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.1) with prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), along with `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`. The Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) is live.
+WorkBee `v0.1.2` is published on [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.2) with prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), along with `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`. The Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) is live.
 
-> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.1.1`, but have not yet been verified on target hardware.
+> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.1.2`, but have not yet been verified on target hardware.
 
 | Route | Command | When it fits |
 | :--- | :--- | :--- |
