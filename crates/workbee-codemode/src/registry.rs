@@ -108,7 +108,9 @@ impl BuiltinTool {
             Self::SearchText => "Search text patterns across workspace files",
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
-            Self::ApplyPatch => "Apply a patch to a file within allowed scope paths",
+            Self::ApplyPatch => {
+                "Apply a patch to update or create a file within allowed scope paths"
+            }
             Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
         }
     }

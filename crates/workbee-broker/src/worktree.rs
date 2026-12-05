@@ -145,8 +145,10 @@ impl WorktreeManager {
         )?;
 
         let env = self.build_cache_env();
-        if let Some(target) = env.get("CARGO_TARGET_DIR") {
-            std::fs::create_dir_all(target).map_err(|source| BrokerError::io(target, source))?;
+        for key in ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"] {
+            if let Some(dir) = env.get(key) {
+                std::fs::create_dir_all(dir).map_err(|source| BrokerError::io(dir, source))?;
+            }
         }
 
         // `worktree add ... HEAD` starts the worktree at the repository's current commit, so that

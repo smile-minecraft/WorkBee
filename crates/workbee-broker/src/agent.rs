@@ -351,11 +351,30 @@ impl AgentLoopRunner {
                 std::collections::BTreeSet::new()
             },
         })?);
+        let build_cache_dir = if task.limits.profile == PolicyProfile::Editor
+            && self.config.workbee.storage.share_build_caches
+            && !task.env.is_empty()
+        {
+            let dir = self
+                .config
+                .storage
+                .data_dir()
+                .join(crate::worktree::BUILD_CACHE_DIR_NAME);
+            std::fs::create_dir_all(&dir).map_err(|source| AgentError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            Some(dir)
+        } else {
+            None
+        };
+
         let sandbox = Arc::new(
             SandboxRunner::new(SandboxRunnerConfig {
                 profile: task.limits.profile,
                 workspace_root: workspace.clone(),
                 session_tmp_dir: (task.limits.profile != PolicyProfile::Scout).then_some(temp_dir),
+                build_cache_dir,
                 presets: self.config.workbee.presets.clone(),
                 require_network_isolation: false,
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
@@ -1466,19 +1485,54 @@ impl HostTools for BrokerHostTools {
         Box::pin(async move {
             let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
             self.policy.check_write(Path::new(&req.path))?;
-            let original = tokio::fs::read_to_string(&path).await.map_err(|source| {
-                CodeModeError::Core(workbee_core::CoreError::Io {
-                    path: path.clone(),
-                    source,
-                })
-            })?;
+            let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => (text, false),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    (String::new(), true)
+                }
+                Err(source) => {
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }));
+                }
+            };
             let source_lines: Vec<&str> = original.lines().collect();
+            let patch_lines: Vec<&str> = req.patch.lines().collect();
             let mut output = Vec::new();
             let mut cursor = 0usize;
-            for line in req.patch.lines() {
+            let mut idx = 0usize;
+            let mut seen_hunk_body = false;
+            while idx < patch_lines.len() {
+                let line = patch_lines[idx];
                 if line.starts_with("@@") || line.trim().is_empty() {
+                    if line.starts_with("@@") {
+                        seen_hunk_body = true;
+                    }
+                    idx += 1;
                     continue;
                 }
+                // Skip leading unified diff file headers (`--- ...` / `+++ ...` and optional
+                // `diff --git` / `index` lines) before any hunk body is processed.
+                if !seen_hunk_body {
+                    if line.starts_with("diff --git ")
+                        || line.starts_with("new file mode ")
+                        || line.starts_with("deleted file mode ")
+                        || line.starts_with("index ")
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if line.starts_with("--- ")
+                        && patch_lines
+                            .get(idx + 1)
+                            .is_some_and(|next| next.starts_with("+++ "))
+                    {
+                        idx += 2;
+                        continue;
+                    }
+                }
+                seen_hunk_body = true;
                 if let Some(text) = line.strip_prefix('+') {
                     output.push(text.to_string());
                 } else if let Some(text) = line.strip_prefix('-') {
@@ -1500,13 +1554,26 @@ impl HostTools for BrokerHostTools {
                     output.push(text.to_string());
                     cursor += 1;
                 }
+                idx += 1;
             }
             output.extend(
                 source_lines[cursor..]
                     .iter()
                     .map(|line| (*line).to_string()),
             );
-            let updated = format!("{}\n", output.join("\n"));
+            let updated = if is_new_file && output.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", output.join("\n"))
+            };
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })
+                })?;
+            }
             let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
             temp_name.push(".workbee-tmp");
             let temp = path.with_file_name(temp_name);
@@ -1525,7 +1592,7 @@ impl HostTools for BrokerHostTools {
                 })
             })?;
             self.invalidate_after_write();
-            Ok(json!({ "path": req.path, "bytes": updated.len() }))
+            Ok(json!({ "path": req.path, "bytes": updated.len(), "created": is_new_file }))
         })
     }
 

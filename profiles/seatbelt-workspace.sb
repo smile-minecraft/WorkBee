@@ -19,7 +19,9 @@
 (allow file-write-data
     (literal "/dev/null"))
 
-;; Restrict file writes strictly to the assigned workspace and per-session TMPDIR.
+;; Restrict file writes strictly to the assigned workspace, per-session TMPDIR,
+;; and the broker-configured shared build cache directory (defaults to TMPDIR when unset).
 (allow file-write*
     (subpath (param "WORKSPACE"))
-    (subpath (param "TMPDIR")))
+    (subpath (param "TMPDIR"))
+    (subpath (param "BUILD_CACHE_DIR")))

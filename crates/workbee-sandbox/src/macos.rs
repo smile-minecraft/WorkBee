@@ -80,6 +80,7 @@ pub fn build_sandboxed_command(
     profile: PolicyProfile,
     canonical_workspace: &Path,
     canonical_tmp: Option<&Path>,
+    canonical_build_cache: Option<&Path>,
     program: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
@@ -97,10 +98,11 @@ pub fn build_sandboxed_command(
 
     let workspace_param = validate_seatbelt_param("workspace_root", canonical_workspace)?;
 
-    let (seatbelt_profile, tmp_param) = match profile {
+    let (seatbelt_profile, tmp_param, build_cache_param) = match profile {
         PolicyProfile::Scout => (
             SEATBELT_READONLY_PROFILE,
             SCOUT_UNWRITABLE_TMPDIR.to_string(),
+            None,
         ),
         PolicyProfile::Verifier => {
             let tmp = canonical_tmp.ok_or_else(|| SandboxError::InvalidSandboxPath {
@@ -111,6 +113,7 @@ pub fn build_sandboxed_command(
             (
                 SEATBELT_READONLY_PROFILE,
                 validate_seatbelt_param("session_tmp_dir", tmp)?,
+                None,
             )
         }
         PolicyProfile::Editor => {
@@ -119,10 +122,12 @@ pub fn build_sandboxed_command(
                 path: canonical_workspace.to_path_buf(),
                 reason: "editor profile requires a canonicalized session_tmp_dir".to_string(),
             })?;
-            (
-                SEATBELT_WORKSPACE_PROFILE,
-                validate_seatbelt_param("session_tmp_dir", tmp)?,
-            )
+            let tmp_param = validate_seatbelt_param("session_tmp_dir", tmp)?;
+            let cache_param = match canonical_build_cache {
+                Some(cache) => validate_seatbelt_param("build_cache_dir", cache)?,
+                None => tmp_param.clone(),
+            };
+            (SEATBELT_WORKSPACE_PROFILE, tmp_param, Some(cache_param))
         }
     };
 
@@ -134,10 +139,11 @@ pub fn build_sandboxed_command(
         .arg("-D")
         .arg(format!("WORKSPACE={workspace_param}"))
         .arg("-D")
-        .arg(format!("TMPDIR={tmp_param}"))
-        .arg(program)
-        .args(args)
-        .current_dir(canonical_workspace);
+        .arg(format!("TMPDIR={tmp_param}"));
+    if let Some(cache_param) = build_cache_param {
+        cmd.arg("-D").arg(format!("BUILD_CACHE_DIR={cache_param}"));
+    }
+    cmd.arg(program).args(args).current_dir(canonical_workspace);
 
     // `env` is the sanitized child environment from `env::build_child_env`; never inherit the
     // host environment (it may carry credentials or code-injection variables).

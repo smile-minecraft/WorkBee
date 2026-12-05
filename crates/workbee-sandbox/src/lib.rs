@@ -104,6 +104,8 @@ pub struct SandboxConfig {
     /// Per-session temporary directory (required for `Verifier` and `Editor`; ignored for `Scout`
     /// writes since `Scout` is strictly read-only).
     pub session_tmp_dir: Option<PathBuf>,
+    /// Optional shared build cache root (only writable under `Editor` when configured).
+    pub build_cache_dir: Option<PathBuf>,
     /// Preset allowlist configuration from `WorkbeeConfig::presets`.
     pub presets: PresetsConfig,
     /// When `true`, fail closed with [`SandboxError::NetworkIsolationUnavailable`] if the host
@@ -120,6 +122,7 @@ impl SandboxConfig {
             profile: PolicyProfile::Scout,
             workspace_root,
             session_tmp_dir: None,
+            build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
             linux_limits: LinuxResourceLimits::default(),
@@ -240,6 +243,7 @@ pub struct SandboxRunner {
     profile: PolicyProfile,
     canonical_workspace: PathBuf,
     canonical_tmp: Option<PathBuf>,
+    canonical_build_cache: Option<PathBuf>,
     presets: PresetsConfig,
     require_network_isolation: bool,
     linux_limits: LinuxResourceLimits,
@@ -285,12 +289,36 @@ impl SandboxRunner {
             None => None,
         };
 
+        let canonical_build_cache = match (config.profile, config.build_cache_dir) {
+            (PolicyProfile::Editor, Some(dir)) => {
+                let canon = std::fs::canonicalize(&dir).map_err(|err| {
+                    SandboxError::InvalidSandboxPath {
+                        label: "build_cache_dir",
+                        path: dir.clone(),
+                        reason: err.to_string(),
+                    }
+                })?;
+                if !canon.is_dir() {
+                    return Err(SandboxError::InvalidSandboxPath {
+                        label: "build_cache_dir",
+                        path: canon,
+                        reason: "build_cache_dir must be a directory".to_string(),
+                    });
+                }
+                Some(canon)
+            }
+            _ => None,
+        };
+
         // Fail early on invalid Seatbelt parameter characters on macOS.
         #[cfg(target_os = "macos")]
         {
             macos::validate_seatbelt_param("workspace_root", &canonical_workspace)?;
             if let Some(ref tmp) = canonical_tmp {
                 macos::validate_seatbelt_param("session_tmp_dir", tmp)?;
+            }
+            if let Some(ref cache) = canonical_build_cache {
+                macos::validate_seatbelt_param("build_cache_dir", cache)?;
             }
         }
 
@@ -315,6 +343,7 @@ impl SandboxRunner {
             profile: config.profile,
             canonical_workspace,
             canonical_tmp,
+            canonical_build_cache,
             presets: config.presets,
             require_network_isolation: config.require_network_isolation,
             linux_limits: config.linux_limits,
@@ -485,6 +514,7 @@ impl SandboxRunner {
                 self.profile,
                 &self.canonical_workspace,
                 self.canonical_tmp.as_deref(),
+                self.canonical_build_cache.as_deref(),
                 program,
                 args,
                 env,
@@ -496,6 +526,7 @@ impl SandboxRunner {
                 profile: self.profile,
                 canonical_workspace: &self.canonical_workspace,
                 canonical_tmp: self.canonical_tmp.as_deref(),
+                canonical_build_cache: self.canonical_build_cache.as_deref(),
                 program,
                 args,
                 env,
@@ -577,6 +608,7 @@ mod tests {
             profile: PolicyProfile::Editor,
             workspace_root: ws,
             session_tmp_dir: Some(tmp),
+            build_cache_dir: None,
             presets: PresetsConfig {
                 editor: vec!["env".to_string()],
                 verifier: Vec::new(),
@@ -642,6 +674,7 @@ mod tests {
             profile: PolicyProfile::Editor,
             workspace_root: ws.clone(),
             session_tmp_dir: Some(tmp.clone()),
+            build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
             linux_limits: LinuxResourceLimits::default(),
@@ -688,6 +721,55 @@ mod tests {
         assert!(
             !out_outside.success(),
             "editor write outside workspace must fail"
+        );
+        assert!(!outside.exists());
+    }
+
+    #[tokio::test]
+    async fn editor_allows_writes_in_shared_build_cache_dir_when_configured() {
+        let parent = tempdir().expect("parent");
+        let ws = parent.path().join("workspace");
+        let tmp = parent.path().join("tmp");
+        let cache = parent.path().join("build-caches");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::create_dir_all(&cache).expect("mkdir cache");
+
+        let cfg = SandboxConfig {
+            profile: PolicyProfile::Editor,
+            workspace_root: ws,
+            session_tmp_dir: Some(tmp),
+            build_cache_dir: Some(cache.clone()),
+            presets: PresetsConfig::default(),
+            require_network_isolation: false,
+            linux_limits: LinuxResourceLimits::default(),
+        };
+        let runner = SandboxRunner::new(cfg).expect("editor runner");
+
+        let inside_cache = cache.join("cargo-target-marker.txt");
+        let out_cache = runner
+            .probe_write_attempt(
+                &inside_cache,
+                Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("probe cache write");
+        assert!(
+            out_cache.success(),
+            "editor write in build_cache_dir should succeed: {}",
+            String::from_utf8_lossy(&out_cache.stderr)
+        );
+        assert!(inside_cache.exists());
+
+        let outside = parent.path().join("still-forbidden.txt");
+        let out_outside = runner
+            .probe_write_attempt(&outside, Duration::from_secs(10), CancellationToken::new())
+            .await
+            .expect("probe outside write");
+        assert!(
+            !out_outside.success(),
+            "editor write outside workspace/tmp/build_cache_dir must still fail"
         );
         assert!(!outside.exists());
     }
