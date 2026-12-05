@@ -2,8 +2,6 @@
 
 Lightweight, single-binary Rust ACP / MCP swarm subagent harness designed for high-concurrency, fail-closed execution of fast models with strict context governance and zero system-disk buildup.
 
-See [docs/workbee-v1-spec.md](docs/workbee-v1-spec.md) for the complete v1.0 engineering specification.
-
 ## Workspace Layout
 
 - `crates/workbee-core`: Types, `PolicyProfile`, config/storage/GC, `RULES.md`/skill loader, frozen prompt prefix, Prefix Hash Guard, Loop Breaker, Telemetry/Transcript v1 schemas.

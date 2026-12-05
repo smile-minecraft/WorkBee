@@ -1,6 +1,6 @@
 //! Zero-side-effect pre-flight validation for Code Mode JavaScript snippets.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §5.1 before any sandbox runtime or host callback
+//! Enforces `.project-doc/workbee-v1-spec.md` §5.1 before any sandbox runtime or host callback
 //! is created:
 //! 1. Script non-empty and byte length `<= max_script_bytes` (default 16 KiB).
 //! 2. Static lexical scan blocking dynamic escape constructs (`globalThis`, `Function`,

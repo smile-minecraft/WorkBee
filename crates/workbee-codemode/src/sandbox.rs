@@ -1,6 +1,6 @@
 //! Isolated, ephemeral `rquickjs` (QuickJS-NG) sandbox execution engine.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §5.1 and §5.2:
+//! Enforces `.project-doc/workbee-v1-spec.md` §5.1 and §5.2:
 //! - Every `execute_code` invocation creates a brand-new `AsyncRuntime` and `AsyncContext`
 //!   and drops both immediately upon completion.
 //! - Global scope contains NO `fetch`, `fs`, `process`, `require`, `import`, `eval`,

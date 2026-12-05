@@ -1,6 +1,6 @@
 //! Profile-filtered tool registry and `search_tools` implementation.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §5:
+//! Enforces `.project-doc/workbee-v1-spec.md` §5:
 //! - Only the fixed 2-tool surface (`search_tools` and `execute_code`) is exposed to the LLM.
 //! - `search_tools` filters both `tools.*` and `mcp.<server>.<tool>` by active [`PolicyProfile`]
 //!   and returns at most [`MAX_SEARCH_RESULTS`] (8) concise TypeScript signatures.

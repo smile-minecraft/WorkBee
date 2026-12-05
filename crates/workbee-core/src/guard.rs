@@ -1,6 +1,6 @@
 //! Weak-model runtime guardrails: [`LoopBreaker`] and [`NoOpGuard`].
 //!
-//! Enforces `docs/workbee-v1-spec.md` §4.3:
+//! Enforces `.project-doc/workbee-v1-spec.md` §4.3:
 //! - `LoopBreaker`: normalizes error output, computes `blake3`, and trips `StopReason::LoopBreaker`
 //!   after 3 consecutive identical error fingerprints.
 //! - `NoOpGuard`: blocks the 2nd consecutive identical `(tool_name, canonical_args)` call without

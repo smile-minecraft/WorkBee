@@ -6,3 +6,4 @@
 .env.*
 !.env.example
 .workbee/local.toml
+.project-doc/

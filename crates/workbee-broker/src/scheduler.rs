@@ -1,6 +1,6 @@
 //! Dual-layer concurrency scheduling (I/O vs. local exec) and the RAM pressure gate.
 //!
-//! `docs/workbee-v1-spec.md` §7 splits remote LLM/MCP I/O from local heavy execution so a swarm of
+//! `.project-doc/workbee-v1-spec.md` §7 splits remote LLM/MCP I/O from local heavy execution so a swarm of
 //! workers can never starve the host: two independent semaphores bound each layer, and a periodic
 //! `sysinfo` memory check withholds exec permits when free RAM drops below
 //! `limits.min_free_ram_ratio`.
@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use crate::error::BrokerError;
 use crate::protocol::PoolStatus;
 
-/// Default cadence of the background RAM monitor (`docs/workbee-v1-spec.md` §7).
+/// Default cadence of the background RAM monitor (`.project-doc/workbee-v1-spec.md` §7).
 pub const DEFAULT_RAM_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Injectable host memory reader so tests never depend on the real machine's RAM.

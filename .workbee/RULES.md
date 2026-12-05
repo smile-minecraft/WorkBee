@@ -5,7 +5,7 @@
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
-- Authoritative specification: `docs/workbee-v1-spec.md`.
+- Authoritative specification: `.project-doc/workbee-v1-spec.md`.
 - Safety & fail-closed boundaries:
   - Never create directories under `/Volumes/` without verifying mountpoints via `statfs`.
   - Never expose config mutation tools in `workbee mcp`.

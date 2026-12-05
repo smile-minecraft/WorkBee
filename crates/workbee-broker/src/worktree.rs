@@ -1,6 +1,6 @@
 //! Git worktree lifecycle management and TTL garbage collection.
 //!
-//! `docs/workbee-v1-spec.md` §8.2 restricts worktrees to `editor` sessions:
+//! `.project-doc/workbee-v1-spec.md` §8.2 restricts worktrees to `editor` sessions:
 //! - `scout` and `verifier` never get one.
 //! - `editor` gets `<data_dir>/worktrees/<sessionId>/` with shared build caches injected.
 //! - `keepWorktree = false` removes the worktree (`remove --force` + `prune`) as soon as the session

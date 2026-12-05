@@ -1,7 +1,7 @@
 //! Project rules loading, explicit skill loading, deterministic frozen KV-cache prefix assembly,
 //! and `PrefixHashGuard`.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §6:
+//! Enforces `.project-doc/workbee-v1-spec.md` §6:
 //! - `.workbee/RULES.md` capped at 1,500 tokens (deterministic 4 bytes ≈ 1 token estimator),
 //!   truncating with a warning when exceeded.
 //! - `AGENTS.md` is NEVER loaded by default (only when `rules.fallback_agents_md = true`).

@@ -1,6 +1,6 @@
 //! OS-level sandboxing and process-group lifecycle management for WorkBee.
 //!
-//! Enforces `docs/workbee-v1-spec.md` §4.1 and §4.2:
+//! Enforces `.project-doc/workbee-v1-spec.md` §4.1 and §4.2:
 //! - Defense-in-depth preset allowlist validation and path/flag sanitization (never invokes a shell).
 //! - macOS: `/usr/sbin/taskpolicy -b /usr/bin/sandbox-exec` with embedded Seatbelt `.sb` profiles
 //!   and validated `-D WORKSPACE=... -D TMPDIR=...` injection.
