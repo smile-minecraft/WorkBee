@@ -11,7 +11,10 @@ use agent_client_protocol::v1::schema::Meta;
 use serde_json::{Map, Value};
 
 use workbee_broker::protocol::SpawnTask;
-use workbee_core::{PolicyProfile, WorkbeeConfig};
+use workbee_broker::worktree::git_toplevel;
+use workbee_core::{
+    Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids, validate_tags,
+};
 
 use crate::error::AcpError;
 
@@ -19,12 +22,13 @@ use crate::error::AcpError;
 pub const META_KEY: &str = "workbee";
 
 /// Every `_meta.workbee` field this agent understands.
-const KNOWN_FIELDS: [&str; 11] = [
+const KNOWN_FIELDS: [&str; 12] = [
     "profile",
     "scopePaths",
     "model",
     "projectId",
     "workId",
+    "tags",
     "skills",
     "useWorktree",
     "keepWorktree",
@@ -33,6 +37,90 @@ const KNOWN_FIELDS: [&str; 11] = [
     "timeoutSecs",
 ];
 
+/// Process-wide launch defaults for ACP sessions (`--default-profile`, `--max-profile`,
+/// `--scope-to-cwd`).
+///
+/// Generic ACP orchestrators cannot send `_meta.workbee`, so these flags let one binary be
+/// registered several times (for example `workbee-scout`, `workbee-editor`) with different
+/// starting points. They only ever *bound* what a session may do: the default profile must fit
+/// under the ceiling, and nothing a client sends can exceed the ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpDefaults {
+    default_profile: Option<PolicyProfile>,
+    max_profile: PolicyProfile,
+    scope_to_cwd: bool,
+}
+
+impl Default for AcpDefaults {
+    /// Fail-closed `scout` start with room to switch up to `editor` via `session/set_config_option`.
+    fn default() -> Self {
+        Self {
+            default_profile: None,
+            max_profile: PolicyProfile::Editor,
+            scope_to_cwd: false,
+        }
+    }
+}
+
+impl AcpDefaults {
+    /// Validates the launch defaults; a default profile above the ceiling is a startup error.
+    pub fn new(
+        default_profile: Option<PolicyProfile>,
+        max_profile: PolicyProfile,
+        scope_to_cwd: bool,
+    ) -> Result<Self, AcpError> {
+        if let Some(profile) = default_profile
+            && !profile.is_within(max_profile)
+        {
+            return Err(AcpError::Options(format!(
+                "--default-profile {} exceeds --max-profile {}",
+                profile.as_str(),
+                max_profile.as_str()
+            )));
+        }
+        Ok(Self {
+            default_profile,
+            max_profile,
+            scope_to_cwd,
+        })
+    }
+
+    /// Profile a session starts with when the client names none (`scout` unless configured).
+    pub fn default_profile(&self) -> PolicyProfile {
+        self.default_profile.unwrap_or_default()
+    }
+
+    /// Highest profile any session may reach.
+    pub fn max_profile(&self) -> PolicyProfile {
+        self.max_profile
+    }
+
+    /// Whether `editor` writes are locked to the session `cwd` when no scope is given.
+    pub fn scope_to_cwd(&self) -> bool {
+        self.scope_to_cwd
+    }
+
+    /// Profiles a client may select, in increasing privilege order.
+    pub fn allowed_profiles(&self) -> Vec<PolicyProfile> {
+        PolicyProfile::ALL
+            .into_iter()
+            .filter(|profile| profile.is_within(self.max_profile))
+            .collect()
+    }
+}
+
+/// Values a client changed through `session/set_config_option`.
+///
+/// They win over `_meta.workbee` and the launch defaults, and are re-validated against the same
+/// ceilings on every change.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// Profile selected with the `profile` config option.
+    pub profile: Option<PolicyProfile>,
+    /// Execution budget selected with the `budget` config option (`deep` = full ceilings).
+    pub budget: Budget,
+}
+
 /// Outcome of validating and clamping a `session/new` request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSession {
@@ -40,14 +128,18 @@ pub struct ResolvedSession {
     pub cwd: PathBuf,
     /// Effective policy profile; `scout` unless the client asked for more.
     pub profile: PolicyProfile,
+    /// Effective execution budget preset.
+    pub budget: Budget,
     /// Glob allowlist for editor writes.
     pub scope_paths: Vec<String>,
     /// Optional model override.
     pub model: Option<String>,
-    /// Optional SmileWork project id forwarded to telemetry.
+    /// Optional external project id forwarded to telemetry.
     pub project_id: Option<String>,
-    /// Optional SmileWork work id forwarded to telemetry.
+    /// Optional external work id forwarded to telemetry.
     pub work_id: Option<String>,
+    /// Opaque tracking tags forwarded verbatim to telemetry.
+    pub tags: Tags,
     /// Explicit skills injected into the dynamic tail.
     pub skills: Vec<String>,
     /// Whether the run happens inside an isolated git worktree.
@@ -62,6 +154,8 @@ pub struct ResolvedSession {
     pub max_context_tokens: usize,
     /// Names of the request fields that were clamped down to a local ceiling.
     pub clamped: Vec<String>,
+    /// Prompt-directive fields this turn did not apply, each as `field: reason`.
+    pub ignored_directives: Vec<String>,
     /// Number of `mcpServers` entries the client offered for this session.
     ///
     /// Accepted and reported for observability only: the v1 agent's tool surface is the broker's
@@ -75,6 +169,7 @@ impl ResolvedSession {
         SpawnTask {
             project_id: self.project_id.clone(),
             work_id: self.work_id.clone(),
+            tags: self.tags.clone(),
             cwd: self.cwd.clone(),
             profile: Some(self.profile),
             scope_paths: self.scope_paths.clone(),
@@ -96,16 +191,18 @@ impl ResolvedSession {
 /// Raw `_meta.workbee` options exactly as the client sent them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
-    /// Requested policy profile; absent means fail-closed `scout`.
+    /// Requested policy profile; absent means the launch default (fail-closed `scout`).
     pub profile: Option<PolicyProfile>,
     /// Requested editor write scope (relative globs).
     pub scope_paths: Vec<String>,
     /// Requested model override.
     pub model: Option<String>,
-    /// SmileWork project id.
+    /// External project id.
     pub project_id: Option<String>,
-    /// SmileWork work id.
+    /// External work id.
     pub work_id: Option<String>,
+    /// Opaque tracking tags.
+    pub tags: Tags,
     /// Requested explicit skills.
     pub skills: Vec<String>,
     /// Requested worktree isolation.
@@ -157,6 +254,7 @@ impl SessionOptions {
             model: optional_string(object, "model")?,
             project_id: optional_string(object, "projectId")?,
             work_id: optional_string(object, "workId")?,
+            tags: string_map(object, "tags")?,
             skills: string_array(object, "skills")?,
             use_worktree: optional_bool(object, "useWorktree")?,
             keep_worktree: optional_bool(object, "keepWorktree")?,
@@ -173,35 +271,62 @@ impl SessionOptions {
     }
 }
 
-/// Validates a `session/new` request and clamps every ceiling to `config`.
+/// Validates a session's options and clamps every ceiling to `config`.
+///
+/// Profile precedence is `session/set_config_option` > `_meta.workbee.profile` >
+/// `--default-profile` > `scout`, and the result must fit under `--max-profile`. Explicit
+/// `_meta.workbee` limits win over the selected budget; both are clamped to `config.toml`.
 pub fn resolve_session(
     cwd: &Path,
     options: &SessionOptions,
+    settings: SessionSettings,
     mcp_servers: usize,
     config: &WorkbeeConfig,
+    defaults: &AcpDefaults,
 ) -> Result<ResolvedSession, AcpError> {
     let cwd = validate_cwd(cwd)?;
-    let profile = options.profile.unwrap_or_default();
+    let profile = settings
+        .profile
+        .or(options.profile)
+        .unwrap_or_else(|| defaults.default_profile());
+    if !profile.is_within(defaults.max_profile()) {
+        return Err(AcpError::Options(format!(
+            "profile '{}' exceeds this agent's --max-profile '{}'",
+            profile.as_str(),
+            defaults.max_profile().as_str()
+        )));
+    }
     validate_scope_paths(&options.scope_paths)?;
     validate_skills(&options.skills, config.rules.max_explicit_skills)?;
+    validate_tags(&options.tags).map_err(|err| AcpError::Options(err.to_string()))?;
 
+    let mut work_id = options.work_id.clone();
+    let mut project_id = options.project_id.clone();
+    for warning in promote_tracking_ids(&mut work_id, &mut project_id, &options.tags) {
+        tracing::warn!(%warning, "conflicting tracking ids");
+    }
+
+    let budget = config.budget_limits(profile, settings.budget);
     let mut clamped = Vec::new();
     let max_steps = clamp_u64(
         "maxSteps",
         options.max_steps.map(u64::from),
         u64::from(config.limits.max_steps_for(profile)),
+        u64::from(budget.max_steps),
         &mut clamped,
     )?;
     let timeout_secs = clamp_u64(
         "timeoutSecs",
         options.timeout_secs,
         config.limits.default_timeout_secs,
+        budget.timeout_secs,
         &mut clamped,
     )?;
     let max_context_tokens = clamp_u64(
         "maxContextTokens",
         options.max_context_tokens.map(|value| value as u64),
         config.limits.max_context_tokens as u64,
+        budget.max_context_tokens as u64,
         &mut clamped,
     )?;
 
@@ -227,13 +352,24 @@ pub fn resolve_session(
         }
     };
 
+    let scope_paths = if profile == PolicyProfile::Editor
+        && defaults.scope_to_cwd()
+        && options.scope_paths.is_empty()
+    {
+        cwd_scope(&cwd)?
+    } else {
+        options.scope_paths.clone()
+    };
+
     Ok(ResolvedSession {
         cwd,
         profile,
-        scope_paths: options.scope_paths.clone(),
+        budget: settings.budget,
+        scope_paths,
         model: options.model.clone(),
-        project_id: options.project_id.clone(),
-        work_id: options.work_id.clone(),
+        project_id,
+        work_id,
+        tags: options.tags.clone(),
         skills: options.skills.clone(),
         use_worktree,
         keep_worktree,
@@ -243,14 +379,72 @@ pub fn resolve_session(
         max_context_tokens: usize::try_from(max_context_tokens)
             .map_err(|_| AcpError::Options("`maxContextTokens` is out of range".to_string()))?,
         clamped,
+        ignored_directives: Vec::new(),
         mcp_servers,
     })
 }
 
+/// Glob metacharacters that would turn a directory name into a pattern.
+const GLOB_META: [char; 7] = ['*', '?', '[', ']', '{', '}', '!'];
+
+/// Write scope that locks `editor` to the canonical `cwd` inside its git repository.
+///
+/// The worktree is created from the repository root, and `scopePaths` are matched against paths
+/// relative to that root, so the lock is `<cwd relative to root>/**` (or `**` at the root). Both
+/// paths are canonical, so a symlinked `cwd` resolves to where its files really live; the policy
+/// engine canonicalizes every write target too, so a symlink inside `cwd` that points elsewhere
+/// is still refused.
+pub fn cwd_scope(cwd: &Path) -> Result<Vec<String>, AcpError> {
+    let not_a_repo = || {
+        AcpError::Options(format!(
+            "--scope-to-cwd needs a git repository for the editor profile, but cwd '{}' is not \
+             inside a git work tree",
+            cwd.display()
+        ))
+    };
+    let root = git_toplevel(cwd).map_err(|_| not_a_repo())?.ok_or_else(not_a_repo)?;
+    let relative = cwd.strip_prefix(&root).map_err(|_| {
+        AcpError::Options(format!(
+            "cwd '{}' resolves outside its repository root '{}'",
+            cwd.display(),
+            root.display()
+        ))
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Ok(vec!["**".to_string()]);
+    }
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(AcpError::Options(format!(
+            "cwd '{}' cannot be expressed as a scope inside '{}'",
+            cwd.display(),
+            root.display()
+        )));
+    }
+    let Some(relative) = relative.to_str() else {
+        return Err(AcpError::Options(format!(
+            "cwd '{}' is not valid UTF-8 and cannot be used as a write scope",
+            cwd.display()
+        )));
+    };
+    if relative.contains(GLOB_META) {
+        return Err(AcpError::Options(format!(
+            "cwd '{}' contains glob metacharacters and cannot be used as a write scope",
+            cwd.display()
+        )));
+    }
+    Ok(vec![format!("{relative}/**")])
+}
+
+/// Clamps an explicit request to `ceiling`; without one the budget value applies (itself never
+/// above the ceiling).
 fn clamp_u64(
     field: &'static str,
     requested: Option<u64>,
     ceiling: u64,
+    budget: u64,
     clamped: &mut Vec<String>,
 ) -> Result<u64, AcpError> {
     match requested {
@@ -260,7 +454,7 @@ fn clamp_u64(
             Ok(ceiling)
         }
         Some(value) => Ok(value),
-        None => Ok(ceiling),
+        None => Ok(budget.min(ceiling)),
     }
 }
 
@@ -288,6 +482,24 @@ fn optional_string(object: &Map<String, Value>, field: &str) -> Result<Option<St
             Ok(Some(trimmed.to_string()))
         }
         Some(_) => Err(AcpError::Options(format!("`{field}` must be a string"))),
+    }
+}
+
+fn string_map(object: &Map<String, Value>, field: &str) -> Result<Tags, AcpError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(Tags::new()),
+        Some(Value::Object(entries)) => entries
+            .iter()
+            .map(|(key, value)| match value {
+                Value::String(text) => Ok((key.clone(), text.clone())),
+                _ => Err(AcpError::Options(format!(
+                    "`{field}.{key}` must be a string"
+                ))),
+            })
+            .collect(),
+        Some(_) => Err(AcpError::Options(format!(
+            "`{field}` must be an object of string values"
+        ))),
     }
 }
 
@@ -376,7 +588,7 @@ fn validate_cwd(raw: &Path) -> Result<PathBuf, AcpError> {
     })
 }
 
-fn validate_skills(skills: &[String], max_explicit_skills: usize) -> Result<(), AcpError> {
+pub(crate) fn validate_skills(skills: &[String], max_explicit_skills: usize) -> Result<(), AcpError> {
     if skills.len() > max_explicit_skills {
         return Err(AcpError::Options(format!(
             "requested {} explicit skills, exceeding the config ceiling of {max_explicit_skills}",
@@ -432,6 +644,21 @@ mod tests {
         config
     }
 
+    fn resolve(
+        cwd: &Path,
+        options: &SessionOptions,
+        mcp_servers: usize,
+    ) -> Result<ResolvedSession, AcpError> {
+        resolve_session(
+            cwd,
+            options,
+            SessionSettings::default(),
+            mcp_servers,
+            &strict_config(),
+            &AcpDefaults::default(),
+        )
+    }
+
     fn options(value: Value) -> SessionOptions {
         SessionOptions::from_meta(Some(&meta(json!({ META_KEY: value })))).expect("valid options")
     }
@@ -440,7 +667,7 @@ mod tests {
     fn absent_meta_defaults_to_scout_with_ceiling_values() {
         let cwd = std::env::temp_dir();
         let resolved =
-            resolve_session(&cwd, &SessionOptions::default(), 0, &strict_config()).expect("ok");
+            resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
         assert!(!resolved.use_worktree);
         assert!(!resolved.keep_worktree);
@@ -460,7 +687,7 @@ mod tests {
             "useWorktree": true,
             "keepWorktree": true,
         }));
-        let resolved = resolve_session(&cwd, &options, 0, &strict_config()).expect("ok");
+        let resolved = resolve(&cwd, &options, 0).expect("ok");
         assert_eq!(resolved.max_steps, 4);
         assert_eq!(resolved.timeout_secs, 30);
         assert_eq!(resolved.max_context_tokens, 2_000);
@@ -480,7 +707,7 @@ mod tests {
     fn editor_requires_a_worktree_and_keeps_it_when_asked() {
         let cwd = std::env::temp_dir();
         let options = options(json!({ "profile": "editor", "keepWorktree": true }));
-        let resolved = resolve_session(&cwd, &options, 2, &strict_config()).expect("ok");
+        let resolved = resolve(&cwd, &options, 2).expect("ok");
         assert_eq!(resolved.profile, PolicyProfile::Editor);
         assert!(resolved.use_worktree);
         assert!(resolved.keep_worktree);
@@ -488,7 +715,7 @@ mod tests {
         assert_eq!(resolved.mcp_servers, 2);
 
         let rejected =
-            resolve_session(&cwd, &options_with_use_worktree(false), 0, &strict_config())
+            resolve(&cwd, &options_with_use_worktree(false), 0)
                 .expect_err("in-place editor must be rejected");
         assert!(rejected.to_string().contains("isolated git worktree"));
     }
@@ -536,7 +763,7 @@ mod tests {
                 scope_paths: scope,
                 ..SessionOptions::default()
             };
-            let err = resolve_session(&cwd, &options, 0, &strict_config())
+            let err = resolve(&cwd, &options, 0)
                 .expect_err("scope path must be rejected");
             assert!(err.to_string().contains("scopePaths"));
         }
@@ -548,20 +775,239 @@ mod tests {
             skills: vec!["a".to_string(), "b".to_string()],
             ..SessionOptions::default()
         };
-        let err = resolve_session(&std::env::temp_dir(), &options, 0, &strict_config())
+        let err = resolve(&std::env::temp_dir(), &options, 0)
             .expect_err("skill ceiling must be enforced");
         assert!(err.to_string().contains("explicit skills"));
     }
 
     #[test]
     fn relative_cwd_is_rejected() {
-        let err = resolve_session(
-            Path::new("relative/path"),
+        let err = resolve(Path::new("relative/path"),
             &SessionOptions::default(),
             0,
             &strict_config(),
         )
         .expect_err("relative cwd must be rejected");
         assert!(err.to_string().contains("must be an absolute path"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn init_repo(dir: &Path) {
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        git(dir, &["config", "user.name", "test"]);
+        std::fs::write(dir.join("README.md"), "hi\n").expect("write");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "--quiet", "-m", "initial"]);
+    }
+
+    fn defaults(
+        default_profile: Option<PolicyProfile>,
+        max_profile: PolicyProfile,
+        scope_to_cwd: bool,
+    ) -> AcpDefaults {
+        AcpDefaults::new(default_profile, max_profile, scope_to_cwd).expect("defaults")
+    }
+
+    fn resolve_with(
+        cwd: &Path,
+        options: &SessionOptions,
+        settings: SessionSettings,
+        defaults: &AcpDefaults,
+    ) -> Result<ResolvedSession, AcpError> {
+        resolve_session(cwd, options, settings, 0, &strict_config(), defaults)
+    }
+
+    #[test]
+    fn no_flags_and_no_meta_stay_fail_closed_scout() {
+        let resolved = resolve_with(
+            &std::env::temp_dir(),
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert!(resolved.scope_paths.is_empty());
+        assert!(resolved.tags.is_empty());
+        assert!(resolved.work_id.is_none() && resolved.project_id.is_none());
+    }
+
+    #[test]
+    fn launch_defaults_reject_a_default_above_the_ceiling() {
+        let err = AcpDefaults::new(Some(PolicyProfile::Editor), PolicyProfile::Verifier, false)
+            .expect_err("must be rejected");
+        assert!(err.to_string().contains("--max-profile"));
+        assert_eq!(
+            defaults(None, PolicyProfile::Verifier, false).allowed_profiles(),
+            [PolicyProfile::Scout, PolicyProfile::Verifier]
+        );
+    }
+
+    #[test]
+    fn profile_precedence_and_ceiling_cover_meta_and_config_options() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let verifier_default = defaults(Some(PolicyProfile::Verifier), PolicyProfile::Verifier, false);
+        let cwd = tmp.path();
+
+        let resolved = resolve_with(
+            cwd,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &verifier_default,
+        )
+        .expect("default applies");
+        assert_eq!(resolved.profile, PolicyProfile::Verifier);
+
+        let meta_scout = options(json!({ "profile": "scout" }));
+        let resolved =
+            resolve_with(cwd, &meta_scout, SessionSettings::default(), &verifier_default)
+                .expect("meta wins over the default");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+
+        let switched = SessionSettings {
+            profile: Some(PolicyProfile::Verifier),
+            ..SessionSettings::default()
+        };
+        let resolved = resolve_with(cwd, &meta_scout, switched, &verifier_default)
+            .expect("config option wins over meta");
+        assert_eq!(resolved.profile, PolicyProfile::Verifier);
+
+        let meta_editor = options(json!({ "profile": "editor" }));
+        let err = resolve_with(cwd, &meta_editor, SessionSettings::default(), &verifier_default)
+            .expect_err("meta cannot exceed --max-profile");
+        assert!(err.to_string().contains("--max-profile"));
+
+        let escalate = SessionSettings {
+            profile: Some(PolicyProfile::Editor),
+            ..SessionSettings::default()
+        };
+        let err = resolve_with(cwd, &SessionOptions::default(), escalate, &verifier_default)
+            .expect_err("config option cannot exceed --max-profile");
+        assert!(err.to_string().contains("--max-profile"));
+    }
+
+    #[test]
+    fn budgets_shrink_limits_but_explicit_meta_values_win_within_ceilings() {
+        let cwd = std::env::temp_dir();
+        let quick = SessionSettings {
+            budget: Budget::Quick,
+            ..SessionSettings::default()
+        };
+        let resolved =
+            resolve_with(&cwd, &SessionOptions::default(), quick, &AcpDefaults::default())
+                .expect("ok");
+        // strict_config: scout ceiling 4 steps, 30 s, 2 000 tokens; quick is a quarter.
+        assert_eq!(resolved.budget, Budget::Quick);
+        assert_eq!(resolved.max_steps, 1);
+        assert_eq!(resolved.timeout_secs, 8);
+        assert_eq!(resolved.max_context_tokens, 500);
+
+        let explicit = options(json!({ "maxSteps": 3, "timeoutSecs": 999 }));
+        let resolved = resolve_with(&cwd, &explicit, quick, &AcpDefaults::default()).expect("ok");
+        assert_eq!(resolved.max_steps, 3);
+        assert_eq!(resolved.timeout_secs, 30);
+        assert_eq!(resolved.clamped, ["timeoutSecs".to_string()]);
+    }
+
+    #[test]
+    fn tags_are_validated_and_promote_missing_tracking_ids() {
+        let cwd = std::env::temp_dir();
+        let tagged = options(json!({
+            "workId": "W-1",
+            "tags": { "workId": "W-other", "projectId": "P-9", "team": "core" }
+        }));
+        let resolved = resolve(&cwd, &tagged, 0).expect("ok");
+        assert_eq!(resolved.work_id.as_deref(), Some("W-1"));
+        assert_eq!(resolved.project_id.as_deref(), Some("P-9"));
+        assert_eq!(resolved.tags.get("team").map(String::as_str), Some("core"));
+        assert_eq!(resolved.tags.len(), 3);
+
+        let bad = options(json!({ "tags": { "bad key": "x" } }));
+        assert!(resolve(&cwd, &bad, 0).is_err());
+        let err = SessionOptions::from_meta(Some(&meta(json!({
+            META_KEY: { "tags": { "n": 1 } }
+        }))))
+        .expect_err("non-string tag values must be rejected");
+        assert!(err.to_string().contains("tags.n"));
+    }
+
+    #[test]
+    fn scope_to_cwd_locks_editor_writes_to_the_cwd_subtree() {
+        use std::os::unix::fs::symlink;
+        use workbee_core::{CoreError, PolicyConfig, PolicyEngine};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("pkg/src")).expect("mkdir");
+        init_repo(&repo);
+        std::fs::write(repo.join("top.txt"), "top").expect("write");
+        symlink(repo.join("top.txt"), repo.join("pkg/escape.txt")).expect("symlink");
+        symlink(tmp.path(), repo.join("pkg/outside")).expect("symlink");
+
+        let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
+        let resolved = resolve_with(
+            &repo.join("pkg"),
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &editor,
+        )
+        .expect("ok");
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert_eq!(resolved.scope_paths, ["pkg/**".to_string()]);
+
+        let root = resolve_with(&repo, &SessionOptions::default(), SessionSettings::default(), &editor)
+            .expect("ok");
+        assert_eq!(root.scope_paths, ["**".to_string()]);
+
+        // An explicit scope is never replaced by the cwd lock.
+        let explicit = options(json!({ "scopePaths": ["pkg/src/**"] }));
+        let resolved = resolve_with(&repo.join("pkg"), &explicit, SessionSettings::default(), &editor)
+            .expect("ok");
+        assert_eq!(resolved.scope_paths, ["pkg/src/**".to_string()]);
+
+        let engine = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: repo.clone(),
+            scope_paths: vec!["pkg/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: workbee_core::PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+        })
+        .expect("engine");
+        assert!(engine.check_write(Path::new("pkg/src/new.rs")).is_ok());
+        assert!(matches!(
+            engine.check_write(Path::new("top.txt")),
+            Err(CoreError::OutsideScopePaths { .. })
+        ));
+        assert!(engine.check_write(Path::new("pkg/../top.txt")).is_err());
+        assert!(engine.check_write(Path::new("pkg/escape.txt")).is_err());
+        assert!(engine.check_write(Path::new("pkg/outside/x.txt")).is_err());
+        assert!(engine.check_write(&tmp.path().join("x.txt")).is_err());
+    }
+
+    #[test]
+    fn scope_to_cwd_outside_a_git_repository_fails_for_editor_only() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
+        let err = resolve_with(tmp.path(), &SessionOptions::default(), SessionSettings::default(), &editor)
+            .expect_err("editor outside git must fail");
+        assert!(err.to_string().contains("not inside a git work tree"), "{err}");
+
+        let scout = defaults(None, PolicyProfile::Editor, true);
+        let resolved = resolve_with(tmp.path(), &SessionOptions::default(), SessionSettings::default(), &scout)
+            .expect("scout does not need a repository");
+        assert!(resolved.scope_paths.is_empty());
     }
 }

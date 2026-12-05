@@ -6,11 +6,11 @@
 
 use std::process::ExitCode;
 
-use workbee_acp::{AcpAgent, StdioShim};
+use workbee_acp::{AcpAgent, AcpDefaults, StdioShim};
 use workbee_mcp::OrchestratorMcpServer;
 
 /// Serves ACP v1 over stdin/stdout until the client disconnects.
-pub async fn run_acp() -> ExitCode {
+pub async fn run_acp(defaults: AcpDefaults) -> ExitCode {
     let context = match crate::context::RuntimeContext::load(None) {
         Ok(context) => context,
         Err(err) => return config_failure(err),
@@ -19,7 +19,7 @@ pub async fn run_acp() -> ExitCode {
         Ok(launcher) => launcher,
         Err(err) => return self_exec_failure(err),
     };
-    let agent = AcpAgent::with_launcher(context.config().clone(), launcher);
+    let agent = AcpAgent::with_launcher(context.config().clone(), launcher).with_defaults(defaults);
     match StdioShim::new(agent).run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

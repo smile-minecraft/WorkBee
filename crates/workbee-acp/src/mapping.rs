@@ -83,8 +83,31 @@ pub fn telemetry_meta(
         "cacheMisses".to_string(),
         json!(summary.broker_read_cache_misses),
     );
+    telemetry.insert("tokens".to_string(), json!(summary.tokens));
+    telemetry.insert("budget".to_string(), json!(resolved.budget));
     telemetry.insert("clampedFields".to_string(), json!(resolved.clamped));
+    telemetry.insert(
+        "ignoredDirectives".to_string(),
+        json!(resolved.ignored_directives),
+    );
     telemetry.insert("mcpServers".to_string(), json!(resolved.mcp_servers));
+    // Tracking data is echoed verbatim and only when present, so a caller without an external
+    // work tracker sees no placeholder fields.
+    if let Some(work_id) = resolved.work_id.as_ref() {
+        telemetry.insert("workId".to_string(), json!(work_id));
+    }
+    if let Some(project_id) = resolved.project_id.as_ref() {
+        telemetry.insert("projectId".to_string(), json!(project_id));
+    }
+    if !resolved.tags.is_empty() {
+        telemetry.insert("tags".to_string(), json!(resolved.tags));
+    }
+    if let Some(commit) = status.base_commit.as_ref() {
+        telemetry.insert("baseCommit".to_string(), json!(commit));
+    }
+    if let Some(commit) = status.completed_commit.as_ref() {
+        telemetry.insert("completedCommit".to_string(), json!(commit));
+    }
     if let Some(path) = status.worktree_path.as_ref() {
         telemetry.insert(
             "worktreePath".to_string(),
@@ -150,10 +173,12 @@ mod tests {
         ResolvedSession {
             cwd: PathBuf::from("/tmp"),
             profile: PolicyProfile::Editor,
+            budget: workbee_core::Budget::Deep,
             scope_paths: vec!["src/**".to_string()],
             model: None,
             project_id: None,
             work_id: None,
+            tags: workbee_core::Tags::new(),
             skills: Vec::new(),
             use_worktree: true,
             keep_worktree: false,
@@ -161,6 +186,7 @@ mod tests {
             timeout_secs: 30,
             max_context_tokens: 2_000,
             clamped: vec!["maxSteps".to_string()],
+            ignored_directives: Vec::new(),
             mcp_servers: 1,
         }
     }

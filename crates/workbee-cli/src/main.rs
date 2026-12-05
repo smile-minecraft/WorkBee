@@ -18,8 +18,10 @@ mod serve;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
+use workbee_acp::AcpDefaults;
+use workbee_core::PolicyProfile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,8 +42,58 @@ struct Cli {
     #[arg(long)]
     broker: bool,
 
+    /// ACP mode only: profile a session starts with when `session/new` names none.
+    ///
+    /// Without this flag (and without `_meta.workbee.profile`) sessions fail closed to `scout`.
+    #[arg(long, value_enum, env = "WORKBEE_DEFAULT_PROFILE")]
+    default_profile: Option<ProfileFlag>,
+
+    /// ACP mode only: highest profile any session of this process may reach.
+    ///
+    /// Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`.
+    /// Pass `scout` to register a strictly read-only agent.
+    #[arg(long, value_enum, env = "WORKBEE_MAX_PROFILE", default_value = "editor")]
+    max_profile: ProfileFlag,
+
+    /// ACP mode only: lock `editor` writes to the session `cwd` when no `scopePaths` are given.
+    #[arg(long, env = "WORKBEE_SCOPE_TO_CWD")]
+    scope_to_cwd: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+/// Policy profile accepted on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProfileFlag {
+    /// Read-only workspace access and read-only presets.
+    Scout,
+    /// Read-only workspace access plus allowlisted verification presets.
+    Verifier,
+    /// Isolated git worktree writes inside `scopePaths`.
+    Editor,
+}
+
+impl From<ProfileFlag> for PolicyProfile {
+    fn from(value: ProfileFlag) -> Self {
+        match value {
+            ProfileFlag::Scout => PolicyProfile::Scout,
+            ProfileFlag::Verifier => PolicyProfile::Verifier,
+            ProfileFlag::Editor => PolicyProfile::Editor,
+        }
+    }
+}
+
+impl Cli {
+    /// ACP launch defaults, validated so a default can never exceed the ceiling.
+    fn acp_defaults(&self) -> Result<AcpDefaults, String> {
+        AcpDefaults::new(
+            self.default_profile.map(Into::into),
+            self.max_profile.into(),
+            self.scope_to_cwd,
+        )
+        .map_err(|err| err.to_string())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -79,11 +131,68 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
-        None => run_async(serve::run_acp()),
+        None => match cli.acp_defaults() {
+            Ok(defaults) => run_async(serve::run_acp(defaults)),
+            Err(err) => {
+                eprintln!("workbee: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Mcp) => run_async(serve::run_mcp()),
         Some(Commands::Init { data_dir, force }) => init::run(data_dir, force),
         Some(Commands::Doctor) => doctor::run(),
         Some(Commands::Gc) => gc::run(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_flags_default_to_fail_closed_scout_with_an_editor_ceiling() {
+        let cli = Cli::try_parse_from(["workbee"]).expect("parse");
+        let defaults = cli.acp_defaults().expect("defaults");
+        assert_eq!(defaults, AcpDefaults::default());
+        assert_eq!(defaults.default_profile(), PolicyProfile::Scout);
+        assert_eq!(defaults.max_profile(), PolicyProfile::Editor);
+        assert!(!defaults.scope_to_cwd());
+    }
+
+    #[test]
+    fn acp_flags_parse_profiles_and_scope_lock() {
+        let cli = Cli::try_parse_from([
+            "workbee",
+            "--default-profile",
+            "verifier",
+            "--max-profile",
+            "verifier",
+            "--scope-to-cwd",
+        ])
+        .expect("parse");
+        let defaults = cli.acp_defaults().expect("defaults");
+        assert_eq!(defaults.default_profile(), PolicyProfile::Verifier);
+        assert_eq!(defaults.max_profile(), PolicyProfile::Verifier);
+        assert!(defaults.scope_to_cwd());
+    }
+
+    #[test]
+    fn a_default_profile_above_the_ceiling_is_rejected() {
+        let cli = Cli::try_parse_from([
+            "workbee",
+            "--default-profile",
+            "editor",
+            "--max-profile",
+            "scout",
+        ])
+        .expect("parse");
+        let err = cli.acp_defaults().expect_err("must be rejected");
+        assert!(err.contains("--max-profile"), "{err}");
+    }
+
+    #[test]
+    fn unknown_profiles_are_rejected_by_the_parser() {
+        assert!(Cli::try_parse_from(["workbee", "--default-profile", "admin"]).is_err());
     }
 }
 
