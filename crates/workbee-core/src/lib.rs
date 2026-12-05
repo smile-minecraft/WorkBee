@@ -19,7 +19,7 @@ pub mod transcript;
 
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
-    ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides, LimitsConfig, LoadedConfig,
+    AcpConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides, LimitsConfig, LoadedConfig,
     MissingDataDirPolicy, PresetsConfig, RetentionConfig, RulesConfig, StorageConfig,
     TranscriptsMode, WorkbeeConfig, expand_tilde,
 };

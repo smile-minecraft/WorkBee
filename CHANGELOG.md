@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`[acp]` in `config.toml`.** `default_profile`, `max_profile`, `scope_to_cwd` and `keep_worktree` set the ACP launch defaults in the config file. The launch flags and `WORKBEE_*` variables still work and override the file for one registration. `workbee init` writes the section.
+- **`--keep-worktree` (`WORKBEE_KEEP_WORKTREE`).** Generic ACP clients that send no `_meta.workbee` can now keep the `editor` worktree after the turn instead of losing its changes. `_meta.workbee.keepWorktree` still wins when sent.
+- **Plain-text hand-off for `editor` turns.** After each `editor` turn the agent sends a final message with the worktree path, branch, base and completed commit, and the changed files against the base, or says that the changes were discarded and how to keep them. Clients that ignore `_meta.telemetry` now see where the work is.
+
+### Changed
+
+- **Prompt directives no longer need to open the prompt.** The first `<!-- workbee: {...} -->` that opens a line outside fenced code blocks is parsed, so a directive still applies when an orchestrator prepends its own instructions. The non-escalation rules are unchanged.
+- `--scope-to-cwd` accepts an optional value (`--scope-to-cwd=false`) so a registration can turn off a `config.toml` setting.
+
 ## 0.1.1 - 2026-12-05
 
 ### Added

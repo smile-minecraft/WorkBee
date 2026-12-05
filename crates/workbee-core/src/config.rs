@@ -51,6 +51,7 @@ pub struct WorkbeeConfig {
     pub rules: RulesConfig,
     pub storage: StorageConfig,
     pub presets: PresetsConfig,
+    pub acp: AcpConfig,
     pub mcp: McpConfig,
 }
 
@@ -198,6 +199,35 @@ pub struct PresetsConfig {
     pub verifier: Vec<String>,
 }
 
+/// Launch defaults for ACP mode (`[acp]`).
+///
+/// Generic ACP clients cannot send `_meta.workbee`, so these settings decide what a session
+/// starts with. `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (and
+/// their `WORKBEE_*` environment variables) override the matching key for one registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpConfig {
+    /// Profile a session starts with when the client names none.
+    pub default_profile: PolicyProfile,
+    /// Highest profile any session may reach, including through `session/set_config_option`.
+    pub max_profile: PolicyProfile,
+    /// Lock `editor` writes to the session `cwd` when no `scopePaths` are given.
+    pub scope_to_cwd: bool,
+    /// Keep an `editor` worktree after the turn so the caller can review and merge it.
+    pub keep_worktree: bool,
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: PolicyProfile::Scout,
+            max_profile: PolicyProfile::Editor,
+            scope_to_cwd: false,
+            keep_worktree: false,
+        }
+    }
+}
+
 /// Injectable environment inputs used for deterministic configuration resolution in tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EnvOverrides {
@@ -323,6 +353,28 @@ mod tests {
     use super::*;
     use crate::budget::{Budget, BudgetLimits};
     use tempfile::tempdir;
+
+    #[test]
+    fn acp_section_defaults_to_fail_closed_scout_and_parses_overrides() {
+        assert_eq!(WorkbeeConfig::default().acp, AcpConfig::default());
+        assert_eq!(AcpConfig::default().default_profile, PolicyProfile::Scout);
+        assert_eq!(AcpConfig::default().max_profile, PolicyProfile::Editor);
+
+        let parsed: WorkbeeConfig = toml::from_str(
+            "[acp]\ndefault_profile = \"editor\"\nscope_to_cwd = true\nkeep_worktree = true\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed.acp,
+            AcpConfig {
+                default_profile: PolicyProfile::Editor,
+                max_profile: PolicyProfile::Editor,
+                scope_to_cwd: true,
+                keep_worktree: true,
+            }
+        );
+        assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
+    }
 
     #[test]
     fn defaults_match_spec_section_8_1() {

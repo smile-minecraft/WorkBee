@@ -1,7 +1,9 @@
 //! Optional, non-escalating `<!-- workbee: {...} -->` prompt directive.
 //!
-//! Generic ACP orchestrators cannot send `_meta.workbee`, so a prompt may start with one HTML
-//! comment that carries per-task tracking data. The directive is a *narrowing-only* channel:
+//! Generic ACP orchestrators cannot send `_meta.workbee`, so a prompt may carry one HTML comment,
+//! on a line of its own outside code fences, with per-task tracking data. It does not have to be
+//! the first line: orchestrators often prepend their own instructions to the task. The directive
+//! is a *narrowing-only* channel:
 //!
 //! - it may set tracking tags (`tags`, `workId`, `projectId`), request explicit `skills`, and
 //!   narrow `scopePaths` to a subset of what the session already allows;
@@ -50,9 +52,9 @@ pub struct PromptDirective {
 pub struct ParsedPrompt {
     /// Prompt text with the directive removed.
     pub text: String,
-    /// Directive found at the start of the prompt, if any parsed.
+    /// Directive the prompt carried, if one parsed.
     pub directive: Option<PromptDirective>,
-    /// Problems that made a directive-looking prefix stay plain text.
+    /// Problems that made a directive-looking comment stay plain text.
     pub warnings: Vec<String>,
 }
 
@@ -66,30 +68,28 @@ impl ParsedPrompt {
     }
 }
 
-/// Splits a leading `<!-- workbee: {...} -->` directive off `prompt`.
+/// Splits the first `<!-- workbee: {...} -->` directive off `prompt`.
 ///
-/// Only a comment at the very start (after whitespace) whose body starts with `workbee:` is a
-/// directive. Any other comment, an unterminated or oversized one, or a body that is not a JSON
-/// object leaves the prompt untouched.
+/// The directive must open a line (only whitespace before `<!--`) outside fenced code blocks, so
+/// it still applies when an orchestrator prepends its own instructions to the task. Only the
+/// first such comment is considered: if it is unterminated, oversized, or not a JSON object, the
+/// prompt is forwarded untouched with a warning. Comments elsewhere in a line are plain text.
 pub fn parse_prompt(prompt: &str) -> ParsedPrompt {
-    let leading = prompt.trim_start();
-    let Some(after_open) = leading.strip_prefix(OPEN) else {
+    let Some(open_offset) = find_directive_start(prompt) else {
         return ParsedPrompt::plain(prompt, Vec::new());
     };
-    let body_start = after_open.trim_start();
-    let Some(json_and_rest) = body_start.strip_prefix(KEYWORD) else {
+    let after_open = &prompt[open_offset + OPEN.len()..];
+    let Some(json_and_rest) = after_open.trim_start().strip_prefix(KEYWORD) else {
         return ParsedPrompt::plain(prompt, Vec::new());
     };
 
-    // Measure from the comment start so the size bound covers the whole directive.
-    let open_offset = leading.len() - after_open.len() - OPEN.len();
     let Some(close_rel) = json_and_rest.find(CLOSE) else {
         return ParsedPrompt::plain(
             prompt,
             vec!["workbee directive is not terminated with `-->`; kept as plain text".to_string()],
         );
     };
-    let directive_end = leading.len() - json_and_rest.len() + close_rel + CLOSE.len();
+    let directive_end = prompt.len() - json_and_rest.len() + close_rel + CLOSE.len();
     if directive_end - open_offset > MAX_DIRECTIVE_BYTES {
         return ParsedPrompt::plain(
             prompt,
@@ -118,10 +118,79 @@ pub fn parse_prompt(prompt: &str) -> ParsedPrompt {
         }
     };
 
+    let before = prompt[..open_offset].trim();
+    let after = prompt[directive_end..].trim();
+    let text = match (before.is_empty(), after.is_empty()) {
+        (true, _) => after.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before}\n{after}"),
+    };
     ParsedPrompt {
-        text: leading[directive_end..].trim().to_string(),
+        text,
         directive: Some(directive_from_object(&object)),
         warnings: Vec::new(),
+    }
+}
+
+/// Byte offset of the `<!--` that opens the first directive candidate, if any.
+///
+/// A candidate is a line whose first non-whitespace text is `<!--` followed (after optional
+/// whitespace, possibly on the next lines) by `workbee:`. Lines inside ``` or ~~~ fences are
+/// skipped, so an example directive quoted in a code block is never applied.
+fn find_directive_start(prompt: &str) -> Option<usize> {
+    let mut fence: Option<Fence> = None;
+    let mut line_start = 0;
+    for line in prompt.split_inclusive('\n') {
+        let offset = line_start;
+        line_start += line.len();
+        let trimmed = line.trim_start();
+        if let Some(open) = fence {
+            if open.is_closed_by(trimmed) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = Fence::opened_by(trimmed) {
+            fence = Some(opened);
+            continue;
+        }
+        if !trimmed.starts_with(OPEN) {
+            continue;
+        }
+        let open_offset = offset + (line.len() - trimmed.len());
+        if prompt[open_offset + OPEN.len()..]
+            .trim_start()
+            .starts_with(KEYWORD)
+        {
+            return Some(open_offset);
+        }
+    }
+    None
+}
+
+/// An open fenced code block, following the CommonMark fence rules.
+#[derive(Debug, Clone, Copy)]
+struct Fence {
+    marker: char,
+    len: usize,
+}
+
+impl Fence {
+    /// A fence opens with three or more backticks or tildes; a backtick fence's info string may
+    /// not contain a backtick, so inline code such as ```` ```x``` ```` does not open one.
+    fn opened_by(line: &str) -> Option<Self> {
+        let marker = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let len = line.chars().take_while(|c| *c == marker).count();
+        if len < 3 || (marker == '`' && line[len..].contains('`')) {
+            return None;
+        }
+        Some(Self { marker, len })
+    }
+
+    /// A fence closes with at least as many of the same marker and nothing else on the line.
+    fn is_closed_by(self, line: &str) -> bool {
+        let len = line.chars().take_while(|c| *c == self.marker).count();
+        len >= self.len && line[len..].trim().is_empty()
     }
 }
 
@@ -395,6 +464,89 @@ mod tests {
             assert!(parsed.directive.is_none());
             assert!(parsed.warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn a_directive_after_orchestrator_preamble_is_parsed() {
+        let parsed = parse_prompt(
+            "<t3_code_instructions>\nAct as the editor.\n</t3_code_instructions>\n\n  \
+             <!-- workbee: {\"workId\":\"W-7\"} -->\nFix the login bug.",
+        );
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(
+            parsed.directive.expect("directive").work_id.as_deref(),
+            Some("W-7")
+        );
+        assert_eq!(
+            parsed.text,
+            "<t3_code_instructions>\nAct as the editor.\n</t3_code_instructions>\nFix the login bug."
+        );
+    }
+
+    #[test]
+    fn a_directive_after_a_preamble_keeps_its_safety_checks() {
+        let parsed = parse_prompt("Preamble.\n<!-- workbee: {\"profile\":\"editor\"} -->\ngo");
+        let directive = parsed.directive.expect("directive");
+        assert_eq!(directive.ignored.len(), 1);
+        let prompt = "Preamble.\n<!-- workbee: {not json} -->\ngo";
+        let parsed = parse_prompt(prompt);
+        assert!(parsed.directive.is_none());
+        assert_eq!(parsed.text, prompt);
+        assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn directives_inside_code_fences_are_never_applied() {
+        for prompt in [
+            "Example:\n```\n<!-- workbee: {\"workId\":\"W\"} -->\n```\ngo",
+            "~~~md\n<!-- workbee: {\"workId\":\"W\"} -->\n~~~",
+            "```\nunterminated\n<!-- workbee: {\"workId\":\"W\"} -->",
+        ] {
+            let parsed = parse_prompt(prompt);
+            assert!(parsed.directive.is_none(), "{prompt}");
+            assert_eq!(parsed.text, prompt);
+            assert!(parsed.warnings.is_empty());
+        }
+        let parsed = parse_prompt(
+            "```\n<!-- workbee: {\"workId\":\"A\"} -->\n```\n<!-- workbee: {\"workId\":\"B\"} -->\ngo",
+        );
+        assert_eq!(
+            parsed.directive.expect("directive").work_id.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            parsed.text,
+            "```\n<!-- workbee: {\"workId\":\"A\"} -->\n```\ngo"
+        );
+    }
+
+    #[test]
+    fn fences_follow_commonmark_length_and_closing_rules() {
+        // Inline code on its own line does not open a fence.
+        let parsed = parse_prompt("```x```\n<!-- workbee: {\"workId\":\"W\"} -->\ngo");
+        assert_eq!(
+            parsed.directive.expect("directive").work_id.as_deref(),
+            Some("W")
+        );
+        // A shorter or annotated inner fence does not close a longer outer one.
+        for prompt in [
+            "````\n```\n<!-- workbee: {\"workId\":\"W\"} -->\n```\n````",
+            "```\n``` not a close\n<!-- workbee: {\"workId\":\"W\"} -->\n```",
+            "~~~\n```\n<!-- workbee: {\"workId\":\"W\"} -->\n~~~",
+        ] {
+            let parsed = parse_prompt(prompt);
+            assert!(parsed.directive.is_none(), "{prompt}");
+            assert_eq!(parsed.text, prompt);
+        }
+        let parsed = parse_prompt("````\nx\n`````\n<!-- workbee: {\"workId\":\"W\"} -->\ngo");
+        assert!(parsed.directive.is_some(), "a longer run closes the fence");
+    }
+
+    #[test]
+    fn a_directive_at_the_end_of_the_prompt_is_stripped() {
+        let parsed = parse_prompt("Fix it.\n<!-- workbee: {\"workId\":\"W\"} -->\n");
+        assert_eq!(parsed.text, "Fix it.");
+        assert!(parsed.directive.is_some());
     }
 
     #[test]

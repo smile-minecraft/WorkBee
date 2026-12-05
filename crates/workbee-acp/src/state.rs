@@ -638,7 +638,11 @@ mod tests {
     fn config_changes_re_resolve_and_respect_the_profile_ceiling() {
         let tmp = tempdir_in("/tmp").expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
-        let defaults = AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
+        let defaults = AcpDefaults::new(workbee_core::AcpConfig {
+            max_profile: PolicyProfile::Verifier,
+            ..workbee_core::AcpConfig::default()
+        })
+        .expect("defaults");
         let state = ConnectionState::with_defaults(
             WorkbeeConfig::default(),
             BrokerLauncher::new(runtime),

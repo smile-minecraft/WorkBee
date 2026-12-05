@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
-use workbee_acp::AcpDefaults;
+use workbee_acp::AcpOverrides;
 use workbee_core::PolicyProfile;
 
 #[derive(Debug, Parser)]
@@ -44,30 +44,45 @@ struct Cli {
 
     /// ACP mode only: profile a session starts with when `session/new` names none.
     ///
-    /// Without this flag (and without `_meta.workbee.profile`) sessions fail closed to `scout`.
+    /// Overrides `[acp] default_profile` in config.toml (default `scout`, fail closed).
     #[arg(long, value_enum, env = "WORKBEE_DEFAULT_PROFILE")]
     default_profile: Option<ProfileFlag>,
 
     /// ACP mode only: highest profile any session of this process may reach.
     ///
     /// Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`.
-    /// Pass `scout` to register a strictly read-only agent.
-    #[arg(
-        long,
-        value_enum,
-        env = "WORKBEE_MAX_PROFILE",
-        default_value = "editor"
-    )]
-    max_profile: ProfileFlag,
+    /// Pass `scout` to register a strictly read-only agent. Overrides `[acp] max_profile` in
+    /// config.toml (default `editor`).
+    #[arg(long, value_enum, env = "WORKBEE_MAX_PROFILE")]
+    max_profile: Option<ProfileFlag>,
 
     /// ACP mode only: lock `editor` writes to the session `cwd` when no `scopePaths` are given.
+    ///
+    /// Overrides `[acp] scope_to_cwd` in config.toml; `--scope-to-cwd=false` turns it off.
     #[arg(
         long,
         env = "WORKBEE_SCOPE_TO_CWD",
-        action = clap::ArgAction::SetTrue,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    scope_to_cwd: bool,
+    scope_to_cwd: Option<bool>,
+
+    /// ACP mode only: keep the `editor` worktree after each turn so the caller can merge it.
+    ///
+    /// The turn's final message names the worktree, branch, and changed files. Retained
+    /// worktrees are reclaimed after `stale_worktree_ttl_mins`. Overrides `[acp] keep_worktree`
+    /// in config.toml; `--keep-worktree=false` turns it off.
+    #[arg(
+        long,
+        env = "WORKBEE_KEEP_WORKTREE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    keep_worktree: Option<bool>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -95,14 +110,14 @@ impl From<ProfileFlag> for PolicyProfile {
 }
 
 impl Cli {
-    /// ACP launch defaults, validated so a default can never exceed the ceiling.
-    fn acp_defaults(&self) -> Result<AcpDefaults, String> {
-        AcpDefaults::new(
-            self.default_profile.map(Into::into),
-            self.max_profile.into(),
-            self.scope_to_cwd,
-        )
-        .map_err(|err| err.to_string())
+    /// ACP launch flags; each one overrides the matching `[acp]` key of config.toml.
+    fn acp_overrides(&self) -> AcpOverrides {
+        AcpOverrides {
+            default_profile: self.default_profile.map(Into::into),
+            max_profile: self.max_profile.map(Into::into),
+            scope_to_cwd: self.scope_to_cwd,
+            keep_worktree: self.keep_worktree,
+        }
     }
 }
 
@@ -141,13 +156,7 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
-        None => match cli.acp_defaults() {
-            Ok(defaults) => run_async(serve::run_acp(defaults)),
-            Err(err) => {
-                eprintln!("workbee: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        None => run_async(serve::run_acp(cli.acp_overrides())),
         Some(Commands::Mcp) => run_async(serve::run_mcp()),
         Some(Commands::Init { data_dir, force }) => init::run(data_dir, force),
         Some(Commands::Doctor) => doctor::run(),
@@ -172,46 +181,99 @@ fn run_async(mode: impl std::future::Future<Output = ExitCode>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workbee_acp::AcpDefaults;
+    use workbee_core::AcpConfig;
+
+    fn resolve(args: &[&str], config: &AcpConfig) -> Result<AcpDefaults, String> {
+        let cli = Cli::try_parse_from(args).map_err(|err| err.to_string())?;
+        AcpDefaults::resolve(config, cli.acp_overrides()).map_err(|err| err.to_string())
+    }
 
     #[test]
     fn acp_flags_default_to_fail_closed_scout_with_an_editor_ceiling() {
-        let cli = Cli::try_parse_from(["workbee"]).expect("parse");
-        let defaults = cli.acp_defaults().expect("defaults");
+        let defaults = resolve(&["workbee"], &AcpConfig::default()).expect("defaults");
         assert_eq!(defaults, AcpDefaults::default());
         assert_eq!(defaults.default_profile(), PolicyProfile::Scout);
         assert_eq!(defaults.max_profile(), PolicyProfile::Editor);
         assert!(!defaults.scope_to_cwd());
+        assert!(!defaults.keep_worktree());
     }
 
     #[test]
-    fn acp_flags_parse_profiles_and_scope_lock() {
-        let cli = Cli::try_parse_from([
-            "workbee",
-            "--default-profile",
-            "verifier",
-            "--max-profile",
-            "verifier",
-            "--scope-to-cwd",
-        ])
-        .expect("parse");
-        let defaults = cli.acp_defaults().expect("defaults");
+    fn acp_flags_parse_profiles_scope_lock_and_worktree_retention() {
+        let defaults = resolve(
+            &[
+                "workbee",
+                "--default-profile",
+                "verifier",
+                "--max-profile",
+                "verifier",
+                "--scope-to-cwd",
+                "--keep-worktree",
+            ],
+            &AcpConfig::default(),
+        )
+        .expect("defaults");
         assert_eq!(defaults.default_profile(), PolicyProfile::Verifier);
         assert_eq!(defaults.max_profile(), PolicyProfile::Verifier);
         assert!(defaults.scope_to_cwd());
+        assert!(defaults.keep_worktree());
+    }
+
+    #[test]
+    fn config_file_supplies_defaults_that_flags_override() {
+        let config = AcpConfig {
+            default_profile: PolicyProfile::Editor,
+            max_profile: PolicyProfile::Editor,
+            scope_to_cwd: true,
+            keep_worktree: true,
+        };
+        let from_config = resolve(&["workbee"], &config).expect("defaults");
+        assert_eq!(from_config.default_profile(), PolicyProfile::Editor);
+        assert!(from_config.scope_to_cwd());
+        assert!(from_config.keep_worktree());
+
+        let overridden = resolve(
+            &[
+                "workbee",
+                "--max-profile",
+                "scout",
+                "--default-profile",
+                "scout",
+                "--scope-to-cwd=false",
+                "--keep-worktree=false",
+            ],
+            &config,
+        )
+        .expect("defaults");
+        assert_eq!(overridden.default_profile(), PolicyProfile::Scout);
+        assert_eq!(overridden.max_profile(), PolicyProfile::Scout);
+        assert!(!overridden.scope_to_cwd());
+        assert!(!overridden.keep_worktree());
     }
 
     #[test]
     fn a_default_profile_above_the_ceiling_is_rejected() {
-        let cli = Cli::try_parse_from([
-            "workbee",
-            "--default-profile",
-            "editor",
-            "--max-profile",
-            "scout",
-        ])
-        .expect("parse");
-        let err = cli.acp_defaults().expect_err("must be rejected");
+        let err = resolve(
+            &[
+                "workbee",
+                "--default-profile",
+                "editor",
+                "--max-profile",
+                "scout",
+            ],
+            &AcpConfig::default(),
+        )
+        .expect_err("must be rejected");
         assert!(err.contains("--max-profile"), "{err}");
+
+        let config = AcpConfig {
+            default_profile: PolicyProfile::Editor,
+            ..AcpConfig::default()
+        };
+        let err = resolve(&["workbee", "--max-profile", "verifier"], &config)
+            .expect_err("a flag ceiling also bounds the config default");
+        assert!(err.contains("[acp]"), "{err}");
     }
 
     #[test]

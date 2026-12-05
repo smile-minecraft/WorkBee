@@ -6,14 +6,24 @@
 
 use std::process::ExitCode;
 
-use workbee_acp::{AcpAgent, AcpDefaults, StdioShim};
+use workbee_acp::{AcpAgent, AcpDefaults, AcpOverrides, StdioShim};
 use workbee_mcp::OrchestratorMcpServer;
 
 /// Serves ACP v1 over stdin/stdout until the client disconnects.
-pub async fn run_acp(defaults: AcpDefaults) -> ExitCode {
+///
+/// Launch defaults come from the `[acp]` section of config.toml, with `overrides` (launch flags
+/// and their environment variables) taking precedence.
+pub async fn run_acp(overrides: AcpOverrides) -> ExitCode {
     let context = match crate::context::RuntimeContext::load(None) {
         Ok(context) => context,
         Err(err) => return config_failure(err),
+    };
+    let defaults = match AcpDefaults::resolve(&context.config().acp, overrides) {
+        Ok(defaults) => defaults,
+        Err(err) => {
+            eprintln!("workbee: {err}");
+            return ExitCode::FAILURE;
+        }
     };
     let launcher = match context.launcher() {
         Ok(launcher) => launcher,

@@ -72,7 +72,7 @@ T3 Code 通过 stdio 使用 ACP v1 协议。配置自定义代理指向不带参
 }
 ```
 
-代理会返回 `agentInfo { name: "workbee", version }`，默认将每个会话设为失败关闭的 `scout` 配置，按步通过 `session/update` 流式输出进度，并立即响应 `session/cancel`。通用 ACP 客户端可通过 `--default-profile`、`--max-profile` 与 `--scope-to-cwd`（或环境变量 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`）注册多个角色分身，借助 `session/set_config_option` 切换 `profile` 与 `budget`（`quick`、`standard`、`deep`），或在提示词开头使用不具提权能力的 `<!-- workbee: {...} -->` 前导标记传递追踪字段与收窄写入范围。`_meta.workbee` 支持 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens` 与 `timeoutSecs`；所有上限均受 `config.toml` 约束，任何收窄都会记录在 `_meta.telemetry.clampedFields` 中返回。
+代理会返回 `agentInfo { name: "workbee", version }`，默认将每个会话设为失败关闭的 `scout` 配置，按步通过 `session/update` 流式输出进度，并立即响应 `session/cancel`。通用 ACP 客户端的启动默认值写在 `config.toml` 的 `[acp]` 区段（`default_profile`、`max_profile`、`scope_to_cwd`、`keep_worktree`），也可以用 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`（或环境变量 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`）按注册覆盖，借此注册多个角色分身，借助 `session/set_config_option` 切换 `profile` 与 `budget`（`quick`、`standard`、`deep`），或在提示词中独占一行放置不具提权能力的 `<!-- workbee: {...} -->` 标记传递追踪字段与收窄写入范围（即使编排器在前面加入了自己的指令也有效）。每次 `editor` 回合结束时，代理还会以纯文本报告改动所在位置：保留的 worktree、分支、commit 与变更文件。`_meta.workbee` 支持 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens` 与 `timeoutSecs`；所有上限均受 `config.toml` 约束，任何收窄都会记录在 `_meta.telemetry.clampedFields` 中返回。
 
 完整的多分身注册示例（`workbee-scout` / `workbee-verifier` / `workbee-editor`）、单入口动态切换配置、前导标记收窄规则以及 ACP 与 `bee_spawn` MCP 的选用时机，请参阅英文[集成指南](docs/integration.md)。
 
@@ -111,7 +111,7 @@ WorkBee 自身零外部依赖，不会读写任何外部工单系统数据库。
 - `WORKBEE_CONFIG` 覆盖默认配置文件路径（`~/.config/workbee/config.toml`）。
 - `WORKBEE_DATA_DIR` 覆盖 `config.toml` 中的 `storage.data_dir`（两者均未设置时回退到 `~/.workbee`）。
 - `WORKBEE_RUNTIME_DIR` 覆盖存放 `broker.sock` 和 `broker.lock` 的 `/tmp/workbee-<uid>`。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE` 与 `WORKBEE_SCOPE_TO_CWD` 用于配置 ACP 启动默认值（对应 `--default-profile`、`--max-profile`、`--scope-to-cwd`）。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` 与 `WORKBEE_KEEP_WORKTREE` 会覆盖 `config.toml` 中 `[acp]` 的 ACP 启动默认值（对应 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`）。
 - `config.toml` 中的 `[budgets.quick]`、`[budgets.standard]` 与 `[budgets.deep]` 可覆盖内置预算比例（`1/4`、`1/2`、`1x`），且始终受 `[limits]` 夹限。
 - `config.toml` 中的 `[mcp.servers.<name>]` 让工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 调用该 stdio MCP 服务器的工具，并按角色过滤。只有本机管理员能声明服务器，详见[下游 MCP 服务器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 仓库根目录的 `.workbee/RULES.md` 用于提供简明且带哈希版本的工蜂规则（上限 1,500 tokens）。默认不会自动将 `AGENTS.md` 或 `skills/` 目录载入共享前缀。

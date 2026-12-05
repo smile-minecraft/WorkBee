@@ -40,7 +40,8 @@ use workbee_broker::{
     FixedMemoryProbe, RuntimePaths,
 };
 use workbee_core::{
-    MissingDataDirPolicy, PolicyProfile, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
+    AcpConfig, MissingDataDirPolicy, PolicyProfile, RetentionConfig, StopReason, StorageLayout,
+    WorkbeeConfig,
 };
 
 const STEP: Duration = Duration::from_secs(20);
@@ -50,6 +51,9 @@ const HOLD: &str = "hold";
 
 /// Prompt that finishes on its own after a short delay, so a cancellation has to win the race.
 const SLOW: &str = "slow";
+
+/// Prompt that makes the scripted runner edit `README.md` and add `NOTE.md` in its worktree.
+const EDIT_FILES: &str = "edit files";
 
 /// Ceiling values deliberately far below the built-in defaults so clamping is observable.
 fn strict_config() -> WorkbeeConfig {
@@ -184,6 +188,14 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("cancelled by the ACP client".to_string()),
                 telemetry_summary: None,
             });
+        }
+        if task.prompt == EDIT_FILES {
+            let worktree = task
+                .worktree_path
+                .as_deref()
+                .expect("an editor turn runs in a worktree");
+            std::fs::write(worktree.join("README.md"), "edited\n").expect("edit readme");
+            std::fs::write(worktree.join("NOTE.md"), "new\n").expect("add note");
         }
         // Long enough for the ACP layer to observe the running state, short enough for tests.
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1423,8 +1435,13 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
     std::fs::create_dir_all(repo.join("pkg")).expect("pkg dir");
     let plain = harness.workspace();
     let runner = Arc::clone(&harness.runner);
-    let defaults = AcpDefaults::new(Some(PolicyProfile::Editor), PolicyProfile::Editor, true)
-        .expect("defaults");
+    let defaults = AcpDefaults::new(AcpConfig {
+        default_profile: PolicyProfile::Editor,
+        max_profile: PolicyProfile::Editor,
+        scope_to_cwd: true,
+        keep_worktree: false,
+    })
+    .expect("defaults");
 
     let (response, outside_git) = with_client!(harness.agent_with(defaults), |cx| {
         let session = cx
@@ -1457,11 +1474,126 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
 }
 
 #[tokio::test]
+async fn a_generic_client_gets_kept_editor_changes_reported_in_plain_text() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    let defaults = AcpDefaults::new(AcpConfig {
+        default_profile: PolicyProfile::Editor,
+        max_profile: PolicyProfile::Editor,
+        scope_to_cwd: true,
+        keep_worktree: true,
+    })
+    .expect("defaults");
+    let agent = harness.agent_with(defaults);
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let cwd = repo.clone();
+    let (kept, discarded) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            // No `_meta`: the launch defaults alone must make the edit reachable.
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?;
+            let kept = cx
+                .send_request(text_prompt(&session.session_id, EDIT_FILES))
+                .block_task()
+                .await?;
+            // An explicit `_meta.workbee.keepWorktree` still wins over the launch default.
+            let session = cx
+                .send_request(
+                    NewSessionRequest::new(cwd)
+                        .meta(workbee_meta(json!({ "keepWorktree": false }))),
+                )
+                .block_task()
+                .await?;
+            let discarded = cx
+                .send_request(text_prompt(&session.session_id, EDIT_FILES))
+                .block_task()
+                .await?;
+            Ok::<_, acp::Error>((kept, discarded))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let kept_telemetry = telemetry(&kept);
+    let worktree = kept_telemetry["worktreePath"]
+        .as_str()
+        .unwrap_or_else(|| panic!("editor telemetry must name the worktree: {kept_telemetry}"));
+    assert_eq!(
+        std::fs::read_to_string(Path::new(worktree).join("NOTE.md")).expect("kept edit"),
+        "new\n"
+    );
+    let branch = kept_telemetry["branchName"].as_str().expect("branch");
+
+    let reports: Vec<String> = text_chunks(&sink.take())
+        .into_iter()
+        .filter(|text| text.starts_with("\n\nWorkBee editor result"))
+        .collect();
+    assert_eq!(
+        reports.len(),
+        2,
+        "one hand-off per editor turn: {reports:?}"
+    );
+    let report = &reports[0];
+    assert!(
+        report.contains(&format!("- worktree: {worktree}")),
+        "{report}"
+    );
+    assert!(report.contains(&format!("- branch: {branch}")), "{report}");
+    assert!(report.contains("  M README.md\n"), "{report}");
+    assert!(report.contains("  ? NOTE.md\n"), "{report}");
+    assert!(report.contains("not committed"), "{report}");
+    assert!(reports[1].contains("discarded"), "{}", reports[1]);
+    assert!(reports[1].contains("--keep-worktree"), "{}", reports[1]);
+
+    let discarded_worktree = telemetry(&discarded)["worktreePath"]
+        .as_str()
+        .map(PathBuf::from)
+        .expect("the discarded turn still names its worktree");
+    let deadline = Instant::now() + STEP;
+    while discarded_worktree.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !discarded_worktree.exists(),
+        "a worktree that is not kept must be removed"
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn set_config_option_switches_profile_and_budget_under_max_profile() {
     let harness = Harness::start().await;
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
-    let defaults = AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
+    let defaults = AcpDefaults::new(AcpConfig {
+        max_profile: PolicyProfile::Verifier,
+        ..AcpConfig::default()
+    })
+    .expect("defaults");
 
     let (session, switched, budget, escalate, meta_escalate, response) =
         with_client!(harness.agent_with(defaults), |cx| {

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use workbee_broker::protocol::SpawnTask;
 use workbee_broker::worktree::git_toplevel;
 use workbee_core::{
-    Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids, validate_tags,
+    AcpConfig, Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids, validate_tags,
 };
 
 use crate::error::AcpError;
@@ -37,74 +37,86 @@ const KNOWN_FIELDS: [&str; 12] = [
     "timeoutSecs",
 ];
 
-/// Process-wide launch defaults for ACP sessions (`--default-profile`, `--max-profile`,
-/// `--scope-to-cwd`).
+/// Process-wide launch defaults for ACP sessions.
 ///
-/// Generic ACP orchestrators cannot send `_meta.workbee`, so these flags let one binary be
-/// registered several times (for example `workbee-scout`, `workbee-editor`) with different
-/// starting points. They only ever *bound* what a session may do: the default profile must fit
-/// under the ceiling, and nothing a client sends can exceed the ceiling.
+/// Generic ACP orchestrators cannot send `_meta.workbee`, so these settings decide where a
+/// session starts. They come from the `[acp]` section of `config.toml`, and launch flags
+/// (`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`) override them so
+/// one binary can be registered several times (for example `workbee-scout`, `workbee-editor`).
+/// They only ever *bound* what a session may do: the default profile must fit under the ceiling,
+/// and nothing a client sends can exceed the ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpDefaults {
-    default_profile: Option<PolicyProfile>,
-    max_profile: PolicyProfile,
-    scope_to_cwd: bool,
+    launch: AcpConfig,
 }
 
 impl Default for AcpDefaults {
     /// Fail-closed `scout` start with room to switch up to `editor` via `session/set_config_option`.
     fn default() -> Self {
         Self {
-            default_profile: None,
-            max_profile: PolicyProfile::Editor,
-            scope_to_cwd: false,
+            launch: AcpConfig::default(),
         }
     }
 }
 
+/// Per-registration launch flags that override the `[acp]` section of `config.toml`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AcpOverrides {
+    pub default_profile: Option<PolicyProfile>,
+    pub max_profile: Option<PolicyProfile>,
+    pub scope_to_cwd: Option<bool>,
+    pub keep_worktree: Option<bool>,
+}
+
 impl AcpDefaults {
     /// Validates the launch defaults; a default profile above the ceiling is a startup error.
-    pub fn new(
-        default_profile: Option<PolicyProfile>,
-        max_profile: PolicyProfile,
-        scope_to_cwd: bool,
-    ) -> Result<Self, AcpError> {
-        if let Some(profile) = default_profile
-            && !profile.is_within(max_profile)
-        {
+    pub fn new(launch: AcpConfig) -> Result<Self, AcpError> {
+        if !launch.default_profile.is_within(launch.max_profile) {
             return Err(AcpError::LaunchFlags(format!(
-                "--default-profile {} exceeds --max-profile {}",
-                profile.as_str(),
-                max_profile.as_str()
+                "default profile {} exceeds max profile {} (check --default-profile, \
+                 --max-profile, and the [acp] section of config.toml)",
+                launch.default_profile.as_str(),
+                launch.max_profile.as_str()
             )));
         }
-        Ok(Self {
-            default_profile,
-            max_profile,
-            scope_to_cwd,
+        Ok(Self { launch })
+    }
+
+    /// Applies `overrides` on top of `config` and validates the result.
+    pub fn resolve(config: &AcpConfig, overrides: AcpOverrides) -> Result<Self, AcpError> {
+        Self::new(AcpConfig {
+            default_profile: overrides.default_profile.unwrap_or(config.default_profile),
+            max_profile: overrides.max_profile.unwrap_or(config.max_profile),
+            scope_to_cwd: overrides.scope_to_cwd.unwrap_or(config.scope_to_cwd),
+            keep_worktree: overrides.keep_worktree.unwrap_or(config.keep_worktree),
         })
     }
 
     /// Profile a session starts with when the client names none (`scout` unless configured).
     pub fn default_profile(&self) -> PolicyProfile {
-        self.default_profile.unwrap_or_default()
+        self.launch.default_profile
     }
 
     /// Highest profile any session may reach.
     pub fn max_profile(&self) -> PolicyProfile {
-        self.max_profile
+        self.launch.max_profile
     }
 
     /// Whether `editor` writes are locked to the session `cwd` when no scope is given.
     pub fn scope_to_cwd(&self) -> bool {
-        self.scope_to_cwd
+        self.launch.scope_to_cwd
+    }
+
+    /// Whether an `editor` worktree survives the turn when the client does not say otherwise.
+    pub fn keep_worktree(&self) -> bool {
+        self.launch.keep_worktree
     }
 
     /// Profiles a client may select, in increasing privilege order.
     pub fn allowed_profiles(&self) -> Vec<PolicyProfile> {
         PolicyProfile::ALL
             .into_iter()
-            .filter(|profile| profile.is_within(self.max_profile))
+            .filter(|profile| profile.is_within(self.launch.max_profile))
             .collect()
     }
 }
@@ -338,7 +350,10 @@ pub fn resolve_session(
                         .to_string(),
                 ));
             }
-            (true, options.keep_worktree.unwrap_or(false))
+            (
+                true,
+                options.keep_worktree.unwrap_or(defaults.keep_worktree()),
+            )
         }
         PolicyProfile::Scout | PolicyProfile::Verifier => {
             if options.use_worktree == Some(true) {
@@ -812,7 +827,13 @@ mod tests {
         max_profile: PolicyProfile,
         scope_to_cwd: bool,
     ) -> AcpDefaults {
-        AcpDefaults::new(default_profile, max_profile, scope_to_cwd).expect("defaults")
+        AcpDefaults::new(AcpConfig {
+            default_profile: default_profile.unwrap_or_default(),
+            max_profile,
+            scope_to_cwd,
+            keep_worktree: false,
+        })
+        .expect("defaults")
     }
 
     fn resolve_with(
@@ -841,8 +862,12 @@ mod tests {
 
     #[test]
     fn launch_defaults_reject_a_default_above_the_ceiling() {
-        let err = AcpDefaults::new(Some(PolicyProfile::Editor), PolicyProfile::Verifier, false)
-            .expect_err("must be rejected");
+        let err = AcpDefaults::new(AcpConfig {
+            default_profile: PolicyProfile::Editor,
+            max_profile: PolicyProfile::Verifier,
+            ..AcpConfig::default()
+        })
+        .expect_err("must be rejected");
         assert!(err.to_string().contains("--max-profile"));
         assert_eq!(
             defaults(None, PolicyProfile::Verifier, false).allowed_profiles(),
