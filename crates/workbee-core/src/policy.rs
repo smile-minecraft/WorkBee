@@ -14,6 +14,38 @@ use crate::error::CoreError;
 /// Fixed command presets permitted under [`PolicyProfile::Scout`].
 pub const SCOUT_PRESETS: [&str; 4] = ["rg", "git status", "git diff", "git log"];
 
+impl PolicyProfile {
+    /// All profiles ordered by increasing privilege.
+    pub const ALL: [PolicyProfile; 3] = [
+        PolicyProfile::Scout,
+        PolicyProfile::Verifier,
+        PolicyProfile::Editor,
+    ];
+
+    /// Returns the canonical name used in `config.toml` and error messages.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PolicyProfile::Scout => "scout",
+            PolicyProfile::Verifier => "verifier",
+            PolicyProfile::Editor => "editor",
+        }
+    }
+
+    /// Returns the relative privilege rank, ordered `scout` < `verifier` < `editor`.
+    pub const fn privilege_rank(self) -> u8 {
+        match self {
+            PolicyProfile::Scout => 0,
+            PolicyProfile::Verifier => 1,
+            PolicyProfile::Editor => 2,
+        }
+    }
+
+    /// Returns `true` if `self` is no more privileged than `max`.
+    pub const fn is_within(self, max: PolicyProfile) -> bool {
+        self.privilege_rank() <= max.privilege_rank()
+    }
+}
+
 /// Command preset allowlist derived from [`PolicyProfile`] and [`PresetsConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetAllowlist {
@@ -247,7 +279,7 @@ impl PolicyEngine {
             Ok(())
         } else {
             Err(CoreError::PolicyDenied {
-                profile: format!("{:?}", self.profile).to_lowercase(),
+                profile: self.profile.as_str().to_string(),
                 reason: format!("preset '{preset}' is not in the allowlist"),
             })
         }
@@ -264,7 +296,7 @@ impl PolicyEngine {
             Ok(())
         } else {
             Err(CoreError::PolicyDenied {
-                profile: format!("{:?}", self.profile).to_lowercase(),
+                profile: self.profile.as_str().to_string(),
                 reason: format!("MCP tool '{tool_name}' is not permitted"),
             })
         }
@@ -580,5 +612,102 @@ mod tests {
         assert!(engine.check_write(Path::new("report.json")).is_ok());
         assert!(engine.check_write(&ws.path().join("src/lib.rs")).is_err());
         assert!(engine.check_run_preset("cargo test").is_ok());
+    }
+
+    #[test]
+    fn profile_privilege_rank_orders_scout_below_verifier_below_editor() {
+        assert_eq!(PolicyProfile::ALL.len(), 3);
+        assert_eq!(PolicyProfile::Scout.privilege_rank(), 0);
+        assert_eq!(PolicyProfile::Verifier.privilege_rank(), 1);
+        assert_eq!(PolicyProfile::Editor.privilege_rank(), 2);
+        for (rank, profile) in PolicyProfile::ALL.iter().enumerate() {
+            assert_eq!(usize::from(profile.privilege_rank()), rank);
+        }
+        assert_eq!(
+            PolicyProfile::ALL.map(PolicyProfile::as_str),
+            ["scout", "verifier", "editor"]
+        );
+    }
+
+    #[test]
+    fn profile_as_str_matches_serde_names() {
+        for profile in PolicyProfile::ALL {
+            assert_eq!(
+                serde_json::to_string(&profile).expect("serialize profile"),
+                format!("\"{}\"", profile.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn is_within_covers_every_profile_pair() {
+        // Rows are the acting profile, columns are the maximum, in increasing privilege.
+        let matrix = [
+            (PolicyProfile::Scout, [true, true, true]),
+            (PolicyProfile::Verifier, [false, true, true]),
+            (PolicyProfile::Editor, [false, false, true]),
+        ];
+        for (profile, expected) in matrix {
+            let outcomes = PolicyProfile::ALL.map(|max| profile.is_within(max));
+            assert_eq!(outcomes, expected, "unexpected outcomes for {profile:?}");
+            for (max, expected_allowed) in PolicyProfile::ALL.into_iter().zip(expected) {
+                assert_eq!(
+                    profile.is_within(max),
+                    expected_allowed,
+                    "{profile:?} within {max:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scout_preset_allowlist_ignores_configured_presets() {
+        let configured = PresetsConfig {
+            editor: vec!["cargo fmt".to_string(), "cargo test".to_string()],
+            verifier: vec!["cargo clippy".to_string()],
+        };
+        let allowlist = PresetAllowlist::for_profile(PolicyProfile::Scout, &configured);
+
+        let expected: BTreeSet<String> = SCOUT_PRESETS.iter().map(|p| (*p).to_string()).collect();
+        assert_eq!(allowlist.allowed_presets(), &expected);
+        assert_eq!(allowlist.profile(), PolicyProfile::Scout);
+        for preset in ["cargo fmt", "cargo test", "cargo clippy"] {
+            assert!(!allowlist.is_allowed(preset), "{preset} must stay denied");
+        }
+        for preset in SCOUT_PRESETS {
+            assert!(allowlist.is_allowed(preset));
+        }
+    }
+
+    #[test]
+    fn editor_and_verifier_preset_allowlists_apply_configured_values() {
+        let configured = PresetsConfig {
+            editor: vec![
+                "  cargo fmt  ".to_string(),
+                String::new(),
+                "   ".to_string(),
+                "cargo check".to_string(),
+            ],
+            verifier: vec![" cargo test ".to_string(), "\t".to_string()],
+        };
+
+        let editor = PresetAllowlist::for_profile(PolicyProfile::Editor, &configured);
+        assert_eq!(
+            editor.allowed_presets(),
+            &BTreeSet::from(["cargo check".to_string(), "cargo fmt".to_string()])
+        );
+        assert!(editor.is_allowed("cargo fmt"));
+        assert!(editor.is_allowed("cargo check"));
+        assert!(!editor.is_allowed("cargo test"));
+        assert!(!editor.is_allowed("rg"));
+
+        let verifier = PresetAllowlist::for_profile(PolicyProfile::Verifier, &configured);
+        assert_eq!(
+            verifier.allowed_presets(),
+            &BTreeSet::from(["cargo test".to_string()])
+        );
+        assert!(verifier.is_allowed("cargo test"));
+        assert!(!verifier.is_allowed("cargo fmt"));
+        assert!(!verifier.is_allowed(""));
     }
 }

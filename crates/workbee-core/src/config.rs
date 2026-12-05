@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::PolicyProfile;
+use crate::budget::BudgetsConfig;
 use crate::error::CoreError;
 
 /// Environment variable overriding `storage.data_dir`.
@@ -45,6 +46,7 @@ pub enum TranscriptsMode {
 #[serde(default)]
 pub struct WorkbeeConfig {
     pub limits: LimitsConfig,
+    pub budgets: BudgetsConfig,
     pub rules: RulesConfig,
     pub storage: StorageConfig,
     pub presets: PresetsConfig,
@@ -254,6 +256,7 @@ impl WorkbeeConfig {
             }
             _ => WorkbeeConfig::default(),
         };
+        config.budgets.validate()?;
 
         let raw_data_dir = resolve_raw_data_dir(&config, env)?;
         Ok(LoadedConfig {
@@ -315,6 +318,7 @@ fn resolve_raw_data_dir(config: &WorkbeeConfig, env: &EnvOverrides) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::{Budget, BudgetLimits};
     use tempfile::tempdir;
 
     #[test]
@@ -344,6 +348,11 @@ mod tests {
         assert_eq!(cfg.storage.retention.telemetry_max_mb, 10);
         assert_eq!(cfg.storage.retention.telemetry_max_backups, 1);
         assert_eq!(cfg.storage.retention.stale_worktree_ttl_mins, 60);
+
+        assert_eq!(cfg.budgets, BudgetsConfig::default());
+        assert_eq!(cfg.budgets.quick.max_steps, None);
+        assert_eq!(cfg.budgets.standard.timeout_secs, None);
+        assert_eq!(cfg.budgets.deep.max_context_tokens, None);
     }
 
     #[test]
@@ -431,5 +440,105 @@ on_missing_data_dir = "fallback_tmp"
         assert_eq!(limits.clamp_max_steps(PolicyProfile::Editor, Some(50)), 16);
         assert_eq!(limits.clamp_timeout_secs(Some(999)), 180);
         assert_eq!(limits.clamp_context_tokens(Some(64_000)), 32_000);
+    }
+
+    #[test]
+    fn config_without_budgets_section_keeps_builtin_budgets() {
+        let raw = r#"
+[limits]
+default_max_steps = 8
+[presets]
+editor = ["cargo fmt"]
+"#;
+        let cfg: WorkbeeConfig = toml::from_str(raw).expect("parse legacy config");
+
+        assert_eq!(cfg.limits.default_max_steps, 8);
+        assert_eq!(cfg.budgets, BudgetsConfig::default());
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Standard),
+            BudgetLimits {
+                max_steps: 4,
+                timeout_secs: 90,
+                max_context_tokens: 16_000,
+            }
+        );
+    }
+
+    #[test]
+    fn config_budgets_overrides_apply_and_clamp_to_limits() {
+        let raw = r#"
+[limits]
+default_max_steps = 8
+scout_max_steps = 4
+[budgets.quick]
+max_steps = 2
+timeout_secs = 20
+[budgets.deep]
+max_steps = 64
+timeout_secs = 9_000
+max_context_tokens = 128_000
+"#;
+        let cfg: WorkbeeConfig = toml::from_str(raw).expect("parse budgets config");
+
+        assert_eq!(cfg.budgets.quick.max_steps, Some(2));
+        assert_eq!(cfg.budgets.quick.timeout_secs, Some(20));
+        assert_eq!(cfg.budgets.quick.max_context_tokens, None);
+        assert_eq!(cfg.budgets.deep.max_steps, Some(64));
+
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Quick),
+            BudgetLimits {
+                max_steps: 2,
+                timeout_secs: 20,
+                max_context_tokens: 8_000,
+            }
+        );
+        // Overrides never exceed the profile ceiling.
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Scout, Budget::Deep),
+            BudgetLimits {
+                max_steps: 4,
+                timeout_secs: 180,
+                max_context_tokens: 32_000,
+            }
+        );
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Deep),
+            BudgetLimits {
+                max_steps: 8,
+                timeout_secs: 180,
+                max_context_tokens: 32_000,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_budget_override_fails_to_load() {
+        let tmp = tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[budgets.standard]
+max_steps = 0
+"#,
+        )
+        .expect("write config");
+
+        let env = EnvOverrides {
+            workbee_data_dir: None,
+            workbee_config: Some(config_path),
+            home_dir: Some(home),
+        };
+        let err = WorkbeeConfig::load_with_env(&env).expect_err("zero override must fail");
+        assert!(
+            matches!(err, CoreError::Config(_)),
+            "expected CoreError::Config, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("[budgets.standard].max_steps"),
+            "unexpected message: {err}"
+        );
     }
 }
