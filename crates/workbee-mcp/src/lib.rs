@@ -11,6 +11,7 @@ pub mod server;
 
 pub use ceiling::{
     ValidatedSpawnTask, validate_and_clamp_spawn_task, validate_and_clamp_status, validate_cancel,
+    validate_spawn_batch,
 };
 pub use error::McpServerError;
 pub use schema::{
@@ -190,6 +191,104 @@ mod tests {
         bad_branch.profile = Some(ProfileArg::Editor);
         bad_branch.branch_name = Some("--upload-pack=evil".to_string());
         let err = validate_and_clamp_spawn_task(bad_branch, &config).expect_err("bad branch");
+        assert!(matches!(err, McpServerError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn spawn_batch_is_all_or_nothing_and_capped_by_io_concurrency() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = WorkbeeConfig::default();
+        config.limits.max_io_concurrency = 2;
+
+        let err = validate_spawn_batch(Vec::new(), &config).expect_err("empty batch");
+        assert!(matches!(err, McpServerError::InvalidInput(_)));
+
+        let oversized = vec![base_task(dir.path()); 3];
+        let err = validate_spawn_batch(oversized, &config).expect_err("batch cap");
+        assert!(matches!(err, McpServerError::CeilingViolation(_)));
+
+        let mut bad = base_task(dir.path());
+        bad.max_steps = Some(0);
+        let err = validate_spawn_batch(vec![base_task(dir.path()), bad], &config)
+            .expect_err("one bad entry rejects the batch");
+        match err {
+            McpServerError::InvalidInput(msg) => assert!(msg.starts_with("tasks[1]:"), "{msg}"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let ok = validate_spawn_batch(vec![base_task(dir.path()); 2], &config).expect("valid");
+        assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn branch_names_outside_the_safe_subset_are_rejected() {
+        let dir = tempdir().expect("tempdir");
+        let config = WorkbeeConfig::default();
+        let rejected = [
+            "--upload-pack=evil",
+            "feature/-x",
+            "a..b",
+            "HEAD@{1}",
+            "has space",
+            "trailing/",
+            "x.lock",
+            ".hidden",
+            "a//b",
+            "rev^",
+            "ref:x",
+            "a\\b",
+        ];
+        for name in rejected {
+            let mut task = base_task(dir.path());
+            task.profile = Some(ProfileArg::Editor);
+            task.branch_name = Some(name.to_string());
+            let err = validate_and_clamp_spawn_task(task, &config)
+                .expect_err(&format!("branch {name:?} must be rejected"));
+            assert!(matches!(err, McpServerError::InvalidInput(_)), "{name}");
+        }
+
+        let mut task = base_task(dir.path());
+        task.profile = Some(ProfileArg::Editor);
+        task.branch_name = Some("workbee/feature_1.2-x".to_string());
+        let validated = validate_and_clamp_spawn_task(task, &config).expect("safe branch");
+        assert_eq!(
+            validated.spawn_task.branch_name.as_deref(),
+            Some("workbee/feature_1.2-x")
+        );
+    }
+
+    #[test]
+    fn status_wait_is_always_bounded_by_the_timeout_ceiling() {
+        let config = WorkbeeConfig::default();
+        let ceiling = config.limits.default_timeout_secs;
+        let status = |wait, wait_timeout_secs| BeeStatusInput {
+            session_ids: vec!["sess_x".to_string()],
+            wait,
+            wait_mode: WaitModeArg::Any,
+            wait_timeout_secs,
+        };
+
+        let unbounded = validate_and_clamp_status(status(true, None), &config).expect("wait");
+        assert_eq!(unbounded.wait_timeout_secs, Some(ceiling));
+
+        let oversized =
+            validate_and_clamp_status(status(true, Some(ceiling * 10)), &config).expect("clamp");
+        assert_eq!(oversized.wait_timeout_secs, Some(ceiling));
+
+        let snapshot = validate_and_clamp_status(status(false, None), &config).expect("snapshot");
+        assert_eq!(snapshot.wait_timeout_secs, None);
+
+        let err = validate_and_clamp_status(status(true, Some(0)), &config).expect_err("zero");
+        assert!(matches!(err, McpServerError::InvalidInput(_)));
+
+        let err = validate_and_clamp_status(
+            BeeStatusInput {
+                session_ids: Vec::new(),
+                ..status(false, None)
+            },
+            &config,
+        )
+        .expect_err("empty ids");
         assert!(matches!(err, McpServerError::InvalidInput(_)));
     }
 }

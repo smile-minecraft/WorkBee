@@ -133,6 +133,46 @@ pub fn validate_and_clamp_spawn_task(
     })
 }
 
+/// Validates and clamps a whole `bee_spawn` batch before any session is created.
+///
+/// The batch is all-or-nothing: one invalid entry rejects every entry, so the broker never sees a
+/// partial batch. The batch size is capped at `limits.max_io_concurrency`, the number of sessions
+/// the host can run at once.
+pub fn validate_spawn_batch(
+    tasks: Vec<BeeSpawnTaskInput>,
+    config: &WorkbeeConfig,
+) -> Result<Vec<ValidatedSpawnTask>, McpServerError> {
+    if tasks.is_empty() {
+        return Err(McpServerError::InvalidInput(
+            "tasks must contain at least one task".to_string(),
+        ));
+    }
+    let max_batch = config.limits.max_io_concurrency.max(1);
+    if tasks.len() > max_batch {
+        return Err(McpServerError::CeilingViolation(format!(
+            "requested {} tasks in one batch, exceeding config ceiling of {max_batch} \
+             (limits.max_io_concurrency)",
+            tasks.len()
+        )));
+    }
+
+    tasks
+        .into_iter()
+        .enumerate()
+        .map(|(index, task)| {
+            validate_and_clamp_spawn_task(task, config).map_err(|err| match err {
+                McpServerError::CeilingViolation(msg) => {
+                    McpServerError::CeilingViolation(format!("tasks[{index}]: {msg}"))
+                }
+                McpServerError::InvalidInput(msg) => {
+                    McpServerError::InvalidInput(format!("tasks[{index}]: {msg}"))
+                }
+                other => other,
+            })
+        })
+        .collect()
+}
+
 /// Validates and clamps `bee_status` parameters against `config.toml` ceilings.
 pub fn validate_and_clamp_status(
     input: BeeStatusInput,
@@ -140,13 +180,17 @@ pub fn validate_and_clamp_status(
 ) -> Result<GetStatusParams, McpServerError> {
     validate_session_ids(&input.session_ids)?;
 
+    // A blocking wait is always bounded: without an explicit timeout the broker would wait
+    // forever on a session whose runner never settles, pinning the MCP request.
+    let ceiling = config.limits.default_timeout_secs;
     let wait_timeout_secs = match input.wait_timeout_secs {
         Some(0) => {
             return Err(McpServerError::InvalidInput(
                 "waitTimeoutSecs must be at least 1".to_string(),
             ));
         }
-        Some(requested) => Some(requested.min(config.limits.default_timeout_secs)),
+        Some(requested) => Some(requested.min(ceiling)),
+        None if input.wait => Some(ceiling),
         None => None,
     };
 
@@ -253,20 +297,31 @@ fn validate_scope_paths(scope_paths: &[String]) -> Result<(), McpServerError> {
     Ok(())
 }
 
+/// Longest accepted explicit branch name.
+const MAX_BRANCH_NAME_LEN: usize = 200;
+
+/// Accepts only a conservative subset of `git check-ref-format` branch names.
+///
+/// The name is passed to `git worktree add -b`, so anything that could read as an option or
+/// a revision expression is rejected instead of escaped.
 fn validate_branch_name(branch: &str) -> Result<(), McpServerError> {
-    let trimmed = branch.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.contains("..")
-        || trimmed.contains('~')
-        || trimmed.contains('^')
-        || trimmed.contains(':')
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_whitespace)
+    let invalid = || McpServerError::InvalidInput(format!("invalid git branchName '{branch}'"));
+    if branch.is_empty()
+        || branch.len() > MAX_BRANCH_NAME_LEN
+        || !branch
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'))
+        || branch.ends_with('/')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
     {
-        return Err(McpServerError::InvalidInput(format!(
-            "invalid git branchName '{branch}'"
-        )));
+        return Err(invalid());
+    }
+    let components_ok = branch.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('-') && !component.starts_with('.')
+    });
+    if !components_ok || branch.ends_with('.') {
+        return Err(invalid());
     }
     Ok(())
 }

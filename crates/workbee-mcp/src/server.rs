@@ -11,14 +11,12 @@ use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use workbee_broker::protocol::SpawnSessionParams;
+use workbee_broker::protocol::{CancelSessionParams, SpawnSessionParams};
 use workbee_broker::{BrokerClient, BrokerLauncher};
 use workbee_core::WorkbeeConfig;
 
 use crate::ORCHESTRATOR_TOOLS;
-use crate::ceiling::{
-    ValidatedSpawnTask, validate_and_clamp_spawn_task, validate_and_clamp_status, validate_cancel,
-};
+use crate::ceiling::{validate_and_clamp_status, validate_cancel, validate_spawn_batch};
 use crate::error::McpServerError;
 use crate::schema::{
     BeeBrokerInfoInput, BeeCancelInput, BeeSpawnInput, BeeSpawnItem, BeeStatusInput,
@@ -91,38 +89,27 @@ impl OrchestratorMcpServer {
     }
 
     async fn handle_spawn(&self, input: BeeSpawnInput) -> Result<CallToolResult, McpServerError> {
-        if input.tasks.is_empty() {
-            return Err(McpServerError::InvalidInput(
-                "tasks must contain at least one task".to_string(),
-            ));
-        }
-
         // Validate and clamp the entire batch before touching the broker so an invalid entry
         // never leaves partially spawned orphan sessions.
-        let mut validated: Vec<ValidatedSpawnTask> = Vec::with_capacity(input.tasks.len());
-        for (index, task) in input.tasks.into_iter().enumerate() {
-            let checked = validate_and_clamp_spawn_task(task, &self.config).map_err(|err| {
-                match err {
-                    McpServerError::CeilingViolation(msg) => {
-                        McpServerError::CeilingViolation(format!("tasks[{index}]: {msg}"))
-                    }
-                    McpServerError::InvalidInput(msg) => {
-                        McpServerError::InvalidInput(format!("tasks[{index}]: {msg}"))
-                    }
-                    other => other,
-                }
-            })?;
-            validated.push(checked);
-        }
+        let validated = validate_spawn_batch(input.tasks, &self.config)?;
 
         let mut client = self.connect_broker().await?;
-        let mut items = Vec::with_capacity(validated.len());
+        let mut items: Vec<BeeSpawnItem> = Vec::with_capacity(validated.len());
         for entry in validated {
-            let receipt = client
+            let admitted = client
                 .spawn_session(SpawnSessionParams {
                     task: entry.spawn_task,
                 })
-                .await?;
+                .await;
+            let receipt = match admitted {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    // The broker can still refuse an entry (worktree creation, full session
+                    // table). Keep the batch all-or-nothing by tearing down what it admitted.
+                    rollback_spawned(&mut client, &items).await;
+                    return Err(err.into());
+                }
+            };
             items.push(BeeSpawnItem {
                 session_id: receipt.session_id,
                 work_id: receipt.work_id,
@@ -134,22 +121,21 @@ impl OrchestratorMcpServer {
             });
         }
 
-        let json_text = serde_json::to_string(&items)?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json_text)]))
+        json_result(&items)
     }
 
     async fn handle_status(&self, input: BeeStatusInput) -> Result<CallToolResult, McpServerError> {
         let params = validate_and_clamp_status(input, &self.config)?;
         let mut client = self.connect_broker().await?;
         let status = client.get_status(params).await?;
-        json_object_result(&status)
+        json_result(&status)
     }
 
     async fn handle_cancel(&self, input: BeeCancelInput) -> Result<CallToolResult, McpServerError> {
         let params = validate_cancel(input)?;
         let mut client = self.connect_broker().await?;
         let result = client.cancel_session(params).await?;
-        json_object_result(&result)
+        json_result(&result)
     }
 
     async fn handle_broker_info(
@@ -158,7 +144,7 @@ impl OrchestratorMcpServer {
     ) -> Result<CallToolResult, McpServerError> {
         let mut client = self.connect_broker().await?;
         let info = client.broker_info().await?;
-        json_object_result(&info)
+        json_result(&info)
     }
 }
 
@@ -229,7 +215,24 @@ fn parse_args<T: DeserializeOwned>(
     })
 }
 
-fn json_object_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpServerError> {
+/// Cancels sessions admitted earlier in a batch that the broker later refused to finish.
+async fn rollback_spawned(client: &mut BrokerClient, admitted: &[BeeSpawnItem]) {
+    if admitted.is_empty() {
+        return;
+    }
+    let params = CancelSessionParams {
+        session_ids: admitted
+            .iter()
+            .map(|item| item.session_id.clone())
+            .collect(),
+        cleanup_worktrees: true,
+    };
+    if let Err(err) = client.cancel_session(params).await {
+        tracing::warn!(error = %err, "failed to roll back a partially admitted bee_spawn batch");
+    }
+}
+
+fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpServerError> {
     let serialized = serde_json::to_value(value)?;
     let text = serde_json::to_string(&serialized)?;
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
