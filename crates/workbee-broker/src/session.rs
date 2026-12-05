@@ -1,0 +1,491 @@
+//! Session registry, admission control, and the injectable [`SessionRunner`] seam.
+//!
+//! This module deliberately stops at the seam: the real Agent Loop (LLM calls, Code Mode execution,
+//! telemetry writing) plugs into [`SessionRunner`] in a later task. Everything here already enforces
+//! the safety ceiling at the broker boundary so a future runner cannot receive an over-budget task.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use workbee_core::{LimitsConfig, PolicyProfile, RulesConfig, StopReason};
+
+use crate::error::BrokerError;
+use crate::protocol::{
+    EffectiveLimits, SessionOutcome, SessionState, SessionStatus, SessionTelemetrySummary,
+    SpawnTask,
+};
+
+/// Fully resolved, ceiling-clamped task handed to a [`SessionRunner`].
+#[derive(Debug, Clone)]
+pub struct SessionTask {
+    /// Broker-assigned session id.
+    pub session_id: String,
+    /// Working directory: the created worktree when one exists, else the requested `cwd`.
+    pub working_dir: std::path::PathBuf,
+    /// Repository root the session operates on.
+    pub repo_root: std::path::PathBuf,
+    /// Requested objective.
+    pub prompt: String,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Echoed SmileWork ids.
+    pub project_id: Option<String>,
+    pub work_id: Option<String>,
+    /// Scope globs for editor writes.
+    pub scope_paths: Vec<String>,
+    /// Ceiling-clamped limits actually granted to the run.
+    pub limits: EffectiveLimits,
+    /// Environment variables injected (shared build caches).
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Worktree path when the session runs in an isolated worktree.
+    pub worktree_path: Option<std::path::PathBuf>,
+    /// Git branch of the worktree.
+    pub branch_name: Option<String>,
+    /// Cooperative cancellation signal.
+    pub cancel: CancellationToken,
+}
+
+/// Per-session execution counters shared between a runner and the broker.
+#[derive(Debug)]
+pub struct SessionMeter {
+    steps: AtomicU32,
+    exec_queue_wait_ms: AtomicU64,
+    ram_throttle_ms: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+}
+
+impl SessionMeter {
+    pub(crate) fn new() -> Self {
+        Self {
+            steps: AtomicU32::new(0),
+            exec_queue_wait_ms: AtomicU64::new(0),
+            ram_throttle_ms: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Records the current step count.
+    pub fn set_steps(&self, steps: u32) {
+        self.steps.store(steps, Ordering::Relaxed);
+    }
+
+    /// Adds `millis` to the exec queue wait counter.
+    pub fn add_exec_queue_wait(&self, millis: u64) {
+        self.exec_queue_wait_ms.fetch_add(millis, Ordering::Relaxed);
+    }
+
+    /// Adds `millis` to the RAM throttle counter.
+    pub fn add_ram_throttle(&self, millis: u64) {
+        self.ram_throttle_ms.fetch_add(millis, Ordering::Relaxed);
+    }
+
+    /// Records a read cache hit.
+    pub fn record_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a read cache miss.
+    pub fn record_cache_miss(&self) {
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the current step count.
+    pub fn steps(&self) -> u32 {
+        self.steps.load(Ordering::Relaxed)
+    }
+
+    /// Returns the exec queue wait in milliseconds.
+    pub fn exec_queue_wait_ms(&self) -> u64 {
+        self.exec_queue_wait_ms.load(Ordering::Relaxed)
+    }
+
+    /// Returns the RAM throttle time in milliseconds.
+    pub fn ram_throttle_ms(&self) -> u64 {
+        self.ram_throttle_ms.load(Ordering::Relaxed)
+    }
+
+    /// Returns `(hits, misses)`.
+    pub fn cache_counts(&self) -> (u64, u64) {
+        (
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Seam where the real Agent Loop is plugged in.
+///
+/// Implementations must honour `task.cancel`, never exceed `task.limits`, and return a canonical
+/// [`StopReason`]. The broker records the outcome and removes worktrees when configured.
+pub trait SessionRunner: std::fmt::Debug + Send + Sync {
+    /// Runs one session to completion and reports the outcome.
+    fn run(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> impl Future<Output = Result<SessionOutcome, BrokerError>> + Send;
+}
+
+/// Object-safe view of [`SessionRunner`] used by the broker registry.
+pub trait DynSessionRunner: std::fmt::Debug + Send + Sync {
+    /// Runs one session to completion, boxed so the broker can hold `Arc<dyn DynSessionRunner>`.
+    fn run_boxed<'a>(
+        &'a self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionOutcome, BrokerError>> + Send + 'a>>;
+}
+
+impl<T: SessionRunner> DynSessionRunner for T {
+    fn run_boxed<'a>(
+        &'a self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionOutcome, BrokerError>> + Send + 'a>> {
+        Box::pin(SessionRunner::run(self, task, meter))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionRecord {
+    pub(crate) session_id: String,
+    pub(crate) profile: PolicyProfile,
+    pub(crate) limits: EffectiveLimits,
+    pub(crate) work_id: Option<String>,
+    pub(crate) worktree_path: Option<std::path::PathBuf>,
+    pub(crate) branch_name: Option<String>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) started_at: Option<DateTime<Utc>>,
+    pub(crate) ended_at: Option<DateTime<Utc>>,
+    pub(crate) state: SessionState,
+    pub(crate) stop_reason: Option<StopReason>,
+    pub(crate) summary: Option<String>,
+    pub(crate) queue_wait: Duration,
+    pub(crate) cancel_requested: bool,
+    pub(crate) meter: Arc<SessionMeter>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) task: Option<JoinHandle<()>>,
+    pub(crate) repo_root: std::path::PathBuf,
+}
+
+impl SessionRecord {
+    pub(crate) fn new(
+        session_id: String,
+        profile: PolicyProfile,
+        limits: EffectiveLimits,
+        work_id: Option<String>,
+        repo_root: std::path::PathBuf,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        Self {
+            session_id,
+            profile,
+            limits,
+            work_id,
+            worktree_path: None,
+            branch_name: None,
+            created_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            state: SessionState::Queued,
+            stop_reason: None,
+            summary: None,
+            queue_wait: Duration::ZERO,
+            cancel_requested: false,
+            meter: Arc::new(SessionMeter::new()),
+            cancel,
+            task: None,
+            repo_root,
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.state.is_finished()
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        let end = self.ended_at.unwrap_or_else(Utc::now);
+        (end - self.created_at).num_milliseconds().max(0) as u64
+    }
+
+    pub(crate) fn telemetry_summary(&self) -> SessionTelemetrySummary {
+        let (hits, misses) = self.meter.cache_counts();
+        SessionTelemetrySummary {
+            steps: self.meter.steps(),
+            max_steps: self.limits.max_steps,
+            duration_ms: self.elapsed_ms(),
+            exec_queue_wait_ms: self.meter.exec_queue_wait_ms(),
+            ram_throttle_ms: self.meter.ram_throttle_ms(),
+            broker_read_cache_hits: hits,
+            broker_read_cache_misses: misses,
+        }
+    }
+
+    pub(crate) fn status(&self) -> SessionStatus {
+        SessionStatus {
+            session_id: self.session_id.clone(),
+            state: self.state,
+            stop_reason: self.stop_reason,
+            profile: self.profile,
+            steps: self.meter.steps(),
+            max_steps: self.limits.max_steps,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            elapsed_ms: self.elapsed_ms(),
+            queue_wait_ms: self.queue_wait.as_millis() as u64,
+            work_id: self.work_id.clone(),
+            worktree_path: self.worktree_path.clone(),
+            branch_name: self.branch_name.clone(),
+            summary: self.summary.clone(),
+            telemetry_summary: self.is_finished().then(|| self.telemetry_summary()),
+            cancel_requested: self.cancel_requested,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, outcome: SessionOutcome) {
+        self.state = SessionState::Finished;
+        self.ended_at = Some(Utc::now());
+        self.stop_reason = Some(outcome.stop_reason);
+        self.meter.set_steps(outcome.steps);
+        if let Some(summary) = outcome.summary {
+            self.summary = Some(summary);
+        }
+        if let Some(telemetry) = outcome.telemetry_summary {
+            self.meter.add_exec_queue_wait(telemetry.exec_queue_wait_ms);
+            self.meter.add_ram_throttle(telemetry.ram_throttle_ms);
+        }
+    }
+}
+
+/// Clamps a [`SpawnTask`] into [`EffectiveLimits`] using the configured ceilings.
+///
+/// `scout` is the fail-closed default and is the only profile that never gets a worktree.
+pub fn resolve_limits(
+    task: &SpawnTask,
+    limits: &LimitsConfig,
+    rules: &RulesConfig,
+) -> Result<EffectiveLimits, BrokerError> {
+    let profile = task.profile.unwrap_or_default();
+    if task.skills.len() > rules.max_explicit_skills {
+        return Err(BrokerError::TooManySkills {
+            requested: task.skills.len(),
+            max: rules.max_explicit_skills,
+        });
+    }
+
+    let use_worktree = profile == PolicyProfile::Editor && task.use_worktree.unwrap_or(true);
+    Ok(EffectiveLimits {
+        profile,
+        max_steps: limits.clamp_max_steps(profile, task.max_steps),
+        timeout_secs: limits.clamp_timeout_secs(task.timeout_secs),
+        max_context_tokens: limits.clamp_context_tokens(task.max_context_tokens),
+        skills: task.skills.clone(),
+        use_worktree,
+        keep_worktree: use_worktree && task.keep_worktree.unwrap_or(false),
+    })
+}
+
+/// Waits until `condition` holds, returning `false` on timeout.
+pub(crate) async fn wait_until<F>(
+    rx: &mut watch::Receiver<u64>,
+    timeout: Option<Duration>,
+    mut condition: F,
+) -> Result<bool, BrokerError>
+where
+    F: FnMut() -> bool,
+{
+    if condition() {
+        return Ok(true);
+    }
+    let wait = async {
+        loop {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+            if condition() {
+                return true;
+            }
+        }
+    };
+    match timeout {
+        Some(budget) => Ok(tokio::time::timeout(budget, wait).await.unwrap_or(false)),
+        None => Ok(wait.await),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn task(profile: Option<PolicyProfile>) -> SpawnTask {
+        SpawnTask {
+            project_id: None,
+            work_id: None,
+            cwd: PathBuf::from("/repo"),
+            profile,
+            scope_paths: Vec::new(),
+            prompt: "do it".to_string(),
+            model: None,
+            skills: Vec::new(),
+            use_worktree: None,
+            keep_worktree: None,
+            max_steps: None,
+            timeout_secs: None,
+            max_context_tokens: None,
+            branch_name: None,
+        }
+    }
+
+    #[test]
+    fn limits_are_clamped_and_scout_is_the_default() {
+        let limits = LimitsConfig::default();
+        let rules = RulesConfig::default();
+
+        let resolved = resolve_limits(&task(None), &limits, &rules).expect("limits");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert_eq!(resolved.max_steps, 10, "scout ceiling applies");
+        assert_eq!(resolved.timeout_secs, 180);
+        assert_eq!(resolved.max_context_tokens, 32_000);
+        assert!(!resolved.use_worktree, "scout never gets a worktree");
+        assert!(!resolved.keep_worktree);
+
+        let mut requested = task(Some(PolicyProfile::Editor));
+        requested.max_steps = Some(99);
+        requested.timeout_secs = Some(9_999);
+        requested.max_context_tokens = Some(999_999);
+        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        assert_eq!(resolved.max_steps, 16);
+        assert_eq!(resolved.timeout_secs, 180);
+        assert_eq!(resolved.max_context_tokens, 32_000);
+        assert!(resolved.use_worktree, "editor defaults to a worktree");
+        assert!(!resolved.keep_worktree);
+    }
+
+    #[test]
+    fn lower_requests_are_honoured_and_keep_worktree_requires_worktree() {
+        let limits = LimitsConfig::default();
+        let rules = RulesConfig::default();
+
+        let mut requested = task(Some(PolicyProfile::Editor));
+        requested.max_steps = Some(4);
+        requested.timeout_secs = Some(30);
+        requested.max_context_tokens = Some(1_000);
+        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        assert_eq!(resolved.max_steps, 4);
+        assert_eq!(resolved.timeout_secs, 30);
+        assert_eq!(resolved.max_context_tokens, 1_000);
+
+        let mut scout = task(Some(PolicyProfile::Scout));
+        scout.keep_worktree = Some(true);
+        scout.use_worktree = Some(true);
+        let resolved = resolve_limits(&scout, &limits, &rules).expect("limits");
+        assert!(!resolved.use_worktree, "scout can never request a worktree");
+        assert!(!resolved.keep_worktree);
+    }
+
+    #[test]
+    fn too_many_skills_is_rejected_at_the_boundary() {
+        let limits = LimitsConfig::default();
+        let rules = RulesConfig::default();
+        let mut requested = task(Some(PolicyProfile::Scout));
+        requested.skills = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let err = resolve_limits(&requested, &limits, &rules).expect_err("too many skills");
+        assert!(matches!(
+            err,
+            BrokerError::TooManySkills {
+                requested: 3,
+                max: 2
+            }
+        ));
+
+        requested.skills = vec!["a".to_string(), "b".to_string()];
+        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        assert_eq!(resolved.skills, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn meter_counters_are_independent_per_session() {
+        let meter = SessionMeter::new();
+        meter.set_steps(3);
+        meter.add_exec_queue_wait(120);
+        meter.add_ram_throttle(45);
+        meter.record_cache_hit();
+        meter.record_cache_miss();
+        meter.record_cache_miss();
+
+        assert_eq!(meter.steps(), 3);
+        assert_eq!(meter.exec_queue_wait_ms(), 120);
+        assert_eq!(meter.ram_throttle_ms(), 45);
+        assert_eq!(meter.cache_counts(), (1, 2));
+
+        let other = SessionMeter::new();
+        assert_eq!(other.steps(), 0);
+        assert_eq!(other.cache_counts(), (0, 0));
+    }
+
+    #[test]
+    fn finished_record_exposes_telemetry_summary() {
+        let mut record = SessionRecord::new(
+            "sess_01J".to_string(),
+            PolicyProfile::Scout,
+            EffectiveLimits {
+                profile: PolicyProfile::Scout,
+                max_steps: 10,
+                timeout_secs: 180,
+                max_context_tokens: 32_000,
+                skills: Vec::new(),
+                use_worktree: false,
+                keep_worktree: false,
+            },
+            None,
+            PathBuf::from("/repo"),
+        );
+        assert!(record.status().telemetry_summary.is_none());
+        record.finish(SessionOutcome::completed(3, "done"));
+        let status = record.status();
+        assert_eq!(status.state, SessionState::Finished);
+        assert_eq!(status.stop_reason, Some(StopReason::Completed));
+        assert_eq!(status.summary.as_deref(), Some("done"));
+        let telemetry = status.telemetry_summary.expect("summary");
+        assert_eq!(telemetry.steps, 3);
+        assert_eq!(telemetry.max_steps, 10);
+        assert!(status.ended_at.is_some());
+        let _ = BTreeMap::<String, String>::new();
+    }
+
+    #[tokio::test]
+    async fn wait_until_observes_status_changes_and_times_out() {
+        let (tx, mut rx) = watch::channel(0u64);
+        let changed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(1);
+        });
+        let check_rx = rx.clone();
+        let ok = wait_until(&mut rx, Some(Duration::from_secs(5)), || {
+            *check_rx.borrow() > 0
+        })
+        .await
+        .expect("wait");
+        assert!(ok);
+        changed.await.expect("join");
+
+        let (_tx, mut rx) = watch::channel(0u64);
+        let timed_out = wait_until(&mut rx, Some(Duration::from_millis(20)), || false)
+            .await
+            .expect("wait");
+        assert!(!timed_out);
+    }
+}

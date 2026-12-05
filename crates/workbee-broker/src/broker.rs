@@ -1,0 +1,1412 @@
+//! Broker daemon: UDS server, session registry, admission control, background monitors.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+use workbee_core::{
+    LimitsConfig, PolicyProfile, PresetsConfig, RetentionConfig, RulesConfig, StopReason,
+    StorageLayout,
+};
+
+use crate::cache::ReadCache;
+use crate::error::BrokerError;
+use crate::protocol::{
+    self, BrokerInfoResult, BrokerShutdown, CacheStatus, CancelSessionParams, CancelSessionResult,
+    CancellationOutcome, DataDirStatus, Event, EventFrame, GetStatusParams, GetStatusResult,
+    ProfilePresets, QueueStatus, Request, RequestBody, Response, SessionOutcome, SessionState,
+    ShutdownReason, SpawnSessionParams, SpawnSessionResult, SubscribeEventsResult, WaitMode,
+    WorktreeStatus, error_code, worktree_branch_name,
+};
+use crate::runtime::RuntimePaths;
+use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Scheduler, SysinfoProbe};
+use crate::session::{
+    DynSessionRunner, SessionMeter, SessionRecord, SessionTask, resolve_limits, wait_until,
+};
+use crate::worktree::WorktreeManager;
+
+/// Default number of finished sessions retained for `get_status` lookups.
+pub const DEFAULT_SESSION_RETENTION: usize = 512;
+
+/// Default cadence for reclaiming stale worktrees.
+pub const DEFAULT_WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default grace period granted to a runner after a cancel request.
+pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// Environment variable overriding the runtime IPC directory (used by tests and alternate prefixes).
+pub const ENV_WORKBEE_RUNTIME_DIR: &str = "WORKBEE_RUNTIME_DIR";
+
+/// Static broker configuration resolved from `config.toml` + `StorageLayout`.
+#[derive(Debug, Clone)]
+pub struct BrokerConfig {
+    /// Runtime IPC directory (`/tmp/workbee-<uid>` by default).
+    pub runtime: RuntimePaths,
+    /// Validated data directory layout.
+    pub layout: StorageLayout,
+    /// Resource and execution ceilings.
+    pub limits: LimitsConfig,
+    /// Rules and skill ceilings.
+    pub rules: RulesConfig,
+    /// Preset allowlists per profile.
+    pub presets: PresetsConfig,
+    /// Whether worktrees share one build cache.
+    pub share_build_caches: bool,
+    /// Idle timeout after which the daemon exits; `None` keeps it alive forever.
+    pub idle_timeout: Option<Duration>,
+    /// RAM sampling cadence.
+    pub ram_check_interval: Duration,
+    /// Stale worktree GC cadence; `None` disables the loop.
+    pub worktree_gc_interval: Option<Duration>,
+    /// Finished sessions retained in memory.
+    pub session_retention: usize,
+    /// Read cache byte budget.
+    pub cache_bytes: usize,
+    /// Grace period granted to a runner after a cancel request.
+    pub cancel_grace: Duration,
+}
+
+impl BrokerConfig {
+    /// Builds the default broker configuration for a resolved layout.
+    pub fn new(layout: StorageLayout) -> Self {
+        Self {
+            runtime: runtime_paths_from_env(),
+            layout,
+            limits: LimitsConfig::default(),
+            rules: RulesConfig::default(),
+            presets: PresetsConfig::default(),
+            share_build_caches: true,
+            idle_timeout: Some(Duration::from_secs(300)),
+            ram_check_interval: DEFAULT_RAM_CHECK_INTERVAL,
+            worktree_gc_interval: Some(DEFAULT_WORKTREE_GC_INTERVAL),
+            session_retention: DEFAULT_SESSION_RETENTION,
+            cache_bytes: crate::BROKER_READ_CACHE_MAX_BYTES,
+            cancel_grace: DEFAULT_CANCEL_GRACE,
+        }
+    }
+
+    /// Applies `[limits]`, `[rules]`, `[presets]`, and `[storage]` from a `config.toml` value.
+    pub fn with_workbee_config(mut self, config: &workbee_core::WorkbeeConfig) -> Self {
+        self.limits = config.limits.clone();
+        self.rules = config.rules.clone();
+        self.presets = config.presets.clone();
+        self.share_build_caches = config.storage.share_build_caches;
+        self
+    }
+
+    /// Returns the retention settings of the bound layout.
+    pub fn retention(&self) -> &RetentionConfig {
+        self.layout.retention()
+    }
+
+    /// Overrides the runtime IPC directory.
+    pub fn with_runtime(mut self, runtime: RuntimePaths) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Overrides the idle timeout (`None` keeps the daemon alive indefinitely).
+    pub fn with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Overrides the RAM sampling cadence.
+    pub fn with_ram_check_interval(mut self, interval: Duration) -> Self {
+        self.ram_check_interval = interval;
+        self
+    }
+
+    /// Overrides the stale-worktree GC cadence.
+    pub fn with_worktree_gc_interval(mut self, interval: Option<Duration>) -> Self {
+        self.worktree_gc_interval = interval;
+        self
+    }
+}
+
+/// Snapshot of one session table entry used for retention and cancellation bookkeeping.
+#[derive(Debug)]
+struct SessionEntry {
+    record: SessionRecord,
+    keep_worktree: bool,
+}
+
+/// Local UDS resource broker.
+#[derive(Debug)]
+pub struct Broker {
+    config: BrokerConfig,
+    runner: Arc<dyn DynSessionRunner>,
+    scheduler: Arc<Scheduler>,
+    cache: Arc<ReadCache>,
+    worktrees: WorktreeManager,
+    sessions: Mutex<BTreeMap<String, SessionEntry>>,
+    status_tx: watch::Sender<u64>,
+    events: broadcast::Sender<EventFrame>,
+    connections: AtomicUsize,
+    shutdown: CancellationToken,
+    started_at: chrono::DateTime<Utc>,
+    last_activity: Mutex<Instant>,
+}
+
+impl Broker {
+    /// Starts building a broker for `config`.
+    pub fn builder(config: BrokerConfig) -> BrokerBuilder {
+        BrokerBuilder::new(config)
+    }
+
+    /// Returns the immutable broker configuration.
+    pub fn config(&self) -> &BrokerConfig {
+        &self.config
+    }
+
+    /// Returns the scheduler.
+    pub fn scheduler(&self) -> &Arc<Scheduler> {
+        &self.scheduler
+    }
+
+    /// Returns the RAM-only read cache.
+    pub fn cache(&self) -> &Arc<ReadCache> {
+        &self.cache
+    }
+
+    /// Returns the worktree manager.
+    pub fn worktrees(&self) -> &WorktreeManager {
+        &self.worktrees
+    }
+
+    /// Returns the runtime IPC paths.
+    pub fn runtime(&self) -> &RuntimePaths {
+        &self.config.runtime
+    }
+
+    /// Returns the shutdown token; cancelling it stops [`Broker::run`] gracefully.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Requests a graceful shutdown.
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Returns the number of sessions currently queued or running.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions()
+            .values()
+            .filter(|entry| !entry.record.is_finished())
+            .count()
+    }
+
+    /// Returns the number of retained sessions.
+    pub fn retained_session_count(&self) -> usize {
+        self.sessions().len()
+    }
+
+    /// Returns live queue and RAM gate state.
+    pub fn queue_status(&self) -> QueueStatus {
+        self.scheduler.queue_status()
+    }
+
+    /// Reclaims worktrees older than `stale_worktree_ttl_mins` that no live session owns.
+    pub fn collect_stale_worktrees(&self) -> Result<workbee_core::GcReport, BrokerError> {
+        let live: BTreeSet<String> = self
+            .sessions()
+            .iter()
+            .filter(|(_, entry)| !entry.record.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.worktrees
+            .gc_stale(&self.config.layout, Utc::now(), &live)
+    }
+
+    /// Binds the UDS endpoint, runs background monitors, and serves until shutdown.
+    ///
+    /// The socket file is removed before returning, so a later `connect_or_spawn` never observes a
+    /// stale endpoint.
+    pub async fn run(self: Arc<Self>) -> Result<(), BrokerError> {
+        let listener = self.bind()?;
+        tracing::info!(
+            socket = %self.config.runtime.socket_path().display(),
+            data_dir = %self.config.layout.data_dir().display(),
+            "workbee broker listening"
+        );
+
+        let mut background = Vec::new();
+        background.push(tokio::spawn(
+            Arc::clone(self.scheduler.gate()).monitor_loop(self.config.ram_check_interval),
+        ));
+        if let Some(interval) = self.config.worktree_gc_interval {
+            background.push(tokio::spawn(Self::gc_loop(Arc::clone(&self), interval)));
+        }
+        if let Some(timeout) = self.config.idle_timeout {
+            background.push(tokio::spawn(Self::idle_loop(Arc::clone(&self), timeout)));
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _addr)) => {
+                            let broker = Arc::clone(&self);
+                            self.connections.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                broker.handle_connection(stream).await;
+                                broker.connections.fetch_sub(1, Ordering::SeqCst);
+                                broker.touch_activity();
+                            });
+                        }
+                        Err(err) => {
+                            if self.shutdown.is_cancelled() {
+                                break;
+                            }
+                            return Err(BrokerError::io(self.config.runtime.socket_path(), err));
+                        }
+                    }
+                }
+            }
+        }
+
+        let reason = if self.active_session_count() > 0 {
+            ShutdownReason::Signal
+        } else {
+            ShutdownReason::Idle
+        };
+        self.broadcast_event(Event::BrokerShutdown(BrokerShutdown { reason }));
+        for task in background {
+            task.abort();
+        }
+        drop(listener);
+        self.config.runtime.remove_socket()?;
+        tracing::info!("workbee broker stopped");
+        Ok(())
+    }
+
+    /// Binds the runtime socket, refusing to start when another broker is live.
+    fn bind(&self) -> Result<UnixListener, BrokerError> {
+        self.config.runtime.ensure_dir()?;
+        let socket = self.config.runtime.socket_path();
+
+        if socket.exists() {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(_) => return Err(BrokerError::AlreadyRunning),
+                Err(_) => self.config.runtime.remove_socket()?,
+            }
+        }
+
+        UnixListener::bind(&socket).map_err(|source| BrokerError::io(&socket, source))
+    }
+
+    async fn gc_loop(broker: Arc<Self>, interval: Duration) {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match broker.collect_stale_worktrees() {
+                Ok(report) if !report.removed_paths.is_empty() => {
+                    tracing::info!(
+                        removed = report.removed_paths.len(),
+                        bytes = report.reclaimed_bytes,
+                        "reclaimed stale worktrees"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "stale worktree GC failed"),
+            }
+            broker.evict_finished_sessions();
+        }
+    }
+
+    async fn idle_loop(broker: Arc<Self>, timeout: Duration) {
+        let tick = (timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
+        let mut ticker = tokio::time::interval(tick);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if broker.connections.load(Ordering::SeqCst) > 0 || broker.active_session_count() > 0 {
+                broker.touch_activity();
+                continue;
+            }
+            if broker.idle_for() >= timeout {
+                tracing::info!(?timeout, "broker idle timeout reached; exiting");
+                broker.shutdown.cancel();
+                return;
+            }
+        }
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .map(|instant| instant.elapsed())
+            .unwrap_or_default()
+    }
+
+    fn touch_activity(&self) {
+        if let Ok(mut guard) = self.last_activity.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, BTreeMap<String, SessionEntry>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn status_receiver(&self) -> watch::Receiver<u64> {
+        self.status_tx.subscribe()
+    }
+
+    fn notify_status_change(&self) {
+        // Compute the next value before sending: keeping a `borrow()` guard alive across
+        // `send_replace` would hold the watch lock while the send tries to take it.
+        let next = {
+            let current = self.status_tx.borrow();
+            current.wrapping_add(1)
+        };
+        self.status_tx.send_replace(next);
+    }
+
+    fn broadcast_event(&self, event: Event) {
+        let _ = self.events.send(EventFrame::new(event));
+    }
+
+    fn broadcast_session(&self, record: &SessionRecord) {
+        self.broadcast_event(Event::SessionUpdate(Box::new(record.status())));
+    }
+
+    async fn handle_connection(self: &Arc<Self>, stream: UnixStream) {
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = BufWriter::new(write_half);
+        let mut line = String::new();
+        let mut events = self.events.subscribe();
+        let mut filter: Option<BTreeSet<String>> = None;
+
+        loop {
+            line.clear();
+            tokio::select! {
+                read = reader.read_line(&mut line) => {
+                    match read {
+                        Ok(0) => break,
+                        Ok(bytes) if bytes > protocol::MAX_FRAME_BYTES => {
+                            let response = Response::protocol_failure(
+                                0,
+                                error_code::INVALID_REQUEST,
+                                format!("frame of {bytes} bytes exceeds the limit"),
+                            );
+                            if write_frame(&mut writer, &response).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {
+                            let response = self.dispatch_line(line.trim_end()).await;
+                            if write_frame(&mut writer, &response).await.is_err() {
+                                break;
+                            }
+                            if let Some(ids) = subscribed_ids(&response) {
+                                filter = Some(ids);
+                            }
+                            self.touch_activity();
+                        }
+                        Err(_) => break,
+                    }
+                }
+                received = events.recv() => {
+                    let Some(filter) = filter.as_ref() else {
+                        if matches!(received, Err(broadcast::error::RecvError::Closed)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    match received {
+                        Ok(frame) => {
+                            let matches = match &frame.event {
+                                Event::SessionUpdate(status) => {
+                                    filter.is_empty() || filter.contains(&status.session_id)
+                                }
+                                Event::BrokerShutdown(_) => true,
+                            };
+                            if matches && write_frame(&mut writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        let _ = writer.flush().await;
+    }
+
+    /// Decodes one request line and produces the response frame.
+    ///
+    /// Public so the ACP/MCP layers can be exercised without a socket in unit tests.
+    pub async fn dispatch_line(self: &Arc<Self>, line: &str) -> Response {
+        let request = match protocol::decode_request(line) {
+            Ok(request) => request,
+            Err(err) => {
+                let id = protocol::salvage_request_id(line).unwrap_or(0);
+                return Response::protocol_failure(
+                    id,
+                    error_code::INVALID_REQUEST,
+                    err.to_string(),
+                );
+            }
+        };
+        self.dispatch(request).await
+    }
+
+    /// Handles one decoded request.
+    pub async fn dispatch(self: &Arc<Self>, request: Request) -> Response {
+        let id = request.id;
+        if request.protocol_version != protocol::PROTOCOL_VERSION {
+            return Response::protocol_failure(
+                id,
+                error_code::PROTOCOL_VERSION_MISMATCH,
+                format!(
+                    "broker speaks protocol version {}, client sent {}",
+                    protocol::PROTOCOL_VERSION,
+                    request.protocol_version
+                ),
+            );
+        }
+
+        let result = match request.body {
+            RequestBody::SpawnSession(params) => self
+                .spawn_session(params)
+                .await
+                .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
+            RequestBody::GetStatus(params) => self
+                .get_status(params)
+                .await
+                .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
+            RequestBody::CancelSession(params) => self
+                .cancel_sessions(params)
+                .await
+                .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
+            RequestBody::SubscribeEvents(params) => {
+                let ids = params.session_ids;
+                serde_json::to_value(SubscribeEventsResult { session_ids: ids })
+                    .map_err(BrokerError::from)
+            }
+            RequestBody::BrokerInfo(_) => {
+                serde_json::to_value(self.broker_info()).map_err(BrokerError::from)
+            }
+        };
+
+        match result {
+            Ok(value) => Response {
+                id,
+                protocol_version: protocol::PROTOCOL_VERSION,
+                ok: true,
+                result: Some(value),
+                error: None,
+            },
+            Err(err) => Response::failure(id, &err),
+        }
+    }
+
+    async fn spawn_session(
+        self: &Arc<Self>,
+        params: SpawnSessionParams,
+    ) -> Result<SpawnSessionResult, BrokerError> {
+        let task = params.task;
+        let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
+        let session_id = workbee_core::generate_session_id();
+
+        let branch = task
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| worktree_branch_name(task.work_id.as_deref(), &session_id));
+
+        let worktree = if effective.use_worktree {
+            let manager = self.worktrees.clone();
+            let repo_root = task.cwd.clone();
+            let session = session_id.clone();
+            let branch = branch.clone();
+            Some(
+                tokio::task::spawn_blocking(move || manager.create(&repo_root, &session, &branch))
+                    .await
+                    .map_err(|err| BrokerError::TaskJoin(err.to_string()))??,
+            )
+        } else {
+            None
+        };
+
+        let working_dir = worktree
+            .as_ref()
+            .map(|worktree| worktree.path.clone())
+            .unwrap_or_else(|| task.cwd.clone());
+        let env = worktree
+            .as_ref()
+            .map(|worktree| worktree.env.clone())
+            .unwrap_or_default();
+
+        let runner = Arc::clone(&self.runner);
+        let meter = Arc::new(SessionMeter::new());
+        let cancel = CancellationToken::new();
+        let mut record = SessionRecord::new(
+            session_id.clone(),
+            effective.profile,
+            effective.clone(),
+            task.work_id.clone(),
+            task.cwd.clone(),
+        );
+        record.cancel = cancel.clone();
+        record.meter = Arc::clone(&meter);
+        record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
+        record.branch_name = worktree.as_ref().map(|worktree| worktree.branch.clone());
+        let state = record.state;
+
+        let session_task = SessionTask {
+            session_id: session_id.clone(),
+            working_dir,
+            repo_root: task.cwd.clone(),
+            prompt: task.prompt.clone(),
+            model: task.model.clone(),
+            project_id: task.project_id.clone(),
+            work_id: task.work_id.clone(),
+            scope_paths: task.scope_paths.clone(),
+            limits: effective.clone(),
+            env,
+            worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
+            branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
+            cancel: cancel.clone(),
+        };
+
+        self.sessions().insert(
+            session_id.clone(),
+            SessionEntry {
+                record,
+                keep_worktree: effective.keep_worktree,
+            },
+        );
+        self.evict_finished_sessions_except(&session_id);
+
+        let spawn_result = {
+            let broker_ref = Arc::clone(self);
+            let session_id = session_id.clone();
+            let meter = Arc::clone(&meter);
+            tokio::spawn(async move {
+                broker_ref
+                    .run_session(session_id, session_task, runner, meter)
+                    .await;
+            })
+        };
+        {
+            let mut sessions = self.sessions();
+            if let Some(entry) = sessions.get_mut(&session_id) {
+                entry.record.task = Some(spawn_result);
+            }
+        }
+        self.notify_status_change();
+        self.touch_activity();
+
+        Ok(SpawnSessionResult {
+            session_id,
+            work_id: task.work_id,
+            worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
+            branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
+            state,
+            effective_limits: effective,
+        })
+    }
+
+    async fn run_session(
+        self: Arc<Self>,
+        session_id: String,
+        task: SessionTask,
+        runner: Arc<dyn DynSessionRunner>,
+        meter: Arc<SessionMeter>,
+    ) {
+        let queue_start = Instant::now();
+        {
+            let mut sessions = self.sessions();
+            if let Some(entry) = sessions.get_mut(&session_id) {
+                entry.record.started_at = Some(Utc::now());
+                entry.record.state = SessionState::Running;
+                entry.record.queue_wait = queue_start.elapsed();
+                meter.add_exec_queue_wait(entry.record.queue_wait.as_millis() as u64);
+                self.broadcast_session(&entry.record);
+            }
+        }
+        self.notify_status_change();
+
+        let outcome = runner.run_boxed(task, Arc::clone(&meter)).await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => SessionOutcome {
+                stop_reason: StopReason::Failed,
+                steps: meter.steps(),
+                summary: Some(err.to_string()),
+                telemetry_summary: None,
+            },
+        };
+        self.finalize_session(&session_id, outcome).await;
+    }
+
+    async fn finalize_session(&self, session_id: &str, outcome: SessionOutcome) {
+        let worktree = {
+            let mut sessions = self.sessions();
+            let Some(entry) = sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.record.is_finished() {
+                return;
+            }
+            entry.record.finish(outcome);
+            let remove = !entry.keep_worktree;
+            let worktree = if remove {
+                entry
+                    .record
+                    .worktree_path
+                    .clone()
+                    .zip(Some(entry.record.repo_root.clone()))
+            } else {
+                None
+            };
+            self.broadcast_session(&entry.record);
+            worktree
+        };
+
+        if let Some((path, repo_root)) = worktree {
+            let manager = self.worktrees.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || manager.remove_path(&repo_root, &path)).await;
+        }
+        self.notify_status_change();
+        self.touch_activity();
+    }
+
+    async fn get_status(&self, params: GetStatusParams) -> Result<GetStatusResult, BrokerError> {
+        if params.session_ids.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "sessionIds must contain at least one id".to_string(),
+            ));
+        }
+
+        let mut receiver = self.status_receiver();
+        if params.wait {
+            let budget = params
+                .wait_timeout_secs
+                .map(|secs| Duration::from_secs(secs.max(1)))
+                .map(|requested| {
+                    requested.min(Duration::from_secs(self.config.limits.default_timeout_secs))
+                });
+            let ids = params.session_ids.clone();
+            let mode = params.wait_mode;
+            let check = || self.wait_condition(&ids, mode);
+            let _ = wait_until(&mut receiver, budget, check).await?;
+        }
+
+        let sessions = self.sessions();
+        let statuses = params
+            .session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id).map(|entry| entry.record.status()))
+            .collect();
+        Ok(GetStatusResult {
+            sessions: statuses,
+            queue: self.queue_status(),
+        })
+    }
+
+    fn wait_condition(&self, ids: &[String], mode: WaitMode) -> bool {
+        let sessions = self.sessions();
+        let finished = |id: &String| {
+            sessions
+                .get(id)
+                .map(|entry| entry.record.is_finished())
+                .unwrap_or(false)
+        };
+        match mode {
+            WaitMode::All => ids.iter().all(finished),
+            WaitMode::Any => ids.iter().any(finished),
+        }
+    }
+
+    async fn cancel_sessions(
+        &self,
+        params: CancelSessionParams,
+    ) -> Result<CancelSessionResult, BrokerError> {
+        if params.session_ids.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "sessionIds must contain at least one id".to_string(),
+            ));
+        }
+
+        let mut cancellations = Vec::with_capacity(params.session_ids.len());
+        for session_id in params.session_ids {
+            cancellations.push(self.cancel_one(&session_id, params.cleanup_worktrees).await);
+        }
+        Ok(CancelSessionResult { cancellations })
+    }
+
+    async fn cancel_one(&self, session_id: &str, cleanup_worktrees: bool) -> CancellationOutcome {
+        let (handle, cancel, was_live) = {
+            let mut sessions = self.sessions();
+            match sessions.get_mut(session_id) {
+                Some(entry) => {
+                    let was_live = !entry.record.is_finished();
+                    entry.record.cancel_requested = true;
+                    entry.record.cancel.cancel();
+                    let handle = if was_live {
+                        entry.record.task.take()
+                    } else {
+                        None
+                    };
+                    (handle, entry.record.cancel.clone(), was_live)
+                }
+                None => {
+                    return CancellationOutcome {
+                        session_id: session_id.to_string(),
+                        cancelled: false,
+                        state: SessionState::Finished,
+                        worktree_removed: None,
+                        error: Some(format!("session not found: {session_id}")),
+                    };
+                }
+            }
+        };
+        let _ = cancel;
+
+        if let Some(handle) = handle {
+            let grace = self.config.cancel_grace;
+            match tokio::time::timeout(grace, handle).await {
+                Ok(_) => {}
+                Err(_) => {
+                    // The runner ignored cancellation; abort it and record a cancelled outcome.
+                    let mut sessions = self.sessions();
+                    if let Some(entry) = sessions.get_mut(session_id)
+                        && !entry.record.is_finished()
+                    {
+                        entry.record.finish(SessionOutcome {
+                            stop_reason: StopReason::Cancelled,
+                            steps: entry.record.meter.steps(),
+                            summary: Some("cancelled after grace period".to_string()),
+                            telemetry_summary: None,
+                        });
+                        entry.record.task = None;
+                    }
+                    drop(sessions);
+                    self.notify_status_change();
+                }
+            }
+        }
+
+        let mut worktree_removed = None;
+        if cleanup_worktrees {
+            let target = {
+                let mut sessions = self.sessions();
+                sessions.get_mut(session_id).and_then(|entry| {
+                    let path = entry.record.worktree_path.clone()?;
+                    entry.record.worktree_path = None;
+                    Some((path, entry.record.repo_root.clone()))
+                })
+            };
+            if let Some((path, repo_root)) = target {
+                let manager = self.worktrees.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || manager.remove_path(&repo_root, &path))
+                        .await
+                        .map_err(|err| BrokerError::TaskJoin(err.to_string()))
+                        .and_then(|result| result);
+                worktree_removed = Some(result.is_ok());
+            }
+        }
+
+        let state = {
+            let sessions = self.sessions();
+            sessions
+                .get(session_id)
+                .map(|entry| entry.record.state)
+                .unwrap_or(SessionState::Finished)
+        };
+        self.touch_activity();
+
+        CancellationOutcome {
+            session_id: session_id.to_string(),
+            cancelled: was_live,
+            state,
+            worktree_removed,
+            error: None,
+        }
+    }
+
+    /// Builds the read-only `broker_info` payload.
+    pub fn broker_info(&self) -> BrokerInfoResult {
+        let status = self.cache.status();
+        let allowed_profiles = vec![
+            PolicyProfile::Scout,
+            PolicyProfile::Editor,
+            PolicyProfile::Verifier,
+        ];
+        let allowed_presets = allowed_profiles
+            .iter()
+            .map(|profile| {
+                let allowlist =
+                    workbee_core::PresetAllowlist::for_profile(*profile, &self.config.presets);
+                ProfilePresets {
+                    profile: *profile,
+                    presets: allowlist.allowed_presets().iter().cloned().collect(),
+                }
+            })
+            .collect();
+
+        BrokerInfoResult {
+            protocol_version: protocol::PROTOCOL_VERSION,
+            pid: std::process::id(),
+            data_dir: self.config.layout.data_dir().to_path_buf(),
+            data_dir_status: self.data_dir_status(),
+            data_dir_ephemeral: self.config.layout.is_ephemeral_fallback(),
+            ram_free_ratio: self.scheduler.gate().last_free_ratio(),
+            min_free_ram_ratio: self.config.limits.min_free_ram_ratio,
+            ram_throttled: self.scheduler.gate().is_throttled(),
+            queue: self.queue_status(),
+            active_sessions: self.active_session_count(),
+            retained_sessions: self.retained_session_count(),
+            allowed_profiles,
+            allowed_presets,
+            cache: CacheStatus {
+                entries: status.entries,
+                bytes: status.bytes,
+                capacity_bytes: status.capacity_bytes,
+                hits: status.hits,
+                misses: status.misses,
+                evictions: status.evictions,
+            },
+            worktrees: WorktreeStatus {
+                root: self.worktrees.worktrees_root().to_path_buf(),
+                share_build_caches: self.config.share_build_caches,
+                stale_ttl_mins: self.config.retention().stale_worktree_ttl_mins,
+                retained: self.retained_worktree_count(),
+            },
+            idle_timeout_secs: self.config.idle_timeout.map(|timeout| timeout.as_secs()),
+            started_at: self.started_at,
+        }
+    }
+
+    fn retained_worktree_count(&self) -> usize {
+        self.sessions()
+            .values()
+            .filter(|entry| entry.record.worktree_path.is_some())
+            .count()
+    }
+
+    fn data_dir_status(&self) -> DataDirStatus {
+        if self.config.layout.is_ephemeral_fallback() {
+            return DataDirStatus::EphemeralFallback;
+        }
+        match std::fs::metadata(self.config.layout.data_dir()) {
+            Ok(metadata) if metadata.is_dir() => DataDirStatus::Ready,
+            _ => DataDirStatus::Missing,
+        }
+    }
+
+    fn evict_finished_sessions(&self) {
+        self.evict_finished_sessions_except("");
+    }
+
+    fn evict_finished_sessions_except(&self, keep: &str) {
+        let retention = self.config.session_retention;
+        let mut sessions = self.sessions();
+        if sessions.len() <= retention {
+            return;
+        }
+        let mut finished: Vec<(String, chrono::DateTime<Utc>)> = sessions
+            .iter()
+            .filter(|(id, entry)| id.as_str() != keep && entry.record.is_finished())
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.record.ended_at.unwrap_or(entry.record.created_at),
+                )
+            })
+            .collect();
+        finished.sort_by_key(|a| a.1);
+
+        let mut excess = sessions.len().saturating_sub(retention);
+        for (id, _) in finished {
+            if excess == 0 {
+                break;
+            }
+            sessions.remove(&id);
+            excess -= 1;
+        }
+    }
+}
+
+async fn write_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), BrokerError>
+where
+    W: AsyncWriteExt + Unpin,
+    T: serde::Serialize,
+{
+    let bytes = protocol::encode_frame(frame)?;
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(|source| BrokerError::io(PathBuf::from("<socket>"), source))?;
+    writer
+        .flush()
+        .await
+        .map_err(|source| BrokerError::io(PathBuf::from("<socket>"), source))
+}
+
+fn subscribed_ids(response: &Response) -> Option<BTreeSet<String>> {
+    if !response.ok {
+        return None;
+    }
+    let value = response.result.as_ref()?;
+    if !value.get("sessionIds").is_some() {
+        return None;
+    }
+    let parsed: SubscribeEventsResult = serde_json::from_value(value.clone()).ok()?;
+    Some(parsed.session_ids.into_iter().collect())
+}
+
+/// Builder that wires a broker's scheduler, cache, worktree manager, and session runner.
+#[derive(Debug)]
+pub struct BrokerBuilder {
+    config: BrokerConfig,
+    runner: Option<Arc<dyn DynSessionRunner>>,
+    probe: Option<Arc<dyn MemoryProbe>>,
+}
+
+impl BrokerBuilder {
+    /// Creates a builder for `config`.
+    pub fn new(config: BrokerConfig) -> Self {
+        Self {
+            config,
+            runner: None,
+            probe: None,
+        }
+    }
+
+    /// Installs the session runner (the Agent Loop seam).
+    pub fn runner(mut self, runner: Arc<dyn DynSessionRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
+    /// Installs a host memory probe (defaults to [`SysinfoProbe`]).
+    pub fn memory_probe(mut self, probe: Arc<dyn MemoryProbe>) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    /// Finalises the broker.
+    pub fn build(self) -> Result<Arc<Broker>, BrokerError> {
+        let runner = self.runner.ok_or(BrokerError::RunnerUnavailable)?;
+        let probe = self
+            .probe
+            .unwrap_or_else(|| Arc::new(SysinfoProbe::default()));
+        let gate = Arc::new(RamGate::new(probe, self.config.limits.min_free_ram_ratio));
+        let scheduler = Arc::new(Scheduler::new(
+            self.config.limits.max_io_concurrency,
+            self.config.limits.max_exec_concurrency,
+            gate,
+        ));
+        let cache = Arc::new(ReadCache::new(self.config.cache_bytes));
+        let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
+        let (status_tx, _) = watch::channel(0);
+        let (events, _) = broadcast::channel(256);
+
+        let broker = Arc::new(Broker {
+            config: self.config,
+            runner,
+            scheduler,
+            cache,
+            worktrees,
+            sessions: Mutex::new(BTreeMap::new()),
+            status_tx,
+            events,
+            connections: AtomicUsize::new(0),
+            shutdown: CancellationToken::new(),
+            started_at: Utc::now(),
+            last_activity: Mutex::new(Instant::now()),
+        });
+        Ok(broker)
+    }
+}
+
+/// Resolves the runtime directory from `WORKBEE_RUNTIME_DIR` when set, else `/tmp/workbee-<uid>`.
+pub fn runtime_paths_from_env() -> RuntimePaths {
+    match std::env::var(ENV_WORKBEE_RUNTIME_DIR) {
+        Ok(value) if !value.trim().is_empty() => RuntimePaths::new(PathBuf::from(value.trim())),
+        _ => RuntimePaths::for_current_user(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    use serde_json::Value;
+    use tempfile::{TempDir, tempdir_in};
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    use workbee_core::MissingDataDirPolicy;
+
+    use crate::client::BrokerClient;
+    use crate::protocol::{
+        BrokerInfoResult, PROTOCOL_VERSION, SessionStatus, SpawnTask, SubscribeEventsParams,
+    };
+    use crate::scheduler::FixedMemoryProbe;
+    use crate::session::SessionRunner;
+
+    #[derive(Debug)]
+    struct FakeRunner;
+
+    impl SessionRunner for FakeRunner {
+        async fn run(
+            &self,
+            task: SessionTask,
+            meter: Arc<SessionMeter>,
+        ) -> Result<SessionOutcome, BrokerError> {
+            meter.set_steps(1);
+            if task.prompt == "hold" {
+                task.cancel.cancelled().await;
+                return Ok(SessionOutcome {
+                    stop_reason: StopReason::Cancelled,
+                    steps: 1,
+                    summary: Some("cancelled by test".to_string()),
+                    telemetry_summary: None,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if task.cancel.is_cancelled() {
+                return Ok(SessionOutcome {
+                    stop_reason: StopReason::Cancelled,
+                    steps: 1,
+                    summary: Some("cancelled while running".to_string()),
+                    telemetry_summary: None,
+                });
+            }
+            Ok(SessionOutcome::completed(2, "completed by test"))
+        }
+    }
+
+    struct TestBroker {
+        broker: Arc<Broker>,
+        client: BrokerClient,
+        task: JoinHandle<Result<(), BrokerError>>,
+        _tmp: TempDir,
+    }
+
+    impl TestBroker {
+        async fn start() -> Self {
+            let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+            let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+            let layout = StorageLayout::resolve(
+                tmp.path().join("data"),
+                MissingDataDirPolicy::Fail,
+                RetentionConfig::default(),
+            )
+            .expect("resolve data dir");
+            layout.ensure_dirs().expect("ensure data dirs");
+
+            let config = BrokerConfig::new(layout)
+                .with_runtime(runtime.clone())
+                .with_idle_timeout(None)
+                .with_worktree_gc_interval(None)
+                .with_ram_check_interval(Duration::from_secs(3600));
+            let broker = Broker::builder(config)
+                .runner(Arc::new(FakeRunner))
+                .memory_probe(Arc::new(FixedMemoryProbe::new(0.8)))
+                .build()
+                .expect("build broker");
+            let task = tokio::spawn(Arc::clone(&broker).run());
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let client = loop {
+                match BrokerClient::connect(&runtime).await {
+                    Ok(client) => break client,
+                    Err(BrokerError::NotRunning) => {
+                        assert!(Instant::now() < deadline, "broker did not start");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(err) => panic!("unexpected connect failure: {err}"),
+                }
+            };
+
+            Self {
+                broker,
+                client,
+                task,
+                _tmp: tmp,
+            }
+        }
+
+        async fn stop(self) {
+            self.broker.shutdown();
+            timeout(Duration::from_secs(5), self.task)
+                .await
+                .expect("broker stop must finish")
+                .expect("broker task must join")
+                .expect("broker run must succeed");
+        }
+    }
+
+    fn spawn_task(prompt: &str, cwd: &Path, profile: Option<PolicyProfile>) -> SpawnTask {
+        SpawnTask {
+            project_id: None,
+            work_id: None,
+            cwd: cwd.to_path_buf(),
+            profile,
+            scope_paths: Vec::new(),
+            prompt: prompt.to_string(),
+            model: None,
+            skills: Vec::new(),
+            use_worktree: None,
+            keep_worktree: None,
+            max_steps: None,
+            timeout_secs: None,
+            max_context_tokens: None,
+            branch_name: None,
+        }
+    }
+
+    async fn spawn(
+        client: &mut BrokerClient,
+        prompt: &str,
+        cwd: &Path,
+        profile: Option<PolicyProfile>,
+    ) -> SpawnSessionResult {
+        client
+            .spawn_session(SpawnSessionParams {
+                task: spawn_task(prompt, cwd, profile),
+            })
+            .await
+            .expect("spawn session")
+    }
+
+    async fn next_session_update(client: &mut BrokerClient) -> SessionStatus {
+        let frame = timeout(Duration::from_secs(5), client.next_event())
+            .await
+            .expect("event must arrive")
+            .expect("event frame");
+        match frame.event {
+            Event::SessionUpdate(status) => *status,
+            other => panic!("expected session update, got {other:?}"),
+        }
+    }
+
+    fn init_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "--quiet", "-b", "main"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "user.name", "WorkBee Test"]);
+        std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "initial"]);
+    }
+
+    #[tokio::test]
+    async fn status_wait_modes_and_timeout_work_over_ipc() {
+        let mut test = TestBroker::start().await;
+        let cwd = Path::new("/repo");
+        let fast_a = spawn(&mut test.client, "fast", cwd, None).await;
+        let fast_b = spawn(&mut test.client, "fast", cwd, None).await;
+        let held = spawn(&mut test.client, "hold", cwd, None).await;
+
+        let any = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![
+                    fast_a.session_id.clone(),
+                    fast_b.session_id.clone(),
+                    held.session_id.clone(),
+                ],
+                wait: true,
+                wait_mode: WaitMode::Any,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("wait any");
+        assert!(
+            any.sessions
+                .iter()
+                .any(|status| status.state == SessionState::Finished),
+            "at least one session must settle"
+        );
+        assert!(
+            any.sessions
+                .iter()
+                .any(|status| status.state == SessionState::Running),
+            "the held session must still be running"
+        );
+
+        let all = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![fast_a.session_id, fast_b.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("wait all");
+        assert!(
+            all.sessions
+                .iter()
+                .all(|status| status.state == SessionState::Finished)
+        );
+
+        let started = Instant::now();
+        let timed_out = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![held.session_id.clone()],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(1),
+            })
+            .await
+            .expect("wait timeout");
+        assert!(started.elapsed() >= Duration::from_millis(700));
+        assert_eq!(timed_out.sessions[0].state, SessionState::Running);
+
+        let cancelled = test
+            .client
+            .cancel_session(CancelSessionParams {
+                session_ids: vec![held.session_id.clone()],
+                cleanup_worktrees: false,
+            })
+            .await
+            .expect("cancel held session");
+        assert!(cancelled.cancellations[0].cancelled);
+        assert_eq!(cancelled.cancellations[0].state, SessionState::Finished);
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_streams_running_and_finished_updates() {
+        let mut test = TestBroker::start().await;
+        test.client
+            .subscribe_events(SubscribeEventsParams {
+                session_ids: Vec::new(),
+            })
+            .await
+            .expect("subscribe");
+
+        let session = spawn(&mut test.client, "fast", Path::new("/repo"), None).await;
+
+        let running = next_session_update(&mut test.client).await;
+        assert_eq!(running.session_id, session.session_id);
+        assert_eq!(running.state, SessionState::Running);
+
+        let finished = next_session_update(&mut test.client).await;
+        assert_eq!(finished.session_id, session.session_id);
+        assert_eq!(finished.state, SessionState::Finished);
+        assert_eq!(finished.stop_reason, Some(StopReason::Completed));
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_with_cleanup_removes_editor_worktree() {
+        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo = repo_tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let mut test = TestBroker::start().await;
+        test.client
+            .subscribe_events(SubscribeEventsParams {
+                session_ids: Vec::new(),
+            })
+            .await
+            .expect("subscribe");
+
+        let mut task = spawn_task("hold", &repo, Some(PolicyProfile::Editor));
+        task.use_worktree = Some(true);
+        task.keep_worktree = Some(true);
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn editor session");
+        let worktree_path = session.worktree_path.clone().expect("worktree path");
+        assert!(
+            worktree_path.is_dir(),
+            "worktree must be retained until cancel"
+        );
+
+        let running = next_session_update(&mut test.client).await;
+        assert_eq!(running.session_id, session.session_id);
+        assert_eq!(running.state, SessionState::Running);
+
+        let result = test
+            .client
+            .cancel_session(CancelSessionParams {
+                session_ids: vec![session.session_id.clone()],
+                cleanup_worktrees: true,
+            })
+            .await
+            .expect("cancel with cleanup");
+        assert!(result.cancellations[0].cancelled);
+        assert_eq!(result.cancellations[0].worktree_removed, Some(true));
+        assert!(!worktree_path.exists(), "worktree must be removed");
+
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id],
+                wait: false,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: None,
+            })
+            .await
+            .expect("status after cancel");
+        assert_eq!(status.sessions[0].stop_reason, Some(StopReason::Cancelled));
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn broker_info_is_read_only_and_repeatable() {
+        let mut test = TestBroker::start().await;
+        let before: Value =
+            serde_json::to_value(test.client.broker_info().await.expect("broker info #1"))
+                .expect("json #1");
+        let after: Value =
+            serde_json::to_value(test.client.broker_info().await.expect("broker info #2"))
+                .expect("json #2");
+        assert_eq!(before, after, "broker_info must not mutate state");
+
+        let info: BrokerInfoResult = serde_json::from_value(before).expect("decode broker info");
+        assert_eq!(info.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(info.active_sessions, 0);
+        assert_eq!(info.retained_sessions, 0);
+        assert_eq!(
+            info.cache.capacity_bytes,
+            crate::BROKER_READ_CACHE_MAX_BYTES
+        );
+
+        test.stop().await;
+    }
+}

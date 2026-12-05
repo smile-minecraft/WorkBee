@@ -1,0 +1,981 @@
+//! Line-delimited JSON IPC contract shared by the broker daemon, the ACP stdio shim,
+//! and the Orchestrator MCP server.
+//!
+//! Wire shape (one JSON object per line):
+//!
+//! ```text
+//! client -> broker: {"id":1,"protocolVersion":1,"method":"spawn_session","params":{...}}
+//! broker -> client: {"id":1,"protocolVersion":1,"ok":true,"result":{...}}
+//! broker -> client: {"protocolVersion":1,"type":"sessionUpdate","sessionId":"sess_..."}
+//! ```
+//!
+//! Every request, response, and pushed event carries [`PROTOCOL_VERSION`]. Field names are
+//! `camelCase` and mirror the `bee_spawn` / `bee_status` / `bee_cancel` / `bee_broker_info`
+//! contracts in `docs/workbee-v1-spec.md` §3.2 so the MCP layer can forward them verbatim.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::de::{self, DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use workbee_core::{PolicyProfile, StopReason, format_blake3_hash};
+
+use crate::error::BrokerError;
+
+/// Version of the broker IPC contract. Bumped on any breaking wire change.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum accepted line length for a single IPC frame (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Canonical method names accepted by the broker.
+pub mod method {
+    /// Start one session and return its id immediately (non-blocking).
+    pub const SPAWN_SESSION: &str = "spawn_session";
+    /// Read session states, optionally waiting for them to settle.
+    pub const GET_STATUS: &str = "get_status";
+    /// Cancel sessions, optionally removing their worktrees.
+    pub const CANCEL_SESSION: &str = "cancel_session";
+    /// Subscribe the current connection to session lifecycle events.
+    pub const SUBSCRIBE_EVENTS: &str = "subscribe_events";
+    /// Read-only broker and host capacity snapshot.
+    pub const BROKER_INFO: &str = "broker_info";
+}
+
+/// Stable protocol error codes reported to IPC peers.
+pub mod error_code {
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    pub const UNKNOWN_METHOD: &str = "unknown_method";
+    pub const PROTOCOL_VERSION_MISMATCH: &str = "protocol_version_mismatch";
+    pub const ALREADY_RUNNING: &str = "already_running";
+    pub const NOT_RUNNING: &str = "not_running";
+    pub const STARTUP_TIMEOUT: &str = "startup_timeout";
+    pub const SPAWN_FAILED: &str = "spawn_failed";
+    pub const SESSION_NOT_FOUND: &str = "session_not_found";
+    pub const SESSION_TABLE_FULL: &str = "session_table_full";
+    pub const TOO_MANY_SKILLS: &str = "too_many_skills";
+    pub const RUNNER_UNAVAILABLE: &str = "runner_unavailable";
+    pub const RUNNER_PANIC: &str = "runner_panic";
+    pub const WORKTREE: &str = "worktree_error";
+    pub const POLICY_DENIED: &str = "policy_denied";
+    pub const INTERNAL: &str = "internal_error";
+}
+
+/// Request envelope: `{ id, protocolVersion, method, params }`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Request {
+    /// Client-chosen correlation id echoed by the matching [`Response`].
+    pub id: u64,
+    /// Protocol version the client speaks.
+    pub protocol_version: u32,
+    /// Typed request body, flattened into `method` + `params`.
+    #[serde(flatten)]
+    pub body: RequestBody,
+}
+
+impl Request {
+    /// Builds a request at the current [`PROTOCOL_VERSION`].
+    pub fn new(id: u64, body: RequestBody) -> Self {
+        Self {
+            id,
+            protocol_version: PROTOCOL_VERSION,
+            body,
+        }
+    }
+
+    /// Returns the canonical method name for this request.
+    pub fn method(&self) -> &'static str {
+        self.body.method()
+    }
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            id: u64,
+            protocol_version: u32,
+            method: String,
+            #[serde(default)]
+            params: Value,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let body = RequestBody::from_method(&raw.method, raw.params).map_err(de::Error::custom)?;
+        Ok(Self {
+            id: raw.id,
+            protocol_version: raw.protocol_version,
+            body,
+        })
+    }
+}
+
+/// Typed request payloads keyed by [`method`] name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestBody {
+    /// [`method::SPAWN_SESSION`]
+    SpawnSession(SpawnSessionParams),
+    /// [`method::GET_STATUS`]
+    GetStatus(GetStatusParams),
+    /// [`method::CANCEL_SESSION`]
+    CancelSession(CancelSessionParams),
+    /// [`method::SUBSCRIBE_EVENTS`]
+    SubscribeEvents(SubscribeEventsParams),
+    /// [`method::BROKER_INFO`]
+    BrokerInfo(BrokerInfoParams),
+}
+
+impl RequestBody {
+    /// Returns the canonical method name.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::SpawnSession(_) => method::SPAWN_SESSION,
+            Self::GetStatus(_) => method::GET_STATUS,
+            Self::CancelSession(_) => method::CANCEL_SESSION,
+            Self::SubscribeEvents(_) => method::SUBSCRIBE_EVENTS,
+            Self::BrokerInfo(_) => method::BROKER_INFO,
+        }
+    }
+
+    /// Serializes the typed params into a JSON object.
+    pub fn params(&self) -> Result<Value, BrokerError> {
+        let value = match self {
+            Self::SpawnSession(params) => serde_json::to_value(params)?,
+            Self::GetStatus(params) => serde_json::to_value(params)?,
+            Self::CancelSession(params) => serde_json::to_value(params)?,
+            Self::SubscribeEvents(params) => serde_json::to_value(params)?,
+            Self::BrokerInfo(params) => serde_json::to_value(params)?,
+        };
+        Ok(value)
+    }
+
+    /// Parses `params` for `method_name`, rejecting unknown methods.
+    pub fn from_method(method_name: &str, params: Value) -> Result<Self, BrokerError> {
+        let parsed = match method_name {
+            method::SPAWN_SESSION => {
+                Self::SpawnSession(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            method::GET_STATUS => {
+                Self::GetStatus(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            method::CANCEL_SESSION => {
+                Self::CancelSession(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            method::SUBSCRIBE_EVENTS => {
+                Self::SubscribeEvents(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            method::BROKER_INFO => {
+                Self::BrokerInfo(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            other => {
+                return Err(BrokerError::Protocol(format!("unknown method '{other}'")));
+            }
+        };
+        Ok(parsed)
+    }
+}
+
+impl Serialize for RequestBody {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let params = self.params().map_err(serde::ser::Error::custom)?;
+        let mut state = serializer.serialize_struct("RequestBody", 2)?;
+        state.serialize_field("method", self.method())?;
+        state.serialize_field("params", &params)?;
+        state.end()
+    }
+}
+
+/// Response envelope: `{ id, protocolVersion, ok, result | error }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Response {
+    /// Correlation id copied from the [`Request`].
+    pub id: u64,
+    /// Protocol version the broker speaks.
+    pub protocol_version: u32,
+    /// `true` when `result` is present.
+    pub ok: bool,
+    /// Serialized success payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// Serialized failure payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+impl Response {
+    /// Builds a success response carrying `result` (response id is patched by the caller).
+    pub fn success(id: u64, result: impl Serialize) -> Result<Self, BrokerError> {
+        Ok(Self {
+            id,
+            protocol_version: PROTOCOL_VERSION,
+            ok: true,
+            result: Some(serde_json::to_value(result)?),
+            error: None,
+        })
+    }
+
+    /// Builds a failure response from a [`BrokerError`].
+    pub fn failure(id: u64, error: &BrokerError) -> Self {
+        Self {
+            id,
+            protocol_version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some(ProtocolError {
+                code: error.protocol_code().to_string(),
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Builds a failure response from a raw protocol code and message.
+    pub fn protocol_failure(id: u64, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            protocol_version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some(ProtocolError {
+                code: code.to_string(),
+                message: message.into(),
+            }),
+        }
+    }
+
+    /// Deserializes the success payload into `T`, propagating protocol failures.
+    pub fn into_result<T: DeserializeOwned>(self) -> Result<T, BrokerError> {
+        if !self.ok {
+            let error = self.error.unwrap_or(ProtocolError {
+                code: error_code::INTERNAL.to_string(),
+                message: "broker returned an unspecified error".to_string(),
+            });
+            return Err(BrokerError::InvalidRequest(format!(
+                "{}: {}",
+                error.code, error.message
+            )));
+        }
+        let result = self
+            .result
+            .ok_or_else(|| BrokerError::Protocol("success response without result".to_string()))?;
+        serde_json::from_value(result).map_err(BrokerError::from)
+    }
+}
+
+/// Machine-readable failure payload carried by [`Response::error`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolError {
+    /// One of [`error_code`].
+    pub code: String,
+    /// Human-readable message without secrets.
+    pub message: String,
+}
+
+/// Server-pushed frame `{ protocolVersion, type, ... }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventFrame {
+    /// Protocol version the broker speaks.
+    pub protocol_version: u32,
+    /// Event payload, internally tagged by `type`.
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+impl EventFrame {
+    /// Wraps `event` at the current protocol version.
+    pub fn new(event: Event) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            event,
+        }
+    }
+}
+
+/// Session lifecycle events streamed to subscribers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Event {
+    /// A session changed state (`queued` -> `running` -> `finished`).
+    SessionUpdate(Box<SessionStatus>),
+    /// The broker is shutting down; subscribers should reconnect or spawn a new broker.
+    BrokerShutdown(BrokerShutdown),
+}
+
+/// Payload of [`Event::BrokerShutdown`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerShutdown {
+    /// Why the broker exited.
+    pub reason: ShutdownReason,
+}
+
+/// Reasons the broker stops accepting requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownReason {
+    /// No active sessions and no connected clients for `idle_timeout`.
+    Idle,
+    /// An operator (`SIGTERM`/`SIGINT` handler) asked the broker to stop.
+    Signal,
+    /// A fatal broker error.
+    Error,
+}
+
+/// Frame a server may push to a client.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ServerFrame {
+    /// Direct response to a [`Request`].
+    Response(Response),
+    /// Asynchronous push event.
+    Event(EventFrame),
+}
+
+/// Parameters of [`method::SPAWN_SESSION`]; mirrors one `bee_spawn.tasks[]` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnSessionParams {
+    /// Task definition.
+    pub task: SpawnTask,
+}
+
+/// One session request. Mirrors the `bee_spawn` task object in the v1 spec.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnTask {
+    /// Optional SmileWork project id forwarded to telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Optional SmileWork work id forwarded to telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Absolute repository root the session operates on.
+    pub cwd: PathBuf,
+    /// Requested policy profile; absent means fail-closed `scout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PolicyProfile>,
+    /// Glob allowlist restricting editor writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_paths: Vec<String>,
+    /// Task objective handed to the agent loop.
+    pub prompt: String,
+    /// Optional model override resolved by the agent loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Explicit skills injected into the dynamic tail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Whether an `editor` session runs inside an isolated git worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_worktree: Option<bool>,
+    /// Whether the worktree survives session completion for `verify_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_worktree: Option<bool>,
+    /// Requested step ceiling, clamped to the profile ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    /// Requested wall-clock timeout, clamped to `limits.default_timeout_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Requested context budget, clamped to `limits.max_context_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
+    /// Optional git branch name; derived from ids when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+}
+
+/// Result of [`method::SPAWN_SESSION`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnSessionResult {
+    /// Canonical `sess_<ULID>` identifier.
+    pub session_id: String,
+    /// Echoed SmileWork work id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Worktree path when one was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    /// Git branch checked out in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// State right after admission (always `queued` or `running`).
+    pub state: SessionState,
+    /// Values actually used after clamping to configuration ceilings.
+    pub effective_limits: EffectiveLimits,
+}
+
+/// Session limits after admission-time clamping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveLimits {
+    /// Effective policy profile.
+    pub profile: PolicyProfile,
+    /// Effective step ceiling.
+    pub max_steps: u32,
+    /// Effective wall-clock timeout in seconds.
+    pub timeout_secs: u64,
+    /// Effective context token budget.
+    pub max_context_tokens: usize,
+    /// Explicit skills accepted after the count ceiling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Whether an isolated worktree is used.
+    pub use_worktree: bool,
+    /// Whether the worktree is retained after completion.
+    pub keep_worktree: bool,
+}
+
+/// Parameters of [`method::GET_STATUS`]; mirrors `bee_status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetStatusParams {
+    /// Sessions to report.
+    pub session_ids: Vec<String>,
+    /// Block until the wait condition is met or the timeout elapses.
+    #[serde(default)]
+    pub wait: bool,
+    /// Wait for every session (`all`) or the first settled one (`any`).
+    #[serde(default)]
+    pub wait_mode: WaitMode,
+    /// Optional wait timeout; capped by `limits.default_timeout_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_timeout_secs: Option<u64>,
+}
+
+/// Wait condition used by [`method::GET_STATUS`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    /// Wait until every requested session is finished.
+    #[default]
+    All,
+    /// Wait until at least one requested session is finished.
+    Any,
+}
+
+/// Result of [`method::GET_STATUS`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetStatusResult {
+    /// Requested sessions in request order (unknown ids are omitted).
+    pub sessions: Vec<SessionStatus>,
+    /// Live broker queue state so the caller can judge host load.
+    pub queue: QueueStatus,
+}
+
+/// Point-in-time session snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatus {
+    /// Canonical `sess_<ULID>` identifier.
+    pub session_id: String,
+    /// Lifecycle phase.
+    pub state: SessionState,
+    /// Why the session stopped, once finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    /// Effective policy profile.
+    pub profile: PolicyProfile,
+    /// Steps consumed so far.
+    pub steps: u32,
+    /// Effective step ceiling.
+    pub max_steps: u32,
+    /// Admission timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Timestamp the runner started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Timestamp the session settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Wall-clock milliseconds since admission (frozen at `ended_at`).
+    pub elapsed_ms: u64,
+    /// Milliseconds spent waiting for a schedule slot.
+    pub queue_wait_ms: u64,
+    /// Echoed SmileWork work id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Worktree path when one was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    /// Git branch checked out in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// Condensed final answer from the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Condensed telemetry for the caller instead of raw logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_summary: Option<SessionTelemetrySummary>,
+    /// Whether cancellation was requested.
+    pub cancel_requested: bool,
+}
+
+/// Lifecycle phase of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// Admitted but still waiting for a scheduler slot.
+    Queued,
+    /// Runner is executing.
+    Running,
+    /// Runner settled; see `stopReason`.
+    Finished,
+}
+
+impl SessionState {
+    /// Returns `true` once the session reached [`SessionState::Finished`].
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Finished)
+    }
+}
+
+/// Condensed telemetry attached to a finished session.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTelemetrySummary {
+    /// Steps consumed.
+    pub steps: u32,
+    /// Effective step ceiling.
+    pub max_steps: u32,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Cumulative exec queue wait in milliseconds.
+    pub exec_queue_wait_ms: u64,
+    /// Cumulative RAM throttle time in milliseconds.
+    pub ram_throttle_ms: u64,
+    /// Broker read cache hits observed by the session.
+    pub broker_read_cache_hits: u64,
+    /// Broker read cache misses observed by the session.
+    pub broker_read_cache_misses: u64,
+}
+
+/// Outcome returned by a [`crate::session::SessionRunner`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOutcome {
+    /// Canonical v1 stop reason.
+    pub stop_reason: StopReason,
+    /// Steps consumed by the run.
+    pub steps: u32,
+    /// Condensed final answer for the orchestrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Optional telemetry summary; the broker fills gaps from live counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_summary: Option<SessionTelemetrySummary>,
+}
+
+impl SessionOutcome {
+    /// Builds a `completed` outcome with the given step count and summary.
+    pub fn completed(steps: u32, summary: impl Into<String>) -> Self {
+        Self {
+            stop_reason: StopReason::Completed,
+            steps,
+            summary: Some(summary.into()),
+            telemetry_summary: None,
+        }
+    }
+}
+
+/// Live scheduler state included in [`GetStatusResult`] and [`BrokerInfoResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStatus {
+    /// Remote I/O pool state.
+    pub io: PoolStatus,
+    /// Local heavy execution pool state.
+    pub exec: PoolStatus,
+    /// `true` while the RAM gate withholds exec permits.
+    pub ram_throttled: bool,
+    /// Last observed free RAM ratio (`0.0`-`1.0`).
+    pub ram_free_ratio: f64,
+}
+
+/// Capacity snapshot for one semaphore pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolStatus {
+    /// Configured concurrency ceiling.
+    pub limit: usize,
+    /// Permits currently held.
+    pub in_use: usize,
+    /// Permits immediately available.
+    pub available: usize,
+}
+
+/// Parameters of [`method::CANCEL_SESSION`]; mirrors `bee_cancel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelSessionParams {
+    /// Sessions to cancel.
+    pub session_ids: Vec<String>,
+    /// Remove the session worktrees synchronously.
+    #[serde(default)]
+    pub cleanup_worktrees: bool,
+}
+
+/// Result of [`method::CANCEL_SESSION`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelSessionResult {
+    /// One outcome per requested session id.
+    pub cancellations: Vec<CancellationOutcome>,
+}
+
+/// Per-session cancellation outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancellationOutcome {
+    /// Requested session id.
+    pub session_id: String,
+    /// `true` when the session was live and cancellation was signalled.
+    pub cancelled: bool,
+    /// State observed after cancellation handling.
+    pub state: SessionState,
+    /// Whether a worktree was removed when `cleanupWorktrees` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_removed: Option<bool>,
+    /// Non-fatal cleanup problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parameters of [`method::SUBSCRIBE_EVENTS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeEventsParams {
+    /// Session ids to filter on; empty subscribes to every session.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// Result of [`method::SUBSCRIBE_EVENTS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeEventsResult {
+    /// Sessions the connection is now subscribed to; empty means all.
+    pub session_ids: Vec<String>,
+}
+
+/// Parameters of [`method::BROKER_INFO`]; intentionally empty and read-only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerInfoParams {}
+
+/// Result of [`method::BROKER_INFO`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerInfoResult {
+    /// Broker IPC protocol version.
+    pub protocol_version: u32,
+    /// Broker process id.
+    pub pid: u32,
+    /// Absolute path of the active data directory.
+    pub data_dir: PathBuf,
+    /// Whether `data_dir` is readable/writable and mounted where configured.
+    pub data_dir_status: DataDirStatus,
+    /// `true` when `data_dir` fell back to `/tmp/workbee-ephemeral/`.
+    pub data_dir_ephemeral: bool,
+    /// Last observed free RAM ratio.
+    pub ram_free_ratio: f64,
+    /// Configured throttling threshold.
+    pub min_free_ram_ratio: f64,
+    /// `true` while exec permits are withheld.
+    pub ram_throttled: bool,
+    /// Live scheduler state.
+    pub queue: QueueStatus,
+    /// Sessions currently queued or running.
+    pub active_sessions: usize,
+    /// Sessions retained for status lookups.
+    pub retained_sessions: usize,
+    /// Profiles the broker accepts.
+    pub allowed_profiles: Vec<PolicyProfile>,
+    /// Preset allowlist per profile.
+    pub allowed_presets: Vec<ProfilePresets>,
+    /// Read cache statistics.
+    pub cache: CacheStatus,
+    /// Worktree lifecycle settings.
+    pub worktrees: WorktreeStatus,
+    /// Idle-exit timeout in seconds; `None` when the broker never idles out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// Broker start timestamp.
+    pub started_at: DateTime<Utc>,
+}
+
+/// Preset allowlist of one profile, as reported by [`method::BROKER_INFO`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePresets {
+    /// Profile these presets belong to.
+    pub profile: PolicyProfile,
+    /// Sorted allowed preset command names.
+    pub presets: Vec<String>,
+}
+
+/// Availability of the configured data directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataDirStatus {
+    /// Directory exists and is writable.
+    Ready,
+    /// Directory is missing; the broker only serves read-only status.
+    Missing,
+    /// Directory redirected to the ephemeral fallback.
+    EphemeralFallback,
+}
+
+/// Read cache statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStatus {
+    /// Cached entries currently resident.
+    pub entries: usize,
+    /// Resident payload bytes.
+    pub bytes: usize,
+    /// Configured byte budget.
+    pub capacity_bytes: usize,
+    /// Cache hits since boot.
+    pub hits: u64,
+    /// Cache misses since boot.
+    pub misses: u64,
+    /// Entries evicted by the size budget.
+    pub evictions: u64,
+}
+
+/// Worktree lifecycle settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeStatus {
+    /// `<data_dir>/worktrees` root.
+    pub root: PathBuf,
+    /// Whether shared build cache directories are injected.
+    pub share_build_caches: bool,
+    /// TTL for retained worktrees.
+    pub stale_ttl_mins: u64,
+    /// Tracked worktrees currently retained.
+    pub retained: usize,
+}
+
+/// Encodes `value` as one line-delimited JSON frame.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, BrokerError> {
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "frame of {} bytes exceeds the {MAX_FRAME_BYTES}-byte limit",
+            line.len()
+        )));
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// Decodes one client request frame.
+pub fn decode_request(line: &str) -> Result<Request, BrokerError> {
+    serde_json::from_str(line).map_err(|err| BrokerError::Protocol(err.to_string()))
+}
+
+/// Decodes one server frame (response or pushed event).
+pub fn decode_server_frame(line: &str) -> Result<ServerFrame, BrokerError> {
+    serde_json::from_str(line).map_err(|err| BrokerError::Protocol(err.to_string()))
+}
+
+/// Best-effort extraction of a request id from an undecodable frame.
+pub fn salvage_request_id(line: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    value.get("id")?.as_u64()
+}
+
+/// Derives a deterministic git branch name for a session worktree.
+pub fn worktree_branch_name(work_id: Option<&str>, session_id: &str) -> String {
+    let sanitized = work_id.map(|raw| {
+        raw.chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
+    });
+    match sanitized {
+        Some(prefix) if !prefix.is_empty() => format!("workbee/{prefix}-{session_id}"),
+        _ => format!("workbee/{session_id}"),
+    }
+}
+
+/// Hashes canonical tool arguments into the `canonical_args_hash` cache-key component.
+pub fn canonical_args_hash(args: &Value) -> Result<String, BrokerError> {
+    let canonical = workbee_core::canonicalize_json(args).map_err(BrokerError::from)?;
+    Ok(format_blake3_hash(canonical.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task() -> SpawnTask {
+        SpawnTask {
+            project_id: None,
+            work_id: Some("W-1".to_string()),
+            cwd: PathBuf::from("/repo"),
+            profile: None,
+            scope_paths: Vec::new(),
+            prompt: "inspect".to_string(),
+            model: None,
+            skills: Vec::new(),
+            use_worktree: None,
+            keep_worktree: None,
+            max_steps: None,
+            timeout_secs: None,
+            max_context_tokens: None,
+            branch_name: None,
+        }
+    }
+
+    #[test]
+    fn request_roundtrips_camel_case_wire_shape() {
+        let request = Request::new(
+            7,
+            RequestBody::SpawnSession(SpawnSessionParams { task: task() }),
+        );
+        let line = serde_json::to_string(&request).expect("serialize request");
+        assert!(line.contains("\"protocolVersion\":1"));
+        assert!(line.contains("\"method\":\"spawn_session\""));
+        assert!(line.contains("\"params\":{\"task\":"));
+
+        let parsed: Request = serde_json::from_str(&line).expect("parse request");
+        assert_eq!(parsed, request);
+        assert_eq!(parsed.method(), method::SPAWN_SESSION);
+    }
+
+    #[test]
+    fn unknown_method_and_bad_params_are_rejected() {
+        let unknown = serde_json::json!({
+            "id": 1,
+            "protocolVersion": 1,
+            "method": "set_config",
+            "params": {}
+        });
+        let err = serde_json::from_value::<Request>(unknown).expect_err("unknown method");
+        assert!(err.to_string().contains("unknown method"), "got {err}");
+
+        let bad_params = serde_json::json!({
+            "id": 2,
+            "protocolVersion": 1,
+            "method": "get_status",
+            "params": {"sessionIds": 5}
+        });
+        let err = serde_json::from_value::<Request>(bad_params).expect_err("bad params");
+        assert!(
+            err.to_string().contains("invalid params for get_status"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn response_failure_roundtrips_and_into_result_reports_code() {
+        let response = Response::failure(3, &BrokerError::SessionNotFound("sess_x".to_string()));
+        let line = serde_json::to_string(&response).expect("serialize response");
+        let parsed: Response = serde_json::from_str(&line).expect("parse response");
+        let err = parsed
+            .into_result::<GetStatusResult>()
+            .expect_err("must fail");
+        assert!(err.to_string().contains(error_code::SESSION_NOT_FOUND));
+    }
+
+    #[test]
+    fn event_frame_is_distinguishable_from_response() {
+        let status = SessionStatus {
+            session_id: "sess_01J".to_string(),
+            state: SessionState::Running,
+            stop_reason: None,
+            profile: PolicyProfile::Scout,
+            steps: 1,
+            max_steps: 10,
+            created_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            elapsed_ms: 5,
+            queue_wait_ms: 0,
+            work_id: None,
+            worktree_path: None,
+            branch_name: None,
+            summary: None,
+            telemetry_summary: None,
+            cancel_requested: false,
+        };
+        let frame = EventFrame::new(Event::SessionUpdate(Box::new(status)));
+        let line = serde_json::to_string(&frame).expect("serialize event");
+        match decode_server_frame(&line).expect("decode frame") {
+            ServerFrame::Event(decoded) => assert_eq!(decoded, frame),
+            ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
+        }
+
+        let response = serde_json::to_string(&Response::success(1, BrokerInfoParams {}).unwrap())
+            .expect("serialize response");
+        match decode_server_frame(&response).expect("decode response") {
+            ServerFrame::Response(_) => {}
+            ServerFrame::Event(other) => panic!("expected response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn branch_names_are_derived_deterministically() {
+        assert_eq!(
+            worktree_branch_name(Some("W-123"), "sess_01J"),
+            "workbee/W-123-sess_01J"
+        );
+        assert_eq!(
+            worktree_branch_name(Some("W/1 23"), "sess_01J"),
+            "workbee/W-1-23-sess_01J"
+        );
+        assert_eq!(worktree_branch_name(None, "sess_01J"), "workbee/sess_01J");
+    }
+
+    #[test]
+    fn canonical_args_hash_is_order_insensitive() {
+        let a = serde_json::json!({"b": 2, "a": [1, {"y": true, "x": null}]});
+        let b = serde_json::json!({"a": [1, {"x": null, "y": true}], "b": 2});
+        assert_eq!(
+            canonical_args_hash(&a).expect("hash a"),
+            canonical_args_hash(&b).expect("hash b")
+        );
+        assert!(
+            canonical_args_hash(&a)
+                .expect("hash")
+                .starts_with("blake3:")
+        );
+    }
+
+    #[test]
+    fn frame_encoder_rejects_oversized_payloads() {
+        let huge = "x".repeat(MAX_FRAME_BYTES + 1);
+        let err = encode_frame(&huge).expect_err("oversized frame");
+        assert!(matches!(err, BrokerError::Protocol(_)));
+    }
+}

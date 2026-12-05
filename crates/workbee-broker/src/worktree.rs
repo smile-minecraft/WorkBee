@@ -1,0 +1,570 @@
+//! Git worktree lifecycle management and TTL garbage collection.
+//!
+//! `docs/workbee-v1-spec.md` §8.2 restricts worktrees to `editor` sessions:
+//! - `scout` and `verifier` never get one.
+//! - `editor` gets `<data_dir>/worktrees/<sessionId>/` with shared build caches injected.
+//! - `keepWorktree = false` removes the worktree (`remove --force` + `prune`) as soon as the session
+//!   settles; `keepWorktree = true` retains it for SmileWork `verify_run` until an explicit cleanup
+//!   or until it becomes older than `stale_worktree_ttl_mins`.
+//!
+//! Garbage collection only ever touches directory entries directly under
+//! `<data_dir>/worktrees/` that are registered git linked worktrees of a real repository, so it can
+//! never delete unrelated user directories.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chrono::{DateTime, Utc};
+
+use workbee_core::{GcReport, StorageLayout};
+
+use crate::error::BrokerError;
+
+/// Subdirectory of `data_dir` holding shared build caches.
+pub const BUILD_CACHE_DIR_NAME: &str = "build-caches";
+
+/// Prefix required for every session worktree directory name.
+pub const SESSION_DIR_PREFIX: &str = "sess_";
+
+/// A worktree created and owned by the broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedWorktree {
+    /// Session that owns the worktree.
+    pub session_id: String,
+    /// Absolute worktree path (`<data_dir>/worktrees/<sessionId>`).
+    pub path: PathBuf,
+    /// Branch checked out in the worktree.
+    pub branch: String,
+    /// Repository the worktree was linked from.
+    pub repo_root: PathBuf,
+    /// Environment injected for shared build caches.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Creates, removes, and reaps session worktrees under `<data_dir>/worktrees/`.
+#[derive(Debug, Clone)]
+pub struct WorktreeManager {
+    worktrees_root: PathBuf,
+    build_cache_root: PathBuf,
+    share_build_caches: bool,
+}
+
+impl WorktreeManager {
+    /// Builds a manager bound to `layout` and the `share_build_caches` setting.
+    pub fn new(layout: &StorageLayout, share_build_caches: bool) -> Self {
+        Self {
+            worktrees_root: layout.worktrees_dir(),
+            build_cache_root: layout.data_dir().join(BUILD_CACHE_DIR_NAME),
+            share_build_caches,
+        }
+    }
+
+    /// Builds a manager from explicit roots (useful for tests and alternate layouts).
+    pub fn with_roots(worktrees_root: PathBuf, build_cache_root: PathBuf, share: bool) -> Self {
+        Self {
+            worktrees_root,
+            build_cache_root,
+            share_build_caches: share,
+        }
+    }
+
+    /// Returns `<data_dir>/worktrees`.
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
+    /// Returns the shared cargo target directory used by every worktree.
+    pub fn cargo_target_dir(&self) -> PathBuf {
+        self.build_cache_root.join("cargo-target")
+    }
+
+    /// Returns the environment injected into worktrees so builds share one cache.
+    pub fn build_cache_env(&self) -> BTreeMap<String, String> {
+        if !self.share_build_caches {
+            return BTreeMap::new();
+        }
+        let root = self.build_cache_root.to_string_lossy().into_owned();
+        BTreeMap::from([
+            (
+                "CARGO_TARGET_DIR".to_string(),
+                self.cargo_target_dir().to_string_lossy().into_owned(),
+            ),
+            ("CARGO_INCREMENTAL".to_string(), "1".to_string()),
+            ("SCCACHE_DIR".to_string(), format!("{root}/sccache")),
+            ("GOCACHE".to_string(), format!("{root}/go-build")),
+        ])
+    }
+
+    /// Creates `<worktrees_root>/<session_id>` as a linked git worktree on a new `branch`.
+    pub fn create(
+        &self,
+        repo_root: &Path,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<ManagedWorktree, BrokerError> {
+        if !session_id.starts_with(SESSION_DIR_PREFIX) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "session id '{session_id}' must start with '{SESSION_DIR_PREFIX}'"
+            )));
+        }
+        let repo_root = repo_root
+            .canonicalize()
+            .map_err(|source| BrokerError::io(repo_root, source))?;
+        let repo = git_toplevel(&repo_root)?.ok_or_else(|| {
+            BrokerError::Worktree(format!(
+                "{} is not inside a git work tree",
+                repo_root.display()
+            ))
+        })?;
+
+        std::fs::create_dir_all(&self.worktrees_root)
+            .map_err(|source| BrokerError::io(&self.worktrees_root, source))?;
+        // Keep the caller-visible path under the configured root (no `/var` -> `/private/var`
+        // canonicalization surprises); git accepts absolute paths as-is.
+        let path = self.worktrees_root.join(session_id);
+        if path.exists() {
+            return Err(BrokerError::Worktree(format!(
+                "worktree path {} already exists",
+                path.display()
+            )));
+        }
+
+        run_git(
+            &repo,
+            [
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_string_lossy().as_ref(),
+                "HEAD",
+            ],
+        )?;
+
+        let env = self.build_cache_env();
+        if let Some(target) = env.get("CARGO_TARGET_DIR") {
+            std::fs::create_dir_all(target).map_err(|source| BrokerError::io(target, source))?;
+        }
+
+        Ok(ManagedWorktree {
+            session_id: session_id.to_string(),
+            path,
+            branch: branch.to_string(),
+            repo_root: repo,
+            env,
+        })
+    }
+
+    /// Removes `worktree` with `git worktree remove --force` followed by `git worktree prune`.
+    pub fn remove(&self, worktree: &ManagedWorktree) -> Result<(), BrokerError> {
+        self.remove_path(&worktree.repo_root, &worktree.path)
+    }
+
+    /// Removes a linked worktree by repository root and path, then prunes the admin directory.
+    pub fn remove_path(&self, repo_root: &Path, path: &Path) -> Result<(), BrokerError> {
+        let repo = git_toplevel(repo_root)?.ok_or_else(|| {
+            BrokerError::Worktree(format!(
+                "{} is not inside a git work tree",
+                repo_root.display()
+            ))
+        })?;
+
+        if path.exists() {
+            run_git(
+                &repo,
+                [
+                    "worktree",
+                    "remove",
+                    "--force",
+                    path.to_string_lossy().as_ref(),
+                ],
+            )?;
+        }
+        run_git(&repo, ["worktree", "prune"])?;
+
+        if path.exists() {
+            std::fs::remove_dir_all(path).map_err(|source| BrokerError::io(path, source))?;
+        }
+        Ok(())
+    }
+
+    /// Removes every worktree registered to `live` sessions that is no longer active.
+    pub fn cleanup_sessions<'a>(
+        &self,
+        worktrees: impl IntoIterator<Item = &'a ManagedWorktree>,
+    ) -> Result<Vec<PathBuf>, BrokerError> {
+        let mut removed = Vec::new();
+        for worktree in worktrees {
+            self.remove(worktree)?;
+            removed.push(worktree.path.clone());
+        }
+        Ok(removed)
+    }
+
+    /// Reclaims worktrees older than `stale_worktree_ttl_mins` that no live session owns.
+    ///
+    /// Only directory entries directly under `worktrees_root` whose names start with `sess_` and
+    /// that are registered linked git worktrees are considered, so unrelated directories are safe.
+    pub fn gc_stale(
+        &self,
+        layout: &StorageLayout,
+        now: DateTime<Utc>,
+        live_sessions: &BTreeSet<String>,
+    ) -> Result<GcReport, BrokerError> {
+        let stale = layout.list_stale_worktrees(now)?;
+        let mut report = GcReport::default();
+
+        for path in stale {
+            let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !session_id.starts_with(SESSION_DIR_PREFIX) || live_sessions.contains(session_id) {
+                continue;
+            }
+            if path.parent() != Some(self.worktrees_root.as_path()) {
+                continue;
+            }
+            let Some(repo_root) = linked_repo_root(&path) else {
+                continue;
+            };
+
+            let bytes = directory_size(&path);
+            match self.remove_path(&repo_root, &path) {
+                Ok(()) => {
+                    report.removed_files += 1;
+                    report.reclaimed_bytes += bytes;
+                    report.removed_paths.push(path);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        worktree = %path.display(),
+                        error = %err,
+                        "failed to reclaim stale worktree"
+                    );
+                }
+            }
+        }
+
+        report.removed_paths.sort();
+        Ok(report)
+    }
+}
+
+/// Returns the `HEAD` commit of `repo_root`, or `None` when it is not a git work tree.
+pub fn head_sha(repo_root: &Path) -> Result<Option<String>, BrokerError> {
+    match git_output(Command::new("git").arg("-C").arg(repo_root).args([
+        "rev-parse",
+        "--verify",
+        "HEAD",
+    ])) {
+        Ok(Some(sha)) => Ok(Some(sha)),
+        // A plain directory or a repository without commits has no usable HEAD yet; cache keys fall
+        // back to the filesystem mtime in both cases.
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
+/// Returns the canonical repository root for `path` when it lives inside a git work tree.
+pub fn git_toplevel(path: &Path) -> Result<Option<PathBuf>, BrokerError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|source| BrokerError::io(path, source))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let root = PathBuf::from(raw);
+    root.canonicalize()
+        .map(Some)
+        .map_err(|source| BrokerError::io(root, source))
+}
+
+fn run_git<I, S>(repo: &Path, args: I) -> Result<String, BrokerError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|source| BrokerError::io(repo, source))?;
+    if !output.status.success() {
+        return Err(BrokerError::Worktree(format!(
+            "git command failed in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_output(command: &mut Command) -> Result<Option<String>, BrokerError> {
+    let output = command
+        .output()
+        .map_err(|source| BrokerError::io("git", source))?;
+    if !output.status.success() {
+        return Err(BrokerError::Worktree(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Returns the repository root that owns the linked worktree at `path`.
+///
+/// A linked worktree contains a `.git` file with `gitdir: <repo>/.git/worktrees/<name>`, so the
+/// repository root can be recovered without trusting any user-supplied path.
+pub fn linked_repo_root(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = contents.strip_prefix("gitdir:")?.trim();
+    let gitdir = PathBuf::from(gitdir);
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        path.join(gitdir)
+    };
+    let gitdir = gitdir.canonicalize().ok()?;
+
+    // Expect `<repo>/.git/worktrees/<name>`; walk up three levels and confirm the layout.
+    let worktrees_dir = gitdir.parent()?;
+    if worktrees_dir.file_name()? != "worktrees" {
+        return None;
+    }
+    let dot_git_dir = worktrees_dir.parent()?;
+    if dot_git_dir.file_name()? != ".git" {
+        return None;
+    }
+    let repo_root = dot_git_dir.parent()?;
+    Some(repo_root.to_path_buf())
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn init_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "--quiet", "-b", "main"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "user.name", "WorkBee Test"]);
+        std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "initial"]);
+    }
+
+    fn manager(tmp: &Path) -> (WorktreeManager, StorageLayout) {
+        let data = tmp.join("data");
+        let layout = StorageLayout::resolve_with_checker(
+            data.clone(),
+            workbee_core::MissingDataDirPolicy::Fail,
+            workbee_core::RetentionConfig::default(),
+            &workbee_core::SystemMountChecker,
+            tmp,
+        )
+        .expect("layout");
+        layout.ensure_dirs().expect("ensure dirs");
+        (WorktreeManager::new(&layout, true), layout)
+    }
+
+    #[test]
+    fn create_and_remove_roundtrip_leaves_no_admin_entry() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let (manager, _layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JTESTA", "workbee/test-a")
+            .expect("create worktree");
+
+        assert!(worktree.path.is_dir());
+        assert_eq!(
+            worktree.path.parent(),
+            Some(manager.worktrees_root()),
+            "worktree must live under <data_dir>/worktrees"
+        );
+        assert!(worktree.env.contains_key("CARGO_TARGET_DIR"));
+        assert_eq!(
+            worktree.env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(manager.cargo_target_dir().to_string_lossy().as_ref())
+        );
+        assert!(manager.cargo_target_dir().is_dir(), "cache dir is prepared");
+        assert_eq!(
+            linked_repo_root(&worktree.path).as_deref(),
+            Some(repo.canonicalize().expect("canonical repo").as_path())
+        );
+
+        manager.remove(&worktree).expect("remove worktree");
+        assert!(!worktree.path.exists(), "worktree directory must be gone");
+        let list = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("list worktrees");
+        let listed = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            !listed.contains("sess_01JTESTA"),
+            "prune must drop the admin entry: {listed}"
+        );
+    }
+
+    #[test]
+    fn shared_build_cache_env_is_disabled_when_configured_off() {
+        let tmp = tempdir().expect("tmp");
+        let (_, layout) = manager(tmp.path());
+        let manager = WorktreeManager::new(&layout, false);
+        assert!(manager.build_cache_env().is_empty());
+    }
+
+    #[test]
+    fn gc_reclaims_only_stale_registered_session_worktrees() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let (manager, layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JSTALE", "workbee/stale")
+            .expect("create worktree");
+
+        // Unrelated directory under worktrees/ must never be removed.
+        let unrelated = manager.worktrees_root().join("sess_not_a_worktree");
+        std::fs::create_dir_all(&unrelated).expect("mkdir unrelated");
+        std::fs::write(unrelated.join("keep.txt"), b"keep").expect("write keep");
+
+        let old = (Utc::now() - chrono::Duration::hours(3)).format("%Y%m%d%H%M.%S");
+        let touched = Command::new("touch")
+            .arg("-t")
+            .arg(old.to_string())
+            .arg(&worktree.path)
+            .status()
+            .expect("touch worktree dir");
+        assert!(touched.success(), "touch -t failed");
+
+        let live = BTreeSet::from(["sess_live".to_string()]);
+        let report = manager
+            .gc_stale(&layout, Utc::now(), &live)
+            .expect("gc stale");
+
+        assert_eq!(report.removed_paths, vec![worktree.path.clone()]);
+        assert!(!worktree.path.exists());
+        assert!(unrelated.is_dir(), "unrelated directories must survive");
+        assert!(unrelated.join("keep.txt").is_file());
+        assert!(report.reclaimed_bytes > 0);
+    }
+
+    #[test]
+    fn gc_skips_worktrees_of_live_sessions() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let (manager, layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JLIVE", "workbee/live")
+            .expect("create worktree");
+        let old = (Utc::now() - chrono::Duration::hours(3)).format("%Y%m%d%H%M.%S");
+        let touched = Command::new("touch")
+            .arg("-t")
+            .arg(old.to_string())
+            .arg(&worktree.path)
+            .status()
+            .expect("touch worktree dir");
+        assert!(touched.success(), "touch -t failed");
+
+        let live = BTreeSet::from(["sess_01JLIVE".to_string()]);
+        let report = manager
+            .gc_stale(&layout, Utc::now(), &live)
+            .expect("gc stale");
+        assert!(report.removed_paths.is_empty());
+        assert!(worktree.path.is_dir(), "live session worktree must survive");
+    }
+
+    #[test]
+    fn create_rejects_non_session_ids_and_missing_repos() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, _layout) = manager(tmp.path());
+
+        let err = manager
+            .create(&repo, "not-a-session", "workbee/x")
+            .expect_err("bad session id");
+        assert!(matches!(err, BrokerError::InvalidRequest(_)));
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir plain");
+        let err = manager
+            .create(&plain, "sess_01JPLAIN", "workbee/plain")
+            .expect_err("non-repo must fail");
+        assert!(matches!(err, BrokerError::Worktree(_)));
+    }
+
+    #[test]
+    fn duplicate_creation_is_rejected() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, _layout) = manager(tmp.path());
+
+        manager
+            .create(&repo, "sess_01JDUP", "workbee/dup-1")
+            .expect("first worktree");
+        let err = manager
+            .create(&repo, "sess_01JDUP", "workbee/dup-2")
+            .expect_err("duplicate must fail");
+        assert!(matches!(err, BrokerError::Worktree(_)));
+    }
+}
