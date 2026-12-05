@@ -350,6 +350,7 @@ impl Harness {
             model: None,
             project_id: Some("proj_test".to_string()),
             work_id: Some("W-1".to_string()),
+            tags: BTreeMap::new(),
             scope_paths: vec!["src/**".to_string()],
             limits: workbee_broker::protocol::EffectiveLimits {
                 profile: PolicyProfile::Editor,
@@ -364,6 +365,7 @@ impl Harness {
             env: BTreeMap::new(),
             worktree_path: None,
             branch_name: None,
+            base_commit: None,
             cancel,
         }
     }

@@ -125,8 +125,12 @@ mod tests {
             elapsed_ms: 42,
             queue_wait_ms: 1,
             work_id: None,
+            project_id: None,
             worktree_path: Some(PathBuf::from("/tmp/worktree")),
             branch_name: Some("workbee/sess_test".to_string()),
+            base_commit: None,
+            completed_commit: None,
+            tags: workbee_core::Tags::new(),
             summary: Some("stopped at the step ceiling".to_string()),
             telemetry_summary: Some(SessionTelemetrySummary {
                 steps: 6,
@@ -136,6 +140,7 @@ mod tests {
                 ram_throttle_ms: 0,
                 broker_read_cache_hits: 2,
                 broker_read_cache_misses: 1,
+                tokens: Default::default(),
             }),
             cancel_requested: false,
         }

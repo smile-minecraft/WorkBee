@@ -59,6 +59,10 @@ pub enum CoreError {
     #[error("invalid v1 contract: {0}")]
     InvalidContract(String),
 
+    /// Opaque tracking tags failed validation (count, key shape, value length or control bytes).
+    #[error("invalid tags: {0}")]
+    InvalidTags(String),
+
     /// Underlying filesystem I/O error.
     #[error("I/O error at {path}: {source}")]
     Io {

@@ -393,6 +393,7 @@ async fn tools_list_exposes_exactly_the_four_orchestrator_tools() {
         "timeoutSecs",
         "maxContextTokens",
         "branchName",
+        "tags",
     ]
     .into_iter()
     .collect();

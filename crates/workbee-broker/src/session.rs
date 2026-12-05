@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use workbee_core::{LimitsConfig, PolicyProfile, RulesConfig, StopReason};
+use workbee_core::{LimitsConfig, PolicyProfile, RulesConfig, StopReason, Tags, TokenMetrics};
 
 use crate::error::BrokerError;
 use crate::protocol::{
@@ -39,6 +39,8 @@ pub struct SessionTask {
     /// Echoed SmileWork ids.
     pub project_id: Option<String>,
     pub work_id: Option<String>,
+    /// Opaque orchestration tags echoed from the spawn request.
+    pub tags: Tags,
     /// Scope globs for editor writes.
     pub scope_paths: Vec<String>,
     /// Ceiling-clamped limits actually granted to the run.
@@ -51,6 +53,8 @@ pub struct SessionTask {
     pub worktree_path: Option<std::path::PathBuf>,
     /// Git branch of the worktree.
     pub branch_name: Option<String>,
+    /// `HEAD` recorded when the worktree was created; `None` outside a worktree.
+    pub base_commit: Option<String>,
     /// Cooperative cancellation signal.
     pub cancel: CancellationToken,
 }
@@ -173,9 +177,13 @@ pub(crate) struct SessionRecord {
     pub(crate) session_id: String,
     pub(crate) profile: PolicyProfile,
     pub(crate) limits: EffectiveLimits,
+    pub(crate) project_id: Option<String>,
     pub(crate) work_id: Option<String>,
+    pub(crate) tags: Tags,
     pub(crate) worktree_path: Option<std::path::PathBuf>,
     pub(crate) branch_name: Option<String>,
+    pub(crate) base_commit: Option<String>,
+    pub(crate) completed_commit: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) ended_at: Option<DateTime<Utc>>,
@@ -185,6 +193,7 @@ pub(crate) struct SessionRecord {
     pub(crate) queue_wait: Duration,
     pub(crate) cancel_requested: bool,
     pub(crate) meter: Arc<SessionMeter>,
+    pub(crate) tokens: TokenMetrics,
     pub(crate) cancel: CancellationToken,
     pub(crate) task: Option<JoinHandle<()>>,
     pub(crate) repo_root: std::path::PathBuf,
@@ -195,7 +204,9 @@ impl SessionRecord {
         session_id: String,
         profile: PolicyProfile,
         limits: EffectiveLimits,
+        project_id: Option<String>,
         work_id: Option<String>,
+        tags: Tags,
         repo_root: std::path::PathBuf,
     ) -> Self {
         let cancel = CancellationToken::new();
@@ -203,9 +214,13 @@ impl SessionRecord {
             session_id,
             profile,
             limits,
+            project_id,
             work_id,
+            tags,
             worktree_path: None,
             branch_name: None,
+            base_commit: None,
+            completed_commit: None,
             created_at: Utc::now(),
             started_at: None,
             ended_at: None,
@@ -215,6 +230,7 @@ impl SessionRecord {
             queue_wait: Duration::ZERO,
             cancel_requested: false,
             meter: Arc::new(SessionMeter::new()),
+            tokens: TokenMetrics::default(),
             cancel,
             task: None,
             repo_root,
@@ -240,6 +256,7 @@ impl SessionRecord {
             ram_throttle_ms: self.meter.ram_throttle_ms(),
             broker_read_cache_hits: hits,
             broker_read_cache_misses: misses,
+            tokens: self.tokens,
         }
     }
 
@@ -257,8 +274,12 @@ impl SessionRecord {
             elapsed_ms: self.elapsed_ms(),
             queue_wait_ms: self.queue_wait.as_millis() as u64,
             work_id: self.work_id.clone(),
+            project_id: self.project_id.clone(),
             worktree_path: self.worktree_path.clone(),
             branch_name: self.branch_name.clone(),
+            base_commit: self.base_commit.clone(),
+            completed_commit: self.completed_commit.clone(),
+            tags: self.tags.clone(),
             summary: self.summary.clone(),
             telemetry_summary: self.is_finished().then(|| self.telemetry_summary()),
             cancel_requested: self.cancel_requested,
@@ -276,7 +297,14 @@ impl SessionRecord {
         if let Some(telemetry) = outcome.telemetry_summary {
             self.meter.add_exec_queue_wait(telemetry.exec_queue_wait_ms);
             self.meter.add_ram_throttle(telemetry.ram_throttle_ms);
+            self.tokens = telemetry.tokens;
         }
+        // Worktrees are removed right after finalization, so the settled `HEAD` has to be captured
+        // here while the worktree still exists.
+        self.completed_commit = self
+            .worktree_path
+            .as_deref()
+            .and_then(|path| crate::worktree::completed_commit(path, self.base_commit.as_deref()));
     }
 }
 
@@ -359,6 +387,7 @@ mod tests {
             timeout_secs: None,
             max_context_tokens: None,
             branch_name: None,
+            tags: Tags::new(),
         }
     }
 
@@ -463,18 +492,44 @@ mod tests {
                 use_worktree: false,
                 keep_worktree: false,
             },
-            None,
+            Some("proj_1".to_string()),
+            Some("W-1".to_string()),
+            Tags::from([("pr".to_string(), "42".to_string())]),
             PathBuf::from("/repo"),
         );
         assert!(record.status().telemetry_summary.is_none());
-        record.finish(SessionOutcome::completed(3, "done"));
+        let mut outcome = SessionOutcome::completed(3, "done");
+        outcome.telemetry_summary = Some(SessionTelemetrySummary {
+            steps: 3,
+            max_steps: 10,
+            duration_ms: 0,
+            exec_queue_wait_ms: 7,
+            ram_throttle_ms: 0,
+            broker_read_cache_hits: 0,
+            broker_read_cache_misses: 0,
+            tokens: TokenMetrics {
+                input: 11,
+                cache_read: 3,
+                cache_write: 2,
+                output: 5,
+            },
+        });
+        record.finish(outcome);
         let status = record.status();
         assert_eq!(status.state, SessionState::Finished);
         assert_eq!(status.stop_reason, Some(StopReason::Completed));
         assert_eq!(status.summary.as_deref(), Some("done"));
+        assert_eq!(status.work_id.as_deref(), Some("W-1"));
+        assert_eq!(status.project_id.as_deref(), Some("proj_1"));
+        assert_eq!(status.tags.get("pr").map(String::as_str), Some("42"));
+        assert_eq!(status.base_commit, None, "no worktree, no base commit");
+        assert_eq!(status.completed_commit, None);
         let telemetry = status.telemetry_summary.expect("summary");
         assert_eq!(telemetry.steps, 3);
         assert_eq!(telemetry.max_steps, 10);
+        assert_eq!(telemetry.exec_queue_wait_ms, 7);
+        assert_eq!(telemetry.tokens.input, 11);
+        assert_eq!(telemetry.tokens.output, 5);
         assert!(status.ended_at.is_some());
         let _ = BTreeMap::<String, String>::new();
     }

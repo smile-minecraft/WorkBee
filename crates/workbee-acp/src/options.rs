@@ -88,6 +88,7 @@ impl ResolvedSession {
             timeout_secs: Some(self.timeout_secs),
             max_context_tokens: Some(self.max_context_tokens),
             branch_name: None,
+            tags: workbee_core::Tags::new(),
         }
     }
 }

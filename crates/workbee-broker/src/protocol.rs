@@ -13,6 +13,7 @@
 //! `camelCase` and mirror the `bee_spawn` / `bee_status` / `bee_cancel` / `bee_broker_info`
 //! contracts in `.project-doc/workbee-v1-spec.md` §3.2 so the MCP layer can forward them verbatim.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -20,7 +21,7 @@ use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use workbee_core::{PolicyProfile, StopReason, format_blake3_hash};
+use workbee_core::{PolicyProfile, StopReason, Tags, TokenMetrics, format_blake3_hash};
 
 use crate::error::BrokerError;
 
@@ -425,6 +426,9 @@ pub struct SpawnTask {
     /// Optional git branch name; derived from ids when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// Opaque orchestration tags forwarded verbatim to telemetry and `bee_status`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: Tags,
 }
 
 /// Result of [`method::SPAWN_SESSION`].
@@ -539,12 +543,24 @@ pub struct SessionStatus {
     /// Echoed SmileWork work id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Echoed SmileWork project id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Worktree path when one was created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<PathBuf>,
     /// Git branch checked out in the worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// `HEAD` recorded when the worktree was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// `HEAD` observed when the session ended; absent when it still equals `baseCommit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_commit: Option<String>,
+    /// Opaque orchestration tags echoed back from the spawn request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: Tags,
     /// Condensed final answer from the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -592,6 +608,9 @@ pub struct SessionTelemetrySummary {
     pub broker_read_cache_hits: u64,
     /// Broker read cache misses observed by the session.
     pub broker_read_cache_misses: u64,
+    /// Cumulative LLM token accounting for the session.
+    #[serde(default)]
+    pub tokens: TokenMetrics,
 }
 
 /// Outcome returned by a [`crate::session::SessionRunner`].
@@ -879,6 +898,7 @@ mod tests {
             timeout_secs: None,
             max_context_tokens: None,
             branch_name: None,
+            tags: Tags::new(),
         }
     }
 
@@ -948,8 +968,12 @@ mod tests {
             elapsed_ms: 5,
             queue_wait_ms: 0,
             work_id: None,
+            project_id: None,
             worktree_path: None,
             branch_name: None,
+            base_commit: None,
+            completed_commit: None,
+            tags: Tags::new(),
             summary: None,
             telemetry_summary: None,
             cancel_requested: false,

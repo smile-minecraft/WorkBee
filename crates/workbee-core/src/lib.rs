@@ -12,6 +12,7 @@ pub mod policy;
 pub mod prompt;
 pub mod spill;
 pub mod storage;
+pub mod tags;
 pub mod telemetry;
 pub mod transcript;
 
@@ -48,6 +49,9 @@ pub use telemetry::{
     CacheMetrics, CodeModeMetrics, GuardrailMetrics, RunTelemetry, TelemetryAppendResult,
     TelemetryWriter, TokenMetrics, generate_run_id, generate_session_id, is_valid_blake3_hash,
     is_valid_run_id,
+};
+pub use tags::{
+    MAX_TAGS, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, Tags, promote_tracking_ids, validate_tags,
 };
 pub use transcript::{TranscriptEntry, TranscriptWriter, should_persist_transcript};
 
