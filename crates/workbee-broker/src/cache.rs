@@ -216,6 +216,32 @@ impl ReadCache {
         }
     }
 
+    /// Drops the entries cached for `repo_root` and returns how many were removed.
+    ///
+    /// A snapshot stamp only changes when `HEAD` or the root mtime moves, so a same-session write
+    /// (`applyPatch`, a mutating `runPreset`) would otherwise keep serving pre-write bytes to
+    /// `readFile`. Scoping the invalidation to one repository keeps other worktrees warm.
+    pub fn invalidate_repo(&self, repo_root: &std::path::Path) -> usize {
+        let key = repo_root.to_string_lossy().into_owned();
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let doomed: Vec<CacheKey> = state
+            .entries
+            .iter()
+            .filter(|(entry_key, _)| entry_key.repo_root == key)
+            .map(|(entry_key, _)| entry_key.clone())
+            .collect();
+        let mut removed = 0;
+        for entry_key in doomed {
+            if let Some(entry) = state.entries.pop(&entry_key) {
+                state.bytes = state.bytes.saturating_sub(entry.len());
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Returns how many inserts were rejected for exceeding the byte budget.
     pub fn rejections(&self) -> u64 {
         self.state
@@ -296,6 +322,27 @@ mod tests {
         assert!(cache.insert(a.clone(), CacheEntry::new("first")));
         assert!(cache.get(&b).is_none());
         assert!(cache.get(&a).is_some());
+    }
+
+    #[test]
+    fn invalidate_repo_drops_only_that_repositorys_entries() {
+        let cache = ReadCache::new(4096);
+        let mine = key("readFile", serde_json::json!({"path": "a"}));
+        let theirs = CacheKey::new(
+            Path::new("/other"),
+            SnapshotStamp::HeadSha("abc".to_string()),
+            "readFile",
+            &serde_json::json!({"path": "a"}),
+        )
+        .expect("other key");
+
+        assert!(cache.insert(mine.clone(), CacheEntry::new(vec![b'm'; 100])));
+        assert!(cache.insert(theirs.clone(), CacheEntry::new(vec![b't'; 100])));
+
+        assert_eq!(cache.invalidate_repo(Path::new("/repo")), 1);
+        assert!(cache.get(&mine).is_none(), "same-repo entries must drop");
+        assert!(cache.get(&theirs).is_some(), "other repos stay warm");
+        assert_eq!(cache.status().bytes, 100);
     }
 
     #[test]

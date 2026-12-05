@@ -1,9 +1,8 @@
 //! `workbee-broker` daemon entry point.
 //!
-//! The real Agent Loop is intentionally not wired yet (tracked as a separate task). This binary
-//! still owns the UDS endpoint, single-instance lifecycle, scheduler, cache, and worktree GC, and
-//! reports a clean `runner_unavailable` protocol error for `spawn_session` until that seam is
-//! filled in.
+//! Owns the UDS endpoint, single-instance lifecycle, scheduler, cache, worktree GC, and the real
+//! Agent Loop runner. The LLM endpoint and API key environment variable are configurable through
+//! `WORKBEE_LLM_BASE_URL`, `WORKBEE_LLM_MODEL`, and `WORKBEE_LLM_API_KEY`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,14 +10,17 @@ use std::time::Duration;
 
 use workbee_broker::protocol::SessionOutcome;
 use workbee_broker::{
-    Broker, BrokerConfig, BrokerError, RuntimePaths, SessionMeter, SessionRunner, SessionTask,
+    AgentLoopConfig, AgentLoopRunner, Broker, BrokerConfig, BrokerError, DynSessionRunner,
+    RuntimePaths, SessionMeter, SessionRunner, SessionTask,
 };
 use workbee_core::{EnvOverrides, StorageLayout, WorkbeeConfig};
 
+/// Runner used when the LLM endpoint is not configured; reports `runner_unavailable` instead of
+/// silently pretending a session ran.
 #[derive(Debug)]
-struct PendingAgentLoopRunner;
+struct UnconfiguredAgentLoop;
 
-impl SessionRunner for PendingAgentLoopRunner {
+impl SessionRunner for UnconfiguredAgentLoop {
     async fn run(
         &self,
         _task: SessionTask,
@@ -92,6 +94,26 @@ fn usage() -> &'static str {
      [--no-worktree-gc]"
 }
 
+/// Wires the real Agent Loop. A configured `WORKBEE_LLM_BASE_URL` enables it; otherwise the daemon
+/// keeps serving IPC and reports `runner_unavailable` for spawns instead of inventing results.
+fn build_runner(
+    config: &WorkbeeConfig,
+    layout: &StorageLayout,
+    scheduler: Arc<workbee_broker::Scheduler>,
+    cache: Arc<workbee_broker::ReadCache>,
+    events: tokio::sync::broadcast::Sender<workbee_broker::protocol::EventFrame>,
+) -> Arc<dyn DynSessionRunner> {
+    if std::env::var(workbee_broker::WORKBEE_LLM_BASE_URL_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        let loop_config = AgentLoopConfig::new(config.clone(), layout.clone());
+        Arc::new(AgentLoopRunner::new(loop_config, scheduler, cache, events))
+    } else {
+        Arc::new(UnconfiguredAgentLoop)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse().map_err(|err| {
@@ -111,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     layout.ensure_dirs()?;
 
-    let mut config = BrokerConfig::new(layout).with_workbee_config(&loaded.config);
+    let mut config = BrokerConfig::new(layout.clone()).with_workbee_config(&loaded.config);
     if let Some(runtime_dir) = args.runtime_dir {
         config = config.with_runtime(RuntimePaths::new(runtime_dir));
     }
@@ -129,8 +151,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config = config.with_worktree_gc_interval(Some(Duration::from_secs(secs.max(1))));
     }
 
+    let events = tokio::sync::broadcast::channel(256).0;
+    let scheduler = Arc::new(workbee_broker::Scheduler::new(
+        config.limits.max_io_concurrency,
+        config.limits.max_exec_concurrency,
+        Arc::new(workbee_broker::RamGate::new(
+            Arc::new(workbee_broker::SysinfoProbe::default()),
+            config.limits.min_free_ram_ratio,
+        )),
+    ));
+    let cache = Arc::new(workbee_broker::ReadCache::new(config.cache_bytes));
+
     let broker = Broker::builder(config)
-        .runner(Arc::new(PendingAgentLoopRunner))
+        .runner(build_runner(
+            &loaded.config,
+            &layout,
+            Arc::clone(&scheduler),
+            Arc::clone(&cache),
+            events.clone(),
+        ))
+        .scheduler(scheduler)
+        .cache(cache)
+        .event_sender(events)
         .build()?;
     let stop = broker.shutdown_token();
 

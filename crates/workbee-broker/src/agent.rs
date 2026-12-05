@@ -1,0 +1,1448 @@
+//! Controlled Agent Loop session runner.
+//!
+//! The model only sees the fixed `search_tools` / `execute_code` meta-tools. Every tool call is
+//! validated by `workbee-core` policy, optionally served from the broker's RAM-only read cache,
+//! and executed through `workbee-codemode` plus the OS sandbox. Every terminal state writes a v1
+//! telemetry record and, when configured, a v1 transcript.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use workbee_codemode::{
+    ApplyPatchRequest, CodeModeEngine, CodeModeError, ExecuteCodeRequest, HostFuture, HostTools,
+    ListFilesRequest, McpBridge, ReadFileRequest, ReadSkillRequest, RunPresetRequest,
+    SearchTextRequest, SearchToolsRequest,
+};
+use workbee_core::{
+    CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
+    NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult,
+    PrefixHashGuard, RulesSource, RunTelemetry, SessionSpillGuard, StopReason, TelemetryWriter,
+    TokenMetrics, TranscriptEntry, TranscriptRole, TranscriptWriter, WorkbeeConfig,
+    error_fingerprint, estimate_tokens, format_blake3_hash, generate_run_id, load_explicit_skills,
+    load_project_rules, resolve_and_validate_path,
+};
+use workbee_sandbox::{
+    DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
+};
+
+use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
+use crate::error::BrokerError;
+use crate::llm::{
+    ApiKeyProvider, ChatCompletion, ChatMessage, EnvApiKeyProvider, LlmClient, LlmClientConfig,
+    LlmError, LlmUsage, ToolCall,
+};
+use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
+use crate::scheduler::Scheduler;
+use crate::session::{SessionMeter, SessionRunner, SessionTask};
+use crate::worktree::head_sha;
+
+/// Configuration shared by every session created by one [`AgentLoopRunner`].
+#[derive(Debug, Clone)]
+pub struct AgentLoopConfig {
+    /// LLM endpoint configuration. The API key is read from the environment per request.
+    pub llm: LlmClientConfig,
+    /// WorkBee limits, rules, presets, and transcript mode.
+    pub workbee: WorkbeeConfig,
+    /// Resolved data directory layout used for telemetry, transcripts, spills, and temp files.
+    pub storage: workbee_core::StorageLayout,
+    /// Home directory used to expand `~/` skill directories.
+    pub home_dir: Option<PathBuf>,
+}
+
+impl AgentLoopConfig {
+    /// Builds a config from loaded WorkBee configuration and its resolved data directory.
+    pub fn new(workbee: WorkbeeConfig, storage: workbee_core::StorageLayout) -> Self {
+        Self {
+            llm: LlmClientConfig::default(),
+            workbee,
+            storage,
+            home_dir: env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+
+    /// Overrides the LLM client configuration (used by tests pointing at a local mock server).
+    pub fn with_llm(mut self, llm: LlmClientConfig) -> Self {
+        self.llm = llm;
+        self
+    }
+}
+
+/// Real [`SessionRunner`] implementing the v1 Agent Loop.
+#[derive(Debug)]
+pub struct AgentLoopRunner {
+    config: AgentLoopConfig,
+    scheduler: Arc<Scheduler>,
+    cache: Arc<ReadCache>,
+    events: broadcast::Sender<EventFrame>,
+    keys: Arc<dyn ApiKeyProvider>,
+}
+
+impl AgentLoopRunner {
+    /// Creates a runner sharing the broker's scheduler, read cache, and event channel.
+    pub fn new(
+        config: AgentLoopConfig,
+        scheduler: Arc<Scheduler>,
+        cache: Arc<ReadCache>,
+        events: broadcast::Sender<EventFrame>,
+    ) -> Self {
+        let keys = Arc::new(EnvApiKeyProvider::new(config.llm.api_key_env.clone()));
+        Self::with_api_key_provider(config, scheduler, cache, events, keys)
+    }
+
+    /// Creates a runner with an explicit [`ApiKeyProvider`] (tests use this to avoid env mutation).
+    pub fn with_api_key_provider(
+        config: AgentLoopConfig,
+        scheduler: Arc<Scheduler>,
+        cache: Arc<ReadCache>,
+        events: broadcast::Sender<EventFrame>,
+        keys: Arc<dyn ApiKeyProvider>,
+    ) -> Self {
+        Self {
+            config,
+            scheduler,
+            cache,
+            events,
+            keys,
+        }
+    }
+
+    async fn run_session(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Result<SessionCompletion, AgentError> {
+        let started_at = Utc::now();
+        let run_id = generate_run_id();
+        let cancel = task.cancel.child_token();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(task.limits.timeout_secs.max(1));
+
+        let temp_root = self.config.storage.data_dir().join("session-tmp");
+        std::fs::create_dir_all(&temp_root).map_err(|source| AgentError::Io {
+            path: temp_root.clone(),
+            source,
+        })?;
+        let temp_dir = temp_root.join(&task.session_id);
+        std::fs::create_dir_all(&temp_dir).map_err(|source| AgentError::Io {
+            path: temp_dir.clone(),
+            source,
+        })?;
+        let _temp_guard = DirectoryGuard(temp_dir.clone());
+
+        let mut session = match self
+            .prepare(
+                &task,
+                Arc::clone(&meter),
+                temp_dir,
+                cancel.clone(),
+                run_id.clone(),
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let reason = decision_from_error(err);
+                self.write_failure_telemetry(
+                    &task,
+                    &started_at,
+                    reason.stop_reason,
+                    &reason.summary,
+                )?;
+                return Ok(SessionCompletion {
+                    outcome: SessionOutcome {
+                        stop_reason: reason.stop_reason,
+                        steps: meter.steps(),
+                        summary: Some(reason.summary),
+                        telemetry_summary: None,
+                    },
+                });
+            }
+        };
+
+        let decision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => LoopDecision {
+                stop_reason: StopReason::Cancelled,
+                summary: "session cancelled by broker".to_string(),
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.cancel();
+                LoopDecision {
+                    stop_reason: StopReason::Timeout,
+                    summary: format!("session exceeded {}s wall-clock budget", task.limits.timeout_secs),
+                }
+            }
+            result = session.loop_until_stop() => match result {
+                Ok(decision) => decision,
+                Err(err) => decision_from_error(err),
+            },
+        };
+
+        session
+            .finish(
+                started_at,
+                decision.stop_reason,
+                decision.summary,
+                temp_root,
+            )
+            .await
+    }
+
+    /// Writes a minimal, valid v1 record when a run fails before the loop can start.
+    ///
+    /// The frozen prefix was never assembled, so the record carries the deterministic default
+    /// prefix hash and zeroed counters rather than fabricating observed values.
+    fn write_failure_telemetry(
+        &self,
+        task: &SessionTask,
+        started_at: &DateTime<Utc>,
+        stop_reason: StopReason,
+        summary: &str,
+    ) -> Result<(), AgentError> {
+        let ended_at = Utc::now();
+        let empty_rules = LoadedRules {
+            source: RulesSource::None,
+            path: None,
+            content: String::new(),
+            content_hash: format_blake3_hash(b""),
+            estimated_tokens: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+        let prefix_hash = FrozenPrefix::assemble_default(&empty_rules, "")
+            .prefix_hash()
+            .to_string();
+        let telemetry = RunTelemetry {
+            schema_version: workbee_core::SCHEMA_VERSION,
+            run_id: generate_run_id(),
+            session_id: task.session_id.clone(),
+            project_id: task.project_id.clone(),
+            work_id: task.work_id.clone(),
+            project_root: task.repo_root.to_string_lossy().into_owned(),
+            worktree_path: task
+                .worktree_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            branch_name: task.branch_name.clone(),
+            harness: "workbee".to_string(),
+            harness_version: env!("CARGO_PKG_VERSION").to_string(),
+            model: task
+                .model
+                .clone()
+                .unwrap_or_else(|| self.config.llm.model.clone()),
+            profile: task.limits.profile,
+            prompt_prefix_hash: prefix_hash,
+            started_at: *started_at,
+            ended_at,
+            duration_ms: (ended_at - *started_at).num_milliseconds().max(0) as u64,
+            stop_reason,
+            steps: 0,
+            max_steps: task.limits.max_steps,
+            tokens: TokenMetrics::default(),
+            cache: CacheMetrics::default(),
+            code_mode: CodeModeMetrics::default(),
+            guardrails: GuardrailMetrics {
+                policy_denies: u32::from(stop_reason == StopReason::PolicyDenied),
+                ..GuardrailMetrics::default()
+            },
+        };
+        telemetry.validate()?;
+        let retention = self.config.storage.retention();
+        TelemetryWriter::new(
+            self.config.storage.data_dir().join("telemetry.jsonl"),
+            retention,
+        )
+        .append(&telemetry)?;
+        let transcript = vec![transcript_entry(
+            &task.session_id,
+            &telemetry.run_id,
+            task.work_id.as_deref(),
+            0,
+            TranscriptRole::System,
+            None,
+            format!("session failed before the agent loop started: {summary}"),
+        )];
+        TranscriptWriter::new(
+            self.config.storage.transcripts_dir(),
+            retention.transcripts_mode,
+        )
+        .write_session(&task.session_id, stop_reason, &transcript)?;
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        task: &SessionTask,
+        meter: Arc<SessionMeter>,
+        temp_dir: PathBuf,
+        cancel: CancellationToken,
+        run_id: String,
+    ) -> Result<AgentSession, AgentError> {
+        let repo_root =
+            std::fs::canonicalize(&task.repo_root).map_err(|source| AgentError::Io {
+                path: task.repo_root.clone(),
+                source,
+            })?;
+        let workspace =
+            std::fs::canonicalize(&task.working_dir).map_err(|source| AgentError::Io {
+                path: task.working_dir.clone(),
+                source,
+            })?;
+
+        let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;
+        let skills = load_explicit_skills(
+            &task.limits.skills,
+            &self.config.workbee.rules,
+            &repo_root,
+            self.config.home_dir.as_deref(),
+        )?;
+        let repo_summary = format!(
+            "head_sha={}\nworkbee_version={}",
+            head_sha(&repo_root)?.unwrap_or_else(|| "unknown".to_string()),
+            env!("CARGO_PKG_VERSION")
+        );
+        let prefix = FrozenPrefix::assemble_default(&rules, &repo_summary);
+        let prefix_guard = PrefixHashGuard::new(&prefix);
+        let dynamic = DynamicTaskPrompt {
+            session_id: task.session_id.clone(),
+            work_id: task.work_id.clone(),
+            profile: task.limits.profile,
+            scope_paths: task.scope_paths.clone(),
+            worktree_path: task
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| task.working_dir.clone()),
+            skills,
+            objective: task.prompt.clone(),
+            acceptance: task.acceptance.clone(),
+        };
+
+        let policy = Arc::new(PolicyEngine::new(PolicyConfig {
+            profile: task.limits.profile,
+            worktree_root: workspace.clone(),
+            scope_paths: task.scope_paths.clone(),
+            session_temp_dir: Some(temp_dir.clone()),
+            allow_in_place: true,
+            allow_network: false,
+            presets: self.config.workbee.presets.clone(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+        })?);
+        let sandbox = Arc::new(
+            SandboxRunner::new(SandboxRunnerConfig {
+                profile: task.limits.profile,
+                workspace_root: workspace.clone(),
+                session_tmp_dir: (task.limits.profile != PolicyProfile::Scout).then_some(temp_dir),
+                presets: self.config.workbee.presets.clone(),
+                require_network_isolation: false,
+                linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+            })
+            .map_err(|err| AgentError::Sandbox(err.to_string()))?,
+        );
+
+        let host = Arc::new(BrokerHostTools {
+            workspace: workspace.clone(),
+            policy: Arc::clone(&policy),
+            cache: Arc::clone(&self.cache),
+            snapshot: snapshot_stamp(&repo_root)?,
+            scheduler: Arc::clone(&self.scheduler),
+            sandbox,
+            meter: Arc::clone(&meter),
+            cancel: cancel.clone(),
+            env: task.env.clone(),
+            skill_dirs: self.config.workbee.rules.skill_dirs.clone(),
+            home_dir: self.config.home_dir.clone(),
+            timeout: Duration::from_secs(task.limits.timeout_secs.max(1)),
+        });
+        let engine = Arc::new(CodeModeEngine::new(
+            policy,
+            host,
+            Arc::new(McpBridge::empty()),
+        ));
+        let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
+        let llm_config = LlmClientConfig {
+            model: task
+                .model
+                .clone()
+                .unwrap_or_else(|| self.config.llm.model.clone()),
+            ..self.config.llm.clone()
+        };
+        let llm = LlmClient::with_api_key_provider(llm_config, Arc::clone(&self.keys))?;
+
+        let user_message = dynamic.render();
+        let messages = vec![
+            ChatMessage::System {
+                content: prefix.system_prompt.clone(),
+            },
+            ChatMessage::User {
+                content: user_message.clone(),
+            },
+        ];
+        let transcript = vec![
+            transcript_entry(
+                &task.session_id,
+                &run_id,
+                task.work_id.as_deref(),
+                0,
+                TranscriptRole::System,
+                None,
+                prefix.system_prompt.clone(),
+            ),
+            transcript_entry(
+                &task.session_id,
+                &run_id,
+                task.work_id.as_deref(),
+                0,
+                TranscriptRole::User,
+                None,
+                user_message,
+            ),
+        ];
+
+        Ok(AgentSession {
+            task: task.clone(),
+            meter,
+            run_id,
+            prefix,
+            prefix_guard,
+            llm,
+            tools,
+            engine,
+            cache: Arc::clone(&self.cache),
+            scheduler: Arc::clone(&self.scheduler),
+            storage: self.config.storage.clone(),
+            workspace,
+            repo_root,
+            messages,
+            transcript,
+            spill_guard: SessionSpillGuard::new(
+                &self.config.storage.spills_dir(),
+                &task.session_id,
+            ),
+            events: self.events.clone(),
+            cancel,
+            tokens: LlmUsage::default(),
+            noop: NoOpGuard::default(),
+            breaker: workbee_core::LoopBreaker::default(),
+            policy_denies: 0,
+            compaction_count: 0,
+            compacted: false,
+            max_steps_requested: false,
+        })
+    }
+}
+
+impl SessionRunner for AgentLoopRunner {
+    async fn run(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Result<SessionOutcome, BrokerError> {
+        match self.run_session(task, meter).await {
+            Ok(completion) => Ok(completion.outcome),
+            Err(err) => Ok(SessionOutcome {
+                stop_reason: decision_from_error(err).stop_reason,
+                steps: 0,
+                summary: Some("agent loop failed before execution".to_string()),
+                telemetry_summary: None,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AgentSession {
+    task: SessionTask,
+    meter: Arc<SessionMeter>,
+    run_id: String,
+    prefix: FrozenPrefix,
+    prefix_guard: PrefixHashGuard,
+    llm: LlmClient,
+    tools: Vec<Value>,
+    engine: Arc<CodeModeEngine>,
+    cache: Arc<ReadCache>,
+    scheduler: Arc<Scheduler>,
+    storage: workbee_core::StorageLayout,
+    workspace: PathBuf,
+    repo_root: PathBuf,
+    messages: Vec<ChatMessage>,
+    transcript: Vec<TranscriptEntry>,
+    spill_guard: SessionSpillGuard,
+    events: broadcast::Sender<EventFrame>,
+    cancel: CancellationToken,
+    tokens: LlmUsage,
+    noop: NoOpGuard,
+    breaker: workbee_core::LoopBreaker,
+    policy_denies: u32,
+    compaction_count: u32,
+    compacted: bool,
+    max_steps_requested: bool,
+}
+
+#[derive(Debug)]
+struct LoopDecision {
+    stop_reason: StopReason,
+    summary: String,
+}
+
+#[derive(Debug)]
+struct SessionCompletion {
+    outcome: SessionOutcome,
+}
+
+impl AgentSession {
+    async fn loop_until_stop(&mut self) -> Result<LoopDecision, AgentError> {
+        let mut steps = 0u32;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Ok(LoopDecision {
+                    stop_reason: StopReason::Cancelled,
+                    summary: "session cancelled".to_string(),
+                });
+            }
+
+            self.check_prefix();
+            self.maybe_compact()?;
+            self.request_summary_turn_if_budget_spent(steps);
+
+            let tool_schema: &[Value] = if self.max_steps_requested {
+                &[]
+            } else {
+                &self.tools
+            };
+            let _io_permit = self.scheduler_io_permit().await?;
+            let completion = self
+                .llm
+                .stream_chat(&self.messages, tool_schema, &self.cancel)
+                .await?;
+            self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+            self.tokens.cache_read = self
+                .tokens
+                .cache_read
+                .saturating_add(completion.usage.cache_read);
+            self.tokens.cache_write = self
+                .tokens
+                .cache_write
+                .saturating_add(completion.usage.cache_write);
+            self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+            self.record_assistant(&completion, steps);
+            self.emit(steps, "llm_response", "stream completed", None);
+
+            if completion.tool_calls.is_empty() {
+                let stop_reason = if self.max_steps_requested {
+                    StopReason::MaxSteps
+                } else {
+                    StopReason::Completed
+                };
+                return Ok(LoopDecision {
+                    stop_reason,
+                    summary: if completion.content.trim().is_empty() {
+                        "session completed without a final summary".to_string()
+                    } else {
+                        completion.content
+                    },
+                });
+            }
+
+            if self.max_steps_requested {
+                return Ok(LoopDecision {
+                    stop_reason: StopReason::MaxSteps,
+                    summary: completion.content,
+                });
+            }
+
+            let calls = completion.tool_calls.clone();
+            let response_text = completion.content.clone();
+            self.messages.push(ChatMessage::Assistant {
+                content: (!response_text.is_empty()).then_some(response_text),
+                tool_calls: calls.clone(),
+            });
+
+            for call in calls {
+                let args: Value = serde_json::from_str(&call.function.arguments)
+                    .unwrap_or_else(|_| json!({ "raw": call.function.arguments }));
+                match self.noop.check_call(&call.function.name, &args) {
+                    NoOpDecision::Allow => {}
+                    NoOpDecision::Blocked { hint, .. } => {
+                        self.push_tool_result(&call, &hint);
+                        self.emit(steps, "no_op", "duplicate call blocked", None);
+                        continue;
+                    }
+                }
+
+                match self.execute_tool(&call, &args).await {
+                    Ok((output, consumes_step)) => {
+                        if consumes_step {
+                            steps = steps.saturating_add(1);
+                            self.meter.set_steps(steps);
+                        }
+                        self.breaker.record_success();
+                        self.push_tool_result(&call, &output);
+                        self.emit(
+                            steps,
+                            "tool_result",
+                            &format!("{} completed", call.function.name),
+                            None,
+                        );
+                    }
+                    Err(ToolError::Policy(message)) => {
+                        self.policy_denies = self.policy_denies.saturating_add(1);
+                        self.push_tool_result(&call, &message);
+                        return Ok(LoopDecision {
+                            stop_reason: StopReason::PolicyDenied,
+                            summary: message,
+                        });
+                    }
+                    Err(ToolError::Cancelled) => {
+                        return Ok(LoopDecision {
+                            stop_reason: StopReason::Cancelled,
+                            summary: "tool execution cancelled".to_string(),
+                        });
+                    }
+                    Err(ToolError::Preflight(message)) => {
+                        self.push_tool_result(&call, &message);
+                        self.emit(steps, "preflight_reject", "script rejected", None);
+                        continue;
+                    }
+                    Err(ToolError::Failed(message)) => {
+                        let fingerprint = error_fingerprint(&message);
+                        let decision = self.breaker.record_error(&message);
+                        self.push_tool_result(
+                            &call,
+                            &format!("tool failed ({fingerprint}): {message}"),
+                        );
+                        if let workbee_core::LoopBreakerDecision::Trip { .. } = decision {
+                            self.emit(steps, "loop_breaker", "identical error repeated", None);
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::LoopBreaker,
+                                summary: format!("repeated tool error: {message}"),
+                            });
+                        }
+                        self.emit(steps, "tool_error", "tool failed", None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Withdraws the tool schema and asks for a summary once the step budget is spent.
+    ///
+    /// Checked before every `stream_chat` so a tool that consumed the last step still yields
+    /// `StopReason::MaxSteps` instead of being misreported as `Completed`.
+    fn request_summary_turn_if_budget_spent(&mut self, steps: u32) {
+        if self.max_steps_requested || steps < self.task.limits.max_steps {
+            return;
+        }
+        self.max_steps_requested = true;
+        let prompt = "Maximum tool steps reached. Do not call tools; output a concise summary of progress and remaining work.";
+        self.messages.push(ChatMessage::User {
+            content: prompt.to_string(),
+        });
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            steps,
+            TranscriptRole::User,
+            None,
+            "max_steps reached; summary requested".to_string(),
+        ));
+        self.emit(steps, "max_steps", "tool schema withdrawn", None);
+    }
+
+    async fn scheduler_io_permit(&self) -> Result<crate::scheduler::IoPermit, AgentError> {
+        Ok(self.scheduler.acquire_io().await?)
+    }
+
+    fn check_prefix(&mut self) {
+        if let PrefixCheckResult::Drifted { .. } = self.prefix_guard.check(&self.prefix) {
+            self.emit(0, "prefix_drift", "frozen prefix drift detected", None);
+        }
+    }
+
+    fn maybe_compact(&mut self) -> Result<(), AgentError> {
+        if self.compacted {
+            return Ok(());
+        }
+        let threshold = self
+            .task
+            .limits
+            .max_context_tokens
+            .saturating_mul(3)
+            .div_euclid(4);
+        let used: usize = self
+            .messages
+            .iter()
+            .map(|message| match message {
+                ChatMessage::System { content } | ChatMessage::User { content } => {
+                    estimate_tokens(content)
+                }
+                ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                } => {
+                    estimate_tokens(content.as_deref().unwrap_or(""))
+                        + tool_calls
+                            .iter()
+                            .map(|call| estimate_tokens(&call.function.arguments))
+                            .sum::<usize>()
+                }
+                ChatMessage::Tool { content, .. } => estimate_tokens(content),
+            })
+            .sum();
+        if used <= threshold {
+            return Ok(());
+        }
+
+        let digest = format_blake3_hash(serde_json::to_string(&self.messages[1..])?.as_bytes());
+        let summary = format!(
+            "[DETERMINISTIC_COMPACTION] prior_turns={} digest={digest}",
+            self.messages.len().saturating_sub(1)
+        );
+        let Some(system) = self.messages.first().cloned() else {
+            return Err(AgentError::Internal(
+                "chat message list is empty".to_string(),
+            ));
+        };
+        // The original task tail stays verbatim so compaction never hides `workId`, scope, or the
+        // objective; only the intermediate turns collapse into one deterministic marker.
+        let mut compacted = vec![system];
+        if let Some(task_tail) = self.messages.get(1).cloned() {
+            compacted.push(task_tail);
+        }
+        compacted.push(ChatMessage::User {
+            content: summary.clone(),
+        });
+        self.messages = compacted;
+        self.compacted = true;
+        self.compaction_count = 1;
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            self.meter.steps(),
+            TranscriptRole::User,
+            None,
+            summary,
+        ));
+        self.emit(
+            self.meter.steps(),
+            "compaction",
+            "context compacted once",
+            None,
+        );
+        Ok(())
+    }
+
+    fn record_assistant(&mut self, completion: &ChatCompletion, step: u32) {
+        if completion.content.trim().is_empty() && completion.tool_calls.is_empty() {
+            return;
+        }
+        let tool_name = completion
+            .tool_calls
+            .first()
+            .map(|call| call.function.name.clone());
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            step,
+            TranscriptRole::Assistant,
+            tool_name,
+            completion.content.clone(),
+        ));
+    }
+
+    fn push_tool_result(&mut self, call: &ToolCall, output: &str) {
+        self.messages.push(ChatMessage::Tool {
+            tool_call_id: call.id.clone(),
+            content: output.to_string(),
+        });
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            self.meter.steps(),
+            TranscriptRole::Tool,
+            Some(call.function.name.clone()),
+            output.to_string(),
+        ));
+    }
+
+    async fn execute_tool(
+        &mut self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<(String, bool), ToolError> {
+        match call.function.name.as_str() {
+            "search_tools" => {
+                let request: SearchToolsRequest =
+                    serde_json::from_value(args.clone()).map_err(|err| {
+                        ToolError::Preflight(format!("invalid search_tools args: {err}"))
+                    })?;
+                let cache_key =
+                    CacheKey::new(&self.workspace, self.host_snapshot()?, "search_tools", args)
+                        .map_err(|err| ToolError::Failed(err.to_string()))?;
+                if let Some(entry) = self.cache.get(&cache_key) {
+                    self.meter.record_cache_hit();
+                    return Ok((String::from_utf8_lossy(&entry.payload).into_owned(), true));
+                }
+                self.meter.record_cache_miss();
+                let response = self.engine.search_tools(&request);
+                let payload = serde_json::to_vec(&response)
+                    .map_err(|err| ToolError::Failed(err.to_string()))?;
+                self.cache.insert(cache_key, CacheEntry::new(payload));
+                Ok((
+                    serde_json::to_string(&response)
+                        .map_err(|err| ToolError::Failed(err.to_string()))?,
+                    true,
+                ))
+            }
+            "execute_code" => {
+                let request: ExecuteCodeRequest =
+                    serde_json::from_value(args.clone()).map_err(|err| {
+                        ToolError::Preflight(format!("invalid execute_code args: {err}"))
+                    })?;
+                match self
+                    .engine
+                    .execute_code(&request, Some(&mut self.spill_guard), self.cancel.clone())
+                    .await
+                {
+                    Ok(response) => {
+                        let output = match response.output {
+                            workbee_codemode::ExecuteCodeOutput::Inline(text) => text,
+                            workbee_codemode::ExecuteCodeOutput::Spilled(preview) => {
+                                format!(
+                                    "output spilled ({} bytes, {} preview lines): {}",
+                                    preview.total_bytes, preview.preview_lines, preview.preview
+                                )
+                            }
+                        };
+                        Ok((output, true))
+                    }
+                    Err(err) => Err(tool_error_from_code_mode(err)),
+                }
+            }
+            other => Err(ToolError::Policy(format!(
+                "unknown meta-tool '{other}'; only search_tools and execute_code are exposed"
+            ))),
+        }
+    }
+
+    fn host_snapshot(&self) -> Result<SnapshotStamp, ToolError> {
+        snapshot_stamp(&self.repo_root).map_err(|err| ToolError::Failed(err.to_string()))
+    }
+
+    fn emit(&self, step: u32, phase: &str, message: &str, stop_reason: Option<StopReason>) {
+        let _ = self
+            .events
+            .send(EventFrame::new(Event::AgentProgress(Box::new(
+                AgentProgress {
+                    session_id: self.task.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    step,
+                    phase: phase.to_string(),
+                    message: message.to_string(),
+                    stop_reason,
+                },
+            ))));
+    }
+
+    async fn finish(
+        self,
+        started_at: DateTime<Utc>,
+        stop_reason: StopReason,
+        summary: String,
+        temp_root: PathBuf,
+    ) -> Result<SessionCompletion, AgentError> {
+        let ended_at = Utc::now();
+        let duration_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
+        let (hits, misses) = self.meter.cache_counts();
+        let hit_rate = if hits + misses == 0 {
+            0.0
+        } else {
+            hits as f64 / (hits + misses) as f64
+        };
+        let code_mode = self.engine.metrics();
+        let retention = self.storage.retention().clone();
+        let telemetry = RunTelemetry {
+            schema_version: workbee_core::SCHEMA_VERSION,
+            run_id: self.run_id.clone(),
+            session_id: self.task.session_id.clone(),
+            project_id: self.task.project_id.clone(),
+            work_id: self.task.work_id.clone(),
+            project_root: self.repo_root.to_string_lossy().into_owned(),
+            worktree_path: self
+                .task
+                .worktree_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            branch_name: self.task.branch_name.clone(),
+            harness: "workbee".to_string(),
+            harness_version: env!("CARGO_PKG_VERSION").to_string(),
+            model: self.llm.config().model.clone(),
+            profile: self.task.limits.profile,
+            prompt_prefix_hash: self.prefix_guard.expected_hash().to_string(),
+            started_at,
+            ended_at,
+            duration_ms,
+            stop_reason,
+            steps: self.meter.steps(),
+            max_steps: self.task.limits.max_steps,
+            tokens: TokenMetrics {
+                input: self.tokens.input,
+                cache_read: self.tokens.cache_read,
+                cache_write: self.tokens.cache_write,
+                output: self.tokens.output,
+            },
+            cache: CacheMetrics {
+                hit_rate,
+                prefix_drift_count: self.prefix_guard.drift_count(),
+                broker_read_cache_hits: hits,
+                broker_read_cache_misses: misses,
+            },
+            code_mode: CodeModeMetrics {
+                output_spill_count: self
+                    .spill_guard
+                    .spill_count()
+                    .max(code_mode.output_spill_count),
+                ..code_mode
+            },
+            guardrails: GuardrailMetrics {
+                policy_denies: self.policy_denies,
+                loop_breaker_trips: self.breaker.trips(),
+                compaction_count: self.compaction_count,
+                exec_queue_wait_ms: self.meter.exec_queue_wait_ms(),
+                ram_throttle_ms: self.meter.ram_throttle_ms(),
+            },
+        };
+        telemetry.validate()?;
+
+        let telemetry_path = self.storage.data_dir().join("telemetry.jsonl");
+        TelemetryWriter::new(telemetry_path, &retention).append(&telemetry)?;
+        TranscriptWriter::new(self.storage.transcripts_dir(), retention.transcripts_mode)
+            .write_session(&self.task.session_id, stop_reason, &self.transcript)?;
+
+        self.emit(
+            self.meter.steps(),
+            "finished",
+            "session finalized",
+            Some(stop_reason),
+        );
+
+        let outcome = SessionOutcome {
+            stop_reason,
+            steps: self.meter.steps(),
+            summary: Some(summary),
+            telemetry_summary: Some(SessionTelemetrySummary {
+                steps: self.meter.steps(),
+                max_steps: self.task.limits.max_steps,
+                duration_ms,
+                exec_queue_wait_ms: self.meter.exec_queue_wait_ms(),
+                ram_throttle_ms: self.meter.ram_throttle_ms(),
+                broker_read_cache_hits: hits,
+                broker_read_cache_misses: misses,
+            }),
+        };
+
+        let session_dir = temp_root.join(&self.task.session_id);
+        if session_dir.exists() {
+            std::fs::remove_dir_all(&session_dir).map_err(|source| AgentError::Io {
+                path: session_dir,
+                source,
+            })?;
+        }
+        Ok(SessionCompletion { outcome })
+    }
+}
+
+/// Errors raised inside the Agent Loop before it can return a canonical stop reason.
+#[derive(Debug, Error)]
+enum AgentError {
+    /// LLM stream failure.
+    #[error(transparent)]
+    Llm(#[from] LlmError),
+    /// Core configuration, policy, contract, or spill failure.
+    #[error(transparent)]
+    Core(#[from] workbee_core::CoreError),
+    /// Broker scheduler or snapshot failure.
+    #[error(transparent)]
+    Broker(#[from] BrokerError),
+    /// JSON serialization failure for prompt/tool payloads.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Sandbox initialization failure.
+    #[error("sandbox initialization failed: {0}")]
+    Sandbox(String),
+    /// Internal state was inconsistent.
+    #[error("{0}")]
+    Internal(String),
+    /// Filesystem error with a stable path.
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        /// Path involved in the failure.
+        path: PathBuf,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug)]
+enum ToolError {
+    Policy(String),
+    Cancelled,
+    Preflight(String),
+    Failed(String),
+}
+
+fn tool_error_from_code_mode(err: CodeModeError) -> ToolError {
+    match err {
+        CodeModeError::Cancelled => ToolError::Cancelled,
+        CodeModeError::PolicyDenied { .. } => ToolError::Policy(err.to_string()),
+        CodeModeError::PreflightRejected(rejection) => ToolError::Preflight(rejection.message),
+        other => ToolError::Failed(other.to_string()),
+    }
+}
+
+fn decision_from_error(err: AgentError) -> LoopDecision {
+    let stop_reason = match &err {
+        AgentError::Llm(LlmError::Cancelled) => StopReason::Cancelled,
+        AgentError::Core(workbee_core::CoreError::PolicyDenied { .. })
+        | AgentError::Core(workbee_core::CoreError::SensitivePathBlocked { .. }) => {
+            StopReason::PolicyDenied
+        }
+        _ => StopReason::Failed,
+    };
+    LoopDecision {
+        stop_reason,
+        summary: err.to_string(),
+    }
+}
+
+fn transcript_entry(
+    session_id: &str,
+    run_id: &str,
+    work_id: Option<&str>,
+    step: u32,
+    role: TranscriptRole,
+    tool_name: Option<String>,
+    content: String,
+) -> TranscriptEntry {
+    TranscriptEntry {
+        schema_version: workbee_core::SCHEMA_VERSION,
+        ts: Utc::now(),
+        session_id: session_id.to_string(),
+        run_id: run_id.to_string(),
+        work_id: work_id.map(str::to_string),
+        step,
+        role,
+        tool_name,
+        content,
+    }
+}
+
+/// Removes a per-session temp directory when the run ends, even on cancellation.
+#[derive(Debug)]
+struct DirectoryGuard(PathBuf);
+
+impl Drop for DirectoryGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Broker-backed implementation of the Code Mode host callbacks.
+#[derive(Debug)]
+struct BrokerHostTools {
+    workspace: PathBuf,
+    policy: Arc<PolicyEngine>,
+    cache: Arc<ReadCache>,
+    snapshot: SnapshotStamp,
+    scheduler: Arc<Scheduler>,
+    sandbox: Arc<SandboxRunner>,
+    meter: Arc<SessionMeter>,
+    cancel: CancellationToken,
+    env: BTreeMap<String, String>,
+    skill_dirs: Vec<PathBuf>,
+    home_dir: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl BrokerHostTools {
+    fn cache_key(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<CacheKey, workbee_core::CoreError> {
+        CacheKey::new(&self.workspace, self.snapshot.clone(), tool_name, args)
+            .map_err(|err| workbee_core::CoreError::Config(err.to_string()))
+    }
+
+    fn cached(&self, key: &CacheKey) -> Option<Value> {
+        match self.cache.get(key) {
+            Some(entry) => {
+                self.meter.record_cache_hit();
+                serde_json::from_slice(&entry.payload).ok()
+            }
+            None => {
+                self.meter.record_cache_miss();
+                None
+            }
+        }
+    }
+
+    fn remember(&self, key: CacheKey, value: &Value) {
+        if let Ok(payload) = serde_json::to_vec(value) {
+            self.cache.insert(key, CacheEntry::new(payload));
+        }
+    }
+
+    /// Drops stale read results after this session mutates the worktree.
+    ///
+    /// The cache key only stamps `HEAD` and the root mtime, neither of which moves on an
+    /// uncommitted edit, so without this a `readFile` after `applyPatch` would replay pre-edit
+    /// bytes and the model would patch against its own stale view.
+    fn invalidate_after_write(&self) {
+        self.cache.invalidate_repo(&self.workspace);
+    }
+
+    fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
+        let mut stack = vec![root.to_path_buf()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|err| err.to_string())?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == ".git" || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                if workbee_core::is_sensitive_path(&path) {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    files.push(path);
+                    if files.len() >= max_results {
+                        return Ok(files);
+                    }
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+}
+
+impl HostTools for BrokerHostTools {
+    fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.readFile".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("readFile", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            let text = tokio::fs::read_to_string(&path).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })
+            })?;
+            let lines: Vec<&str> = text.lines().collect();
+            let start = req.start_line.unwrap_or(1).max(1);
+            let end = req.end_line.unwrap_or(lines.len().max(1)).max(start);
+            let selected: Vec<&str> = lines
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index + 1 >= start && *index < end)
+                .map(|(_, line)| *line)
+                .collect();
+            let value = json!({
+                "path": req.path,
+                "startLine": start,
+                "endLine": end,
+                "content": selected.join("\n"),
+            });
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("searchText", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| resolve_and_validate_path(&self.workspace, Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let max_results = req.max_results.unwrap_or(50).min(200);
+            let files = self
+                .walk_files(&root, max_results.saturating_mul(4))
+                .map_err(|message| CodeModeError::HostToolError {
+                    tool: "tools.searchText".to_string(),
+                    message,
+                })?;
+            let needle = req.query.to_ascii_lowercase();
+            let mut hits = Vec::new();
+            for file in files {
+                if hits.len() >= max_results {
+                    break;
+                }
+                if let Some(glob) = req.glob.as_deref()
+                    && !file
+                        .to_string_lossy()
+                        .ends_with(glob.trim_start_matches('*'))
+                {
+                    continue;
+                }
+                let Ok(text) = tokio::fs::read_to_string(&file).await else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&needle) {
+                        hits.push(json!({
+                            "path": file.strip_prefix(&self.workspace).unwrap_or(&file).to_string_lossy(),
+                            "line": index + 1,
+                            "text": line,
+                        }));
+                        if hits.len() >= max_results {
+                            break;
+                        }
+                    }
+                }
+            }
+            let value = json!({ "hits": hits, "total": hits.len() });
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.listFiles".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("listFiles", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| resolve_and_validate_path(&self.workspace, Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let max_results = req.max_results.unwrap_or(200).min(1000);
+            let files = self.walk_files(&root, max_results).map_err(|message| {
+                CodeModeError::HostToolError {
+                    tool: "tools.listFiles".to_string(),
+                    message,
+                }
+            })?;
+            let names: Vec<String> = files
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&self.workspace)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|name| {
+                    req.glob
+                        .as_deref()
+                        .map(|glob| name.ends_with(glob.trim_start_matches('*')))
+                        .unwrap_or(true)
+                })
+                .collect();
+            let value = json!({ "files": names, "total": names.len() });
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let name = req.name.trim();
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSkill".to_string(),
+                    reason: "invalid skill name".to_string(),
+                });
+            }
+            for dir in &self.skill_dirs {
+                let expanded = workbee_core::expand_tilde(dir, self.home_dir.as_deref());
+                let base = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.workspace.join(expanded)
+                };
+                for candidate in [
+                    base.join(name).join("SKILL.md"),
+                    base.join(format!("{name}.md")),
+                ] {
+                    if candidate.is_file() {
+                        let content =
+                            tokio::fs::read_to_string(&candidate)
+                                .await
+                                .map_err(|source| {
+                                    CodeModeError::Core(workbee_core::CoreError::Io {
+                                        path: candidate.clone(),
+                                        source,
+                                    })
+                                })?;
+                        return Ok(json!({
+                            "name": name,
+                            "path": candidate.to_string_lossy(),
+                            "content": content,
+                        }));
+                    }
+                }
+            }
+            Err(CodeModeError::HostToolError {
+                tool: "tools.readSkill".to_string(),
+                message: format!("skill '{name}' not found in configured skill_dirs"),
+            })
+        })
+    }
+
+    fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            self.policy.check_write(Path::new(&req.path))?;
+            let original = tokio::fs::read_to_string(&path).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })
+            })?;
+            let source_lines: Vec<&str> = original.lines().collect();
+            let mut output = Vec::new();
+            let mut cursor = 0usize;
+            for line in req.patch.lines() {
+                if line.starts_with("@@") || line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(text) = line.strip_prefix('+') {
+                    output.push(text.to_string());
+                } else if let Some(text) = line.strip_prefix('-') {
+                    if source_lines.get(cursor).copied() != Some(text) {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!("patch context mismatch at line {}", cursor + 1),
+                        });
+                    }
+                    cursor += 1;
+                } else {
+                    let text = line.strip_prefix(' ').unwrap_or(line);
+                    if source_lines.get(cursor).copied() != Some(text) {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!("patch context mismatch at line {}", cursor + 1),
+                        });
+                    }
+                    output.push(text.to_string());
+                    cursor += 1;
+                }
+            }
+            output.extend(
+                source_lines[cursor..]
+                    .iter()
+                    .map(|line| (*line).to_string()),
+            );
+            let updated = format!("{}\n", output.join("\n"));
+            let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
+            temp_name.push(".workbee-tmp");
+            let temp = path.with_file_name(temp_name);
+            tokio::fs::write(&temp, updated.as_bytes())
+                .await
+                .map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: temp.clone(),
+                        source,
+                    })
+                })?;
+            tokio::fs::rename(&temp, &path).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })
+            })?;
+            self.invalidate_after_write();
+            Ok(json!({ "path": req.path, "bytes": updated.len() }))
+        })
+    }
+
+    fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.policy.check_run_preset(&req.preset)?;
+            let permit = self.scheduler.acquire_exec().await.map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: "tools.runPreset".to_string(),
+                    message: err.to_string(),
+                }
+            })?;
+            self.meter
+                .add_exec_queue_wait(permit.queue_wait().as_millis() as u64);
+            self.meter
+                .add_ram_throttle(permit.ram_wait().as_millis() as u64);
+            let request = PresetRequest {
+                preset: req.preset.clone(),
+                args: req.args.clone(),
+                env: self.env.clone(),
+                timeout: self.timeout.min(Duration::from_secs(30)),
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            };
+            let output = self
+                .sandbox
+                .run_preset(&request, self.cancel.child_token())
+                .await
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: "tools.runPreset".to_string(),
+                    message: err.to_string(),
+                })?;
+            if output.cancelled {
+                return Err(CodeModeError::Cancelled);
+            }
+            // Presets include mutating commands (`cargo fmt`, codegen); the allowlist does not carry
+            // a read-only flag, so drop this repo's read cache rather than risk stale reads.
+            self.invalidate_after_write();
+            Ok(json!({
+                "preset": req.preset,
+                "exitCode": output.exit_code,
+                "stdout": String::from_utf8_lossy(&output.stdout),
+                "stderr": String::from_utf8_lossy(&output.stderr),
+                "timedOut": output.timed_out,
+            }))
+        })
+    }
+}

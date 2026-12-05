@@ -1,0 +1,1317 @@
+//! Deterministic end-to-end Agent Loop tests against a local mock OpenAI-compatible SSE server.
+//!
+//! The mock server never reaches the internet: it binds `127.0.0.1:0`, records every request body
+//! (so tests can assert frozen-prefix stability), and replays one scripted response per request.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use workbee_broker::protocol::{Event, EventFrame};
+use workbee_broker::{
+    AgentLoopConfig, AgentLoopRunner, ApiKeyProvider, FixedMemoryProbe, LlmClientConfig, RamGate,
+    ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
+};
+use workbee_core::{
+    LimitsConfig, MissingDataDirPolicy, PolicyProfile, RetentionConfig, RunTelemetry, StopReason,
+    StorageLayout, TranscriptEntry, TranscriptWriter, TranscriptsMode, WorkbeeConfig,
+};
+
+/// One scripted HTTP response for the mock endpoint.
+#[derive(Debug)]
+enum MockResponse {
+    /// Stream these SSE chunks, then `data: [DONE]`.
+    Chunks(Vec<Value>),
+    /// Reply with a bare HTTP status and close.
+    Status(u16),
+    /// Send a 200 with a body that is not valid SSE JSON.
+    InvalidSse,
+    /// Send 200 headers and keep the body open until the server shuts down.
+    Hang,
+}
+
+/// Minimal HTTP/1.1 server replaying scripted responses, one per request.
+#[derive(Debug)]
+struct MockLlmServer {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<Value>>>,
+    api_keys: Arc<Mutex<Vec<Option<String>>>>,
+    shutdown: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl MockLlmServer {
+    async fn start(scripts: Vec<MockResponse>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let api_keys = Arc::new(Mutex::new(Vec::new()));
+        let scripts = Arc::new(Mutex::new(scripts));
+        let shutdown = CancellationToken::new();
+
+        let handle = {
+            let requests = Arc::clone(&requests);
+            let api_keys = Arc::clone(&api_keys);
+            let scripts = Arc::clone(&scripts);
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accept = tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accept = listener.accept() => accept,
+                    };
+                    let Ok((mut socket, _)) = accept else {
+                        break;
+                    };
+                    let requests = Arc::clone(&requests);
+                    let api_keys = Arc::clone(&api_keys);
+                    let scripts = Arc::clone(&scripts);
+                    let shutdown = shutdown.clone();
+                    tokio::spawn(async move {
+                        let Some((head, body)) = read_request(&mut socket).await else {
+                            return;
+                        };
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let api_key = head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
+                        });
+
+                        let response = {
+                            let mut guard = scripts.lock().expect("scripts");
+                            if guard.is_empty() {
+                                MockResponse::Status(500)
+                            } else {
+                                guard.remove(0)
+                            }
+                        };
+                        requests.lock().expect("requests").push(parsed);
+                        api_keys.lock().expect("keys").push(api_key);
+
+                        match response {
+                            MockResponse::Chunks(chunks) => {
+                                let mut payload = String::new();
+                                for chunk in chunks {
+                                    payload.push_str("data: ");
+                                    payload.push_str(&chunk.to_string());
+                                    payload.push_str("\n\n");
+                                }
+                                payload.push_str("data: [DONE]\n\n");
+                                let _ = socket
+                                    .write_all(streaming_response(&payload).as_bytes())
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::Status(status) => {
+                                let _ = socket
+                                    .write_all(
+                                        format!(
+                                            "HTTP/1.1 {status} error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::InvalidSse => {
+                                let _ = socket
+                                    .write_all(
+                                        streaming_response("data: {not-json}\n\n").as_bytes(),
+                                    )
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::Hang => {
+                                let _ = socket
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = socket.flush().await;
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => {}
+                                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                                }
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        Self {
+            addr,
+            requests,
+            api_keys,
+            shutdown,
+            handle,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    fn api_keys(&self) -> Vec<Option<String>> {
+        self.api_keys.lock().expect("keys").clone()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.handle.await;
+    }
+}
+
+fn streaming_response(payload: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    )
+}
+
+/// Reads one HTTP request, returning its head and the exact `Content-Length` body.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        let read = socket.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break position;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+        }
+    }
+    body.truncate(content_length);
+    Some((head, String::from_utf8_lossy(&body).to_string()))
+}
+
+/// Builds SSE chunks for a text-only completion.
+fn text_chunks(text: &str, usage: Value) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":usage}),
+    ]
+}
+
+/// Builds SSE chunks for a single tool call with optional assistant preamble text.
+fn tool_chunks(name: &str, arguments: &Value, preamble: &str, usage: Value) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"index":0,"delta":{"content":preamble},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":name,"arguments":""}}]},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":arguments.to_string()}}]},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":usage}),
+    ]
+}
+
+fn usage(input: u64, cache_read: u64, cache_write: u64, output: u64) -> Value {
+    json!({
+        "input": input,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "output": output,
+    })
+}
+
+#[derive(Debug)]
+struct StaticKeys(&'static str);
+
+impl ApiKeyProvider for StaticKeys {
+    fn api_key(&self) -> Option<String> {
+        Some(self.0.to_string())
+    }
+}
+
+struct Harness {
+    _tmp: TempDir,
+    root: PathBuf,
+    layout: StorageLayout,
+    workbee: WorkbeeConfig,
+}
+
+impl Harness {
+    fn new(mode: TranscriptsMode) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(root.join(".workbee")).expect("mkdir .workbee");
+        std::fs::write(root.join(".workbee/RULES.md"), "cargo test\n").expect("rules");
+        std::fs::write(root.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").expect("lib");
+        std::fs::write(root.join("src/large.txt"), "0123456789".repeat(800)).expect("large");
+        let layout = StorageLayout::resolve(
+            tmp.path().join("data"),
+            MissingDataDirPolicy::Fail,
+            RetentionConfig {
+                transcripts_mode: mode,
+                ..RetentionConfig::default()
+            },
+        )
+        .expect("layout");
+        layout.ensure_dirs().expect("ensure dirs");
+        Self {
+            _tmp: tmp,
+            root,
+            layout,
+            workbee: WorkbeeConfig::default(),
+        }
+    }
+
+    fn runner(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+    ) -> Arc<AgentLoopRunner> {
+        self.runner_with_keys(server, events, None)
+    }
+
+    fn runner_with_keys(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        keys: Option<Arc<dyn ApiKeyProvider>>,
+    ) -> Arc<AgentLoopRunner> {
+        let scheduler = Arc::new(Scheduler::new(
+            4,
+            2,
+            Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
+        ));
+        let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
+        let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone())
+            .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"));
+        match keys {
+            Some(keys) => {
+                AgentLoopRunner::with_api_key_provider(config, scheduler, cache, events, keys)
+            }
+            None => AgentLoopRunner::new(config, scheduler, cache, events),
+        }
+        .into()
+    }
+
+    fn task(&self, session_id: &str, cancel: CancellationToken) -> SessionTask {
+        SessionTask {
+            session_id: session_id.to_string(),
+            working_dir: self.root.clone(),
+            repo_root: self.root.clone(),
+            prompt: "Summarize src/lib.rs".to_string(),
+            model: None,
+            project_id: Some("proj_test".to_string()),
+            work_id: Some("W-1".to_string()),
+            scope_paths: vec!["src/**".to_string()],
+            limits: workbee_broker::protocol::EffectiveLimits {
+                profile: PolicyProfile::Editor,
+                max_steps: 4,
+                timeout_secs: 30,
+                max_context_tokens: LimitsConfig::default().max_context_tokens,
+                skills: Vec::new(),
+                use_worktree: false,
+                keep_worktree: false,
+            },
+            acceptance: vec!["answer returns 42".to_string()],
+            env: BTreeMap::new(),
+            worktree_path: None,
+            branch_name: None,
+            cancel,
+        }
+    }
+
+    fn telemetry_records(&self) -> Vec<RunTelemetry> {
+        let path = self.layout.data_dir().join("telemetry.jsonl");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("telemetry line"))
+            .collect()
+    }
+
+    fn transcript(&self, session_id: &str) -> Option<Vec<TranscriptEntry>> {
+        let path = self.layout.transcript_path(session_id);
+        if !path.exists() {
+            return None;
+        }
+        TranscriptWriter::read_file(&path).ok()
+    }
+}
+
+/// Runs one session and returns its outcome plus the single telemetry record it produced.
+async fn run_once(
+    harness: &Harness,
+    server: &MockLlmServer,
+    session_id: &str,
+    cancel: CancellationToken,
+    configure: impl FnOnce(&mut SessionTask),
+) -> (StopReason, u32, RunTelemetry) {
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner(server, events);
+    let mut task = harness.task(session_id, cancel);
+    configure(&mut task);
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    let records = harness.telemetry_records();
+    let record = records
+        .iter()
+        .find(|record| record.session_id == session_id)
+        .expect("telemetry record for the session")
+        .clone();
+    (outcome.stop_reason, outcome.steps, record)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_session_writes_v1_telemetry_and_transcript() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "src/lib.rs defines answer() -> 42",
+        usage(120, 100, 10, 8),
+    ))])
+    .await;
+    let (events, mut rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let meter = Arc::new(SessionMeter::new());
+
+    let outcome = runner
+        .run(
+            harness.task("sess_completed", CancellationToken::new()),
+            Arc::clone(&meter),
+        )
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let mut progress = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let Event::AgentProgress(update) = frame.event {
+            progress.push(*update);
+        }
+    }
+    let finished = progress
+        .iter()
+        .find(|update| update.phase == "finished")
+        .expect("finished progress event");
+    assert_eq!(finished.stop_reason, Some(StopReason::Completed));
+    assert_eq!(finished.session_id, "sess_completed");
+
+    let records = harness.telemetry_records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    record.validate().expect("valid v1 telemetry");
+    assert_eq!(record.stop_reason, StopReason::Completed);
+    assert_eq!(record.tokens.input, 120);
+    assert_eq!(record.tokens.cache_read, 100);
+    assert_eq!(record.tokens.cache_write, 10);
+    assert_eq!(record.tokens.output, 8);
+    assert_eq!(record.cache.prefix_drift_count, 0);
+    assert!(record.prompt_prefix_hash.starts_with("blake3:"));
+    assert_eq!(
+        record.project_root,
+        harness
+            .root
+            .canonicalize()
+            .expect("canonical root")
+            .to_string_lossy()
+    );
+
+    let transcript = harness
+        .transcript("sess_completed")
+        .expect("transcript written");
+    assert_eq!(transcript[0].role, workbee_core::TranscriptRole::System);
+    assert_eq!(transcript[1].role, workbee_core::TranscriptRole::User);
+    assert!(transcript[1].content.contains("work_id: W-1"));
+    assert!(transcript[1].content.contains("scope_paths: src/**"));
+    assert!(transcript[1].content.contains("answer returns 42"));
+    for entry in &transcript {
+        entry.validate().expect("valid transcript entry");
+    }
+
+    assert!(!harness.layout.session_spill_dir("sess_completed").exists());
+    assert!(
+        !harness
+            .layout
+            .data_dir()
+            .join("session-tmp/sess_completed")
+            .exists()
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_concurrent_sessions_share_a_frozen_prefix_hash_without_drift() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(
+        (0..5)
+            .map(|_| MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))))
+            .collect(),
+    )
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+
+    let mut handles = Vec::new();
+    for index in 0..5 {
+        let runner = Arc::clone(&runner);
+        let task = harness.task(&format!("sess_swarm_{index}"), CancellationToken::new());
+        handles.push(tokio::spawn(async move {
+            runner
+                .run(task, Arc::new(SessionMeter::new()))
+                .await
+                .expect("session")
+        }));
+    }
+    for handle in handles {
+        assert_eq!(
+            handle.await.expect("join").stop_reason,
+            StopReason::Completed
+        );
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let system_prompts: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .find(|message| message["role"] == "system")
+                .and_then(|message| message["content"].as_str())
+                .expect("system block")
+                .to_string()
+        })
+        .collect();
+    assert!(system_prompts.windows(2).all(|pair| pair[0] == pair[1]));
+
+    let tools: Vec<String> = requests
+        .iter()
+        .map(|request| request["tools"].to_string())
+        .collect();
+    assert!(tools.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(requests[0]["tools"].as_array().expect("tools").len(), 2);
+
+    let user_prompts: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request["messages"][1]["content"]
+                .as_str()
+                .expect("user message")
+                .to_string()
+        })
+        .collect();
+    assert!(
+        user_prompts.windows(2).all(|pair| pair[0] != pair[1]),
+        "per-session tails must differ"
+    );
+
+    let records = harness.telemetry_records();
+    assert_eq!(records.len(), 5);
+    let hashes: Vec<&str> = records
+        .iter()
+        .map(|record| record.prompt_prefix_hash.as_str())
+        .collect();
+    assert!(
+        hashes.windows(2).all(|pair| pair[0] == pair[1]),
+        "frozen prefix hash must be identical across the swarm"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record.cache.prefix_drift_count == 0)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_above_seventy_five_percent_compacts_exactly_once() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // ~120 KiB of assistant text exceeds the 24k-token (96 KiB) threshold for a 32k budget.
+    let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(500, 0, 0, 300),
+        )),
+        MockResponse::Chunks(text_chunks("compacted summary", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_compact", CancellationToken::new());
+    task.limits.max_steps = 2;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.steps, 1);
+
+    let records = harness.telemetry_records();
+    assert_eq!(records[0].guardrails.compaction_count, 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("DETERMINISTIC_COMPACTION")
+    );
+    let second = requests[1]["messages"].to_string();
+    assert!(
+        second.contains("DETERMINISTIC_COMPACTION"),
+        "second request must carry the single deterministic compaction marker"
+    );
+    assert_eq!(
+        second.matches("DETERMINISTIC_COMPACTION").count(),
+        1,
+        "compaction must happen only once"
+    );
+    assert!(
+        second.contains("work_id: W-1"),
+        "compaction must keep the original task tail"
+    );
+    assert!(
+        second.contains("answer returns 42"),
+        "compaction must keep the objective and acceptance criteria"
+    );
+
+    let transcript = harness.transcript("sess_compact").expect("transcript");
+    assert!(
+        transcript
+            .iter()
+            .any(|entry| entry.content.contains("DETERMINISTIC_COMPACTION")),
+        "compaction must be visible in the transcript"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_after_a_write_do_not_replay_stale_cache_entries() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "const before = await tools.readFile({ path: 'src/lib.rs' });\nawait tools.applyPatch({ path: 'src/lib.rs', patch: '+pub const MARKER: u32 = 7;' });\nconst after = await tools.readFile({ path: 'src/lib.rs' });\nreturn JSON.stringify({ before: before.content, after: after.content });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_write_read",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(
+        record.cache.broker_read_cache_hits, 0,
+        "a post-write read must miss instead of replaying pre-write bytes"
+    );
+    assert_eq!(record.cache.broker_read_cache_misses, 2);
+
+    let transcript = harness.transcript("sess_write_read").expect("transcript");
+    let tool_output = transcript
+        .iter()
+        .filter(|entry| entry.role == workbee_core::TranscriptRole::Tool)
+        .map(|entry| entry.content.as_str())
+        .find(|content| content.contains("\"before\""))
+        .expect("execute_code result row");
+    let parsed: Value = serde_json::from_str(tool_output).expect("script returned JSON");
+    assert!(
+        !parsed["before"]
+            .as_str()
+            .expect("before")
+            .contains("MARKER"),
+        "the pre-write read must not see the patch"
+    );
+    assert!(
+        parsed["after"].as_str().expect("after").contains("MARKER"),
+        "the post-write read must observe the patch"
+    );
+
+    let written = std::fs::read_to_string(harness.root.join("src/lib.rs")).expect("read back");
+    assert!(written.contains("MARKER"), "the patch must land on disk");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transcript_tool_rows_carry_the_tool_name() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_tool_name",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let transcript = harness
+        .transcript("sess_tool_name")
+        .expect("transcript written");
+    let tool_rows: Vec<&TranscriptEntry> = transcript
+        .iter()
+        .filter(|entry| entry.role == workbee_core::TranscriptRole::Tool)
+        .collect();
+    assert!(!tool_rows.is_empty(), "tool rows must be recorded");
+    for row in tool_rows {
+        assert_eq!(row.tool_name.as_deref(), Some("execute_code"));
+        row.validate().expect("valid tool entry");
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_steps_stops_tool_calls_and_requires_a_summary() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("stopped after budget", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_max",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 1,
+    )
+    .await;
+    assert_eq!(reason, StopReason::MaxSteps);
+    assert_eq!(steps, 1);
+    assert_eq!(record.stop_reason, StopReason::MaxSteps);
+    assert_eq!(record.steps, 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["tools"].as_array().map(Vec::len),
+        Some(0),
+        "tool schema must be withdrawn once the step budget is spent"
+    );
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("Maximum tool steps reached")
+    );
+    assert!(harness.transcript("sess_max").is_some());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_tool_errors_trip_the_loop_breaker() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // Different scripts defeat the No-op Guard while the underlying read failure stays identical.
+    let scripts: Vec<MockResponse> = (1..=3)
+        .map(|n| {
+            let code = json!({
+                "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
+            });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1)))
+        })
+        .collect();
+    let server = MockLlmServer::start(scripts).await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_loop",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+    assert_eq!(reason, StopReason::LoopBreaker);
+    assert_eq!(record.stop_reason, StopReason::LoopBreaker);
+    assert_eq!(record.guardrails.loop_breaker_trips, 1);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_identical_calls_are_blocked_without_consuming_extra_steps() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("duplicate blocked", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, _) = run_once(
+        &harness,
+        &server,
+        "sess_noop",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1, "the duplicate call must not consume a step");
+
+    let requests = server.requests();
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("Duplicate call to 'execute_code'")
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readonly_tool_results_are_served_from_the_broker_cache() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let file_query = json!({"query": "file"});
+    let patch_query = json!({"query": "patch"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &file_query,
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &patch_query,
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &file_query,
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_cache",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(record.cache.broker_read_cache_hits, 1);
+    assert_eq!(record.cache.broker_read_cache_misses, 2);
+    assert!((record.cache.hit_rate - 1.0 / 3.0).abs() < 1e-9);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inner_read_cache_serves_repeated_reads_and_spills_are_cleaned_up() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // Reading the same 8 KB file twice in one script yields one miss plus one hit; the 8 KB output
+    // exceeds the 6 KB spill threshold.
+    let code = json!({
+        "code": "await tools.readFile({ path: 'src/large.txt' }); return await tools.readFile({ path: 'src/large.txt' });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_spill",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(record.cache.broker_read_cache_hits, 1);
+    assert_eq!(record.cache.broker_read_cache_misses, 1);
+    assert_eq!(record.code_mode.output_spill_count, 1);
+    assert!(
+        !harness.layout.session_spill_dir("sess_spill").exists(),
+        "spill directory must be removed when the session ends"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wall_clock_timeout_aborts_an_open_stream() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Hang]).await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_timeout",
+        CancellationToken::new(),
+        |task| task.limits.timeout_secs = 1,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Timeout);
+    assert_eq!(record.stop_reason, StopReason::Timeout);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_stops_the_run_before_any_llm_call() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(Vec::new()).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let (reason, _, record) = run_once(&harness, &server, "sess_cancel", cancel, |_task| {}).await;
+    assert_eq!(reason, StopReason::Cancelled);
+    assert_eq!(record.stop_reason, StopReason::Cancelled);
+    assert!(
+        server.requests().is_empty(),
+        "no LLM call after cancellation"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_mid_stream_stops_with_cancelled() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Hang]).await;
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        trigger.cancel();
+    });
+
+    let (reason, _, record) = run_once(&harness, &server, "sess_cancel_stream", cancel, |task| {
+        task.limits.timeout_secs = 30
+    })
+    .await;
+    assert_eq!(reason, StopReason::Cancelled);
+    assert_eq!(record.stop_reason, StopReason::Cancelled);
+    assert_eq!(server.requests().len(), 1);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_denied_git_write_stops_with_policy_denied() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "await tools.applyPatch({ path: '.git/config', patch: '+x' });"});
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(tool_chunks(
+        "execute_code",
+        &code,
+        "",
+        usage(10, 0, 0, 1),
+    ))])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_policy",
+        CancellationToken::new(),
+        |_task| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::PolicyDenied);
+    assert_eq!(record.stop_reason, StopReason::PolicyDenied);
+    assert_eq!(record.guardrails.policy_denies, 1);
+    assert_eq!(
+        record.code_mode.preflight_rejects, 0,
+        "policy enforcement happens at the host-call layer, not pre-flight"
+    );
+    assert_eq!(
+        record.code_mode.exec_calls, 1,
+        "the script entered the sandbox before the host call was denied"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preflight_rejection_does_not_consume_a_step() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return globalThis;"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("recovered", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_preflight",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 0, "pre-flight rejections are free");
+    assert_eq!(record.code_mode.preflight_rejects, 1);
+    assert_eq!(record.code_mode.exec_calls, 0);
+    assert_eq!(record.steps, 0);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_error_and_invalid_sse_both_end_in_failed() {
+    let harness = Harness::new(TranscriptsMode::All);
+
+    let server = MockLlmServer::start(vec![MockResponse::Status(500)]).await;
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_http",
+        CancellationToken::new(),
+        |_task| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Failed);
+    assert_eq!(record.stop_reason, StopReason::Failed);
+    server.stop().await;
+
+    let server = MockLlmServer::start(vec![MockResponse::InvalidSse]).await;
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_bad_sse",
+        CancellationToken::new(),
+        |_task| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Failed);
+    assert_eq!(record.stop_reason, StopReason::Failed);
+    assert!(harness.transcript("sess_bad_sse").is_some());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_key_is_sent_but_never_persisted_in_telemetry_or_transcript() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "ok",
+        usage(1, 0, 0, 1),
+    ))])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner_with_keys(
+        &server,
+        events,
+        Some(Arc::new(StaticKeys("sk-test-secret"))),
+    );
+    runner
+        .run(
+            harness.task("sess_key", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session");
+
+    assert_eq!(
+        server.api_keys(),
+        vec![Some("Bearer sk-test-secret".to_string())]
+    );
+    let telemetry = std::fs::read_to_string(harness.layout.data_dir().join("telemetry.jsonl"))
+        .expect("telemetry file");
+    let transcript = std::fs::read_to_string(harness.layout.transcript_path("sess_key"))
+        .expect("transcript file");
+    assert!(!telemetry.contains("sk-test-secret"));
+    assert!(!transcript.contains("sk-test-secret"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failures_only_mode_keeps_failures_and_drops_successes() {
+    let harness = Harness::new(TranscriptsMode::FailuresOnly);
+
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "ok",
+        usage(1, 0, 0, 1),
+    ))])
+    .await;
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_ok",
+        CancellationToken::new(),
+        |_task| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert!(
+        !harness.layout.transcript_path("sess_ok").exists(),
+        "completed run must not persist a transcript in failures_only mode"
+    );
+    server.stop().await;
+
+    let server = MockLlmServer::start(vec![MockResponse::Status(500)]).await;
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_bad",
+        CancellationToken::new(),
+        |_task| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Failed);
+    assert!(
+        harness.layout.transcript_path("sess_bad").exists(),
+        "failed run must persist a transcript in failures_only mode"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_stop_reason_is_reachable_and_recorded() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let mut reasons = Vec::new();
+
+    // completed
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "ok",
+        usage(1, 0, 0, 1),
+    ))])
+    .await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_completed",
+            CancellationToken::new(),
+            |_task| {},
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    // max_steps
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(1, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("summary", usage(1, 0, 0, 1))),
+    ])
+    .await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_max",
+            CancellationToken::new(),
+            |task| task.limits.max_steps = 1,
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    // timeout
+    let server = MockLlmServer::start(vec![MockResponse::Hang]).await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_timeout",
+            CancellationToken::new(),
+            |task| task.limits.timeout_secs = 1,
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    // loop_breaker
+    let scripts: Vec<MockResponse> = (1..=3)
+        .map(|n| {
+            let code = json!({
+                "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
+            });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(1, 0, 0, 1)))
+        })
+        .collect();
+    let server = MockLlmServer::start(scripts).await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_loop",
+            CancellationToken::new(),
+            |task| task.limits.max_steps = 8,
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    // cancelled
+    let server = MockLlmServer::start(Vec::new()).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    reasons.push(
+        run_once(&harness, &server, "s_cancel", cancel, |_task| {})
+            .await
+            .0,
+    );
+    server.stop().await;
+
+    // policy_denied
+    let code = json!({"code": "await tools.applyPatch({ path: '.git/config', patch: '+x' });"});
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(tool_chunks(
+        "execute_code",
+        &code,
+        "",
+        usage(1, 0, 0, 1),
+    ))])
+    .await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_policy",
+            CancellationToken::new(),
+            |_task| {},
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    // failed
+    let server = MockLlmServer::start(vec![MockResponse::Status(500)]).await;
+    reasons.push(
+        run_once(
+            &harness,
+            &server,
+            "s_failed",
+            CancellationToken::new(),
+            |_task| {},
+        )
+        .await
+        .0,
+    );
+    server.stop().await;
+
+    assert_eq!(
+        reasons,
+        vec![
+            StopReason::Completed,
+            StopReason::MaxSteps,
+            StopReason::Timeout,
+            StopReason::LoopBreaker,
+            StopReason::Cancelled,
+            StopReason::PolicyDenied,
+            StopReason::Failed,
+        ]
+    );
+
+    let recorded: Vec<StopReason> = harness
+        .telemetry_records()
+        .into_iter()
+        .map(|record| record.stop_reason)
+        .collect();
+    for reason in &reasons {
+        assert!(
+            recorded.contains(reason),
+            "{reason:?} must be recorded in telemetry"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_that_cannot_prepare_still_writes_telemetry() {
+    let harness = Harness::new(TranscriptsMode::FailuresOnly);
+    let server = MockLlmServer::start(Vec::new()).await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_prepare_fail", CancellationToken::new());
+    task.working_dir = harness.root.join("does-not-exist");
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session returns a canonical outcome");
+    assert_eq!(outcome.stop_reason, StopReason::Failed);
+    assert!(server.requests().is_empty());
+
+    let records = harness.telemetry_records();
+    assert_eq!(records.len(), 1);
+    records[0].validate().expect("valid v1 telemetry");
+    assert_eq!(records[0].stop_reason, StopReason::Failed);
+    assert_eq!(records[0].steps, 0);
+    assert!(
+        harness.layout.transcript_path("sess_prepare_fail").exists(),
+        "a pre-loop failure must still be recorded for failures_only mode"
+    );
+
+    server.stop().await;
+}
+
+#[test]
+fn limits_default_to_32k_context_with_a_24k_compaction_threshold() {
+    let limits = LimitsConfig::default();
+    assert_eq!(limits.max_context_tokens, 32_000);
+    assert_eq!(limits.max_context_tokens * 3 / 4, 24_000);
+}
