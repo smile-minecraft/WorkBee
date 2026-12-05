@@ -1,19 +1,46 @@
 //! Per-connection ACP session registry and the broker links it drives.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use workbee_broker::protocol::{CancelSessionParams, SpawnTask};
 use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
-use workbee_core::WorkbeeConfig;
+use workbee_core::{Budget, PolicyProfile, WorkbeeConfig};
 
+use crate::directive::{PromptDirective, narrow_scope, parse_prompt};
 use crate::error::AcpError;
-use crate::options::ResolvedSession;
+use crate::options::{
+    AcpDefaults, ResolvedSession, SessionOptions, SessionSettings, resolve_session, validate_skills,
+};
+
+/// Everything `session/new` asked for, kept raw so every later change re-runs the full
+/// validation instead of patching an already resolved session.
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    /// Working directory exactly as the client sent it.
+    pub cwd: PathBuf,
+    /// Parsed `_meta.workbee` options (tracking fields are updated by prompt directives).
+    pub options: SessionOptions,
+    /// Number of client-offered `mcpServers` (reported only).
+    pub mcp_servers: usize,
+}
+
+/// A config option change requested through `session/set_config_option`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigChange {
+    /// Switch the policy profile.
+    Profile(PolicyProfile),
+    /// Switch the execution budget preset.
+    Budget(Budget),
+}
 
 /// One ACP session and the broker run it is currently driving.
 #[derive(Debug)]
 struct SessionEntry {
+    request: SessionRequest,
+    settings: SessionSettings,
     resolved: ResolvedSession,
     broker_session: Option<String>,
     running: bool,
@@ -34,6 +61,7 @@ struct SessionEntry {
 pub struct ConnectionState {
     config: WorkbeeConfig,
     launcher: BrokerLauncher,
+    defaults: AcpDefaults,
     sessions: Mutex<BTreeMap<String, SessionEntry>>,
     subagents: AtomicBool,
     closed: AtomicBool,
@@ -41,11 +69,21 @@ pub struct ConnectionState {
 }
 
 impl ConnectionState {
-    /// Builds a connection state over `config` and `launcher`.
+    /// Builds a connection state over `config` and `launcher` with fail-closed launch defaults.
     pub fn new(config: WorkbeeConfig, launcher: BrokerLauncher) -> Self {
+        Self::with_defaults(config, launcher, AcpDefaults::default())
+    }
+
+    /// Builds a connection state with explicit launch defaults (`--default-profile` and friends).
+    pub fn with_defaults(
+        config: WorkbeeConfig,
+        launcher: BrokerLauncher,
+        defaults: AcpDefaults,
+    ) -> Self {
         Self {
             config,
             launcher,
+            defaults,
             sessions: Mutex::new(BTreeMap::new()),
             subagents: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -56,6 +94,32 @@ impl ConnectionState {
     /// Returns the configuration this connection enforces.
     pub fn config(&self) -> &WorkbeeConfig {
         &self.config
+    }
+
+    /// Returns the broker launcher this connection uses.
+    pub fn launcher(&self) -> &BrokerLauncher {
+        &self.launcher
+    }
+
+    /// Returns the launch defaults every session of this connection is bounded by.
+    pub fn defaults(&self) -> &AcpDefaults {
+        &self.defaults
+    }
+
+    /// Validates a `session/new` request and returns its resolved settings.
+    pub fn resolve(
+        &self,
+        request: &SessionRequest,
+        settings: SessionSettings,
+    ) -> Result<ResolvedSession, AcpError> {
+        resolve_session(
+            &request.cwd,
+            &request.options,
+            settings,
+            request.mcp_servers,
+            &self.config,
+            &self.defaults,
+        )
     }
 
     /// Records whether the client advertised `clientCapabilities.subagents`.
@@ -78,32 +142,43 @@ impl ConnectionState {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Registers a validated session and returns its ACP session id.
-    pub fn open_session(&self, resolved: ResolvedSession) -> Result<String, AcpError> {
+    /// Validates and registers a session; returns its ACP session id and resolved settings.
+    pub fn open_session(
+        &self,
+        request: SessionRequest,
+    ) -> Result<(String, ResolvedSession), AcpError> {
         if self.is_closed() {
             return Err(AcpError::Closed);
         }
+        let settings = SessionSettings::default();
+        let resolved = self.resolve(&request, settings)?;
         let index = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
         let session_id = format!("acp-{index}");
         let mut sessions = self.sessions();
         sessions.insert(
             session_id.clone(),
             SessionEntry {
-                resolved,
+                request,
+                settings,
+                resolved: resolved.clone(),
                 broker_session: None,
                 running: false,
                 cancel: None,
             },
         );
-        Ok(session_id)
+        Ok((session_id, resolved))
     }
 
-    /// Marks a prompt as running and returns the resolved settings plus the broker task.
-    pub fn begin_prompt(
+    /// Applies a `session/set_config_option` change and returns the re-resolved session.
+    ///
+    /// The change is validated exactly like `session/new` (profile ceiling, `--scope-to-cwd`,
+    /// clamping); a rejected change leaves the session untouched. A running turn keeps the
+    /// settings it was admitted with, so changes are refused until it settles.
+    pub fn set_config(
         &self,
         session_id: &str,
-        prompt: String,
-    ) -> Result<(ResolvedSession, SpawnTask), AcpError> {
+        change: ConfigChange,
+    ) -> Result<ResolvedSession, AcpError> {
         if self.is_closed() {
             return Err(AcpError::Closed);
         }
@@ -114,13 +189,119 @@ impl ConnectionState {
         if entry.running {
             return Err(AcpError::PromptInProgress(session_id.to_string()));
         }
+        let mut settings = entry.settings;
+        match change {
+            ConfigChange::Profile(profile) => settings.profile = Some(profile),
+            ConfigChange::Budget(budget) => settings.budget = budget,
+        }
+        let resolved = self.resolve(&entry.request, settings)?;
+        entry.settings = settings;
+        entry.resolved = resolved.clone();
+        Ok(resolved)
+    }
+
+    /// Marks a prompt as running and returns the turn's settings plus the broker task.
+    ///
+    /// A leading `<!-- workbee: {...} -->` directive is stripped from `prompt` before it reaches
+    /// the broker. Its tracking fields persist on the session; its `skills` and `scopePaths` only
+    /// shape this turn and can only narrow what the session already allows.
+    pub fn begin_prompt(
+        &self,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<(ResolvedSession, SpawnTask), AcpError> {
+        if self.is_closed() {
+            return Err(AcpError::Closed);
+        }
+        let parsed = parse_prompt(&prompt);
+        for warning in &parsed.warnings {
+            tracing::warn!(%session_id, %warning, "prompt directive kept as plain text");
+        }
+        if parsed.text.trim().is_empty() {
+            return Err(AcpError::Options(
+                "prompt must contain text besides the workbee directive".to_string(),
+            ));
+        }
+        let mut sessions = self.sessions();
+        let entry = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| AcpError::UnknownSession(session_id.to_string()))?;
+        if entry.running {
+            return Err(AcpError::PromptInProgress(session_id.to_string()));
+        }
+        let mut turn = match parsed.directive {
+            Some(directive) => self.apply_directive(entry, directive),
+            None => entry.resolved.clone(),
+        };
+        // A directive that stayed plain text is reported too, so a client sees why nothing applied.
+        turn.ignored_directives.extend(
+            parsed
+                .warnings
+                .iter()
+                .map(|warning| format!("directive: {warning}")),
+        );
+        for ignored in &turn.ignored_directives {
+            tracing::warn!(%session_id, directive = %ignored, "prompt directive field ignored");
+        }
         entry.running = true;
         // A previous turn's broker session is settled; keeping it would let a `session/cancel`
         // address the finished run instead of this one.
         entry.broker_session = None;
         entry.cancel = Some(tokio_util::sync::CancellationToken::new());
-        let task = entry.resolved.spawn_task(prompt);
-        Ok((entry.resolved.clone(), task))
+        let task = turn.spawn_task(parsed.text);
+        Ok((turn, task))
+    }
+
+    /// Applies a parsed directive: tracking fields persist on the session, the rest is per turn.
+    fn apply_directive(
+        &self,
+        entry: &mut SessionEntry,
+        directive: PromptDirective,
+    ) -> ResolvedSession {
+        let mut ignored = directive.ignored;
+
+        let has_tracking = !directive.tags.is_empty()
+            || directive.work_id.is_some()
+            || directive.project_id.is_some();
+        if has_tracking {
+            let mut request = entry.request.clone();
+            request.options.tags.extend(directive.tags);
+            if let Some(work_id) = directive.work_id {
+                request.options.work_id = Some(work_id);
+            }
+            if let Some(project_id) = directive.project_id {
+                request.options.project_id = Some(project_id);
+            }
+            match self.resolve(&request, entry.settings) {
+                Ok(resolved) => {
+                    entry.request = request;
+                    entry.resolved = resolved;
+                }
+                Err(err) => ignored.push(format!("tags: {err}")),
+            }
+        }
+
+        let mut turn = entry.resolved.clone();
+        if !directive.skills.is_empty() {
+            let mut skills = turn.skills.clone();
+            for skill in directive.skills {
+                if !skills.contains(&skill) {
+                    skills.push(skill);
+                }
+            }
+            match validate_skills(&skills, self.config.rules.max_explicit_skills) {
+                Ok(()) => turn.skills = skills,
+                Err(err) => ignored.push(format!("skills: {err}")),
+            }
+        }
+        if let Some(requested) = directive.scope_paths {
+            match narrow_scope(&turn.scope_paths, &requested) {
+                Ok(narrowed) => turn.scope_paths = narrowed,
+                Err(reason) => ignored.push(format!("scopePaths: {reason}")),
+            }
+        }
+        turn.ignored_directives = ignored;
+        turn
     }
 
     /// Returns the cancellation token of the turn currently running for `session_id`.
@@ -278,21 +459,13 @@ mod tests {
         )
     }
 
-    fn resolved() -> ResolvedSession {
-        ResolvedSession {
+    fn request() -> SessionRequest {
+        SessionRequest {
             cwd: PathBuf::from("/tmp"),
-            profile: PolicyProfile::Scout,
-            scope_paths: Vec::new(),
-            model: None,
-            project_id: None,
-            work_id: None,
-            skills: Vec::new(),
-            use_worktree: false,
-            keep_worktree: false,
-            max_steps: 4,
-            timeout_secs: 30,
-            max_context_tokens: 2_000,
-            clamped: Vec::new(),
+            options: SessionOptions {
+                max_steps: Some(4),
+                ..SessionOptions::default()
+            },
             mcp_servers: 0,
         }
     }
@@ -305,7 +478,7 @@ mod tests {
             Err(AcpError::UnknownSession(_))
         ));
 
-        let session = state.open_session(resolved()).expect("open session");
+        let (session, _) = state.open_session(request()).expect("open session");
         let (_, task) = state
             .begin_prompt(&session, "hi".to_string())
             .expect("begin");
@@ -326,7 +499,7 @@ mod tests {
         let (state, _tmp) = state();
         state.close();
         assert!(matches!(
-            state.open_session(resolved()),
+            state.open_session(request()),
             Err(AcpError::Closed)
         ));
     }
@@ -342,5 +515,164 @@ mod tests {
             .cancel_broker_session("sess_missing")
             .await
             .expect("no broker");
+    }
+
+    fn editor_like_request(scope: &[&str]) -> SessionRequest {
+        // Scout with an explicit scope exercises narrowing without needing a git repository.
+        SessionRequest {
+            cwd: PathBuf::from("/tmp"),
+            options: SessionOptions {
+                scope_paths: scope.iter().map(|item| (*item).to_string()).collect(),
+                skills: vec!["base".to_string()],
+                ..SessionOptions::default()
+            },
+            mcp_servers: 0,
+        }
+    }
+
+    #[test]
+    fn directives_strip_the_marker_persist_tracking_and_scope_per_turn_settings() {
+        let (state, _tmp) = state();
+        let (session, _) = state
+            .open_session(editor_like_request(&["src/**"]))
+            .expect("open");
+
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"tags\":{\"workId\":\"SW-42\",\"team\":\"core\"},\
+                 \"scopePaths\":[\"src/auth\"],\"skills\":[\"rust-idioms\"],\
+                 \"profile\":\"editor\",\"maxSteps\":999} -->\nFix login."
+                    .to_string(),
+            )
+            .expect("begin");
+        assert_eq!(task.prompt, "Fix login.");
+        assert_eq!(task.profile, Some(PolicyProfile::Scout));
+        assert_eq!(task.work_id.as_deref(), Some("SW-42"));
+        assert_eq!(task.tags.get("team").map(String::as_str), Some("core"));
+        assert_eq!(
+            task.scope_paths,
+            ["src/auth".to_string(), "src/auth/**".to_string()]
+        );
+        assert_eq!(task.skills, ["base".to_string(), "rust-idioms".to_string()]);
+        assert_eq!(
+            task.max_steps,
+            Some(WorkbeeConfig::default().limits.scout_max_steps)
+        );
+        let mut ignored: Vec<&str> = turn
+            .ignored_directives
+            .iter()
+            .map(|entry| entry.split(':').next().unwrap_or_default())
+            .collect();
+        ignored.sort_unstable();
+        assert_eq!(ignored, ["maxSteps", "profile"]);
+        state.finish_prompt(&session);
+
+        // A later turn without a directive keeps tracking data but not the per-turn narrowing.
+        let (turn, task) = state
+            .begin_prompt(&session, "Next step.".to_string())
+            .expect("begin again");
+        assert_eq!(task.work_id.as_deref(), Some("SW-42"));
+        assert_eq!(task.tags.get("team").map(String::as_str), Some("core"));
+        assert_eq!(task.scope_paths, ["src/**".to_string()]);
+        assert_eq!(task.skills, ["base".to_string()]);
+        assert!(turn.ignored_directives.is_empty());
+    }
+
+    #[test]
+    fn directives_cannot_widen_scope_or_exceed_the_skill_ceiling() {
+        let (state, _tmp) = state();
+        let (session, _) = state
+            .open_session(editor_like_request(&["src/**"]))
+            .expect("open");
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"scopePaths\":[\"../etc\"],\"skills\":[\"a\",\"b\",\"c\"]} --> go"
+                    .to_string(),
+            )
+            .expect("begin");
+        assert_eq!(task.scope_paths, ["src/**".to_string()]);
+        assert_eq!(task.skills, ["base".to_string()]);
+        let fields: Vec<&str> = turn
+            .ignored_directives
+            .iter()
+            .map(|entry| entry.split(':').next().unwrap_or_default())
+            .collect();
+        assert_eq!(fields, ["skills", "scopePaths"]);
+        state.finish_prompt(&session);
+
+        // Invalid tags are ignored instead of failing the turn, and earlier tags survive.
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"tags\":{\"bad key\":\"x\"}} --> go".to_string(),
+            )
+            .expect("begin");
+        assert!(task.tags.is_empty());
+        assert!(turn.ignored_directives[0].starts_with("tags:"));
+    }
+
+    #[test]
+    fn malformed_directives_stay_in_the_prompt_and_are_reported() {
+        let (state, _tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+        let prompt = "<!-- workbee: {not json} --> do it".to_string();
+        let (turn, task) = state.begin_prompt(&session, prompt.clone()).expect("begin");
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(turn.ignored_directives.len(), 1);
+        assert!(turn.ignored_directives[0].starts_with("directive: "));
+    }
+
+    #[test]
+    fn a_prompt_that_is_only_a_directive_is_rejected() {
+        let (state, _tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+        assert!(matches!(
+            state.begin_prompt(&session, "<!-- workbee: {\"workId\":\"W\"} -->".to_string()),
+            Err(AcpError::Options(_))
+        ));
+    }
+
+    #[test]
+    fn config_changes_re_resolve_and_respect_the_profile_ceiling() {
+        let tmp = tempdir_in("/tmp").expect("tmp");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let defaults = AcpDefaults::new(None, PolicyProfile::Verifier, false).expect("defaults");
+        let state = ConnectionState::with_defaults(
+            WorkbeeConfig::default(),
+            BrokerLauncher::new(runtime),
+            defaults,
+        );
+        let (session, resolved) = state.open_session(request()).expect("open");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+
+        let switched = state
+            .set_config(&session, ConfigChange::Profile(PolicyProfile::Verifier))
+            .expect("switch");
+        assert_eq!(switched.profile, PolicyProfile::Verifier);
+
+        let err = state
+            .set_config(&session, ConfigChange::Profile(PolicyProfile::Editor))
+            .expect_err("above the ceiling");
+        assert!(err.to_string().contains("--max-profile"));
+
+        let budget = state
+            .set_config(&session, ConfigChange::Budget(Budget::Quick))
+            .expect("budget");
+        assert_eq!(
+            budget.profile,
+            PolicyProfile::Verifier,
+            "a rejected change is not applied"
+        );
+        assert_eq!(budget.budget, Budget::Quick);
+
+        state
+            .begin_prompt(&session, "hi".to_string())
+            .expect("begin");
+        assert!(matches!(
+            state.set_config(&session, ConfigChange::Budget(Budget::Deep)),
+            Err(AcpError::PromptInProgress(_))
+        ));
     }
 }

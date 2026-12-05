@@ -1,4 +1,5 @@
-//! Stable ACP v1 agent: `initialize`, `session/new`, `session/prompt`, `session/cancel`.
+//! Stable ACP v1 agent: `initialize`, `session/new`, `session/set_config_option`,
+//! `session/prompt`, `session/cancel`.
 //!
 //! The agent is a thin protocol face over the broker. It never runs the agent loop itself: one
 //! `session/prompt` admits one broker session, forwards every broker event as a `session/update`
@@ -10,7 +11,8 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, IdleStateUpdate,
     Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
     PromptRequest, PromptResponse, RunningStateUpdate, SessionId, SessionNotification,
-    SessionUpdate, StateUpdate, SubagentUpdate, TextContent,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
+    SubagentUpdate, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -24,10 +26,11 @@ use workbee_broker::protocol::{
 use workbee_broker::{BrokerClient, BrokerLauncher};
 use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
 
+use crate::config_options::{parse_config_change, session_config_options};
 use crate::error::{AcpError, supported_protocol_versions};
 use crate::mapping::{acp_stop_reason, idle_stop_reason, telemetry_meta};
-use crate::options::{ResolvedSession, SessionOptions, resolve_session};
-use crate::state::ConnectionState;
+use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
+use crate::state::{ConnectionState, SessionRequest};
 use crate::{AGENT_NAME, AGENT_VERSION};
 
 /// Stable ACP v1 agent bound to one connection's configuration and broker launcher.
@@ -46,6 +49,18 @@ impl AcpAgent {
     pub fn with_launcher(config: WorkbeeConfig, launcher: BrokerLauncher) -> Self {
         Self {
             state: Arc::new(ConnectionState::new(config, launcher)),
+        }
+    }
+
+    /// Bounds every session of this agent by explicit launch defaults (`--default-profile`,
+    /// `--max-profile`, `--scope-to-cwd`).
+    pub fn with_defaults(self, defaults: AcpDefaults) -> Self {
+        Self {
+            state: Arc::new(ConnectionState::with_defaults(
+                self.state.config().clone(),
+                self.state.launcher().clone(),
+                defaults,
+            )),
         }
     }
 
@@ -90,6 +105,7 @@ impl AcpAgent {
         let state = Arc::clone(&self.state);
         let initialize_state = Arc::clone(&state);
         let new_session_state = Arc::clone(&state);
+        let config_state = Arc::clone(&state);
         let prompt_state = Arc::clone(&state);
         let cancel_state = Arc::clone(&state);
         let close_state = Arc::clone(&state);
@@ -124,7 +140,24 @@ impl AcpAgent {
                             responder: Responder<NewSessionResponse>,
                             _connection: ConnectionTo<Client>| {
                     match open_session(&new_session_state, &request) {
-                        Ok(session_id) => responder.respond(NewSessionResponse::new(session_id)),
+                        Ok((session_id, resolved)) => {
+                            responder.respond(NewSessionResponse::new(session_id).config_options(
+                                session_config_options(&resolved, new_session_state.defaults()),
+                            ))
+                        }
+                        Err(err) => responder.respond_with_error(err.into_protocol_error()),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: SetSessionConfigOptionRequest,
+                            responder: Responder<SetSessionConfigOptionResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    match set_config_option(&config_state, &request) {
+                        Ok(options) => {
+                            responder.respond(SetSessionConfigOptionResponse::new(options))
+                        }
                         Err(err) => responder.respond_with_error(err.into_protocol_error()),
                     }
                 },
@@ -207,7 +240,10 @@ async fn release(
 }
 
 /// Validates a `session/new` request and registers the resulting ACP session.
-fn open_session(state: &ConnectionState, request: &NewSessionRequest) -> Result<String, AcpError> {
+fn open_session(
+    state: &ConnectionState,
+    request: &NewSessionRequest,
+) -> Result<(String, ResolvedSession), AcpError> {
     // The agent advertises no `sessionCapabilities`, so a request that needs one would otherwise
     // be silently downgraded while the client believes it applied.
     if !request.additional_directories.is_empty() {
@@ -221,13 +257,21 @@ fn open_session(state: &ConnectionState, request: &NewSessionRequest) -> Result<
         ));
     }
     let options = SessionOptions::from_meta(request.meta.as_ref())?;
-    let resolved = resolve_session(
-        &request.cwd,
-        &options,
-        request.mcp_servers.len(),
-        state.config(),
-    )?;
-    state.open_session(resolved)
+    state.open_session(SessionRequest {
+        cwd: request.cwd.clone(),
+        options,
+        mcp_servers: request.mcp_servers.len(),
+    })
+}
+
+/// Applies a `session/set_config_option` change and returns every option's current value.
+fn set_config_option(
+    state: &ConnectionState,
+    request: &SetSessionConfigOptionRequest,
+) -> Result<Vec<agent_client_protocol::v1::schema::SessionConfigOption>, AcpError> {
+    let change = parse_config_change(&request.config_id.0, &request.value)?;
+    let resolved = state.set_config(&request.session_id.0, change)?;
+    Ok(session_config_options(&resolved, state.defaults()))
 }
 
 /// Cancels whatever broker session `session_id` is currently driving.
