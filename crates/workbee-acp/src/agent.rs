@@ -136,11 +136,17 @@ impl AcpAgent {
                             connection: ConnectionTo<Client>| {
                     let cancel = responder.cancellation();
                     let state = Arc::clone(&prompt_state);
-                    // The turn runs in its own task so the dispatch loop keeps serving
+                    // Admit the turn here, in the dispatch loop, not inside the spawned task: the
+                    // session's cancel token must exist before the next inbound message (a
+                    // `session/cancel`) is dispatched, or that cancel would find nothing to raise
+                    // and the run would continue to completion.
+                    let admitted = admit_turn(&state, &request);
+                    // The turn then runs in its own task so the dispatch loop keeps serving
                     // `session/cancel` while the broker is streaming.
                     connection.spawn(turn_prompt(
                         state,
                         request,
+                        admitted,
                         responder,
                         connection.clone(),
                         cancel,
@@ -226,7 +232,10 @@ fn open_session(state: &ConnectionState, request: &NewSessionRequest) -> Result<
 
 /// Cancels whatever broker session `session_id` is currently driving.
 async fn cancel_session(state: &ConnectionState, session_id: &str) {
-    let Some(broker_session) = state.broker_session(session_id) else {
+    // Raise the turn's token first. The broker session id is only known after admission, so a
+    // client that cancels immediately after its prompt would otherwise be ignored and the run
+    // would continue to completion.
+    let Some(broker_session) = state.request_cancel(session_id) else {
         return;
     };
     match state.cancel_broker_session(&broker_session).await {
@@ -242,6 +251,20 @@ async fn cancel_session(state: &ConnectionState, session_id: &str) {
     }
 }
 
+/// Admits a prompt turn on the dispatch loop, before its task is spawned.
+///
+/// Returns the admission result so the spawned turn can report it without re-doing the work. The
+/// session's cancel token is created here, which is what makes a `session/cancel` arriving right
+/// after the prompt effective: notifications are dispatched in order, so the token already exists.
+fn admit_turn(
+    state: &ConnectionState,
+    request: &PromptRequest,
+) -> Result<(ResolvedSession, SpawnTask), AcpError> {
+    let session_id = request.session_id.0.to_string();
+    let prompt = prompt_text(&request.prompt)?;
+    state.begin_prompt(&session_id, prompt)
+}
+
 /// Runs one prompt turn and answers the pending `session/prompt` request.
 ///
 /// The turn never escalates a delivery failure into a connection failure: a client that vanished
@@ -250,11 +273,12 @@ async fn cancel_session(state: &ConnectionState, session_id: &str) {
 async fn turn_prompt(
     state: Arc<ConnectionState>,
     request: PromptRequest,
+    admitted: Result<(ResolvedSession, SpawnTask), AcpError>,
     responder: Responder<PromptResponse>,
     connection: ConnectionTo<Client>,
     cancel: RequestCancellation,
 ) -> Result<(), ProtocolError> {
-    let answer = match drive_turn(state, request, &connection, &cancel).await {
+    let answer = match drive_turn(state, request, admitted, &connection, &cancel).await {
         Ok(response) => responder.respond(response),
         Err(err) => {
             tracing::warn!(error = %err, "prompt turn failed");
@@ -274,12 +298,12 @@ async fn turn_prompt(
 async fn drive_turn(
     state: Arc<ConnectionState>,
     request: PromptRequest,
+    admitted: Result<(ResolvedSession, SpawnTask), AcpError>,
     connection: &ConnectionTo<Client>,
     cancel: &RequestCancellation,
 ) -> Result<PromptResponse, AcpError> {
     let session_id = request.session_id.0.to_string();
-    let prompt = prompt_text(&request.prompt)?;
-    let (resolved, task) = state.begin_prompt(&session_id, prompt)?;
+    let (resolved, task) = admitted?;
     let outcome =
         drive_running_turn(&state, &session_id, task, &resolved, connection, cancel).await;
     state.finish_prompt(&session_id);
@@ -298,6 +322,21 @@ async fn drive_running_turn(
     let spawn = control.spawn_session(SpawnSessionParams { task }).await?;
     let broker_session = spawn.session_id.clone();
     state.attach_broker_session(session_id, &broker_session)?;
+
+    // A cancel may have arrived while the broker was admitting the session. The token is raised in
+    // that case, and the run must be cancelled now that its broker id is known.
+    if state
+        .cancel_token(session_id)
+        .is_some_and(|token| token.is_cancelled())
+        && let Err(err) = state.cancel_broker_session(&broker_session).await
+    {
+        tracing::warn!(
+            error = %err,
+            %broker_session,
+            "failed to cancel a session whose cancel arrived before admission"
+        );
+    }
+
     if state.subagents_enabled() {
         send_update(
             connection,

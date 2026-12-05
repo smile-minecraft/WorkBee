@@ -17,6 +17,13 @@ struct SessionEntry {
     resolved: ResolvedSession,
     broker_session: Option<String>,
     running: bool,
+    /// Cancellation handle of the running turn, if any.
+    ///
+    /// The broker admits a session asynchronously, so a `session/cancel` that arrives before
+    /// [`ConnectionState::attach_broker_session`] has no broker id to address yet. The token exists
+    /// from the moment the turn starts, so such a cancellation is still delivered instead of
+    /// silently dropped, which would let the run continue to completion.
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Shared state for one ACP connection: configuration, broker link, and session registry.
@@ -85,6 +92,7 @@ impl ConnectionState {
                 resolved,
                 broker_session: None,
                 running: false,
+                cancel: None,
             },
         );
         Ok(session_id)
@@ -107,8 +115,36 @@ impl ConnectionState {
             return Err(AcpError::PromptInProgress(session_id.to_string()));
         }
         entry.running = true;
+        // A previous turn's broker session is settled; keeping it would let a `session/cancel`
+        // address the finished run instead of this one.
+        entry.broker_session = None;
+        entry.cancel = Some(tokio_util::sync::CancellationToken::new());
         let task = entry.resolved.spawn_task(prompt);
         Ok((entry.resolved.clone(), task))
+    }
+
+    /// Returns the cancellation token of the turn currently running for `session_id`.
+    ///
+    /// Present from the moment the turn starts, so a cancel that arrives before the broker session
+    /// id is known still reaches the turn.
+    pub fn cancel_token(&self, session_id: &str) -> Option<tokio_util::sync::CancellationToken> {
+        self.sessions()
+            .get(session_id)
+            .and_then(|entry| entry.cancel.clone())
+    }
+
+    /// Requests cancellation of the turn running for `session_id`, if any.
+    ///
+    /// Returns the broker session id when one is already attached so the caller can cancel it over
+    /// IPC; when the turn has not been admitted yet the token is still raised and the turn cancels
+    /// as soon as it learns its broker id.
+    pub fn request_cancel(&self, session_id: &str) -> Option<String> {
+        let mut sessions = self.sessions();
+        let entry = sessions.get_mut(session_id)?;
+        if let Some(cancel) = entry.cancel.as_ref() {
+            cancel.cancel();
+        }
+        entry.broker_session.clone()
     }
 
     /// Associates the running ACP session with the broker session that serves it.
@@ -130,14 +166,8 @@ impl ConnectionState {
         let mut sessions = self.sessions();
         if let Some(entry) = sessions.get_mut(session_id) {
             entry.running = false;
+            entry.cancel = None;
         }
-    }
-
-    /// Returns the broker session currently serving `session_id`, when one is live.
-    pub fn broker_session(&self, session_id: &str) -> Option<String> {
-        self.sessions()
-            .get(session_id)
-            .and_then(|entry| entry.broker_session.clone())
     }
 
     /// Returns every broker session that is still attached to this connection.

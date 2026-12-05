@@ -46,6 +46,9 @@ const STEP: Duration = Duration::from_secs(20);
 /// Prompt that makes the scripted runner block until the broker cancels it.
 const HOLD: &str = "hold";
 
+/// Prompt that finishes on its own after a short delay, so a cancellation has to win the race.
+const SLOW: &str = "slow";
+
 /// Ceiling values deliberately far below the built-in defaults so clamping is observable.
 fn strict_config() -> WorkbeeConfig {
     let mut config = WorkbeeConfig::default();
@@ -145,6 +148,19 @@ impl SessionRunner for ScriptedRunner {
     ) -> Result<SessionOutcome, BrokerError> {
         self.record_start(&task);
         meter.set_steps(1);
+        if task.prompt == SLOW {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if task.cancel.is_cancelled() {
+                self.record_cancelled(&task.session_id);
+                return Ok(SessionOutcome {
+                    stop_reason: StopReason::Cancelled,
+                    steps: 1,
+                    summary: Some("cancelled while running".to_string()),
+                    telemetry_summary: None,
+                });
+            }
+            return Ok(SessionOutcome::completed(1, "done: slow".to_string()));
+        }
         if task.prompt == HOLD {
             task.cancel.cancelled().await;
             self.record_cancelled(&task.session_id);
@@ -1129,4 +1145,129 @@ async fn wait_until_cancelled(runner: &ScriptedRunner, session_id: &str) {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn cancel_sent_immediately_after_the_prompt_still_stops_the_run() {
+    // Regression: `session/cancel` used to be looked up against the ACP session's attached broker
+    // id, which is only known after the broker admits the session. A client that cancels right
+    // after sending its prompt therefore had its cancellation dropped and the turn ran to
+    // completion. The turn is now admitted on the dispatch loop, so the cancel token exists before
+    // the next notification is dispatched.
+    let harness = Harness::start().await;
+    let canonical_cwd = std::fs::canonicalize(harness.workspace()).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+    let cwd = canonical_cwd;
+    let response = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            // No wait for the run to start: this is the earliest a client can cancel.
+            let pending = cx.send_request(prompt_for(&session.session_id, SLOW));
+            cx.send_notification(CancelNotification::new(session.session_id.clone()))?;
+            pending.block_task().await
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(
+        response.stop_reason,
+        acp::v1::schema::StopReason::Cancelled,
+        "a cancel sent right after the prompt must not be dropped"
+    );
+    let broker_session = telemetry(&response)["sessionId"]
+        .as_str()
+        .expect("telemetry must name the broker session")
+        .to_string();
+    wait_until_cancelled(&runner, &broker_session).await;
+    let status = harness.broker_status(&broker_session).await;
+    assert_eq!(status.stop_reason, Some(StopReason::Cancelled));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_later_turn_cancels_its_own_broker_session_not_the_previous_one() {
+    // Regression: the session kept the previous turn's broker id, so cancelling a later turn
+    // addressed the already finished run and the new one kept going.
+    let harness = Harness::start().await;
+    let canonical_cwd = std::fs::canonicalize(harness.workspace()).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+    let cwd = canonical_cwd;
+    let (first, second) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let first = cx
+                .send_request(prompt_for(&session.session_id, "run once"))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(prompt_for(&session.session_id, SLOW));
+            cx.send_notification(CancelNotification::new(session.session_id.clone()))?;
+            let second = pending.block_task().await?;
+            Ok::<_, acp::Error>((first, second))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(first.stop_reason, acp::v1::schema::StopReason::EndTurn);
+    assert_eq!(
+        second.stop_reason,
+        acp::v1::schema::StopReason::Cancelled,
+        "the second turn's cancel must reach the second run"
+    );
+    let first_session = telemetry(&first)["sessionId"]
+        .as_str()
+        .expect("first telemetry")
+        .to_string();
+    let second_session = telemetry(&second)["sessionId"]
+        .as_str()
+        .expect("second telemetry")
+        .to_string();
+    assert_ne!(
+        first_session, second_session,
+        "each turn admits its own broker session"
+    );
+    wait_until_cancelled(&runner, &second_session).await;
+    assert_eq!(
+        harness.broker_status(&first_session).await.stop_reason,
+        Some(StopReason::Completed),
+        "the first run must be untouched by the second turn's cancel"
+    );
+
+    harness.stop().await;
 }

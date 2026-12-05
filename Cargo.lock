@@ -3278,6 +3278,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "workbee-broker",
  "workbee-core",
