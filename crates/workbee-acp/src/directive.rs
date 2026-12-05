@@ -138,26 +138,21 @@ pub fn parse_prompt(prompt: &str) -> ParsedPrompt {
 /// whitespace, possibly on the next lines) by `workbee:`. Lines inside ``` or ~~~ fences are
 /// skipped, so an example directive quoted in a code block is never applied.
 fn find_directive_start(prompt: &str) -> Option<usize> {
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<Fence> = None;
     let mut line_start = 0;
     for line in prompt.split_inclusive('\n') {
         let offset = line_start;
         line_start += line.len();
         let trimmed = line.trim_start();
-        let marker = ["```", "~~~"]
-            .into_iter()
-            .find(|marker| trimmed.starts_with(marker));
-        match (fence, marker) {
-            (None, Some(marker)) => {
-                fence = Some(marker);
-                continue;
-            }
-            (Some(open), Some(marker)) if open == marker => {
+        if let Some(open) = fence {
+            if open.is_closed_by(trimmed) {
                 fence = None;
-                continue;
             }
-            (Some(_), _) => continue,
-            (None, None) => {}
+            continue;
+        }
+        if let Some(opened) = Fence::opened_by(trimmed) {
+            fence = Some(opened);
+            continue;
         }
         if !trimmed.starts_with(OPEN) {
             continue;
@@ -171,6 +166,32 @@ fn find_directive_start(prompt: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// An open fenced code block, following the CommonMark fence rules.
+#[derive(Debug, Clone, Copy)]
+struct Fence {
+    marker: char,
+    len: usize,
+}
+
+impl Fence {
+    /// A fence opens with three or more backticks or tildes; a backtick fence's info string may
+    /// not contain a backtick, so inline code such as ```` ```x``` ```` does not open one.
+    fn opened_by(line: &str) -> Option<Self> {
+        let marker = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let len = line.chars().take_while(|c| *c == marker).count();
+        if len < 3 || (marker == '`' && line[len..].contains('`')) {
+            return None;
+        }
+        Some(Self { marker, len })
+    }
+
+    /// A fence closes with at least as many of the same marker and nothing else on the line.
+    fn is_closed_by(self, line: &str) -> bool {
+        let len = line.chars().take_while(|c| *c == self.marker).count();
+        len >= self.len && line[len..].trim().is_empty()
+    }
 }
 
 fn directive_from_object(object: &Map<String, Value>) -> PromptDirective {
@@ -497,6 +518,28 @@ mod tests {
             parsed.text,
             "```\n<!-- workbee: {\"workId\":\"A\"} -->\n```\ngo"
         );
+    }
+
+    #[test]
+    fn fences_follow_commonmark_length_and_closing_rules() {
+        // Inline code on its own line does not open a fence.
+        let parsed = parse_prompt("```x```\n<!-- workbee: {\"workId\":\"W\"} -->\ngo");
+        assert_eq!(
+            parsed.directive.expect("directive").work_id.as_deref(),
+            Some("W")
+        );
+        // A shorter or annotated inner fence does not close a longer outer one.
+        for prompt in [
+            "````\n```\n<!-- workbee: {\"workId\":\"W\"} -->\n```\n````",
+            "```\n``` not a close\n<!-- workbee: {\"workId\":\"W\"} -->\n```",
+            "~~~\n```\n<!-- workbee: {\"workId\":\"W\"} -->\n~~~",
+        ] {
+            let parsed = parse_prompt(prompt);
+            assert!(parsed.directive.is_none(), "{prompt}");
+            assert_eq!(parsed.text, prompt);
+        }
+        let parsed = parse_prompt("````\nx\n`````\n<!-- workbee: {\"workId\":\"W\"} -->\ngo");
+        assert!(parsed.directive.is_some(), "a longer run closes the fence");
     }
 
     #[test]

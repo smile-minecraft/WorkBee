@@ -88,7 +88,7 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, stale_ttl_mins: u64) 
     let changes = match delivery {
         Delivery::Discarded => {
             return Some(
-                "WorkBee editor result: the temporary worktree was removed when the turn ended, \
+                "\n\nWorkBee editor result: the temporary worktree was removed when the turn ended, \
                  so its file changes were discarded. Launch WorkBee with `--keep-worktree` (or \
                  set `keep_worktree = true` under `[acp]` in config.toml) to keep editor changes \
                  for review."
@@ -98,7 +98,9 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, stale_ttl_mins: u64) 
         Delivery::Kept { changes } => changes,
     };
 
-    let mut text = String::from("WorkBee editor result (changes are kept in a git worktree):\n");
+    // Clients often concatenate message chunks, so start on a fresh paragraph after the summary.
+    let mut text =
+        String::from("\n\nWorkBee editor result (changes are kept in a git worktree):\n");
     text.push_str(&format!("- worktree: {}\n", worktree.display()));
     if let Some(branch) = &status.branch_name {
         text.push_str(&format!("- branch: {branch}\n"));

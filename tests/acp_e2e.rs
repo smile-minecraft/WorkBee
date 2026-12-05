@@ -1549,7 +1549,7 @@ async fn a_generic_client_gets_kept_editor_changes_reported_in_plain_text() {
 
     let reports: Vec<String> = text_chunks(&sink.take())
         .into_iter()
-        .filter(|text| text.starts_with("WorkBee editor result"))
+        .filter(|text| text.starts_with("\n\nWorkBee editor result"))
         .collect();
     assert_eq!(
         reports.len(),
