@@ -113,6 +113,7 @@ WorkBee는 외부 의존성 없이 단독으로 동작하며 외부 트래커 �
 - `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 위치하는 `/tmp/workbee-<uid>`를 재정의합니다.
 - `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`는 ACP 실행 기본값(`--default-profile`, `--max-profile`, `--scope-to-cwd`)을 지정합니다.
 - `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/4`, `1/2`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
+- `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다. 서버는 로컬 운영자만 선언할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
 - 저장소 루트의 `.workbee/RULES.md`는 해시 버전 관리되는 간결한 워커 규칙을 제공합니다(1,500토큰 상한). `AGENTS.md` 및 `skills/` 디렉터리는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
 
 ## 워크스페이스 구조

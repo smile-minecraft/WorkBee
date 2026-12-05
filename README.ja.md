@@ -113,6 +113,7 @@ WorkBee は外部依存のない単体エンジンであり、外部トラッカ
 - `WORKBEE_RUNTIME_DIR` は `broker.sock` と `broker.lock` が置かれる `/tmp/workbee-<uid>` を上書きします。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` は ACP 起動時の既定値（`--default-profile`、`--max-profile`、`--scope-to-cwd`）を指定します。
 - `config.toml` の `[budgets.quick]`、`[budgets.standard]`、`[budgets.deep]` で既定の予算比率（`1/4`、`1/2`、`1x`）を上書きできます（常に `[limits]` の上限以下にクランプされます）。
+- `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み）。サーバーを宣言できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
 - リポジトリ直下の `.workbee/RULES.md` に簡潔なワーカー向けルールを置くと、ハッシュでバージョン管理されて共有プレフィックスへ組み込まれます（上限 1,500 トークン）。`AGENTS.md` や `skills/` ディレクトリは既定では自動読み込みされません。
 
 ## ワークスペース構成

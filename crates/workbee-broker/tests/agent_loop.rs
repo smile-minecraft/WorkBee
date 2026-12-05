@@ -22,8 +22,9 @@ use workbee_broker::{
     ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
 };
 use workbee_core::{
-    LimitsConfig, MissingDataDirPolicy, PolicyProfile, RetentionConfig, RunTelemetry, StopReason,
-    StorageLayout, TranscriptEntry, TranscriptWriter, TranscriptsMode, WorkbeeConfig,
+    LimitsConfig, McpServerConfig, McpToolKind, MissingDataDirPolicy, PolicyProfile,
+    RetentionConfig, RunTelemetry, StopReason, StorageLayout, TranscriptEntry, TranscriptWriter,
+    TranscriptsMode, WorkbeeConfig,
 };
 
 /// One scripted HTTP response for the mock endpoint.
@@ -1353,4 +1354,234 @@ fn limits_default_to_32k_context_with_a_24k_compaction_threshold() {
     let limits = LimitsConfig::default();
     assert_eq!(limits.max_context_tokens, 32_000);
     assert_eq!(limits.max_context_tokens * 3 / 4, 24_000);
+}
+
+/// `[mcp.servers.probe]` pointing at the shell fixture that speaks MCP over stdio.
+fn probe_server(editor_allow: &[&str]) -> McpServerConfig {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe_mcp.sh");
+    McpServerConfig {
+        command: "/bin/sh".to_string(),
+        args: vec![script.display().to_string()],
+        env: BTreeMap::from([("PROBE_LITERAL".to_string(), "lit".to_string())]),
+        env_passthrough: vec!["CARGO_PKG_NAME".to_string()],
+        profiles: None,
+        tools: BTreeMap::from([("run_check".to_string(), McpToolKind::Verification)]),
+        editor_allow: editor_allow
+            .iter()
+            .map(|tool| (*tool).to_string())
+            .collect(),
+        connect_timeout_secs: 10,
+    }
+}
+
+/// Text of every `execute_code` / `search_tools` result recorded for `session_id`.
+fn tool_outputs(harness: &Harness, session_id: &str) -> Vec<String> {
+    harness
+        .transcript(session_id)
+        .expect("transcript")
+        .into_iter()
+        .filter(|entry| entry.role == workbee_core::TranscriptRole::Tool)
+        .map(|entry| entry.content)
+        .collect()
+}
+
+fn process_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_mcp_server_runs_in_the_workspace_with_a_rebuilt_environment() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "the leak probe needs a variable present in the broker environment"
+    );
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness
+        .workbee
+        .mcp
+        .servers
+        .insert("probe".to_string(), probe_server(&[]));
+    let code = json!({"code": "return JSON.stringify(await mcp.probe.probe_env({}));"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_mcp_env",
+        CancellationToken::new(),
+        |task| task.limits.profile = PolicyProfile::Scout,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let output = tool_outputs(&harness, "sess_mcp_env")
+        .into_iter()
+        .find(|content| content.contains("\"pid\""))
+        .expect("probe_env result");
+    let probe: Value = serde_json::from_str(&output).expect("probe JSON");
+    let workspace = std::fs::canonicalize(&harness.root).expect("canonical root");
+    assert_eq!(probe["cwd"], json!(workspace.display().to_string()));
+    assert_eq!(
+        probe["leaked"],
+        json!("no"),
+        "broker env must not reach the server"
+    );
+    assert_eq!(
+        probe["passed"],
+        json!("workbee-broker"),
+        "env_passthrough is copied"
+    );
+    assert_eq!(probe["literal"], json!("lit"), "literal env is set");
+
+    let pid = probe["pid"].as_u64().expect("pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process_alive(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !process_alive(pid),
+        "the server must not outlive its session"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_profile_sees_only_the_mcp_tools_it_may_call() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness
+        .workbee
+        .mcp
+        .servers
+        .insert("probe".to_string(), probe_server(&["write_note"]));
+    let cases = [
+        (PolicyProfile::Scout, "probe_env"),
+        (PolicyProfile::Verifier, "run_check"),
+        (PolicyProfile::Editor, "write_note"),
+    ];
+    for (profile, visible) in cases {
+        let session_id = format!("sess_mcp_{}", profile.as_str());
+        let query = json!({"query": "probe", "namespace": "mcp"});
+        let server = MockLlmServer::start(vec![
+            MockResponse::Chunks(tool_chunks("search_tools", &query, "", usage(10, 0, 0, 1))),
+            MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+        ])
+        .await;
+        let (reason, _, _) = run_once(
+            &harness,
+            &server,
+            &session_id,
+            CancellationToken::new(),
+            |task| task.limits.profile = profile,
+        )
+        .await;
+        assert_eq!(reason, StopReason::Completed);
+
+        let listing = tool_outputs(&harness, &session_id).join("\n");
+        for tool in ["probe_env", "run_check", "write_note"] {
+            assert_eq!(
+                listing.contains(&format!("mcp.probe.{tool}")),
+                tool == visible,
+                "{profile:?} visibility of {tool}: {listing}"
+            );
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_calls_count_toward_the_host_call_limit() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness
+        .workbee
+        .mcp
+        .servers
+        .insert("probe".to_string(), probe_server(&[]));
+    let code = json!({
+        "code": "for (let i = 0; i < 13; i++) { await mcp.probe.probe_env({}); }\nreturn 'unreachable';"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (_, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_mcp_limit",
+        CancellationToken::new(),
+        |task| task.limits.profile = PolicyProfile::Scout,
+    )
+    .await;
+
+    let outputs = tool_outputs(&harness, "sess_mcp_limit").join("\n");
+    assert!(outputs.contains("host call limit exceeded"), "{outputs}");
+    assert!(!outputs.contains("unreachable"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_mcp_servers_are_skipped_and_reported() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    let mut missing = probe_server(&[]);
+    missing.command = "/nonexistent/workbee-mcp-server".to_string();
+    missing.args.clear();
+    let mut silent = probe_server(&[]);
+    silent.args = vec!["-c".to_string(), "sleep 30".to_string()];
+    silent.connect_timeout_secs = 1;
+    harness.workbee.mcp.servers = BTreeMap::from([
+        ("missing".to_string(), missing),
+        ("silent".to_string(), silent),
+        ("probe".to_string(), probe_server(&[])),
+    ]);
+    let code = json!({"code": "return JSON.stringify(await mcp.probe.probe_env({}));"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (events, mut rx) = broadcast::channel(256);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_mcp_skip", CancellationToken::new());
+    task.limits.profile = PolicyProfile::Scout;
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let mut warnings = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let Event::AgentProgress(progress) = frame.event
+            && progress.phase == "mcp"
+        {
+            warnings.push(progress.message);
+        }
+    }
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("'missing' skipped")));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'silent' skipped: not ready within 1s"))
+    );
+    assert!(
+        tool_outputs(&harness, "sess_mcp_skip")
+            .iter()
+            .any(|content| content.contains("\"pid\"")),
+        "healthy servers stay usable when another one fails"
+    );
+
+    server.stop().await;
 }

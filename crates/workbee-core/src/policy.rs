@@ -94,7 +94,8 @@ impl PresetAllowlist {
 }
 
 /// Classification of upstream MCP tools for profile filtering (§4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum McpToolKind {
     ReadOnly,
     Verification,

@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::process::Stdio;
 
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use rmcp::service::{RoleClient, RunningService};
@@ -37,6 +39,13 @@ pub struct McpServerStdioConfig {
     /// `"<server>.<tool>"` or `"<tool>"`.
     #[serde(default)]
     pub tool_kinds: BTreeMap<String, McpToolKindConfig>,
+    /// Working directory for the server process. `None` keeps the caller's directory.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Names of caller environment variables copied into the server when set. The server never
+    /// inherits anything else: its environment starts empty, then gets these, then `env`.
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
 }
 
 /// Serializable mirror of [`workbee_core::McpToolKind`] for config files and test fixtures.
@@ -46,6 +55,16 @@ pub enum McpToolKindConfig {
     ReadOnly,
     Verification,
     Mutating,
+}
+
+impl From<McpToolKind> for McpToolKindConfig {
+    fn from(value: McpToolKind) -> Self {
+        match value {
+            McpToolKind::ReadOnly => McpToolKindConfig::ReadOnly,
+            McpToolKind::Verification => McpToolKindConfig::Verification,
+            McpToolKind::Mutating => McpToolKindConfig::Mutating,
+        }
+    }
 }
 
 impl From<McpToolKindConfig> for McpToolKind {
@@ -111,21 +130,37 @@ impl McpBridge {
     }
 
     /// Connects to a downstream MCP server over stdio using `rmcp`'s [`TokioChildProcess`].
+    ///
+    /// The child starts from an empty environment (plus `inherit_env` and `env`) so it never
+    /// sees the caller's credentials, its stderr is discarded, and it is killed when the bridge
+    /// shuts down or is dropped.
     pub async fn connect_stdio(
         &mut self,
         config: McpServerStdioConfig,
     ) -> Result<(), CodeModeError> {
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args);
+        cmd.args(&config.args).env_clear();
+        for key in &config.inherit_env {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
-        let transport = TokioChildProcess::new(cmd).map_err(|err| {
-            CodeModeError::Mcp(format!(
-                "failed to spawn MCP server '{}': {err}",
-                config.name
-            ))
-        })?;
+        if let Some(cwd) = &config.cwd {
+            cmd.current_dir(cwd);
+        }
+        let transport = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|(transport, _stderr)| transport)
+            .map_err(|err| {
+                CodeModeError::Mcp(format!(
+                    "failed to spawn MCP server '{}': {err}",
+                    config.name
+                ))
+            })?;
         let overrides: BTreeMap<String, McpToolKind> = config
             .tool_kinds
             .into_iter()
