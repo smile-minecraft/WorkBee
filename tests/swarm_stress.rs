@@ -783,3 +783,196 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         branch_name: None,
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Release packaging contract
+//
+// These assert the cargo-dist configuration rather than the running binary, because the release
+// failures they prevent are invisible to every other test: a renamed package would publish
+// `workbee-cli-installer.sh` while the README says `workbee-installer.sh`, and a second crate
+// opting into `dist` would publish the internal broker daemon as a second program.
+// ---------------------------------------------------------------------------------------------
+
+/// Repository root.
+///
+/// `CARGO_MANIFEST_DIR` points at the package that owns this integration test
+/// (`crates/workbee-cli`), not at the workspace root, so walk up until the directory that holds
+/// both `dist-workspace.toml` and `Cargo.toml` is found.
+fn repo_root() -> PathBuf {
+    let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    loop {
+        if dir.join("dist-workspace.toml").is_file() && dir.join("Cargo.toml").is_file() {
+            return dir;
+        }
+        if !dir.pop() {
+            panic!(
+                "could not find the workspace root above {}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+        }
+    }
+}
+
+fn read_workspace_toml(relative: &str) -> String {
+    let path = repo_root().join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+#[test]
+fn the_released_app_is_named_workbee() {
+    // cargo-dist derives the release name from the package name, and `app-name` in
+    // `[package.metadata.dist]` is accepted but ignored by this version, so the *package* name is
+    // the only thing that decides it. The directory deliberately stays `crates/workbee-cli/`.
+    let manifest = read_workspace_toml("crates/workbee-cli/Cargo.toml");
+    let parsed: toml::Table = manifest.parse().expect("parse workbee-cli manifest");
+    let package = parsed
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .expect("package.name");
+    assert_eq!(
+        package, "workbee",
+        "the package name decides the release name; `workbee-cli` would ship \
+         workbee-cli-installer.sh and workbee-cli.rb"
+    );
+
+    // The binary the package builds must keep the same name, or the shell installer and the
+    // Homebrew formula would install a differently named executable.
+    let bins = parsed
+        .get("bin")
+        .and_then(|b| b.as_array())
+        .expect("[[bin]] array");
+    let bin_names: Vec<&str> = bins
+        .iter()
+        .filter_map(|b| b.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(bin_names, vec!["workbee"]);
+}
+
+#[test]
+fn distribution_stays_deny_by_default_so_only_one_program_ships() {
+    let workspace = read_workspace_toml("dist-workspace.toml");
+    let parsed: toml::Table = workspace.parse().expect("parse dist-workspace.toml");
+    let dist = parsed.get("dist").expect("[dist] table");
+
+    assert_eq!(
+        dist.get("dist").and_then(|v| v.as_bool()),
+        Some(false),
+        "the workspace default must stay `dist = false`; it is what keeps the internal \
+         `workbee-broker` daemon out of the release without editing that crate"
+    );
+
+    // Every other workspace crate must stay opted out. Checking the whole workspace rather than
+    // one crate means a new crate cannot silently ship a second program either.
+    for member in [
+        "crates/workbee-core",
+        "crates/workbee-sandbox",
+        "crates/workbee-codemode",
+        "crates/workbee-broker",
+        "crates/workbee-acp",
+        "crates/workbee-mcp",
+    ] {
+        let manifest = read_workspace_toml(&format!("{member}/Cargo.toml"));
+        let crate_toml: toml::Table = manifest.parse().expect("parse member manifest");
+        let opted_in = crate_toml
+            .get("package")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("dist"))
+            .and_then(|d| d.get("dist"))
+            .and_then(|v| v.as_bool());
+        assert_ne!(
+            opted_in,
+            Some(true),
+            "{member} must not opt into cargo-dist; the release is a single program"
+        );
+    }
+
+    // The CLI crate is the one deliberate exception.
+    let cli: toml::Table = read_workspace_toml("crates/workbee-cli/Cargo.toml")
+        .parse()
+        .expect("parse cli manifest");
+    let cli_opted_in = cli
+        .get("package")
+        .and_then(|p| p.get("metadata"))
+        .and_then(|m| m.get("dist"))
+        .and_then(|d| d.get("dist"))
+        .and_then(|v| v.as_bool());
+    assert_eq!(cli_opted_in, Some(true));
+}
+
+#[test]
+fn the_release_builds_both_documented_installers_for_every_target() {
+    let workspace = read_workspace_toml("dist-workspace.toml");
+    let parsed: toml::Table = workspace.parse().expect("parse dist-workspace.toml");
+    let dist = parsed.get("dist").expect("[dist] table");
+
+    let installers: Vec<String> = dist
+        .get("installers")
+        .and_then(|v| v.as_array())
+        .expect("installers")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    for expected in ["shell", "homebrew"] {
+        assert!(
+            installers.iter().any(|i| i == expected),
+            "the release must build a {expected} installer, got {installers:?}"
+        );
+    }
+
+    let targets: Vec<String> = dist
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .expect("targets")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    for expected in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ] {
+        assert!(
+            targets.iter().any(|t| t == expected),
+            "{expected} must be a release target, got {targets:?}"
+        );
+    }
+
+    // Releases to a tap need a HOMEBREW_TAP_TOKEN secret and a publish step, neither of which
+    // exists. Declaring them produced configuration that promised a tap push no step performed.
+    assert!(
+        dist.get("tap").is_none(),
+        "`tap` must not be configured while nothing publishes to it"
+    );
+    assert!(
+        dist.get("publish-jobs").is_none(),
+        "`publish-jobs` must not be configured while nothing performs the publish"
+    );
+}
+
+#[test]
+fn the_committed_release_workflow_is_generated_not_hand_written() {
+    // cargo-dist refuses to plan a release whose committed CI does not match its generator, so a
+    // hand-edited workflow fails the first tag. The marker also documents the regeneration command
+    // to whoever finds the file.
+    let workflow = read_workspace_toml(".github/workflows/release.yml");
+    assert!(
+        workflow.contains("autogenerated by dist"),
+        "release.yml must be generated by `dist generate --mode=ci`, not hand-written"
+    );
+
+    let version = read_workspace_toml("dist-workspace.toml");
+    let version: toml::Table = version.parse().expect("parse dist-workspace.toml");
+    let pinned = version
+        .get("dist")
+        .and_then(|d| d.get("cargo-dist-version"))
+        .and_then(|v| v.as_str())
+        .expect("cargo-dist-version");
+    assert!(
+        !pinned.starts_with("0.28."),
+        "0.28.x pins retired runners (ubuntu-20.04, macos-13); found {pinned}"
+    );
+}
