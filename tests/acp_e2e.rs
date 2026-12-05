@@ -1,7 +1,1132 @@
-//! End-to-end ACP v1 integration test suite.
+//! ACP v1 end-to-end suite.
+//!
+//! Every test boots a real UDS broker on a private `/tmp` runtime directory with a deterministic
+//! session runner (no LLM, no network) and drives the real [`AcpAgent`] through a typed ACP client
+//! over an in-process duplex transport. The client sees the same JSON-RPC frames T3 Code would see
+//! on the wire: `initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/update`
+//! notifications, and the `_meta.telemetry` payload of a completed turn.
 
-#[test]
-fn acp_agent_identity_matches_spec() {
-    assert_eq!(workbee_acp::AGENT_NAME, "workbee");
-    assert!(!workbee_acp::AGENT_VERSION.is_empty());
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tempfile::{TempDir, tempdir_in};
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
+
+use workbee_acp::protocol as acp;
+use workbee_acp::protocol::v1::ConnectionTo;
+use workbee_acp::protocol::v1::schema::{
+    CancelNotification, ClientCapabilities, ContentBlock, InitializeRequest, McpServer,
+    McpServerStdio, Meta, NewSessionRequest, PromptRequest, PromptResponse, SessionId,
+    SessionNotification, SessionUpdate, StateUpdate, SubagentUpdate, TextContent,
+};
+use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
+use workbee_acp::{AGENT_NAME, AGENT_VERSION, AcpAgent, AcpError, StdioShim};
+
+use workbee_broker::protocol::{
+    AgentProgress, EffectiveLimits, Event, EventFrame, GetStatusParams, SessionOutcome,
+    SessionState, SessionStatus, WaitMode,
+};
+use workbee_broker::session::{SessionMeter, SessionRunner, SessionTask};
+use workbee_broker::{
+    Broker, BrokerClient, BrokerConfig, BrokerError, BrokerLauncher, BrokerSpawner,
+    FixedMemoryProbe, RuntimePaths,
+};
+use workbee_core::{
+    MissingDataDirPolicy, PolicyProfile, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
+};
+
+const STEP: Duration = Duration::from_secs(20);
+
+/// Prompt that makes the scripted runner block until the broker cancels it.
+const HOLD: &str = "hold";
+
+/// Ceiling values deliberately far below the built-in defaults so clamping is observable.
+fn strict_config() -> WorkbeeConfig {
+    let mut config = WorkbeeConfig::default();
+    config.limits.max_io_concurrency = 4;
+    config.limits.max_exec_concurrency = 2;
+    config.limits.default_max_steps = 6;
+    config.limits.scout_max_steps = 4;
+    config.limits.default_timeout_secs = 30;
+    config.limits.max_context_tokens = 2_000;
+    config.rules.max_explicit_skills = 1;
+    config
+}
+
+/// One task the broker admitted, as the runner saw it.
+#[derive(Debug, Clone)]
+struct ObservedRun {
+    session_id: String,
+    prompt: String,
+    limits: EffectiveLimits,
+}
+
+/// Deterministic runner: `hold` blocks until cancelled, anything else completes.
+#[derive(Debug, Default)]
+struct ScriptedRunner {
+    observed: Mutex<Vec<ObservedRun>>,
+    cancelled: Mutex<Vec<String>>,
+    started: Notify,
+    /// Broker event channel, used to emit the per-step progress a real agent loop produces.
+    events: Mutex<Option<broadcast::Sender<EventFrame>>>,
+}
+
+impl ScriptedRunner {
+    fn attach_events(&self, events: broadcast::Sender<EventFrame>) {
+        *self.events.lock().expect("events lock") = Some(events);
+    }
+
+    fn emit_progress(&self, session_id: &str, step: u32, phase: &str, message: &str) {
+        let sender = self.events.lock().expect("events lock").clone();
+        let Some(sender) = sender else {
+            return;
+        };
+        let _ = sender.send(EventFrame::new(Event::AgentProgress(Box::new(
+            AgentProgress {
+                session_id: session_id.to_string(),
+                run_id: "run_test".to_string(),
+                step,
+                phase: phase.to_string(),
+                message: message.to_string(),
+                stop_reason: None,
+            },
+        ))));
+    }
+
+    fn record_start(&self, task: &SessionTask) {
+        self.observed
+            .lock()
+            .expect("observed lock")
+            .push(ObservedRun {
+                session_id: task.session_id.clone(),
+                prompt: task.prompt.clone(),
+                limits: task.limits.clone(),
+            });
+        self.started.notify_one();
+    }
+
+    fn record_cancelled(&self, session_id: &str) {
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .push(session_id.to_string());
+    }
+
+    /// Waits until at least one session started.
+    async fn wait_started(&self) {
+        self.started.notified().await;
+    }
+
+    fn observed_run(&self) -> ObservedRun {
+        self.observed
+            .lock()
+            .expect("observed lock")
+            .first()
+            .cloned()
+            .expect("the runner never started a session")
+    }
+
+    fn cancelled_sessions(&self) -> Vec<String> {
+        self.cancelled.lock().expect("cancelled lock").clone()
+    }
+}
+
+impl SessionRunner for ScriptedRunner {
+    async fn run(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Result<SessionOutcome, BrokerError> {
+        self.record_start(&task);
+        meter.set_steps(1);
+        if task.prompt == HOLD {
+            task.cancel.cancelled().await;
+            self.record_cancelled(&task.session_id);
+            return Ok(SessionOutcome {
+                stop_reason: StopReason::Cancelled,
+                steps: 1,
+                summary: Some("cancelled by the ACP client".to_string()),
+                telemetry_summary: None,
+            });
+        }
+        // Long enough for the ACP layer to observe the running state, short enough for tests.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.emit_progress(&task.session_id, 1, "llm_request", "calling the model");
+        self.emit_progress(&task.session_id, 2, "tool_result", "read 3 files");
+        if task.cancel.is_cancelled() {
+            self.record_cancelled(&task.session_id);
+            return Ok(SessionOutcome {
+                stop_reason: StopReason::Cancelled,
+                steps: 1,
+                summary: Some("cancelled while running".to_string()),
+                telemetry_summary: None,
+            });
+        }
+        meter.set_steps(3);
+        Ok(SessionOutcome::completed(
+            3,
+            format!("done: {}", task.prompt),
+        ))
+    }
+}
+
+/// Broker lifecycle shared between the harness and the injected spawner.
+#[derive(Debug, Default)]
+struct BrokerHandle {
+    broker: Mutex<Option<Arc<Broker>>>,
+    task: Mutex<Option<JoinHandle<Result<(), BrokerError>>>>,
+    spawn_calls: AtomicUsize,
+}
+
+impl BrokerHandle {
+    fn start(
+        &self,
+        layout: &StorageLayout,
+        config: &WorkbeeConfig,
+        runner: &Arc<ScriptedRunner>,
+        runtime: &RuntimePaths,
+    ) -> Result<(), BrokerError> {
+        let broker_config = BrokerConfig::new(layout.clone())
+            .with_workbee_config(config)
+            .with_runtime(runtime.clone())
+            .with_idle_timeout(None)
+            .with_worktree_gc_interval(None)
+            .with_ram_check_interval(Duration::from_secs(3600));
+        let broker = Broker::builder(broker_config)
+            .runner(Arc::clone(runner) as _)
+            .memory_probe(Arc::new(FixedMemoryProbe::new(0.75)))
+            .build()?;
+        // Let the scripted runner publish the per-step progress a real agent loop emits.
+        runner.attach_events(broker.events().clone());
+        let task = tokio::spawn(Arc::clone(&broker).run());
+        *self.broker.lock().expect("broker lock") = Some(broker);
+        *self.task.lock().expect("broker task lock") = Some(task);
+        Ok(())
+    }
+
+    fn calls(&self) -> usize {
+        self.spawn_calls.load(Ordering::SeqCst)
+    }
+
+    async fn stop(&self) {
+        let broker = self.broker.lock().expect("broker lock").take();
+        let task = self.task.lock().expect("broker task lock").take();
+        if let Some(broker) = broker {
+            broker.shutdown();
+        }
+        if let Some(task) = task {
+            timeout(STEP, task)
+                .await
+                .expect("broker must stop")
+                .expect("broker task must join")
+                .expect("broker run must succeed");
+        }
+    }
+}
+
+/// Spawner that starts a real broker inside the test process on the launcher's runtime directory.
+///
+/// This is the injectable "launch command" of the stdio shim: the shim decides *when* to ask for a
+/// daemon, the injected command decides *how* one starts.
+#[derive(Debug)]
+struct InProcessSpawner {
+    handle: Arc<BrokerHandle>,
+    layout: StorageLayout,
+    config: WorkbeeConfig,
+    runner: Arc<ScriptedRunner>,
+}
+
+impl BrokerSpawner for InProcessSpawner {
+    fn spawn(&self, runtime: &RuntimePaths) -> Result<(), BrokerError> {
+        self.handle.spawn_calls.fetch_add(1, Ordering::SeqCst);
+        self.handle
+            .start(&self.layout, &self.config, &self.runner, runtime)
+    }
+}
+
+/// Broker, runtime directory, and scripted runner shared by every test.
+struct Harness {
+    config: WorkbeeConfig,
+    layout: StorageLayout,
+    runtime: RuntimePaths,
+    runner: Arc<ScriptedRunner>,
+    handle: Arc<BrokerHandle>,
+    tmp: TempDir,
+}
+
+impl Harness {
+    /// Starts a harness with a broker that is already listening.
+    async fn start() -> Self {
+        let harness = Self::prepare();
+        harness
+            .handle
+            .start(
+                &harness.layout,
+                &harness.config,
+                &harness.runner,
+                &harness.runtime,
+            )
+            .expect("start broker");
+        harness.wait_for_broker().await;
+        harness
+    }
+
+    /// Starts a harness with no broker; the shim must launch one through the injected spawner.
+    fn start_without_broker() -> Self {
+        Self::prepare()
+    }
+
+    fn prepare() -> Self {
+        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let runtime = RuntimePaths::new(tmp.path().join("run"));
+        let layout = StorageLayout::resolve(
+            tmp.path().join("data"),
+            MissingDataDirPolicy::Fail,
+            RetentionConfig::default(),
+        )
+        .expect("resolve data dir");
+        layout.ensure_dirs().expect("ensure data dirs");
+        Self {
+            config: strict_config(),
+            layout,
+            runtime,
+            runner: Arc::new(ScriptedRunner::default()),
+            handle: Arc::new(BrokerHandle::default()),
+            tmp,
+        }
+    }
+
+    fn launcher(&self) -> BrokerLauncher {
+        let spawner = Arc::new(InProcessSpawner {
+            handle: Arc::clone(&self.handle),
+            layout: self.layout.clone(),
+            config: self.config.clone(),
+            runner: Arc::clone(&self.runner),
+        });
+        BrokerLauncher::new(self.runtime.clone()).with_spawner(spawner as _)
+    }
+
+    fn agent(&self) -> AcpAgent {
+        AcpAgent::with_launcher(self.config.clone(), self.launcher())
+    }
+
+    fn spawn_calls(&self) -> usize {
+        self.handle.calls()
+    }
+
+    /// Plain directory usable as a `scout`/`verifier` cwd.
+    fn workspace(&self) -> PathBuf {
+        let dir = self.tmp.path().join("workspace");
+        std::fs::create_dir_all(&dir).expect("workspace dir");
+        dir
+    }
+
+    /// Git repository usable as an `editor` cwd.
+    fn repo(&self) -> PathBuf {
+        let dir = self.tmp.path().join("repo");
+        if !dir.join(".git").exists() {
+            std::fs::create_dir_all(&dir).expect("repo dir");
+            init_repo(&dir);
+        }
+        dir
+    }
+
+    async fn wait_for_broker(&self) {
+        let deadline = Instant::now() + STEP;
+        loop {
+            match BrokerClient::connect(&self.runtime).await {
+                Ok(_) => return,
+                Err(BrokerError::NotRunning) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("broker never became reachable: {err}"),
+            }
+        }
+    }
+
+    /// Reads the broker's own view of one session, waiting for it to settle.
+    async fn broker_status(&self, session_id: &str) -> SessionStatus {
+        let mut client = BrokerClient::connect(&self.runtime)
+            .await
+            .expect("broker must be reachable");
+        client
+            .get_status(GetStatusParams {
+                session_ids: vec![session_id.to_string()],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(STEP.as_secs()),
+            })
+            .await
+            .expect("get_status")
+            .sessions
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("broker never admitted {session_id}"))
+    }
+
+    async fn stop(self) {
+        self.handle.stop().await;
+        drop(self.tmp);
+    }
+}
+
+/// Every `session/update` a client observed.
+#[derive(Debug, Default)]
+struct UpdateSink {
+    updates: Mutex<Vec<SessionUpdate>>,
+    first: Notify,
+}
+
+impl UpdateSink {
+    fn push(&self, update: SessionUpdate) {
+        self.updates.lock().expect("update lock").push(update);
+        self.first.notify_one();
+    }
+
+    fn take(&self) -> Vec<SessionUpdate> {
+        std::mem::take(&mut *self.updates.lock().expect("update lock"))
+    }
+
+    /// Waits until the client observed at least one `session/update`.
+    ///
+    /// The first update of a turn is sent only after the ACP layer knows the broker session id,
+    /// so this is the deterministic point at which a cancellation can address the run.
+    async fn wait_first(&self) {
+        loop {
+            if !self.updates.lock().expect("update lock").is_empty() {
+                return;
+            }
+            self.first.notified().await;
+        }
+    }
+}
+
+fn text_chunks(updates: &[SessionUpdate]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn subagent_updates(updates: &[SessionUpdate]) -> Vec<SubagentUpdate> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::SubagentUpdate(subagent) => Some(subagent.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Builds the `_meta` map a client sends on `session/new`.
+fn workbee_meta(options: Value) -> Meta {
+    let mut meta = Map::new();
+    meta.insert(workbee_acp::META_KEY.to_string(), options);
+    meta
+}
+
+/// Telemetry object of a completed prompt response.
+fn telemetry(response: &PromptResponse) -> Value {
+    response
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("telemetry"))
+        .cloned()
+        .unwrap_or_else(|| panic!("prompt response carried no `_meta.telemetry`: {response:?}"))
+}
+
+fn init_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "--quiet", "-b", "main"]);
+    run(&["config", "user.email", "test@example.invalid"]);
+    run(&["config", "user.name", "WorkBee Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+    run(&["add", "."]);
+    run(&["commit", "--quiet", "-m", "initial"]);
+}
+
+#[tokio::test]
+async fn initialize_enables_subagent_updates_and_scout_meta_is_clamped() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let meta = workbee_meta(json!({
+        "maxSteps": 999,
+        "timeoutSecs": 99_999,
+        "maxContextTokens": 999_999,
+        "projectId": "project-demo",
+        "workId": "work-demo",
+        "model": "mock-model",
+        "skills": ["rust"],
+        "scopePaths": ["src/**"],
+    }));
+    let script_runner = Arc::clone(&runner);
+    let cwd = canonical_cwd.clone();
+    let (initialize, response) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            let initialize = cx
+                .send_request(
+                    InitializeRequest::new(acp::schema::ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new()
+                            .subagents(acp::v1::schema::SubagentCapabilities::new()),
+                    ),
+                )
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd).meta(meta).mcp_servers(vec![
+                    McpServer::Stdio(McpServerStdio::new("orchestrator", "/usr/bin/false")),
+                ]))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new(
+                    "summarize the workspace",
+                ))],
+            ));
+            script_runner.wait_started().await;
+            let response = pending.block_task().await?;
+            Ok::<_, acp::Error>((initialize, response))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    // `initialize`: identity and version on the wire.
+    assert_eq!(
+        initialize.protocol_version,
+        acp::schema::ProtocolVersion::V1
+    );
+    let info = initialize.agent_info.expect("agentInfo is required");
+    assert_eq!(info.name, AGENT_NAME);
+    assert_eq!(info.version, AGENT_VERSION);
+
+    // The turn completed through the broker.
+    assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
+    let observed = runner.observed_run();
+    assert_eq!(observed.prompt, "summarize the workspace");
+    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
+    // The broker admitted exactly the clamped ceilings, not the requested ones.
+    assert_eq!(observed.limits.max_steps, 4);
+    assert_eq!(observed.limits.timeout_secs, 30);
+    assert_eq!(observed.limits.max_context_tokens, 2_000);
+    assert!(!observed.limits.use_worktree);
+
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["sessionId"], json!(observed.session_id));
+    assert_eq!(telemetry["profile"], json!("scout"));
+    assert_eq!(telemetry["stopReason"], json!("completed"));
+    assert_eq!(telemetry["acpStopReason"], json!("end_turn"));
+    assert_eq!(telemetry["steps"], json!(3));
+    assert_eq!(telemetry["maxSteps"], json!(4));
+    assert_eq!(telemetry["timeoutSecs"], json!(30));
+    assert_eq!(telemetry["maxContextTokens"], json!(2_000));
+    assert_eq!(
+        telemetry["clampedFields"],
+        json!(["maxSteps", "timeoutSecs", "maxContextTokens"])
+    );
+    assert_eq!(telemetry["mcpServers"], json!(1));
+    assert!(telemetry.get("worktreePath").is_none());
+
+    // `session/update`: status lines plus the condensed final answer.
+    let updates = sink.take();
+    let texts = text_chunks(&updates);
+    assert!(
+        texts.iter().any(|text| text.contains(&observed.session_id)),
+        "expected a status update naming the broker session, got {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "done: summarize the workspace"),
+        "expected the broker summary as an agent message chunk, got {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "[llm_request] step 1: calling the model"),
+        "expected the first agent-loop step as a session/update, got {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "[tool_result] step 2: read 3 files"),
+        "expected the second agent-loop step as a session/update, got {texts:?}"
+    );
+
+    // `subagent_update` was announced because the client advertised the capability.
+    let subagents = subagent_updates(&updates);
+    assert_eq!(subagents.len(), 2, "expected a running and an idle update");
+    let expected_running = SubagentUpdate::new(SessionId::new(observed.session_id.as_str()))
+        .title(format!("{AGENT_NAME} session"))
+        .description("workbee broker session".to_string())
+        .state(StateUpdate::Running(
+            acp::v1::schema::RunningStateUpdate::new(),
+        ))
+        .cwd(canonical_cwd);
+    assert_eq!(subagents[0], expected_running);
+    let expected_idle = SubagentUpdate::new(SessionId::new(observed.session_id.as_str()))
+        .title(format!("{AGENT_NAME} session"))
+        .description("workbee broker session".to_string())
+        .state(StateUpdate::Idle(
+            acp::v1::schema::IdleStateUpdate::new()
+                .stop_reason(acp::v1::schema::IdleStopReason::EndTurn),
+        ));
+    assert_eq!(subagents[1], expected_idle);
+
+    let status = harness.broker_status(&observed.session_id).await;
+    assert_eq!(status.state, SessionState::Finished);
+    assert_eq!(status.stop_reason, Some(StopReason::Completed));
+    assert_eq!(harness.spawn_calls(), 0, "the broker was already running");
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn editor_session_runs_in_a_worktree_and_reports_it() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    let canonical_cwd = std::fs::canonicalize(&repo).expect("canonical repo");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let meta = workbee_meta(json!({
+        "profile": "editor",
+        "scopePaths": ["README.md"],
+        "workId": "work-demo",
+        "keepWorktree": true,
+    }));
+    let cwd = canonical_cwd.clone();
+    let script_runner = Arc::clone(&runner);
+    let response = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd).meta(meta))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::Text(TextContent::new("update the readme"))],
+            ));
+            script_runner.wait_started().await;
+            let response = pending.block_task().await?;
+            Ok::<_, acp::Error>(response)
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
+    // The editor ceiling is the default step ceiling, above the scout one.
+    assert_eq!(observed.limits.max_steps, 6);
+    assert!(observed.limits.use_worktree);
+    assert!(observed.limits.keep_worktree);
+
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["profile"], json!("editor"));
+    assert_eq!(telemetry["maxSteps"], json!(6));
+    let worktree_path = telemetry["worktreePath"]
+        .as_str()
+        .unwrap_or_else(|| panic!("editor telemetry must report the worktree: {telemetry}"));
+    assert!(
+        Path::new(worktree_path).is_dir(),
+        "worktree {worktree_path} must exist"
+    );
+    assert_ne!(
+        Path::new(worktree_path),
+        canonical_cwd.as_path(),
+        "the editor session must not run in the source checkout"
+    );
+    let branch = telemetry["branchName"]
+        .as_str()
+        .unwrap_or_else(|| panic!("editor telemetry must report a branch: {telemetry}"));
+    assert!(
+        branch.starts_with("workbee/work-demo-"),
+        "unexpected branch {branch}"
+    );
+    assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
+
+    // No subagents were advertised, so none may be streamed.
+    assert!(subagent_updates(&sink.take()).is_empty());
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn session_cancel_stops_the_broker_session_and_the_session_stays_usable() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+
+    let cwd = canonical_cwd.clone();
+    let script_runner = Arc::clone(&runner);
+    let (cancelled, completed, second_prompt_error) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let session_id = session.session_id;
+
+            let first = cx.send_request(prompt_for(&session_id, HOLD));
+            script_runner.wait_started().await;
+            // A second turn while the first is streaming must be refused, not queued.
+            let second = cx.send_request(prompt_for(&session_id, "second turn"));
+            let second_error = second
+                .block_task()
+                .await
+                .expect_err("a concurrent prompt must be rejected");
+
+            // `session/cancel` arrives as a notification while the prompt request is pending.
+            cx.send_notification(CancelNotification::new(session_id.clone()))?;
+            let cancelled = first.block_task().await?;
+
+            let completed = cx
+                .send_request(prompt_for(&session_id, "run once more"))
+                .block_task()
+                .await?;
+            Ok::<_, acp::Error>((cancelled, completed, second_error))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(
+        second_prompt_error.code,
+        ErrorCode::INVALID_REQUEST,
+        "concurrent prompt must be refused with -32600: {second_prompt_error:?}"
+    );
+
+    assert_eq!(
+        cancelled.stop_reason,
+        acp::v1::schema::StopReason::Cancelled
+    );
+    let cancel_telemetry = telemetry(&cancelled);
+    assert_eq!(cancel_telemetry["stopReason"], json!("cancelled"));
+    assert_eq!(cancel_telemetry["acpStopReason"], json!("cancelled"));
+
+    let held_session = cancel_telemetry["sessionId"]
+        .as_str()
+        .expect("telemetry must name the broker session")
+        .to_string();
+    assert_eq!(
+        runner.cancelled_sessions(),
+        vec![held_session.clone()],
+        "the broker runner must observe the cancellation"
+    );
+    let status = harness.broker_status(&held_session).await;
+    assert_eq!(status.state, SessionState::Finished);
+    assert_eq!(status.stop_reason, Some(StopReason::Cancelled));
+
+    // The session is reusable: the running flag was cleared when the turn settled.
+    assert_eq!(completed.stop_reason, acp::v1::schema::StopReason::EndTurn);
+    let second_session = telemetry(&completed)["sessionId"]
+        .as_str()
+        .expect("telemetry must name the broker session")
+        .to_string();
+    assert_ne!(second_session, held_session);
+    assert_eq!(
+        harness.broker_status(&second_session).await.stop_reason,
+        Some(StopReason::Completed)
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_the_running_broker_session() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let settles = Arc::clone(&sink);
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let cwd = canonical_cwd;
+    // The client vanishes while its prompt is still streaming: it never awaits the response.
+    timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            // `detach` keeps the request in flight without the drop-time
+            // `$/cancel_request`, so the broker learns about the disconnect only through EOF.
+            cx.send_request(prompt_for(&session.session_id, HOLD))
+                .detach();
+            settles.wait_first().await;
+            Ok::<_, acp::Error>(())
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    let served = timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join");
+    // An in-process `Channel` cannot express a half-close: dropping the client also drops its
+    // receive half, so the agent may see the vanished peer as a failed sink write instead of a
+    // clean EOF. Either way the connection ends, and the sessions must be released.
+    if let Err(err) = served {
+        match err {
+            AcpError::Protocol(protocol) => assert_eq!(
+                protocol.code,
+                ErrorCode::INTERNAL_ERROR,
+                "unexpected connection failure: {protocol:?}"
+            ),
+            other => panic!("unexpected agent failure: {other:?}"),
+        }
+    }
+
+    let observed = runner.observed_run();
+    wait_until_cancelled(&runner, &observed.session_id).await;
+    let status = harness.broker_status(&observed.session_id).await;
+    assert_eq!(status.state, SessionState::Finished);
+    assert_eq!(status.stop_reason, Some(StopReason::Cancelled));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn session_new_rejects_invalid_options_and_unknown_sessions_are_not_found() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+
+    let cwd = canonical_cwd;
+    let (unknown_field, in_place_editor, extra_root, system_prompt, missing_session) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let unknown_field = cx
+                .send_request(
+                    NewSessionRequest::new(cwd.clone()).meta(workbee_meta(json!({ "maxStep": 4 }))),
+                )
+                .block_task()
+                .await
+                .expect_err("a misspelled ceiling must be rejected");
+            let in_place_editor = cx
+                .send_request(
+                    NewSessionRequest::new(cwd.clone()).meta(workbee_meta(json!({
+                        "profile": "editor",
+                        "useWorktree": false,
+                    }))),
+                )
+                .block_task()
+                .await
+                .expect_err("an in-place editor session must be rejected");
+            let extra_root = cx
+                .send_request(
+                    NewSessionRequest::new(cwd.clone()).additional_directories(vec![cwd.clone()]),
+                )
+                .block_task()
+                .await
+                .expect_err("additional roots are not advertised");
+            let system_prompt = cx
+                .send_request(NewSessionRequest::new(cwd).system_prompt(
+                    acp::v1::schema::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                        "be brief",
+                    ))]),
+                ))
+                .block_task()
+                .await
+                .expect_err("system prompts are not advertised");
+            let missing_session = cx
+                .send_request(prompt_for(
+                    &acp::v1::schema::SessionId::new("acp-does-not-exist"),
+                    "run",
+                ))
+                .block_task()
+                .await
+                .expect_err("an unknown session must be rejected");
+            Ok::<_, acp::Error>((
+                unknown_field,
+                in_place_editor,
+                extra_root,
+                system_prompt,
+                missing_session,
+            ))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(unknown_field.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        serde_json::to_string(&unknown_field.data)
+            .expect("serialize error data")
+            .contains("unknown `_meta.workbee` fields: maxStep"),
+        "unexpected error payload: {unknown_field:?}"
+    );
+    assert_eq!(in_place_editor.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        serde_json::to_string(&in_place_editor.data)
+            .expect("serialize error data")
+            .contains("isolated git worktree")
+    );
+    assert_eq!(extra_root.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        serde_json::to_string(&extra_root.data)
+            .expect("serialize error data")
+            .contains("additional workspace roots")
+    );
+    assert_eq!(system_prompt.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        serde_json::to_string(&system_prompt.data)
+            .expect("serialize error data")
+            .contains("system prompts")
+    );
+    assert_eq!(missing_session.code, ErrorCode::RESOURCE_NOT_FOUND);
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_shim_launches_the_broker_once_and_cancels_on_shutdown() {
+    let harness = Harness::start_without_broker();
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let shim_task = tokio::spawn(async move {
+        let shutdown = async move {
+            let _ = shutdown_rx.await;
+        };
+        StdioShim::new(agent).run_with(agent_end, shutdown).await
+    });
+
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let settles = Arc::clone(&sink);
+    let streaming = Arc::new(Notify::new());
+    let signal_streaming = Arc::clone(&streaming);
+    let hold = Arc::new(Notify::new());
+    let hold_client = Arc::clone(&hold);
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+    let cwd = canonical_cwd;
+    let client_task = tokio::spawn(async move {
+        client
+            .connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+                cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                // `detach` keeps the turn in flight: the shim, not the client, ends this turn.
+                cx.send_request(prompt_for(&session.session_id, HOLD))
+                    .detach();
+                settles.wait_first().await;
+                signal_streaming.notify_one();
+                // Stay connected: the shim must cancel because of the signal, not because of EOF.
+                hold_client.notified().await;
+                Ok::<_, acp::Error>(())
+            })
+            .await
+    });
+
+    timeout(STEP, streaming.notified())
+        .await
+        .expect("the prompt turn must reach the broker");
+    assert_eq!(
+        harness.spawn_calls(),
+        1,
+        "the shim must launch the broker exactly once"
+    );
+    let observed = harness.runner.observed_run();
+
+    shutdown_tx.send(()).expect("send shutdown signal");
+    timeout(STEP, shim_task)
+        .await
+        .expect("the shim must stop after the signal")
+        .expect("the shim task must join")
+        .expect("the shim must stop cleanly");
+
+    wait_until_cancelled(&harness.runner, &observed.session_id).await;
+    let status = harness.broker_status(&observed.session_id).await;
+    assert_eq!(status.state, SessionState::Finished);
+    assert_eq!(status.stop_reason, Some(StopReason::Cancelled));
+
+    // A second shim against the same runtime reuses the daemon instead of launching another.
+    let second_agent = harness.agent();
+    let (second_agent_end, second_client_end) = Channel::duplex();
+    let second_shim = tokio::spawn(async move {
+        StdioShim::new(second_agent)
+            .run_with(second_agent_end, std::future::pending::<()>())
+            .await
+    });
+    timeout(
+        STEP,
+        Client
+            .v1()
+            .connect_with(second_client_end, async |cx: ConnectionTo<Agent>| {
+                cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                Ok::<_, acp::Error>(())
+            }),
+    )
+    .await
+    .expect("second client script must finish")
+    .expect("second client connection must succeed");
+    timeout(STEP, second_shim)
+        .await
+        .expect("second shim must stop after its client disconnects")
+        .expect("second shim task must join")
+        .expect("second shim must stop cleanly");
+    assert_eq!(
+        harness.spawn_calls(),
+        1,
+        "a running broker must never be launched twice"
+    );
+
+    hold.notify_one();
+    let _ = timeout(STEP, client_task)
+        .await
+        .expect("client task must finish");
+
+    harness.stop().await;
+}
+
+fn prompt_for(session_id: &acp::v1::schema::SessionId, text: &str) -> PromptRequest {
+    PromptRequest::new(
+        session_id.clone(),
+        vec![ContentBlock::Text(TextContent::new(text))],
+    )
+}
+
+async fn wait_until_cancelled(runner: &ScriptedRunner, session_id: &str) {
+    let deadline = Instant::now() + STEP;
+    loop {
+        if runner
+            .cancelled_sessions()
+            .iter()
+            .any(|id| id == session_id)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the runner never observed cancellation of {session_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

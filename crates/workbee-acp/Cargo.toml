@@ -13,6 +13,16 @@ unstable_protocol_v2 = ["agent-client-protocol/unstable_protocol_v2"]
 
 [dependencies]
 agent-client-protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+workbee-broker.workspace = true
+workbee-core.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
