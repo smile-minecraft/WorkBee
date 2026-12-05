@@ -531,6 +531,10 @@ impl Broker {
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
         let task = params.task;
+        // MCP and ACP validate tags at their boundary; the broker re-checks so a raw IPC client
+        // cannot admit a run whose telemetry record would later be refused.
+        workbee_core::validate_tags(&task.tags)
+            .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
         let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         let session_id = workbee_core::generate_session_id();
 
@@ -1451,6 +1455,21 @@ mod tests {
             .expect("status after cancel");
         assert_eq!(status.sessions[0].stop_reason, Some(StopReason::Cancelled));
 
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_invalid_tags_before_admission() {
+        let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let mut test = TestBroker::start().await;
+        let mut task = spawn_task("fast", tmp.path(), None);
+        task.tags = workbee_core::Tags::from([("bad key".to_string(), "x".to_string())]);
+        let err = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect_err("invalid tags must be refused at admission");
+        assert!(err.to_string().contains("bad key"), "{err}");
         test.stop().await;
     }
 
