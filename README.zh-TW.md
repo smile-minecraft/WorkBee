@@ -72,7 +72,9 @@ T3 Code 透過 stdio 以 ACP v1 溝通。在自訂代理設定中指向不帶任
 }
 ```
 
-代理端會回報 `agentInfo { name: "workbee", version }`，每個工作階段預設採失敗關閉的 `scout` 設定檔，逐步透過 `session/update` 串流進度，並即時回應 `session/cancel`。`_meta.workbee` 支援 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens` 與 `timeoutSecs`；所有上限都會依 `config.toml` 夾限，被縮減的欄位會回報在 `_meta.telemetry.clampedFields` 中。
+代理端會回報 `agentInfo { name: "workbee", version }`，每個工作階段預設採失敗關閉的 `scout` 設定檔，逐步透過 `session/update` 串流進度，並即時回應 `session/cancel`。通用 ACP 用戶端可搭配 `--default-profile`、`--max-profile` 與 `--scope-to-cwd`（或環境變數 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`）註冊多個角色分身、透過 `session/set_config_option` 切換 `profile` 與 `budget`（`quick`、`standard`、`deep`），或在提示詞開頭加上不具提權能力的 `<!-- workbee: {...} -->` 前導標記傳遞追蹤資訊與縮窄寫入範圍。`_meta.workbee` 支援 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens` 與 `timeoutSecs`；所有上限都會依 `config.toml` 夾限，被縮減的欄位會回報在 `_meta.telemetry.clampedFields` 中。
+
+完整的多分身註冊範例（`workbee-scout` / `workbee-verifier` / `workbee-editor`）、單一動態註冊、前導標記縮窄規則與 ACP／`bee_spawn` MCP 選用時機，請參閱英文[整合指南](docs/integration.md)。
 
 ### Claude Code / OpenCode / Codex / Pi（Orchestrator MCP）
 
@@ -100,11 +102,17 @@ MCP 介面刻意鎖定在這四個工具，不暴露任何能修改 `config.toml
 
 只有在想提前預熱常駐程式，或交由程序管理器監控時，才需要手動執行 `workbee --broker`。
 
+### 獨立使用與外部工單系統對接
+
+WorkBee 本身零外部依賴，不會讀寫任何外部工單系統的資料庫。如 SmileWork 等工單系統採單向對接：呼叫端透過 `bee_spawn`、`_meta.workbee` 或 `<!-- workbee: {...} -->` 傳入 `workId`、`projectId` 與 `tags`，WorkBee 原樣寫入 `<data_dir>/telemetry.jsonl`（`schemaVersion: 1`）、`bee_status` 與 `_meta.telemetry`（並於 worktree 有新提交時記錄 `completedCommit`），外部系統再唯讀匯入 `telemetry.jsonl`。詳細欄位與規則請見[整合指南](docs/integration.md)。
+
 ## 設定說明
 
 - `WORKBEE_CONFIG` 可覆寫預設設定檔路徑（`~/.config/workbee/config.toml`）。
 - `WORKBEE_DATA_DIR` 可覆寫 `config.toml` 裡的 `storage.data_dir`（兩者皆未設定時回退至 `~/.workbee`）。
 - `WORKBEE_RUNTIME_DIR` 可覆寫 `broker.sock` 與 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE` 與 `WORKBEE_SCOPE_TO_CWD` 可設定 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`）。
+- `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/4`、`1/2`、`1x`），且一律夾限在 `[limits]` 內。
 - 專案根目錄下的 `.workbee/RULES.md` 可放精簡的專案規則，並依內容雜湊納入共用前綴（上限 1,500 tokens）。預設不會自動把 `AGENTS.md` 或 `skills/` 目錄載入共用前綴。
 
 ## Workspace 結構

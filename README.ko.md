@@ -72,7 +72,9 @@ T3 Code는 stdio 기반 ACP v1으로 통신합니다. 인자 없이 `workbee`를
 }
 ```
 
-에이전트는 `agentInfo { name: "workbee", version }`을 보고하고 모든 세션의 기본값을 실패-닫힘 `scout` 프로필로 설정하며, 단계별 `session/update` 진행 상황을 스트리밍하고 `session/cancel`을 즉시 처리합니다. `_meta.workbee`는 `profile`, `scopePaths`, `model`, `projectId`, `workId`, `skills`, `useWorktree`, `keepWorktree`, `maxSteps`, `maxContextTokens`, `timeoutSecs`를 지원하며, 모든 상한은 `config.toml` 기준으로 클램핑되어 축소된 항목은 `_meta.telemetry.clampedFields`로 반환됩니다.
+에이전트는 `agentInfo { name: "workbee", version }`을 보고하고 모든 세션의 기본값을 실패-닫힘 `scout` 프로필로 설정하며, 단계별 `session/update` 진행 상황을 스트리밍하고 `session/cancel`을 즉시 처리합니다. 범용 ACP 클라이언트는 `--default-profile`, `--max-profile`, `--scope-to-cwd`(또는 `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`)로 역할별 엔트리를 등록하거나, `session/set_config_option`으로 `profile`과 `budget`(`quick`, `standard`, `deep`)을 전환하고, 프롬프트 시작 부분의 비승격 `<!-- workbee: {...} -->` 디렉티브로 추적 정보와 쓰기 범위 축소를 전달할 수 있습니다. `_meta.workbee`는 `profile`, `scopePaths`, `model`, `projectId`, `workId`, `tags`, `skills`, `useWorktree`, `keepWorktree`, `maxSteps`, `maxContextTokens`, `timeoutSecs`를 지원하며, 모든 상한은 `config.toml` 기준으로 클램핑되어 축소된 항목은 `_meta.telemetry.clampedFields`로 반환됩니다.
+
+`workbee-scout` / `workbee-verifier` / `workbee-editor` 등록 예시, 단일 동적 등록, 디렉티브 축소 규칙, ACP와 `bee_spawn` MCP 선택 기준은 영문 [통합 가이드](docs/integration.md)를 참고하세요.
 
 ### Claude Code / OpenCode / Codex / Pi (Orchestrator MCP)
 
@@ -100,11 +102,17 @@ MCP 인터페이스는 이 4개 도구로만 의도적으로 고정되어 있어
 
 `workbee --broker`는 데몬을 미리 예열하거나 프로세스 관리자 아래서 감독할 때만 명시적으로 실행하면 됩니다.
 
+### 독립 실행 및 외부 트래커 연동
+
+WorkBee는 외부 의존성 없이 단독으로 동작하며 외부 트래커 데이터베이스를 읽거나 쓰지 않습니다. SmileWork 같은 외부 작업 트래커는 단방향으로 연동됩니다. 호출 측이 `bee_spawn`, `_meta.workbee`, 또는 `<!-- workbee: {...} -->`로 `workId`, `projectId`, `tags`를 전달하면 WorkBee가 이를 `completedCommit`과 함께 `<data_dir>/telemetry.jsonl`(`schemaVersion: 1`), `bee_status`, `_meta.telemetry`에 그대로 기록하고, 트래커가 `telemetry.jsonl`을 읽기 전용으로 수집합니다. 자세한 내용은 [통합 가이드](docs/integration.md)를 참고하세요.
+
 ## 설정
 
 - `WORKBEE_CONFIG`는 기본 설정 파일 경로(`~/.config/workbee/config.toml`)를 재정의합니다.
 - `WORKBEE_DATA_DIR`은 `config.toml`의 `storage.data_dir`을 재정의합니다(둘 다 미설정 시 `~/.workbee` 사용).
 - `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 위치하는 `/tmp/workbee-<uid>`를 재정의합니다.
+- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`는 ACP 실행 기본값(`--default-profile`, `--max-profile`, `--scope-to-cwd`)을 지정합니다.
+- `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/4`, `1/2`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
 - 저장소 루트의 `.workbee/RULES.md`는 해시 버전 관리되는 간결한 워커 규칙을 제공합니다(1,500토큰 상한). `AGENTS.md` 및 `skills/` 디렉터리는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
 
 ## 워크스페이스 구조

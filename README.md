@@ -72,7 +72,9 @@ T3 Code communicates over ACP v1 stdio. Configure a custom agent pointing at `wo
 }
 ```
 
-The agent reports `agentInfo { name: "workbee", version }`, defaults every session to the fail-closed `scout` profile, streams per-step `session/update` progress, and honours `session/cancel` immediately. `_meta.workbee` accepts `profile`, `scopePaths`, `model`, `projectId`, `workId`, `skills`, `useWorktree`, `keepWorktree`, `maxSteps`, `maxContextTokens`, and `timeoutSecs`; every ceiling is clamped to `config.toml` and any narrowing is reported back in `_meta.telemetry.clampedFields`.
+The agent reports `agentInfo { name: "workbee", version }`, defaults every session to the fail-closed `scout` profile, streams per-step `session/update` progress, and honours `session/cancel` immediately. Generic ACP clients can register separate role-pinned entries with `--default-profile`, `--max-profile`, and `--scope-to-cwd` (or `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`), switch `profile` and `budget` (`quick`, `standard`, `deep`) via `session/set_config_option`, or attach non-escalating per-task tracking and scope narrowing using a leading `<!-- workbee: {...} -->` prompt directive. `_meta.workbee` accepts `profile`, `scopePaths`, `model`, `projectId`, `workId`, `tags`, `skills`, `useWorktree`, `keepWorktree`, `maxSteps`, `maxContextTokens`, and `timeoutSecs`; every ceiling is clamped to `config.toml` and any narrowing is reported back in `_meta.telemetry.clampedFields`.
+
+See the [Integration Guide](docs/integration.md) for T3 Code multi-profile (`workbee-scout` / `workbee-verifier` / `workbee-editor`) and single-entry examples, directive narrowing rules, and when to choose ACP vs. `bee_spawn` MCP.
 
 ### Claude Code / OpenCode / Codex / Pi (Orchestrator MCP)
 
@@ -100,11 +102,17 @@ Every client — ACP or MCP, across any number of processes — shares the same 
 
 Run `workbee --broker` explicitly only to pre-warm the daemon or supervise it under a process manager.
 
+### Standalone & External Trackers
+
+WorkBee runs standalone with zero external dependencies and never reads or writes any external tracker database. External systems such as SmileWork integrate one-way: callers pass `workId`, `projectId`, and opaque `tags` (`bee_spawn`, `_meta.workbee`, or `<!-- workbee: {...} -->`), WorkBee emits them verbatim alongside `completedCommit` into `<data_dir>/telemetry.jsonl` (`schemaVersion: 1`), `bee_status`, and `_meta.telemetry`, and the tracker ingests `telemetry.jsonl` read-only. Details are in the [Integration Guide](docs/integration.md).
+
 ## Configuration
 
 - `WORKBEE_CONFIG` overrides the default config path (`~/.config/workbee/config.toml`).
 - `WORKBEE_DATA_DIR` overrides `storage.data_dir` in `config.toml` (falling back to `~/.workbee` when neither is set).
 - `WORKBEE_RUNTIME_DIR` overrides `/tmp/workbee-<uid>` for `broker.sock` and `broker.lock`.
+- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, and `WORKBEE_SCOPE_TO_CWD` configure ACP launch defaults (`--default-profile`, `--max-profile`, `--scope-to-cwd`).
+- `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]` in `config.toml` override built-in `budget` scaling (`1/4`, `1/2`, `1x`), always clamped to `[limits]`.
 - `.workbee/RULES.md` at a repository root provides concise, hash-versioned worker rules (capped at 1,500 tokens). `AGENTS.md` and `skills/` directories are not auto-loaded into the shared prefix by default.
 
 ## Workspace Layout
