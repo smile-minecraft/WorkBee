@@ -355,6 +355,62 @@ fn git_output(command: &mut Command) -> Result<Option<String>, BrokerError> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+/// An externally created linked git worktree a session may reuse in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedWorktree {
+    /// Repository root that owns the worktree.
+    pub repo_root: PathBuf,
+    /// Worktree root (`git rev-parse --show-toplevel` of the inspected cwd).
+    pub path: PathBuf,
+    /// Branch currently checked out (the worktree has an attached `HEAD`).
+    pub branch: String,
+}
+
+/// Detects an external linked git worktree at `cwd` with an attached, non-protected branch.
+///
+/// A linked worktree has a `.git` *file* (`gitdir: <repo>/.git/worktrees/<name>`), while the main
+/// checkout has a `.git` directory, so a primary checkout is never reused in place. A detached
+/// `HEAD`, or one on `main`/`master`/`HEAD`, is refused as well: the session would share the
+/// caller's branch instead of working on its own.
+pub fn external_linked_worktree(cwd: &Path) -> Result<Option<LinkedWorktree>, BrokerError> {
+    let Some(toplevel) = git_toplevel(cwd)? else {
+        return Ok(None);
+    };
+    match std::fs::symlink_metadata(toplevel.join(".git")) {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return Ok(None),
+    }
+    let Some(repo_root) = linked_repo_root(&toplevel) else {
+        return Ok(None);
+    };
+    let Some(branch) = attached_branch(&toplevel)? else {
+        return Ok(None);
+    };
+    if workbee_core::is_protected_branch(&branch) {
+        return Ok(None);
+    }
+    Ok(Some(LinkedWorktree {
+        repo_root,
+        path: toplevel,
+        branch,
+    }))
+}
+
+/// Returns the branch `dir` has checked out, or `None` on a detached `HEAD`.
+fn attached_branch(dir: &Path) -> Result<Option<String>, BrokerError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .map_err(|source| BrokerError::io(dir, source))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!branch.is_empty()).then_some(branch))
+}
+
 /// Returns the repository root that owns the linked worktree at `path`.
 ///
 /// A linked worktree contains a `.git` file with `gitdir: <repo>/.git/worktrees/<name>`, so the
@@ -494,6 +550,81 @@ mod tests {
         assert!(
             !listed.contains("sess_01JTESTA"),
             "prune must drop the admin entry: {listed}"
+        );
+    }
+
+    #[test]
+    fn external_linked_worktree_requires_a_linked_non_protected_attached_branch() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let run = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // The primary checkout has a `.git` directory: never reused in place.
+        assert_eq!(
+            external_linked_worktree(&repo).expect("detect primary"),
+            None
+        );
+
+        // Free `main` from the primary checkout so a linked worktree can hold it.
+        run(&repo, &["checkout", "--quiet", "--detach"]);
+        let on_main = tmp.path().join("on-main");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                &on_main.to_string_lossy(),
+                "main",
+            ],
+        );
+        assert_eq!(
+            external_linked_worktree(&on_main).expect("detect main"),
+            None,
+            "a linked worktree parked on main must not be reused"
+        );
+
+        // The same linked worktree on a feature branch is reusable, from a subdirectory too.
+        run(&on_main, &["checkout", "--quiet", "-b", "feat/external"]);
+        std::fs::create_dir_all(on_main.join("pkg")).expect("mkdir pkg");
+        let detected = external_linked_worktree(&on_main.join("pkg"))
+            .expect("detect linked")
+            .expect("linked feature worktree");
+        assert_eq!(detected.branch, "feat/external");
+        assert_eq!(
+            detected.path,
+            on_main.canonicalize().expect("canonical linked")
+        );
+        assert_eq!(
+            detected.repo_root,
+            repo.canonicalize().expect("canonical repo")
+        );
+
+        // A detached linked worktree has no branch to bind to.
+        let detached = tmp.path().join("detached");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &detached.to_string_lossy(),
+            ],
+        );
+        assert_eq!(
+            external_linked_worktree(&detached).expect("detect detached"),
+            None
         );
     }
 

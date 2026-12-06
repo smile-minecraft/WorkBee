@@ -43,7 +43,7 @@ use crate::llm::{
 use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
 use crate::scheduler::Scheduler;
 use crate::session::{SessionMeter, SessionRunner, SessionTask};
-use crate::worktree::{completed_commit, head_sha};
+use crate::worktree::{completed_commit, external_linked_worktree, head_sha};
 
 /// Configuration shared by every session created by one [`AgentLoopRunner`].
 #[derive(Debug, Clone)]
@@ -443,6 +443,12 @@ impl AgentLoopRunner {
 
         let published_pr = Arc::new(std::sync::Mutex::new(None));
         let session_spills_dir = self.config.storage.spills_dir().join(&task.session_id);
+        // Defense in depth: the broker refuses an in-place editor session outside an external
+        // linked worktree, and the runner re-checks before granting `tools.publishPr`.
+        let can_publish_pr = task.worktree_path.is_some()
+            || (task.limits.profile == PolicyProfile::Editor
+                && !task.limits.use_worktree
+                && external_linked_worktree(&workspace)?.is_some());
         let host = Arc::new(BrokerHostTools {
             workspace: workspace.clone(),
             spills_dir: session_spills_dir,
@@ -460,7 +466,7 @@ impl AgentLoopRunner {
                 self.config.workbee.limits.preset_timeout_secs.max(1),
             ),
             session_deadline: deadline,
-            has_worktree: task.worktree_path.is_some(),
+            can_publish_pr,
             branch_name: task.branch_name.clone(),
             base_commit: task.base_commit.clone(),
             published_pr: Arc::clone(&published_pr),
@@ -1508,7 +1514,9 @@ struct BrokerHostTools {
     preset_timeout: Duration,
     /// Wall-clock end of the session; no preset may outlive it.
     session_deadline: tokio::time::Instant,
-    has_worktree: bool,
+    /// Whether `tools.publishPr` may run: a broker-managed worktree, or an external linked
+    /// worktree reused in place.
+    can_publish_pr: bool,
     branch_name: Option<String>,
     base_commit: Option<String>,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
@@ -2207,29 +2215,17 @@ impl HostTools for BrokerHostTools {
 
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
-            if self.policy.profile() != PolicyProfile::Editor || !self.has_worktree {
+            if self.policy.profile() != PolicyProfile::Editor || !self.can_publish_pr {
                 return Err(CodeModeError::PolicyDenied {
                     tool: "tools.publishPr".to_string(),
-                    reason: "publishPr requires an isolated editor worktree".to_string(),
+                    reason: "publishPr requires an isolated editor worktree or a reused linked \
+                             worktree"
+                        .to_string(),
                 });
             }
-            let branch = self
-                .branch_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-                .ok_or_else(|| CodeModeError::PolicyDenied {
-                    tool: "tools.publishPr".to_string(),
-                    reason: "publishPr requires a feature branch name".to_string(),
-                })?
-                .to_string();
-            validate_branch_arg("branch", &branch)?;
-            if matches!(branch.as_str(), "main" | "master") {
-                return Err(CodeModeError::PolicyDenied {
-                    tool: "tools.publishPr".to_string(),
-                    reason: format!("cannot publish PR from protected branch '{branch}'"),
-                });
-            }
+            // An explicit `branchName` decides where the PR branch is pushed; without one the
+            // branch the session is bound to is used.
+            let branch = publish_branch(req.branch_name.as_deref(), self.branch_name.as_deref())?;
 
             let commit_message = req.commit_message.trim().to_string();
             let title = req.title.trim().to_string();
@@ -2356,18 +2352,39 @@ fn parse_porcelain_z_paths(raw: &[u8]) -> Result<Vec<String>, CodeModeError> {
 }
 
 /// Rejects branch names that could be parsed as CLI flags or escape the ref namespace.
+///
+/// The push target (`branch`) additionally may not be a protected branch; a `baseBranch` may
+/// legitimately be `main` or `master`, so only its shape is checked.
 fn validate_branch_arg(label: &str, branch: &str) -> Result<(), CodeModeError> {
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.contains("..")
-        || branch.chars().any(|c| c.is_whitespace() || c == '\0')
-    {
-        return Err(CodeModeError::HostToolError {
-            tool: "tools.publishPr".to_string(),
-            message: format!("invalid {label} '{branch}'"),
-        });
-    }
-    Ok(())
+    let checked = if label == "branch" {
+        workbee_core::validate_branch_name(branch)
+    } else {
+        workbee_core::validate_branch_syntax(branch)
+    };
+    checked.map_err(|reason| CodeModeError::HostToolError {
+        tool: "tools.publishPr".to_string(),
+        message: format!("invalid {label} '{branch}': {reason}"),
+    })
+}
+
+/// Resolves the branch a `tools.publishPr` call pushes to.
+///
+/// An explicit `branchName` wins over the branch the session is bound to; either way the result
+/// must be a usable, non-protected branch name.
+fn publish_branch(explicit: Option<&str>, bound: Option<&str>) -> Result<String, CodeModeError> {
+    let branch = match explicit {
+        Some(raw) => raw.trim().to_string(),
+        None => bound
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| CodeModeError::PolicyDenied {
+                tool: "tools.publishPr".to_string(),
+                reason: "publishPr requires a feature branch name".to_string(),
+            })?
+            .to_string(),
+    };
+    validate_branch_arg("branch", &branch)?;
+    Ok(branch)
 }
 
 /// Lists the paths touched by commits between `base_commit` (or the whole history) and HEAD.
@@ -2443,7 +2460,14 @@ fn commit_and_push_worktree(
             tool: "tools.publishPr".to_string(),
             message: "could not resolve HEAD commit SHA after commit".to_string(),
         })?;
-    let refspec = format!("HEAD:{branch}");
+    // Qualify the destination so pushing to an explicit override branch works even when that
+    // branch does not exist locally or on `origin` yet.
+    let remote_ref = if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let refspec = format!("HEAD:{remote_ref}");
     run_host_cmd(workspace, "git", &["push", "-u", "origin", &refspec])?;
     Ok(commit_sha)
 }
@@ -2736,6 +2760,40 @@ mod publish_pr_tests {
                 "{branch}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn publish_branch_prefers_the_explicit_name_and_rejects_protected_targets() {
+        assert_eq!(
+            publish_branch(Some("feat/override"), Some("feat/bound")).expect("explicit"),
+            "feat/override"
+        );
+        assert_eq!(
+            publish_branch(None, Some("feat/bound")).expect("bound"),
+            "feat/bound"
+        );
+        assert_eq!(
+            publish_branch(Some("  feat/trimmed  "), None).expect("trimmed"),
+            "feat/trimmed"
+        );
+
+        for protected in ["main", "master", "HEAD", "head", "refs/heads/main"] {
+            let err = publish_branch(Some(protected), Some("feat/bound"))
+                .expect_err("a protected push target must be rejected");
+            assert!(err.to_string().contains("protected"), "{protected}: {err}");
+        }
+
+        let err = publish_branch(None, None).expect_err("no branch at all");
+        assert!(
+            err.to_string().contains("requires a feature branch"),
+            "{err}"
+        );
+
+        // A `baseBranch` may legitimately be the protected branch a PR targets.
+        assert!(validate_branch_arg("baseBranch", "main").is_ok());
+        assert!(validate_branch_arg("baseBranch", "master").is_ok());
+        assert!(validate_branch_arg("branch", "main").is_err());
+        assert!(validate_branch_arg("branch", "feat/ok").is_ok());
     }
 
     #[test]
@@ -3053,7 +3111,7 @@ mod tests {
             home_dir: None,
             preset_timeout: Duration::from_secs(30),
             session_deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
-            has_worktree: false,
+            can_publish_pr: false,
             branch_name: None,
             base_commit: None,
             published_pr: Arc::new(std::sync::Mutex::new(None)),

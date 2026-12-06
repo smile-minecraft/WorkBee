@@ -275,9 +275,11 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
          # fails closed instead of creating directories on the system disk.\n\
          #\n\
          # [acp] sets what an ACP client that sends no `_meta.workbee` starts with. Launch flags\n\
-         # (--default-profile, --max-profile, --scope-to-cwd, --keep-worktree) override it per\n\
-         # registration. For editor turns over a generic client, set scope_to_cwd and\n\
-         # keep_worktree to true so writes are allowed under the cwd and survive the turn.\n\
+         # (--default-profile, --max-profile, --scope-to-cwd, --keep-worktree,\n\
+         # --reuse-linked-worktree) override it per registration. For editor turns over a generic\n\
+         # client, set scope_to_cwd and keep_worktree to true so writes are allowed under the cwd\n\
+         # and survive the turn. reuse_linked_worktree reuses an already linked git worktree\n\
+         # instead of nesting a second one inside it.\n\
          # carry_turns replays that many earlier turns into a follow-up prompt (0 disables).\n\
          #\n\
          # [llm] is the OpenAI-compatible endpoint bees talk to. Without base_url no session can\n\

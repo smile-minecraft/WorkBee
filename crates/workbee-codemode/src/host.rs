@@ -108,6 +108,9 @@ pub struct PublishPrRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// Push target branch; defaults to the branch the session is bound to.
+    #[serde(default)]
+    pub branch_name: Option<String>,
     #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]

@@ -91,6 +91,22 @@ struct Cli {
     )]
     keep_worktree: Option<bool>,
 
+    /// ACP mode only: reuse an existing linked git worktree instead of nesting a second one.
+    ///
+    /// Applies to `editor` sessions whose `cwd` is a linked worktree (`.git` is a file) on a
+    /// feature branch: the turn writes there in place and `tools.publishPr` pushes from it.
+    /// Overrides `[acp] reuse_linked_worktree` in config.toml; `--reuse-linked-worktree=false`
+    /// turns it off.
+    #[arg(
+        long,
+        env = "WORKBEE_REUSE_LINKED_WORKTREE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    reuse_linked_worktree: Option<bool>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -124,6 +140,7 @@ impl Cli {
             max_profile: self.max_profile.map(Into::into),
             scope_to_cwd: self.scope_to_cwd,
             keep_worktree: self.keep_worktree,
+            reuse_linked_worktree: self.reuse_linked_worktree,
         }
     }
 }
@@ -522,6 +539,7 @@ mod tests {
         assert_eq!(defaults.max_profile(), PolicyProfile::Editor);
         assert!(!defaults.scope_to_cwd());
         assert!(!defaults.keep_worktree());
+        assert!(!defaults.reuse_linked_worktree());
     }
 
     #[test]
@@ -535,6 +553,7 @@ mod tests {
                 "verifier",
                 "--scope-to-cwd",
                 "--keep-worktree",
+                "--reuse-linked-worktree",
             ],
             &AcpConfig::default(),
         )
@@ -543,6 +562,7 @@ mod tests {
         assert_eq!(defaults.max_profile(), PolicyProfile::Verifier);
         assert!(defaults.scope_to_cwd());
         assert!(defaults.keep_worktree());
+        assert!(defaults.reuse_linked_worktree());
     }
 
     #[test]
@@ -552,12 +572,14 @@ mod tests {
             max_profile: PolicyProfile::Editor,
             scope_to_cwd: true,
             keep_worktree: true,
+            reuse_linked_worktree: true,
             ..Default::default()
         };
         let from_config = resolve(&["workbee"], &config).expect("defaults");
         assert_eq!(from_config.default_profile(), PolicyProfile::Editor);
         assert!(from_config.scope_to_cwd());
         assert!(from_config.keep_worktree());
+        assert!(from_config.reuse_linked_worktree());
 
         let overridden = resolve(
             &[
@@ -568,6 +590,7 @@ mod tests {
                 "scout",
                 "--scope-to-cwd=false",
                 "--keep-worktree=false",
+                "--reuse-linked-worktree=false",
             ],
             &config,
         )
@@ -576,6 +599,7 @@ mod tests {
         assert_eq!(overridden.max_profile(), PolicyProfile::Scout);
         assert!(!overridden.scope_to_cwd());
         assert!(!overridden.keep_worktree());
+        assert!(!overridden.reuse_linked_worktree());
     }
 
     #[test]

@@ -28,7 +28,14 @@ const KEYWORD: &str = "workbee:";
 pub const MAX_DIRECTIVE_BYTES: usize = 8 * 1024;
 
 /// Fields a directive may set. Anything else is ignored and reported.
-const ALLOWED_FIELDS: [&str; 5] = ["tags", "workId", "projectId", "skills", "scopePaths"];
+const ALLOWED_FIELDS: [&str; 6] = [
+    "tags",
+    "workId",
+    "projectId",
+    "skills",
+    "scopePaths",
+    "branchName",
+];
 
 /// Tracking and per-turn data a directive asked for, before any session policy is applied.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -43,6 +50,8 @@ pub struct PromptDirective {
     pub skills: Vec<String>,
     /// Requested write scope for this turn only; must narrow the session scope to apply.
     pub scope_paths: Option<Vec<String>>,
+    /// Requested branch for this turn only (the `tools.publishPr` push target when set).
+    pub branch_name: Option<String>,
     /// Directive fields that were not applied, each with the reason (`field: reason`).
     pub ignored: Vec<String>,
 }
@@ -209,6 +218,9 @@ fn directive_from_object(object: &Map<String, Value>) -> PromptDirective {
             "projectId" => non_empty_string(value).map(|id| directive.project_id = Some(id)),
             "skills" => string_list(value).map(|skills| directive.skills = skills),
             "scopePaths" => string_list(value).map(|paths| directive.scope_paths = Some(paths)),
+            "branchName" => {
+                non_empty_string(value).map(|branch| directive.branch_name = Some(branch))
+            }
             _ => unreachable!("ALLOWED_FIELDS is exhaustive"),
         };
         if let Err(reason) = applied {
@@ -429,6 +441,20 @@ mod tests {
                 "useWorktree"
             ]
         );
+    }
+
+    #[test]
+    fn branch_name_is_parsed_and_malformed_values_are_reported() {
+        let parsed = parse_prompt("<!-- workbee: {\"branchName\":\"feat/directive\"} --> go");
+        assert_eq!(
+            parsed.directive.expect("directive").branch_name.as_deref(),
+            Some("feat/directive")
+        );
+        let parsed = parse_prompt("<!-- workbee: {\"branchName\":\"\"} --> go");
+        let directive = parsed.directive.expect("directive");
+        assert!(directive.branch_name.is_none());
+        assert_eq!(directive.ignored.len(), 1);
+        assert!(directive.ignored[0].starts_with("branchName:"));
     }
 
     #[test]

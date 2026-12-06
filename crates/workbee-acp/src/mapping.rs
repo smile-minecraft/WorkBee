@@ -195,6 +195,7 @@ mod tests {
             skills: Vec::new(),
             use_worktree: true,
             keep_worktree: false,
+            branch_name: None,
             max_steps: 6,
             timeout_secs: 30,
             max_context_tokens: 2_000,
