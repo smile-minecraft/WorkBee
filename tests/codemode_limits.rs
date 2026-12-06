@@ -18,9 +18,9 @@ use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, ExecuteCodeOutput, ExecuteCodeRequest,
     HostFuture, HostTools, ListFilesRequest, MAX_HOST_CALLS, MAX_SCRIPT_BYTES, MAX_SEARCH_RESULTS,
-    McpBridge, PreflightRejectionKind, ReadFileRequest, ReadSkillRequest, RunPresetRequest,
-    SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIMEOUT_SECS, SandboxConfig, SearchTextRequest,
-    SearchToolsRequest, ToolNamespace,
+    McpBridge, PreflightRejectionKind, PublishPrRequest, ReadFileRequest, ReadSkillRequest,
+    RunPresetRequest, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIMEOUT_SECS, SandboxConfig,
+    SearchTextRequest, SearchToolsRequest, ToolNamespace,
 };
 use workbee_core::{
     DEFAULT_PREVIEW_LINES, DEFAULT_SPILL_THRESHOLD_BYTES, McpToolKind, PolicyConfig, PolicyEngine,
@@ -94,6 +94,17 @@ impl HostTools for MockHostTools {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "preset": req.preset, "exitCode": 0 }))
+        })
+    }
+
+    fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "commitSha": "deadbeef",
+                "title": req.title,
+                "prUrl": "https://github.com/example/repo/pull/1",
+            }))
         })
     }
 }
@@ -1100,4 +1111,95 @@ async fn server_names_must_be_unique_plain_identifiers() {
     assert!(err.to_string().contains("already connected"), "{err}");
     bridge.shutdown().await;
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn publish_pr_is_exposed_only_for_editor_profile() {
+    let ws = tempdir().expect("ws");
+    let host: Arc<dyn HostTools> = Arc::new(MockHostTools::default());
+
+    for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
+        let policy = Arc::new(
+            PolicyEngine::new(PolicyConfig {
+                profile,
+                worktree_root: ws.path().to_path_buf(),
+                scope_paths: vec!["**".to_string()],
+                session_temp_dir: None,
+                allow_in_place: true,
+                allow_network: false,
+                presets: PresetsConfig::default(),
+                mcp_allowlist: BTreeSet::new(),
+            })
+            .expect("policy"),
+        );
+        let engine = CodeModeEngine::new(policy, Arc::clone(&host), Arc::new(McpBridge::empty()));
+        let search = engine.search_tools(&SearchToolsRequest {
+            query: "publishPr".to_string(),
+            namespace: Some(ToolNamespace::Tools),
+        });
+        assert!(
+            search.tools.is_empty(),
+            "{profile:?} must not expose publishPr"
+        );
+
+        let err = engine
+            .execute_code(
+                &ExecuteCodeRequest {
+                    code: r#"return await tools.publishPr({ commitMessage: "feat: x", title: "feat: x" });"#
+                        .to_string(),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("non-editor must fail preflight");
+        assert!(
+            matches!(err, CodeModeError::PreflightRejected(_)),
+            "{err:?}"
+        );
+    }
+
+    let editor_policy = Arc::new(
+        PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+        })
+        .expect("policy"),
+    );
+    let editor_engine = CodeModeEngine::new(editor_policy, host, Arc::new(McpBridge::empty()));
+    let search = editor_engine.search_tools(&SearchToolsRequest {
+        query: "publishPr".to_string(),
+        namespace: Some(ToolNamespace::Tools),
+    });
+    assert_eq!(
+        search
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tools.publishPr"]
+    );
+    let out = editor_engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.publishPr({ commitMessage: "feat: x", title: "feat: x" });"#
+                    .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("editor publishPr succeeds");
+    match out.output {
+        ExecuteCodeOutput::Inline(text) => {
+            assert!(text.contains("prUrl"), "unexpected output: {text}");
+        }
+        other => panic!("expected inline output, got {other:?}"),
+    }
 }

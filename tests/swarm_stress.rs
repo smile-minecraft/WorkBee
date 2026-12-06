@@ -200,6 +200,7 @@ impl SessionRunner for SwarmRunner {
                     steps: 1,
                     summary: Some("cancelled by the client".to_string()),
                     telemetry_summary: None,
+                    pr_url: None,
                 }
             }
             "slow" => {
@@ -211,6 +212,7 @@ impl SessionRunner for SwarmRunner {
                         steps: 1,
                         summary: Some("cancelled while running".to_string()),
                         telemetry_summary: None,
+                        pr_url: None,
                     }
                 } else {
                     SessionOutcome::completed(1, "done: slow".to_string())

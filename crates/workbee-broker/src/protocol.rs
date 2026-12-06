@@ -639,6 +639,9 @@ pub struct SessionStatus {
     /// `HEAD` observed when the session ended; absent when it still equals `baseCommit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_commit: Option<String>,
+    /// Pull request URL published by this session, when `tools.publishPr` succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
     /// Opaque orchestration tags echoed back from the spawn request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
@@ -720,6 +723,9 @@ pub struct SessionOutcome {
     /// Optional telemetry summary; the broker fills gaps from live counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_summary: Option<SessionTelemetrySummary>,
+    /// Pull request URL published by this session, when `tools.publishPr` succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
 }
 
 impl SessionOutcome {
@@ -730,6 +736,7 @@ impl SessionOutcome {
             steps,
             summary: Some(summary.into()),
             telemetry_summary: None,
+            pr_url: None,
         }
     }
 }
@@ -1151,6 +1158,7 @@ mod tests {
             branch_name: None,
             base_commit: None,
             completed_commit: None,
+            pr_url: None,
             tags: Tags::new(),
             summary: None,
             telemetry_summary: None,

@@ -184,8 +184,8 @@ mod tests {
 
     use super::*;
     use crate::host::{
-        ApplyPatchRequest, HostFuture, ListFilesRequest, ReadFileRequest, ReadSkillRequest,
-        RunPresetRequest, SearchTextRequest,
+        ApplyPatchRequest, HostFuture, ListFilesRequest, PublishPrRequest, ReadFileRequest,
+        ReadSkillRequest, RunPresetRequest, SearchTextRequest,
     };
 
     /// Host whose `readFile` and `runPreset` each take `delay` before succeeding.
@@ -221,6 +221,9 @@ mod tests {
         }
         fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
             self.after_delay(json!({ "preset": req.preset, "exitCode": 0 }))
+        }
+        fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!({}))
         }
     }
 

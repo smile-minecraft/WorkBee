@@ -29,17 +29,19 @@ pub enum BuiltinTool {
     ReadSkill,
     ApplyPatch,
     RunPreset,
+    PublishPr,
 }
 
 impl BuiltinTool {
-    /// All 6 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 6] = [
+    /// All 7 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 7] = [
         BuiltinTool::ReadFile,
         BuiltinTool::SearchText,
         BuiltinTool::ListFiles,
         BuiltinTool::ReadSkill,
         BuiltinTool::ApplyPatch,
         BuiltinTool::RunPreset,
+        BuiltinTool::PublishPr,
     ];
 
     /// JavaScript property name under `tools`.
@@ -51,6 +53,7 @@ impl BuiltinTool {
             Self::ReadSkill => "readSkill",
             Self::ApplyPatch => "applyPatch",
             Self::RunPreset => "runPreset",
+            Self::PublishPr => "publishPr",
         }
     }
 
@@ -63,6 +66,7 @@ impl BuiltinTool {
             Self::ReadSkill => "tools.readSkill",
             Self::ApplyPatch => "tools.applyPatch",
             Self::RunPreset => "tools.runPreset",
+            Self::PublishPr => "tools.publishPr",
         }
     }
 
@@ -75,6 +79,7 @@ impl BuiltinTool {
             "readSkill" => Some(Self::ReadSkill),
             "applyPatch" => Some(Self::ApplyPatch),
             "runPreset" => Some(Self::RunPreset),
+            "publishPr" => Some(Self::PublishPr),
             _ => None,
         }
     }
@@ -98,6 +103,9 @@ impl BuiltinTool {
             Self::RunPreset => {
                 "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
             }
+            Self::PublishPr => {
+                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, baseBranch?: string, draft?: boolean }): Promise<any>"
+            }
         }
     }
 
@@ -112,12 +120,15 @@ impl BuiltinTool {
                 "Apply a patch to update or create a file within allowed scope paths"
             }
             Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
+            Self::PublishPr => {
+                "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"
+            }
         }
     }
 
     /// Returns whether this built-in tool is allowed to be exposed under `profile`.
     ///
-    /// Fail-closed: `applyPatch` is only exposed under [`PolicyProfile::Editor`].
+    /// Fail-closed: `applyPatch` and `publishPr` are only exposed under [`PolicyProfile::Editor`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -125,7 +136,7 @@ impl BuiltinTool {
             | Self::ListFiles
             | Self::ReadSkill
             | Self::RunPreset => true,
-            Self::ApplyPatch => matches!(profile, PolicyProfile::Editor),
+            Self::ApplyPatch | Self::PublishPr => matches!(profile, PolicyProfile::Editor),
         }
     }
 }
