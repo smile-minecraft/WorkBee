@@ -372,6 +372,12 @@ impl ConnectionState {
         }
 
         let mut turn = entry.resolved.clone();
+        if let Some(branch) = directive.branch_name {
+            match workbee_core::validate_branch_name(&branch) {
+                Ok(()) => turn.branch_name = Some(branch),
+                Err(reason) => ignored.push(format!("branchName: {reason}")),
+            }
+        }
         if !directive.skills.is_empty() {
             let mut skills = turn.skills.clone();
             for skill in directive.skills {
@@ -701,6 +707,45 @@ mod tests {
             .expect("begin");
         assert!(task.tags.is_empty());
         assert!(turn.ignored_directives[0].starts_with("tags:"));
+    }
+
+    #[test]
+    fn branch_directives_apply_only_when_valid_and_unprotected() {
+        let (state, _tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"branchName\":\"feat/directive\"} --> go".to_string(),
+            )
+            .expect("begin");
+        assert_eq!(task.branch_name.as_deref(), Some("feat/directive"));
+        assert!(turn.ignored_directives.is_empty());
+        state.finish_prompt(&session);
+
+        for bad in [
+            "main",
+            "master",
+            "HEAD",
+            "refs/heads/main",
+            "--evil",
+            "a..b",
+        ] {
+            let (turn, task) = state
+                .begin_prompt(
+                    &session,
+                    format!("<!-- workbee: {{\"branchName\":\"{bad}\"}} --> go"),
+                )
+                .expect("begin");
+            assert!(task.branch_name.is_none(), "{bad}");
+            assert!(
+                turn.ignored_directives[0].starts_with("branchName:"),
+                "{bad}: {:?}",
+                turn.ignored_directives
+            );
+            state.finish_prompt(&session);
+        }
     }
 
     #[test]

@@ -37,7 +37,9 @@ pub use scheduler::{
     ExecPermit, FixedMemoryProbe, IoPermit, MemoryProbe, RamGate, Scheduler, SysinfoProbe,
 };
 pub use session::{DynSessionRunner, SessionMeter, SessionRunner, SessionTask, resolve_limits};
-pub use worktree::{ManagedWorktree, WorktreeManager, linked_repo_root};
+pub use worktree::{
+    LinkedWorktree, ManagedWorktree, WorktreeManager, external_linked_worktree, linked_repo_root,
+};
 
 /// Default maximum concurrent LLM/MCP I/O operations across the swarm.
 pub const DEFAULT_MAX_IO_CONCURRENCY: usize = 20;

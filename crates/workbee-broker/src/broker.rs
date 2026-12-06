@@ -32,7 +32,7 @@ use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Schedul
 use crate::session::{
     DynSessionRunner, SessionMeter, SessionRecord, SessionTask, resolve_limits, wait_until,
 };
-use crate::worktree::WorktreeManager;
+use crate::worktree::{WorktreeManager, external_linked_worktree, head_sha};
 
 /// Default number of finished sessions retained for `get_status` lookups.
 pub const DEFAULT_SESSION_RETENTION: usize = 512;
@@ -693,10 +693,15 @@ impl Broker {
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
         let task = params.task;
-        // MCP and ACP validate tags at their boundary; the broker re-checks so a raw IPC client
-        // cannot admit a run whose telemetry record would later be refused.
+        // MCP and ACP validate tags and branch names at their boundary; the broker re-checks so a
+        // raw IPC client cannot admit a run with invalid tags or a protected/malformed branch.
         workbee_core::validate_tags(&task.tags)
             .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+        if let Some(branch) = task.branch_name.as_deref() {
+            workbee_core::validate_branch_name(branch).map_err(|err| {
+                BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))
+            })?;
+        }
         let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         if let Some(budget) = self.config.limits.daily_token_budget {
             let running = self
@@ -716,16 +721,40 @@ impl Broker {
         }
         let session_id = workbee_core::generate_session_id();
 
-        let branch = task
+        // An editor session without an isolated worktree may only write in place when `cwd`
+        // already is an external linked worktree on a feature branch: the ACP layer reuses the
+        // caller's worktree instead of nesting a second one inside it. Anything else (a primary
+        // checkout, a detached HEAD, `main`/`master`) is refused here as well, so a raw IPC
+        // client cannot reach in-place writes.
+        let external = if effective.profile == PolicyProfile::Editor && !effective.use_worktree {
+            match external_linked_worktree(&task.cwd)? {
+                Some(linked) => Some(linked),
+                None => {
+                    return Err(BrokerError::InvalidRequest(format!(
+                        "editor session without an isolated worktree requires cwd '{}' to be an \
+                         external linked git worktree on a non-protected branch",
+                        task.cwd.display()
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let external_base = match &external {
+            Some(linked) => head_sha(&linked.path)?,
+            None => None,
+        };
+
+        let managed_branch = task
             .branch_name
             .clone()
-            .unwrap_or_else(|| worktree_branch_name(task.work_id.as_deref(), &session_id));
+            .unwrap_or_else(|| worktree_branch_name(&session_id));
 
         let worktree = if effective.use_worktree {
             let manager = self.worktrees.clone();
             let repo_root = task.cwd.clone();
             let session = session_id.clone();
-            let branch = branch.clone();
+            let branch = managed_branch;
             Some(
                 tokio::task::spawn_blocking(move || manager.create(&repo_root, &session, &branch))
                     .await
@@ -764,11 +793,19 @@ impl Broker {
             .model
             .clone()
             .or_else(|| self.config.model_for(effective.profile));
+        // The external worktree is never recorded as broker-managed: finalize and cancel remove
+        // `record.worktree_path`, and the caller's outer worktree must survive.
+        let bound_branch = task
+            .branch_name
+            .clone()
+            .or_else(|| external.as_ref().map(|linked| linked.branch.clone()))
+            .or_else(|| worktree.as_ref().map(|worktree| worktree.branch.clone()));
         record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
-        record.branch_name = worktree.as_ref().map(|worktree| worktree.branch.clone());
+        record.branch_name = bound_branch.clone();
         record.base_commit = worktree
             .as_ref()
-            .and_then(|worktree| worktree.base_commit.clone());
+            .and_then(|worktree| worktree.base_commit.clone())
+            .or_else(|| external_base.clone());
         let state = record.state;
 
         let session_task = SessionTask {
@@ -785,10 +822,11 @@ impl Broker {
             acceptance: task.acceptance.clone(),
             env,
             worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
-            branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
+            branch_name: bound_branch.clone(),
             base_commit: worktree
                 .as_ref()
-                .and_then(|worktree| worktree.base_commit.clone()),
+                .and_then(|worktree| worktree.base_commit.clone())
+                .or(external_base),
             cancel: cancel.clone(),
         };
 
@@ -824,7 +862,7 @@ impl Broker {
             session_id,
             work_id: task.work_id,
             worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
-            branch_name: worktree.as_ref().map(|worktree| worktree.branch.clone()),
+            branch_name: bound_branch,
             state,
             effective_limits: effective,
         })
@@ -1716,6 +1754,79 @@ mod tests {
             .await
             .expect("status after cancel");
         assert_eq!(status.sessions[0].stop_reason, Some(StopReason::Cancelled));
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reused_linked_worktree_runs_in_place_and_survives_cleanup() {
+        let root = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let linked = root.path().join("linked");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/external",
+                linked.to_str().expect("utf8"),
+            ])
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git worktree add failed");
+
+        let mut test = TestBroker::start().await;
+        let mut task = spawn_task("fast", &linked, Some(PolicyProfile::Editor));
+        task.use_worktree = Some(false);
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn a reused linked worktree");
+        assert_eq!(
+            session.worktree_path, None,
+            "no second worktree may be nested inside the reused one"
+        );
+        assert_eq!(session.branch_name.as_deref(), Some("feat/external"));
+
+        let mut sessions = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id.clone()],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("status")
+            .sessions;
+        let settled = sessions.remove(0);
+        assert_eq!(settled.worktree_path, None);
+        assert_eq!(settled.branch_name.as_deref(), Some("feat/external"));
+        assert_eq!(
+            settled.base_commit,
+            head_sha(&linked).expect("linked head"),
+            "the reused worktree's HEAD is the session base"
+        );
+        assert!(
+            linked.is_dir(),
+            "the external worktree must never be removed with the session"
+        );
+
+        // The primary checkout is never accepted for an in-place editor session.
+        let mut main_task = spawn_task("fast", &repo, Some(PolicyProfile::Editor));
+        main_task.use_worktree = Some(false);
+        let err = test
+            .client
+            .spawn_session(SpawnSessionParams { task: main_task })
+            .await
+            .expect_err("the main checkout must be refused");
+        assert!(err.to_string().contains("external linked"), "{err}");
 
         test.stop().await;
     }

@@ -4,8 +4,15 @@
 
 ### Added
 
+- **ACP branch selection.** `_meta.workbee.branchName` and the `<!-- workbee: {"branchName": ...} -->` directive choose the `editor` worktree branch (and the `tools.publishPr` push target). Names that are empty, flag-like, contain `..`, whitespace or control characters, or are `main`, `master`, or `HEAD` are rejected; a directive with such a name is ignored and reported.
+- **`[acp] reuse_linked_worktree` / `--reuse-linked-worktree`.** An `editor` session whose `cwd` is an external linked git worktree (`.git` is a file) on a feature branch writes there in place instead of nesting a second worktree inside it. The external worktree is never deleted with the session, and `tools.publishPr` works from it.
+- **`tools.publishPr` `branchName`.** The push target can be chosen per call; it must not be `main`, `master`, or `HEAD` (`baseBranch` may still be).
 - **`[limits] preset_timeout_secs`** (default `300`). The ceiling for one `tools.runPreset` command, cut to the time left in the session. Existing `config.toml` files load unchanged.
 - Bees see which presets they may run: the task message lists them in an `allowed_presets:` line and `search_tools` types the `tools.runPreset` `preset` argument as the union of the allowed names.
+
+### Changed
+
+- Session worktree branches are `workbee/<sessionId>`; external work or project ids no longer leak into a branch name that is pushed to a remote.
 
 ### Fixed
 

@@ -217,8 +217,9 @@ pub struct PresetsConfig {
 /// Launch defaults for ACP mode (`[acp]`).
 ///
 /// Generic ACP clients cannot send `_meta.workbee`, so these settings decide what a session
-/// starts with. `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (and
-/// their `WORKBEE_*` environment variables) override the matching key for one registration.
+/// starts with. `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, and
+/// `--reuse-linked-worktree` (and their `WORKBEE_*` environment variables) override the matching
+/// key for one registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AcpConfig {
@@ -230,6 +231,12 @@ pub struct AcpConfig {
     pub scope_to_cwd: bool,
     /// Keep an `editor` worktree after the turn so the caller can review and merge it.
     pub keep_worktree: bool,
+    /// Reuse an externally created linked git worktree instead of nesting another one inside it.
+    ///
+    /// Only applies to `editor` sessions whose `cwd` is a linked worktree (`.git` is a file) on an
+    /// attached, non-protected branch. Off by default: the session then always gets its own
+    /// worktree under `<data_dir>/worktrees/`.
+    pub reuse_linked_worktree: bool,
     /// Earlier turns of the same ACP session replayed (prompt + result) into a new turn, so a
     /// follow-up question has context. `0` makes every turn independent.
     pub carry_turns: usize,
@@ -242,6 +249,7 @@ impl Default for AcpConfig {
             max_profile: PolicyProfile::Editor,
             scope_to_cwd: false,
             keep_worktree: false,
+            reuse_linked_worktree: false,
             carry_turns: 3,
         }
     }
@@ -468,7 +476,8 @@ mod tests {
         assert_eq!(AcpConfig::default().max_profile, PolicyProfile::Editor);
 
         let parsed: WorkbeeConfig = toml::from_str(
-            "[acp]\ndefault_profile = \"editor\"\nscope_to_cwd = true\nkeep_worktree = true\n",
+            "[acp]\ndefault_profile = \"editor\"\nscope_to_cwd = true\nkeep_worktree = true\n\
+             reuse_linked_worktree = true\n",
         )
         .expect("parse");
         assert_eq!(
@@ -478,9 +487,11 @@ mod tests {
                 max_profile: PolicyProfile::Editor,
                 scope_to_cwd: true,
                 keep_worktree: true,
+                reuse_linked_worktree: true,
                 ..Default::default()
             }
         );
+        assert!(!AcpConfig::default().reuse_linked_worktree);
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
     }
 

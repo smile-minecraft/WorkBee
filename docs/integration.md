@@ -47,8 +47,9 @@ These settings apply **only in ACP mode** (running `workbee` with no subcommand)
 | `max_profile` | `--max-profile <PROFILE>` | `WORKBEE_MAX_PROFILE` | `editor` | Highest profile any session on this process may reach. Bounds the default profile, `_meta.workbee.profile`, and `session/set_config_option`. |
 | `scope_to_cwd` | `--scope-to-cwd[=BOOL]` | `WORKBEE_SCOPE_TO_CWD` | `false` | Locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
 | `keep_worktree` | `--keep-worktree[=BOOL]` | `WORKBEE_KEEP_WORKTREE` | `false` | Keeps the `editor` worktree after each turn so the caller can review and merge the changes. `_meta.workbee.keepWorktree`, when sent, still wins for that session. |
+| `reuse_linked_worktree` | `--reuse-linked-worktree[=BOOL]` | `WORKBEE_REUSE_LINKED_WORKTREE` | `false` | Reuses an already linked Git worktree (`.git` is a file) on a feature branch instead of nesting a second worktree inside it. Only applies to `editor` sessions whose `cwd` qualifies; the main checkout, a detached `HEAD`, and `main`/`master` never do. |
 
-A bare boolean flag means `true`; `--scope-to-cwd=false` or `--keep-worktree=false` turns a setting from `config.toml` off for one registration. Boolean environment variables accept `true`/`1`/`yes` and `false`/`0`/`no`; any other value refuses to start.
+A bare boolean flag means `true`; `--scope-to-cwd=false`, `--keep-worktree=false`, or `--reuse-linked-worktree=false` turns a setting from `config.toml` off for one registration. Boolean environment variables accept `true`/`1`/`yes` and `false`/`0`/`no`; any other value refuses to start.
 
 Privilege order is `scout < verifier < editor`. If the resolved default profile exceeds the resolved max profile, `workbee` exits with a startup error before accepting ACP requests.
 
@@ -99,13 +100,16 @@ max_profile = "editor"
 # Editor writes are allowed under the session cwd and survive the turn.
 scope_to_cwd = true
 keep_worktree = true
+# Reuse a linked worktree the orchestrator already created (for example T3 Code's
+# `isolation: "worktree"`) instead of nesting a second one inside it.
+reuse_linked_worktree = false
 ```
 
 With this file, a registration needs no flags or environment variables at all. Flags are only needed to make one registration differ from `config.toml`, as in the role-based example below.
 
 ### Where `editor` Changes End Up
 
-Over ACP, `editor` always runs in an isolated Git worktree under `<data_dir>/worktrees/`, never in the client's checkout. WorkBee never commits on its own. After every `editor` turn the agent sends a final plain-text message, after the model's summary, so clients that ignore `_meta` still see the outcome:
+Over ACP, `editor` runs in an isolated Git worktree under `<data_dir>/worktrees/`, never in the client's checkout, unless `--reuse-linked-worktree` reuses an existing linked worktree (see below). WorkBee never commits on its own. After every `editor` turn the agent sends a final plain-text message, after the model's summary, so clients that ignore `_meta` still see the outcome:
 
 ```text
 WorkBee editor result (changes are kept in a git worktree):
@@ -120,6 +124,18 @@ Review, commit, or merge from that worktree; WorkBee reclaims it after 240 minut
 ```
 
 The changed-file list covers commits the worker made, uncommitted edits, deletions, and untracked files (up to 50 lines). The same location is in `_meta.telemetry` (`worktreePath`, `branchName`, `baseCommit`, `completedCommit`). When the worktree is **not** kept, the message says so instead: the worktree was removed with the turn and its changes were discarded, with a pointer to `--keep-worktree` / `[acp] keep_worktree`.
+
+The branch of a broker-managed worktree is `workbee/<sessionId>`; it carries no external work or project id, because it is pushed to a remote.
+
+#### Reusing a Linked Worktree
+
+Orchestrators such as T3 Code may create the Git worktree themselves (`isolation: "worktree"`) and start the ACP session with that worktree as `cwd`. With `--reuse-linked-worktree` (or `[acp] reuse_linked_worktree = true`), an `editor` session then writes in that worktree instead of nesting a second one inside it. Reuse requires all of:
+
+- `cwd` is inside a linked worktree: `git rev-parse --show-toplevel` succeeds and `<toplevel>/.git` is a **file** (the main checkout has a `.git` directory and never qualifies);
+- `HEAD` is attached to a branch (`git symbolic-ref --quiet --short HEAD`), not detached;
+- the branch is not `main`, `master`, or `HEAD`.
+
+`useWorktree: true` still forces a nested worktree, and any other `cwd` keeps the previous behaviour (an isolated worktree, or an error for `useWorktree: false`). In a reused worktree nothing is recorded as broker-managed: `worktreePath` is omitted, and `branchName` / `baseCommit` report the external branch and its `HEAD`. The external worktree is never deleted when the session finishes or is cancelled, so `_meta.workbee.branchName` (defaulting to the reused branch) is what `tools.publishPr` pushes.
 
 ### Role-Based Registration (`workbee-scout`, `workbee-editor`, `workbee-verifier`)
 
@@ -153,7 +169,7 @@ Because generic ACP orchestrators do not send WorkBee-specific `_meta.workbee` f
 }
 ```
 
-The same roles can be configured via `env` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`) instead of CLI `args`. If `[acp]` in `config.toml` already sets `scope_to_cwd` and `keep_worktree`, the editor entry only needs `--default-profile editor`.
+The same roles can be configured via `env` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`) instead of CLI `args`. If `[acp]` in `config.toml` already sets `scope_to_cwd` and `keep_worktree`, the editor entry only needs `--default-profile editor`.
 
 ### Single Dynamic Registration (`session/set_config_option`)
 
@@ -193,7 +209,7 @@ When `--scope-to-cwd` is enabled:
 - **Explicit `scopePaths` wins**: If `_meta.workbee.scopePaths` is supplied, `--scope-to-cwd` does not overwrite it.
 - **`scout` and `verifier` are unaffected**: The cwd lock applies only to `editor`; `scout` and `verifier` keep whatever `scopePaths` the client sent (they never write inside the workspace) and do not require `cwd` to be inside a Git repository.
 
-Over ACP, `editor` always runs inside an isolated Git worktree (`useWorktree: false` is rejected). `scout` and `verifier` never use worktrees; passing `useWorktree: true` or `keepWorktree: true` on `scout` or `verifier` is clamped to `false` and recorded in `_meta.telemetry.clampedFields`.
+Over ACP, `editor` runs inside an isolated Git worktree (`useWorktree: false` is rejected), unless `--reuse-linked-worktree` reuses an existing linked worktree on a feature branch. `scout` and `verifier` never use worktrees; passing `useWorktree: true` or `keepWorktree: true` on `scout` or `verifier` is clamped to `false` and recorded in `_meta.telemetry.clampedFields`.
 
 ---
 
@@ -264,7 +280,8 @@ Generic ACP orchestrators that cannot populate `_meta.workbee` can attach per-ta
   "projectId": "web-app",
   "tags": { "pr": "128", "team": "platform" },
   "skills": ["rust-idioms"],
-  "scopePaths": ["src/auth"]
+  "scopePaths": ["src/auth"],
+  "branchName": "feat/token-refresh"
 } -->
 Investigate token refresh edge cases under src/auth and add unit tests.
 ```
@@ -274,14 +291,15 @@ Investigate token refresh edge cases under src/auth and add unit tests.
 - **Parsed per turn and stripped**: WorkBee parses the directive on every `session/prompt` turn and strips it before sending the prompt text to the model; the text before and after it is kept. A prompt that contains only the directive (with no remaining text) is rejected.
 - **Only the first candidate counts**: The first line-opening `<!-- workbee:` outside a code fence is the directive. Later ones stay plain text, and a comment that does not open a line (`do it <!-- workbee: {} -->`) is never a directive. Examples quoted inside fenced code blocks are never applied.
 - **Malformed or oversized comments stay plain text**: Invalid JSON, non-object JSON, unterminated `<!-- workbee: ...`, or directives exceeding 8 KiB are left untouched in the prompt as plain text, logged as warnings, and reported as `"directive: <reason>"` in `_meta.telemetry.ignoredDirectives`; they never abort the turn or grant permissions.
-- **Allowed fields (5 only)**: `tags`, `workId`, `projectId`, `skills`, `scopePaths`.
+- **Allowed fields (6 only)**: `tags`, `workId`, `projectId`, `skills`, `scopePaths`, `branchName`.
 - **Ignored fields**: Every other field—including `profile`, `maxSteps`, `timeoutSecs`, `maxContextTokens`, `useWorktree`, `keepWorktree`, and `model`—as well as any allowed field with an invalid type or value is ignored and recorded as `"<field>: <reason>"` in `_meta.telemetry.ignoredDirectives`.
+- **`branchName` must be a usable branch**: A directive branch is applied only when it is non-empty, does not start with `-`, contains no `..`, whitespace, or control characters, and is not `main`, `master`, or `HEAD` (also `refs/heads/main` / `refs/heads/master`). Otherwise it is ignored and recorded, and the session keeps its previous branch.
 
 ### Persistence Across Turns
 
 - **`tags`, `workId`, and `projectId` persist across turns**: Tracking fields set or updated by a directive remain active on subsequent turns of the same ACP session (`tags` are merged into the session's tag map and re-validated as a whole; an invalid `tags` update is ignored while preserving previously stored tags).
 - **Earlier turns are replayed as context**: With `[acp] carry_turns = N` (default `3`), each prompt carries the request and result of up to `N` earlier turns of the same session after the current request (requests clipped to 1,000 and results to 2,000 characters). Every turn is still a fresh broker session with the same frozen prefix, so the history never disturbs the shared KV-cache prefix. Set `0` to make turns independent.
-- **`skills` and `scopePaths` apply to the current turn only**: Subsequent turns without those fields revert to the session's base `skills` and `scopePaths`. Directive `skills` are appended (deduplicated) to the session's `skills` and checked against `rules.max_explicit_skills` in `config.toml` (default `2`); exceeding the limit causes the directive's `skills` to be ignored.
+- **`skills`, `scopePaths`, and `branchName` apply to the current turn only**: Subsequent turns without those fields revert to the session's base `skills`, `scopePaths`, and `branchName`. Directive `skills` are appended (deduplicated) to the session's `skills` and checked against `rules.max_explicit_skills` in `config.toml` (default `2`); exceeding the limit causes the directive's `skills` to be ignored.
 
 ### `scopePaths` Narrowing Rules
 
@@ -299,7 +317,7 @@ A directive's `scopePaths` can **only narrow** the session's existing write scop
 
 ### `_meta.workbee` Reference
 
-When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 12 fields (unknown keys are rejected so misspelled ceilings are never silently ignored):
+When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 13 fields (unknown keys are rejected so misspelled ceilings are never silently ignored):
 
 | Field | Type | Notes |
 | :--- | :--- | :--- |
@@ -307,11 +325,12 @@ When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 1
 | `scopePaths` | `string[]` | Relative globs restricting `editor` writes; overrides `--scope-to-cwd`. |
 | `model` | `string` | Optional model identifier override. |
 | `projectId` | `string` | Optional external project identifier echoed to telemetry. |
-| `workId` | `string` | Optional external work item identifier echoed to telemetry (and MCP branch naming). |
+| `workId` | `string` | Optional external work item identifier echoed to telemetry. |
 | `tags` | `Record<string, string>` | Opaque tracking tags forwarded verbatim to telemetry. |
 | `skills` | `string[]` | Explicit skill names (capped by `rules.max_explicit_skills`, default `2`). |
-| `useWorktree` | `boolean` | `false` is rejected for `editor` over ACP; `true` is clamped to `false` for `scout`/`verifier`. |
+| `useWorktree` | `boolean` | `false` is rejected for `editor` over ACP unless `--reuse-linked-worktree` reuses an existing linked worktree; `true` is clamped to `false` for `scout`/`verifier`. |
 | `keepWorktree` | `boolean` | Whether to retain an `editor` worktree after the turn; clamped to `false` for `scout`/`verifier`. |
+| `branchName` | `string` | Branch the worktree is created on, or the `tools.publishPr` push target; must not be `main`, `master`, or `HEAD`. Defaults to the reused linked worktree's branch, else `workbee/<sessionId>`. |
 | `maxSteps` | `number` (>= 1) | Overrides budget `max_steps`; clamped to `[limits]`. |
 | `maxContextTokens` | `number` (>= 1) | Overrides budget `max_context_tokens`; clamped to `[limits]`. |
 | `timeoutSecs` | `number` (>= 1) | Overrides budget `timeout_secs`; clamped to `[limits]`. |

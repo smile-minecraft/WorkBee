@@ -11,9 +11,10 @@ use agent_client_protocol::v1::schema::Meta;
 use serde_json::{Map, Value};
 
 use workbee_broker::protocol::SpawnTask;
-use workbee_broker::worktree::git_toplevel;
+use workbee_broker::worktree::{external_linked_worktree, git_toplevel};
 use workbee_core::{
-    AcpConfig, Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids, validate_tags,
+    AcpConfig, Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids,
+    validate_branch_name, validate_tags,
 };
 
 use crate::error::AcpError;
@@ -22,7 +23,7 @@ use crate::error::AcpError;
 pub const META_KEY: &str = "workbee";
 
 /// Every `_meta.workbee` field this agent understands.
-const KNOWN_FIELDS: [&str; 12] = [
+const KNOWN_FIELDS: [&str; 13] = [
     "profile",
     "scopePaths",
     "model",
@@ -32,6 +33,7 @@ const KNOWN_FIELDS: [&str; 12] = [
     "skills",
     "useWorktree",
     "keepWorktree",
+    "branchName",
     "maxSteps",
     "maxContextTokens",
     "timeoutSecs",
@@ -66,6 +68,7 @@ pub struct AcpOverrides {
     pub max_profile: Option<PolicyProfile>,
     pub scope_to_cwd: Option<bool>,
     pub keep_worktree: Option<bool>,
+    pub reuse_linked_worktree: Option<bool>,
 }
 
 impl AcpDefaults {
@@ -89,6 +92,9 @@ impl AcpDefaults {
             max_profile: overrides.max_profile.unwrap_or(config.max_profile),
             scope_to_cwd: overrides.scope_to_cwd.unwrap_or(config.scope_to_cwd),
             keep_worktree: overrides.keep_worktree.unwrap_or(config.keep_worktree),
+            reuse_linked_worktree: overrides
+                .reuse_linked_worktree
+                .unwrap_or(config.reuse_linked_worktree),
             carry_turns: config.carry_turns,
         })
     }
@@ -111,6 +117,11 @@ impl AcpDefaults {
     /// Whether an `editor` worktree survives the turn when the client does not say otherwise.
     pub fn keep_worktree(&self) -> bool {
         self.launch.keep_worktree
+    }
+
+    /// Whether an already linked git worktree is reused instead of nesting another one.
+    pub fn reuse_linked_worktree(&self) -> bool {
+        self.launch.reuse_linked_worktree
     }
 
     /// Profiles a client may select, in increasing privilege order.
@@ -159,6 +170,9 @@ pub struct ResolvedSession {
     pub use_worktree: bool,
     /// Whether the worktree survives the run.
     pub keep_worktree: bool,
+    /// Branch the session is bound to: an explicit request, the reused linked worktree's branch,
+    /// or nothing (the broker derives `workbee/<sessionId>`).
+    pub branch_name: Option<String>,
     /// Effective step ceiling.
     pub max_steps: u32,
     /// Effective wall-clock timeout ceiling.
@@ -195,7 +209,7 @@ impl ResolvedSession {
             max_steps: Some(self.max_steps),
             timeout_secs: Some(self.timeout_secs),
             max_context_tokens: Some(self.max_context_tokens),
-            branch_name: None,
+            branch_name: self.branch_name.clone(),
             caller: None,
         }
     }
@@ -222,6 +236,8 @@ pub struct SessionOptions {
     pub use_worktree: Option<bool>,
     /// Requested worktree retention.
     pub keep_worktree: Option<bool>,
+    /// Requested branch for the worktree (or the `tools.publishPr` push target).
+    pub branch_name: Option<String>,
     /// Requested step ceiling.
     pub max_steps: Option<u32>,
     /// Requested context token ceiling.
@@ -271,6 +287,7 @@ impl SessionOptions {
             skills: string_array(object, "skills")?,
             use_worktree: optional_bool(object, "useWorktree")?,
             keep_worktree: optional_bool(object, "keepWorktree")?,
+            branch_name: optional_string(object, "branchName")?,
             max_steps: optional_positive_u64(object, "maxSteps")?
                 .map(u32::try_from)
                 .transpose()
@@ -343,20 +360,48 @@ pub fn resolve_session(
         &mut clamped,
     )?;
 
+    let mut branch_name = options.branch_name.clone();
+    if let Some(branch) = branch_name.as_deref() {
+        validate_branch_name(branch).map_err(|err| {
+            AcpError::Options(format!("`branchName` '{branch}' is invalid: {err}"))
+        })?;
+    }
+
+    // Opt-in reuse of an already linked worktree (for example one T3 Code created for
+    // `isolation: "worktree"`): the session writes there instead of nesting a second worktree.
+    // The main checkout, a detached HEAD, and `main`/`master` never qualify.
+    let linked = if profile == PolicyProfile::Editor
+        && defaults.reuse_linked_worktree()
+        && options.use_worktree != Some(true)
+    {
+        external_linked_worktree(&cwd)?
+    } else {
+        None
+    };
+
     let (use_worktree, keep_worktree) = match profile {
-        PolicyProfile::Editor => {
-            if options.use_worktree == Some(false) {
-                return Err(AcpError::Options(
-                    "editor profile requires an isolated git worktree; in-place writes are not \
-                     reachable over ACP"
-                        .to_string(),
-                ));
+        PolicyProfile::Editor => match linked {
+            Some(linked) => {
+                if branch_name.is_none() {
+                    branch_name = Some(linked.branch);
+                }
+                (false, false)
             }
-            (
-                true,
-                options.keep_worktree.unwrap_or(defaults.keep_worktree()),
-            )
-        }
+            None => {
+                if options.use_worktree == Some(false) {
+                    return Err(AcpError::Options(
+                        "editor profile requires an isolated git worktree; in-place writes are \
+                         not reachable over ACP unless --reuse-linked-worktree reuses an existing \
+                         linked worktree on a feature branch"
+                            .to_string(),
+                    ));
+                }
+                (
+                    true,
+                    options.keep_worktree.unwrap_or(defaults.keep_worktree()),
+                )
+            }
+        },
         PolicyProfile::Scout | PolicyProfile::Verifier => {
             if options.use_worktree == Some(true) {
                 clamped.push("useWorktree".to_string());
@@ -389,6 +434,7 @@ pub fn resolve_session(
         skills: options.skills.clone(),
         use_worktree,
         keep_worktree,
+        branch_name,
         max_steps: u32::try_from(max_steps)
             .map_err(|_| AcpError::Options("`maxSteps` is out of range".to_string()))?,
         timeout_secs,
@@ -1047,6 +1093,138 @@ mod tests {
         assert!(engine.check_write(Path::new("pkg/escape.txt")).is_err());
         assert!(engine.check_write(Path::new("pkg/outside/x.txt")).is_err());
         assert!(engine.check_write(&tmp.path().join("x.txt")).is_err());
+    }
+
+    #[test]
+    fn branch_name_meta_flows_into_the_spawn_task_and_is_validated() {
+        let cwd = std::env::temp_dir();
+        let named = options(json!({ "profile": "editor", "branchName": "feat/acp-branch" }));
+        let resolved = resolve(&cwd, &named, 0).expect("ok");
+        assert_eq!(resolved.branch_name.as_deref(), Some("feat/acp-branch"));
+        assert_eq!(
+            resolved.spawn_task("go".to_string()).branch_name.as_deref(),
+            Some("feat/acp-branch")
+        );
+
+        for bad in [
+            "main",
+            "master",
+            "HEAD",
+            "head",
+            "refs/heads/main",
+            "--upload-pack=evil",
+            "feat/../main",
+            "has space",
+        ] {
+            let bad_options = options(json!({ "profile": "editor", "branchName": bad }));
+            let err = resolve(&cwd, &bad_options, 0).expect_err("branch must be rejected");
+            assert!(err.to_string().contains("branchName"), "{bad}: {err}");
+        }
+
+        let err = SessionOptions::from_meta(Some(&meta(json!({ META_KEY: { "branchName": 7 } }))))
+            .expect_err("non-string branchName must be rejected");
+        assert!(err.to_string().contains("branchName"));
+        let err = SessionOptions::from_meta(Some(&meta(json!({ META_KEY: { "branchName": "" } }))))
+            .expect_err("empty branchName must be rejected");
+        assert!(err.to_string().contains("must not be empty"));
+    }
+
+    fn reuse_defaults(reuse: bool) -> AcpDefaults {
+        AcpDefaults::new(AcpConfig {
+            default_profile: PolicyProfile::Editor,
+            max_profile: PolicyProfile::Editor,
+            reuse_linked_worktree: reuse,
+            ..AcpConfig::default()
+        })
+        .expect("defaults")
+    }
+
+    #[test]
+    fn reuse_linked_worktree_is_opt_in_and_only_for_a_linked_feature_branch() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let editor = options(json!({ "profile": "editor" }));
+        let reuse = reuse_defaults(true);
+
+        // The primary checkout has a `.git` directory: always isolated, never in place.
+        let resolved =
+            resolve_with(&repo, &editor, SessionSettings::default(), &reuse).expect("ok");
+        assert!(resolved.use_worktree);
+        let explicit_off = SessionOptions {
+            use_worktree: Some(false),
+            ..editor.clone()
+        };
+        let err = resolve_with(&repo, &explicit_off, SessionSettings::default(), &reuse)
+            .expect_err("in-place writes in the main checkout must stay rejected");
+        assert!(err.to_string().contains("isolated git worktree"), "{err}");
+
+        // Free the primary branch so a linked worktree can hold it.
+        let primary = git_branch(&repo);
+        git(&repo, &["checkout", "--quiet", "--detach"]);
+        let on_main = tmp.path().join("on-main");
+        git(
+            &repo,
+            &["worktree", "add", "--quiet", &path_arg(&on_main), &primary],
+        );
+        let resolved =
+            resolve_with(&on_main, &editor, SessionSettings::default(), &reuse).expect("ok");
+        assert!(
+            resolved.use_worktree,
+            "a linked worktree on the primary branch must not be reused"
+        );
+
+        // A linked worktree on a feature branch is reused in place, and binds its branch.
+        let linked = tmp.path().join("linked");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/external",
+                &path_arg(&linked),
+            ],
+        );
+        let resolved =
+            resolve_with(&linked, &editor, SessionSettings::default(), &reuse).expect("ok");
+        assert!(!resolved.use_worktree);
+        assert!(!resolved.keep_worktree);
+        assert_eq!(resolved.branch_name.as_deref(), Some("feat/external"));
+
+        // An explicit branchName stays the publish target, and useWorktree=true still nests.
+        let explicit = options(json!({ "profile": "editor", "branchName": "feat/publish" }));
+        let resolved =
+            resolve_with(&linked, &explicit, SessionSettings::default(), &reuse).expect("ok");
+        assert!(!resolved.use_worktree);
+        assert_eq!(resolved.branch_name.as_deref(), Some("feat/publish"));
+        let nested = options(json!({ "profile": "editor", "useWorktree": true }));
+        let resolved =
+            resolve_with(&linked, &nested, SessionSettings::default(), &reuse).expect("ok");
+        assert!(resolved.use_worktree);
+
+        // Without the opt-in the linked worktree still gets its own nested worktree.
+        let no_reuse = reuse_defaults(false);
+        let resolved =
+            resolve_with(&linked, &editor, SessionSettings::default(), &no_reuse).expect("ok");
+        assert!(resolved.use_worktree);
+    }
+
+    fn path_arg(path: &Path) -> String {
+        path.to_str().expect("utf8 path").to_string()
+    }
+
+    fn git_branch(dir: &Path) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .output()
+            .expect("run git");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     #[test]

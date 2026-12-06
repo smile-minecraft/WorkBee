@@ -78,6 +78,9 @@ struct ObservedRun {
     work_id: Option<String>,
     project_id: Option<String>,
     tags: workbee_core::Tags,
+    working_dir: PathBuf,
+    worktree_path: Option<PathBuf>,
+    branch_name: Option<String>,
 }
 
 /// Deterministic runner: `hold` blocks until cancelled, anything else completes.
@@ -124,6 +127,9 @@ impl ScriptedRunner {
                 work_id: task.work_id.clone(),
                 project_id: task.project_id.clone(),
                 tags: task.tags.clone(),
+                working_dir: task.working_dir.clone(),
+                worktree_path: task.worktree_path.clone(),
+                branch_name: task.branch_name.clone(),
             });
         self.started.notify_one();
     }
@@ -192,12 +198,13 @@ impl SessionRunner for ScriptedRunner {
             });
         }
         if task.prompt == EDIT_FILES {
-            let worktree = task
+            // An isolated editor turn runs in its worktree; a reused linked worktree runs in place.
+            let dir = task
                 .worktree_path
                 .as_deref()
-                .expect("an editor turn runs in a worktree");
-            std::fs::write(worktree.join("README.md"), "edited\n").expect("edit readme");
-            std::fs::write(worktree.join("NOTE.md"), "new\n").expect("add note");
+                .unwrap_or(task.working_dir.as_path());
+            std::fs::write(dir.join("README.md"), "edited\n").expect("edit readme");
+            std::fs::write(dir.join("NOTE.md"), "new\n").expect("add note");
         }
         // Long enough for the ACP layer to observe the running state, short enough for tests.
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -757,14 +764,119 @@ async fn editor_session_runs_in_a_worktree_and_reports_it() {
     let branch = telemetry["branchName"]
         .as_str()
         .unwrap_or_else(|| panic!("editor telemetry must report a branch: {telemetry}"));
+    // The branch is derived from the session id only; external work ids never leak into it.
     assert!(
-        branch.starts_with("workbee/work-demo-"),
+        branch.starts_with("workbee/sess_"),
         "unexpected branch {branch}"
+    );
+    assert!(
+        !branch.contains("work-demo"),
+        "the work id must not leak into the pushed branch: {branch}"
     );
     assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
 
     // No subagents were advertised, so none may be streamed.
     assert!(subagent_updates(&sink.take()).is_empty());
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn editor_session_reuses_an_external_linked_worktree_in_place() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    // A linked worktree on a feature branch, as an external orchestrator creates it.
+    let linked = harness.tmp.path().join("linked");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat/external",
+            linked.to_str().expect("utf8 linked path"),
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git worktree add failed");
+    let canonical_cwd = std::fs::canonicalize(&linked).expect("canonical linked");
+
+    let runner = Arc::clone(&harness.runner);
+    let defaults = AcpDefaults::new(AcpConfig {
+        reuse_linked_worktree: true,
+        ..AcpConfig::default()
+    })
+    .expect("defaults");
+    let agent = harness.agent_with(defaults);
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+
+    let meta = workbee_meta(json!({
+        "profile": "editor",
+        "scopePaths": ["README.md"],
+    }));
+    let cwd = canonical_cwd.clone();
+    let script_runner = Arc::clone(&runner);
+    let response = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd).meta(meta))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::Text(TextContent::new(EDIT_FILES))],
+            ));
+            script_runner.wait_started().await;
+            pending.block_task().await
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let observed = runner.observed_run();
+    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
+    assert!(
+        !observed.limits.use_worktree,
+        "the linked worktree is reused instead of nesting another one"
+    );
+    assert!(!observed.limits.keep_worktree);
+    assert_eq!(observed.working_dir, canonical_cwd);
+    assert_eq!(
+        observed.worktree_path, None,
+        "no second worktree may be nested inside the reused one"
+    );
+    assert_eq!(observed.branch_name.as_deref(), Some("feat/external"));
+
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["branchName"], json!("feat/external"));
+    assert!(
+        telemetry.get("worktreePath").is_none(),
+        "a reused worktree is not broker-managed: {telemetry}"
+    );
+    // The scripted runner edited the reused worktree in place …
+    assert_eq!(
+        std::fs::read_to_string(linked.join("README.md")).expect("read readme"),
+        "edited\n"
+    );
+    assert!(linked.join("NOTE.md").is_file());
+    // … and the external worktree survives the session.
+    assert!(linked.is_dir(), "an external worktree is never removed");
 
     harness.stop().await;
 }

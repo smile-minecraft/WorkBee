@@ -580,7 +580,11 @@ async fn batch_spawn_returns_immediately_and_status_waits_for_all() {
     let worktree = PathBuf::from(editor["worktreePath"].as_str().expect("editor worktree"));
     assert!(worktree.is_dir(), "worktree must exist right after spawn");
     let branch = editor["branchName"].as_str().expect("editor branch");
-    assert!(branch.starts_with("workbee/W-edit-sess_"), "{branch}");
+    assert!(branch.starts_with("workbee/sess_"), "{branch}");
+    assert!(
+        !branch.contains("W-edit"),
+        "external workId must not leak into branch: {branch}"
+    );
 
     let ids = session_ids(&spawned);
     let status = harness

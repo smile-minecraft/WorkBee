@@ -120,7 +120,7 @@ impl BuiltinTool {
                 "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
             }
             Self::PublishPr => {
-                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, baseBranch?: string, draft?: boolean }): Promise<any>"
+                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<any>"
             }
         }
     }

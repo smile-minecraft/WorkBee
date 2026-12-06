@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod branch;
 pub mod budget;
 pub mod config;
 pub mod error;
@@ -18,6 +19,9 @@ pub mod tags;
 pub mod telemetry;
 pub mod transcript;
 
+pub use branch::{
+    BranchNameError, is_protected_branch, validate_branch_name, validate_branch_syntax,
+};
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
     AcpConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides, LimitsConfig, LoadedConfig,

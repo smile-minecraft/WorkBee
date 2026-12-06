@@ -1035,24 +1035,11 @@ pub fn salvage_request_id(line: &str) -> Option<u64> {
 }
 
 /// Derives a deterministic git branch name for a session worktree.
-pub fn worktree_branch_name(work_id: Option<&str>, session_id: &str) -> String {
-    let sanitized = work_id.map(|raw| {
-        raw.chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
-    });
-    match sanitized {
-        Some(prefix) if !prefix.is_empty() => format!("workbee/{prefix}-{session_id}"),
-        _ => format!("workbee/{session_id}"),
-    }
+///
+/// The branch is `workbee/<sessionId>` and deliberately carries no external work or project id:
+/// it is pushed to a remote, where internal tracking identifiers do not belong.
+pub fn worktree_branch_name(session_id: &str) -> String {
+    format!("workbee/{session_id}")
 }
 
 /// Hashes canonical tool arguments into the `canonical_args_hash` cache-key component.
@@ -1184,16 +1171,12 @@ mod tests {
     }
 
     #[test]
-    fn branch_names_are_derived_deterministically() {
-        assert_eq!(
-            worktree_branch_name(Some("W-123"), "sess_01J"),
-            "workbee/W-123-sess_01J"
-        );
-        assert_eq!(
-            worktree_branch_name(Some("W/1 23"), "sess_01J"),
-            "workbee/W-1-23-sess_01J"
-        );
-        assert_eq!(worktree_branch_name(None, "sess_01J"), "workbee/sess_01J");
+    fn branch_names_are_derived_from_the_session_only() {
+        assert_eq!(worktree_branch_name("sess_01J"), "workbee/sess_01J");
+        // External work ids never leak into a branch name that is pushed to a remote.
+        let name = worktree_branch_name("sess_01J");
+        assert!(!name.contains("W-123"));
+        assert!(!name.contains("work-"));
     }
 
     #[test]
