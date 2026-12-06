@@ -1,0 +1,681 @@
+//! Operator commands that talk to the broker: `broker`, `ps`, `cancel`, `run`, `logs`, `config`.
+//!
+//! These run on the operator's terminal, outside any ACP or MCP stream, so they may print freely.
+//! Read-only views (`ps`, `broker status`, `status`) never start a daemon: they report "not
+//! running" instead, so looking at the swarm cannot change it.
+
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use workbee_broker::protocol::{
+    BrokerInfoResult, CallerKind, CancelSessionParams, Event, ListSessionsParams, SessionStatus,
+    ShutdownParams, SpawnSessionParams, SpawnTask, SubscribeEventsParams,
+};
+use workbee_broker::{BrokerClient, BrokerError, local_caller};
+use workbee_core::{PolicyProfile, StopReason};
+
+use crate::context::RuntimeContext;
+
+/// Prints `err` as a `workbee:` diagnostic and returns a failing exit code.
+pub fn fail(err: impl std::fmt::Display) -> ExitCode {
+    eprintln!("workbee: {err}");
+    ExitCode::FAILURE
+}
+
+/// Runs `future` on a small current-thread runtime (operator commands are short-lived).
+pub fn block_on<F: std::future::Future>(future: F) -> std::io::Result<F::Output> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future))
+}
+
+/// Connects to a running broker without starting one. `Ok(None)` means none is running.
+pub async fn connect_existing(
+    context: &RuntimeContext,
+) -> Result<Option<BrokerClient>, BrokerError> {
+    match BrokerClient::connect(&context.runtime()).await {
+        Ok(client) => Ok(Some(client)),
+        Err(BrokerError::NotRunning) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn print_json(value: &impl Serialize) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(err),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// broker
+
+/// `workbee broker <action>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerAction {
+    Status { json: bool },
+    Start,
+    Stop { force: bool },
+    Restart { force: bool },
+}
+
+/// Runs `workbee broker <action>`.
+pub fn broker(action: BrokerAction) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
+        Err(err) => return fail(format!("configuration error: {err}")),
+    };
+    match block_on(broker_async(&context, action)) {
+        Ok(code) => code,
+        Err(err) => fail(err),
+    }
+}
+
+async fn broker_async(context: &RuntimeContext, action: BrokerAction) -> ExitCode {
+    match action {
+        BrokerAction::Status { json } => match connect_existing(context).await {
+            Ok(Some(mut client)) => match client.broker_info().await {
+                Ok(info) if json => print_json(&info),
+                Ok(info) => {
+                    print_broker_info(context, &info);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => fail(err),
+            },
+            Ok(None) if json => print_json(&serde_json::json!({ "running": false })),
+            Ok(None) => {
+                println!(
+                    "workbee broker: not running (socket {}); clients start it on demand",
+                    context.runtime().socket_path().display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(err),
+        },
+        BrokerAction::Start => start(context).await,
+        BrokerAction::Stop { force } => match stop(context, force).await {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => fail(err),
+        },
+        BrokerAction::Restart { force } => match stop(context, force).await {
+            Ok(_) => start(context).await,
+            Err(err) => fail(err),
+        },
+    }
+}
+
+async fn start(context: &RuntimeContext) -> ExitCode {
+    let launcher = match context.launcher() {
+        Ok(launcher) => launcher,
+        Err(err) => return fail(err),
+    };
+    match launcher.connect_or_spawn().await {
+        Ok(mut client) => match client.broker_info().await {
+            Ok(info) => {
+                println!(
+                    "workbee broker: running (pid {}, v{})",
+                    info.pid, info.version
+                );
+                if info.llm.is_none() {
+                    println!(
+                        "workbee broker: no [llm] endpoint is configured; sessions will report \
+                         runner_unavailable (see `workbee doctor`)"
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(err),
+        },
+        Err(err) => fail(err),
+    }
+}
+
+/// Stops the running broker; returns whether one was running.
+async fn stop(context: &RuntimeContext, force: bool) -> Result<bool, BrokerError> {
+    let Some(mut client) = connect_existing(context).await? else {
+        println!("workbee broker: not running");
+        return Ok(false);
+    };
+    let result = client.shutdown(ShutdownParams { force }).await?;
+    if !result.cancelled.is_empty() {
+        println!(
+            "workbee broker: cancelled {} active session(s)",
+            result.cancelled.len()
+        );
+    }
+    // Wait for the socket to disappear so a following `start` cannot reach the old daemon.
+    let socket = context.runtime().socket_path();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while socket.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("workbee broker: stopped (pid {})", result.pid);
+    Ok(true)
+}
+
+fn print_broker_info(context: &RuntimeContext, info: &BrokerInfoResult) {
+    println!("workbee broker: running");
+    println!("  pid: {}   version: {}", info.pid, info.version);
+    println!("  started: {}", info.started_at.to_rfc3339());
+    println!(
+        "  data_dir: {} ({:?})",
+        info.data_dir.display(),
+        info.data_dir_status
+    );
+    if let Some(log) = &info.log_file {
+        println!("  log: {}", log.display());
+    }
+    match &info.llm {
+        Some(llm) => {
+            for endpoint in &llm.endpoints {
+                println!(
+                    "  llm[{}]: {} @ {} (key {})",
+                    profile_name(endpoint.profile),
+                    endpoint.model,
+                    endpoint.base_url,
+                    endpoint.api_key
+                );
+            }
+        }
+        None => println!("  llm: not configured (sessions report runner_unavailable)"),
+    }
+    println!(
+        "  sessions: {} active, {} retained   queue: io {}/{}  exec {}/{}  ram free {:.0}%{}",
+        info.active_sessions,
+        info.retained_sessions,
+        info.queue.io.in_use,
+        info.queue.io.limit,
+        info.queue.exec.in_use,
+        info.queue.exec.limit,
+        info.ram_free_ratio * 100.0,
+        if info.ram_throttled {
+            " (throttled)"
+        } else {
+            ""
+        }
+    );
+    match info.daily_tokens.budget {
+        Some(budget) => println!(
+            "  tokens today: {} of {} budget",
+            info.daily_tokens.used, budget
+        ),
+        None => println!("  tokens today: {}", info.daily_tokens.used),
+    }
+    if let Some(idle) = info.idle_timeout_secs {
+        println!("  idle exit: after {idle}s without clients or sessions");
+    }
+    match &info.config_fingerprint {
+        Some(fingerprint) if *fingerprint == context.fingerprint() => {
+            println!("  config: matches this shell's configuration");
+        }
+        _ => println!(
+            "  config: DIFFERS from this shell's configuration; run `workbee broker restart`"
+        ),
+    }
+}
+
+pub fn profile_name(profile: PolicyProfile) -> &'static str {
+    match profile {
+        PolicyProfile::Scout => "scout",
+        PolicyProfile::Verifier => "verifier",
+        PolicyProfile::Editor => "editor",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ps / cancel
+
+/// Runs `workbee ps`.
+pub fn ps(all: bool, json: bool) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
+        Err(err) => return fail(format!("configuration error: {err}")),
+    };
+    let listed = block_on(async {
+        match connect_existing(&context).await? {
+            Some(mut client) => client
+                .list_sessions(ListSessionsParams {
+                    include_finished: all,
+                })
+                .await
+                .map(|list| Some(list.sessions)),
+            None => Ok(None),
+        }
+    });
+    let sessions = match listed {
+        Ok(Ok(Some(sessions))) => sessions,
+        Ok(Ok(None)) => {
+            if json {
+                return print_json(&Vec::<SessionStatus>::new());
+            }
+            println!("workbee: broker not running; no bees");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Err(err)) => return fail(err),
+        Err(err) => return fail(err),
+    };
+    if json {
+        return print_json(&sessions);
+    }
+    if sessions.is_empty() {
+        println!("no {}bees", if all { "" } else { "active " });
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:<30} {:<9} {:<8} {:>7} {:>7}  {:<18} {:<14} PROMPT",
+        "SESSION", "STATE", "PROFILE", "STEPS", "AGE", "CALLER", "WORK"
+    );
+    for session in &sessions {
+        println!(
+            "{:<30} {:<9} {:<8} {:>7} {:>7}  {:<18} {:<14} {}",
+            session.session_id,
+            crate::status::state_label(session),
+            profile_name(session.profile),
+            format!("{}/{}", session.steps, session.max_steps),
+            crate::status::human_duration(session.elapsed_ms),
+            clip(
+                &session
+                    .caller
+                    .as_ref()
+                    .map(|caller| caller.display_name())
+                    .unwrap_or_else(|| "-".to_string()),
+                18
+            ),
+            clip(session.work_id.as_deref().unwrap_or("-"), 14),
+            clip(session.prompt_preview.as_deref().unwrap_or(""), 60),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Shortens `text` to `max` characters with an ellipsis.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Runs `workbee cancel`.
+pub fn cancel(session_ids: Vec<String>, cleanup_worktrees: bool) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
+        Err(err) => return fail(format!("configuration error: {err}")),
+    };
+    let result = block_on(async {
+        let Some(mut client) = connect_existing(&context).await? else {
+            return Err(BrokerError::NotRunning);
+        };
+        client
+            .cancel_session(CancelSessionParams {
+                session_ids,
+                cleanup_worktrees,
+            })
+            .await
+    });
+    match result {
+        Ok(Ok(result)) => {
+            let mut code = ExitCode::SUCCESS;
+            for outcome in result.cancellations {
+                let verb = if outcome.cancelled {
+                    "cancelled"
+                } else {
+                    code = ExitCode::FAILURE;
+                    "not running"
+                };
+                print!("{}: {verb}", outcome.session_id);
+                if outcome.worktree_removed == Some(true) {
+                    print!(", worktree removed");
+                }
+                if let Some(error) = outcome.error {
+                    print!(" ({error})");
+                }
+                println!();
+            }
+            code
+        }
+        Ok(Err(err)) => fail(err),
+        Err(err) => fail(err),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// run
+
+/// Options of `workbee run`.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub prompt: String,
+    pub cwd: Option<PathBuf>,
+    pub profile: PolicyProfile,
+    pub scope_paths: Vec<String>,
+    pub work_id: Option<String>,
+    pub project_id: Option<String>,
+    pub model: Option<String>,
+    pub keep_worktree: bool,
+    pub max_steps: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub caller: Option<String>,
+    pub json: bool,
+}
+
+/// Runs `workbee run`: spawns one bee, streams its progress to stderr, prints the result.
+pub fn run(options: RunOptions) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
+        Err(err) => return fail(format!("configuration error: {err}")),
+    };
+    let prompt = if options.prompt == "-" {
+        let mut buffer = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut buffer) {
+            return fail(err);
+        }
+        buffer
+    } else {
+        options.prompt.clone()
+    };
+    if prompt.trim().is_empty() {
+        return fail("the prompt is empty");
+    }
+    let cwd = match options.cwd.clone().map_or_else(std::env::current_dir, Ok) {
+        Ok(cwd) => match cwd.canonicalize() {
+            Ok(cwd) => cwd,
+            Err(err) => return fail(format!("{}: {err}", cwd.display())),
+        },
+        Err(err) => return fail(err),
+    };
+    let editor = options.profile == PolicyProfile::Editor;
+    let task = SpawnTask {
+        project_id: options.project_id.clone(),
+        work_id: options.work_id.clone(),
+        cwd,
+        profile: Some(options.profile),
+        scope_paths: options.scope_paths.clone(),
+        prompt,
+        model: options.model.clone(),
+        skills: Vec::new(),
+        acceptance: Vec::new(),
+        use_worktree: editor.then_some(true),
+        keep_worktree: editor.then_some(options.keep_worktree),
+        max_steps: options.max_steps,
+        timeout_secs: options.timeout_secs,
+        max_context_tokens: None,
+        branch_name: None,
+        tags: workbee_core::Tags::new(),
+        caller: Some(local_caller(
+            CallerKind::Cli,
+            Some("workbee run".to_string()),
+            Some(env!("CARGO_PKG_VERSION").to_string()),
+            options.caller.clone(),
+        )),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => return fail(err),
+    };
+    match runtime.block_on(run_async(&context, task, options.json)) {
+        Ok(status) => {
+            if status.stop_reason == Some(StopReason::Completed) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => fail(err),
+    }
+}
+
+async fn run_async(
+    context: &RuntimeContext,
+    task: SpawnTask,
+    json: bool,
+) -> Result<SessionStatus, BrokerError> {
+    let launcher = context
+        .launcher()
+        .map_err(|err| BrokerError::SpawnFailed(err.to_string()))?;
+    let mut events = launcher.connect_or_spawn().await?;
+    events
+        .subscribe_events(SubscribeEventsParams::default())
+        .await?;
+    let mut control = launcher.connect_or_spawn().await?;
+    let spawned = control.spawn_session(SpawnSessionParams { task }).await?;
+    let session_id = spawned.session_id.clone();
+    let progress = std::io::stderr().is_terminal() || !json;
+    eprintln!(
+        "workbee run: {session_id} ({}){}",
+        profile_name(spawned.effective_limits.profile),
+        spawned
+            .worktree_path
+            .as_ref()
+            .map(|path| format!(" in {}", path.display()))
+            .unwrap_or_default()
+    );
+
+    let finished = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("workbee run: cancelling {session_id}");
+                control
+                    .cancel_session(CancelSessionParams {
+                        session_ids: vec![session_id.clone()],
+                        cleanup_worktrees: false,
+                    })
+                    .await?;
+            }
+            frame = events.next_event() => {
+                match frame?.event {
+                    Event::AgentProgress(step) if step.session_id == session_id && progress => {
+                        eprintln!("  [{:>2}] {:<12} {}", step.step, step.phase, step.message);
+                    }
+                    Event::SessionUpdate(status)
+                        if status.session_id == session_id && status.state.is_finished() =>
+                    {
+                        break *status;
+                    }
+                    Event::BrokerShutdown(_) => return Err(BrokerError::NotRunning),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&finished).map_err(BrokerError::from)?
+        );
+    } else {
+        if let Some(summary) = finished.summary.as_deref() {
+            println!("{summary}");
+        }
+        let tokens = finished
+            .telemetry_summary
+            .as_ref()
+            .map(|t| t.tokens.input + t.tokens.output)
+            .unwrap_or(0);
+        eprintln!(
+            "workbee run: {} after {} steps, {} tokens, {}",
+            finished
+                .stop_reason
+                .map(|reason| format!("{reason:?}").to_lowercase())
+                .unwrap_or_else(|| "finished".to_string()),
+            finished.steps,
+            tokens,
+            crate::status::human_duration(finished.elapsed_ms)
+        );
+        if let (Some(path), Some(branch)) = (&finished.worktree_path, &finished.branch_name) {
+            eprintln!(
+                "workbee run: changes kept in {} (branch {branch})",
+                path.display()
+            );
+        }
+    }
+    Ok(finished)
+}
+
+// ---------------------------------------------------------------------------------------------
+// logs
+
+/// Runs `workbee logs`.
+pub fn logs(lines: usize, follow: bool) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
+        Err(err) => return fail(format!("configuration error: {err}")),
+    };
+    let path = context.layout().broker_log_path();
+    match print_tail(&path, lines) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && follow => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "workbee: no broker log yet at {} (the broker has not run with this data_dir)",
+                path.display()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => return fail(format!("{}: {err}", path.display())),
+    }
+    if follow {
+        follow_file(&path);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_tail(path: &Path, lines: usize) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    let mut out = std::io::stdout().lock();
+    for line in &all[start..] {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+/// Follows `path` like `tail -F`, reopening it after rotation.
+fn follow_file(path: &Path) -> ! {
+    let mut offset = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() < offset {
+            offset = 0; // rotated
+        }
+        if meta.len() == offset {
+            continue;
+        }
+        if let Ok(mut file) = std::fs::File::open(path)
+            && file.seek(SeekFrom::Start(offset)).is_ok()
+        {
+            let mut chunk = String::new();
+            if file.read_to_string(&mut chunk).is_ok() {
+                print!("{chunk}");
+                let _ = std::io::stdout().flush();
+                offset += chunk.len() as u64;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// config
+
+/// `workbee config <action>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigAction {
+    Show { json: bool },
+    Path,
+    Validate,
+}
+
+/// Runs `workbee config <action>`.
+pub fn config(action: ConfigAction) -> ExitCode {
+    let context = RuntimeContext::load(None);
+    match action {
+        ConfigAction::Path => {
+            let env = workbee_core::EnvOverrides::from_process_env();
+            match workbee_core::WorkbeeConfig::load_with_env(&env) {
+                Ok(loaded) => match loaded.config_path {
+                    Some(path) => {
+                        println!("{}", path.display());
+                        ExitCode::SUCCESS
+                    }
+                    None => fail("no configuration path could be resolved"),
+                },
+                Err(err) => fail(err),
+            }
+        }
+        ConfigAction::Validate => match context {
+            Ok(context) => {
+                println!(
+                    "workbee: {} is valid",
+                    context
+                        .config_path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "the built-in configuration".to_string())
+                );
+                if !context.config().llm.is_enabled() {
+                    println!("workbee: note: [llm] base_url is not set, so no session can run");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => fail(err),
+        },
+        ConfigAction::Show { json } => {
+            let context = match context {
+                Ok(context) => context,
+                Err(err) => return fail(err),
+            };
+            if json {
+                return print_json(&serde_json::json!({
+                    "configPath": context.config_path(),
+                    "configExists": context.config_path().is_some_and(Path::exists),
+                    "envOverrides": context.env_overrides(),
+                    "dataDir": context.layout().data_dir(),
+                    "fingerprint": context.fingerprint(),
+                    "config": context.config(),
+                }));
+            }
+            let body = match toml::to_string_pretty(context.config()) {
+                Ok(body) => body,
+                Err(err) => return fail(err),
+            };
+            match context.config_path() {
+                Some(path) if path.exists() => println!("# source: {}", path.display()),
+                Some(path) => println!(
+                    "# source: built-in defaults ({} does not exist)",
+                    path.display()
+                ),
+                None => println!("# source: built-in defaults"),
+            }
+            if !context.env_overrides().is_empty() {
+                println!(
+                    "# overridden by environment: {}",
+                    context.env_overrides().join(", ")
+                );
+            }
+            println!(
+                "# data_dir in use: {}",
+                context.layout().data_dir().display()
+            );
+            println!("# fingerprint: {}", context.fingerprint());
+            print!("{body}");
+            ExitCode::SUCCESS
+        }
+    }
+}

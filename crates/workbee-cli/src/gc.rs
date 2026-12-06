@@ -16,8 +16,13 @@ use workbee_core::{CoreError, StorageLayout};
 use crate::context::RuntimeContext;
 
 /// Totals reported by one `workbee gc` run.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GcSummary {
+    /// `true` when nothing was removed and the totals are what a real run would reclaim.
+    pub dry_run: bool,
+    /// Live sessions whose worktrees and spills were left alone.
+    pub protected_sessions: usize,
     /// Stale worktrees removed.
     pub worktrees_removed: usize,
     /// Bytes reclaimed from worktrees.
@@ -53,43 +58,82 @@ impl GcSummary {
 }
 
 /// Runs `workbee gc` against the process environment.
-pub fn run() -> ExitCode {
-    match RuntimeContext::load(None) {
-        Ok(context) => match collect(&context.layout().clone(), Utc::now()) {
-            Ok(summary) => {
-                print_summary(&summary);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("workbee: gc failed: {err}");
-                ExitCode::FAILURE
-            }
-        },
+///
+/// Sessions a running broker still reports as live are protected, so `gc` is safe to run while
+/// bees work.
+pub fn run(dry_run: bool, json: bool) -> ExitCode {
+    let context = match RuntimeContext::load(None) {
+        Ok(context) => context,
         Err(err) => {
             eprintln!("workbee: configuration error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let live = crate::files::live_sessions(&context);
+    match collect_with(context.layout(), Utc::now(), &live, dry_run) {
+        Ok(summary) => {
+            if json {
+                match serde_json::to_string_pretty(&summary) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("workbee: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print_summary(&summary);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("workbee: gc failed: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// Collects every bounded garbage class and reports the totals.
+/// Collects every bounded garbage class and reports the totals (no live sessions protected).
+#[cfg(test)]
 pub fn collect(layout: &StorageLayout, now: chrono::DateTime<Utc>) -> Result<GcSummary, GcError> {
+    collect_with(layout, now, &BTreeSet::new(), false)
+}
+
+/// Collects (or, with `dry_run`, only measures) every garbage class, skipping `live` sessions.
+pub fn collect_with(
+    layout: &StorageLayout,
+    now: chrono::DateTime<Utc>,
+    live: &BTreeSet<String>,
+    dry_run: bool,
+) -> Result<GcSummary, GcError> {
     // `share_build_caches` only shapes the environment injected into *new* worktrees, so it has no
     // effect on reclamation; keep the broker default.
     let manager = WorktreeManager::new(layout, true);
-    // `workbee gc` runs with no live broker sessions, so nothing is protected.
-    let live = BTreeSet::new();
-    let worktrees = manager
-        .gc_stale(layout, now, &live)
-        .map_err(GcError::Broker)?;
+    let worktrees = if dry_run {
+        let plan = manager
+            .plan_stale(layout, now, live)
+            .map_err(GcError::Broker)?;
+        (plan.len(), plan.iter().map(|(_, _, bytes)| bytes).sum())
+    } else {
+        let report = manager
+            .gc_stale(layout, now, live)
+            .map_err(GcError::Broker)?;
+        (report.removed_paths.len(), report.reclaimed_bytes)
+    };
 
-    let spills = collect_spills(layout)?;
-    let transcripts = layout.gc_transcripts(now).map_err(GcError::Core)?;
+    let spills = collect_spills(layout, live, dry_run)?;
+    let transcripts = if dry_run {
+        layout.plan_transcript_gc(now)
+    } else {
+        layout.gc_transcripts(now)
+    }
+    .map_err(GcError::Core)?;
     let telemetry = telemetry_state(layout, now)?;
 
     Ok(GcSummary {
-        worktrees_removed: worktrees.removed_paths.len(),
-        worktree_bytes: worktrees.reclaimed_bytes,
+        dry_run,
+        protected_sessions: live.len(),
+        worktrees_removed: worktrees.0,
+        worktree_bytes: worktrees.1,
         spill_dirs_removed: spills.0,
         spill_bytes: spills.1,
         transcripts_removed: transcripts.removed_files,
@@ -104,11 +148,16 @@ pub fn collect(layout: &StorageLayout, now: chrono::DateTime<Utc>) -> Result<GcS
     })
 }
 
-/// Removes every `<data_dir>/spills/<sessionId>/` directory and totals their bytes.
+/// Removes every `<data_dir>/spills/<sessionId>/` directory of a session that is not live and
+/// totals their bytes.
 ///
 /// Spills belong to a single session and are removed by their guard on a clean exit, so anything
 /// still on disk after the owning session is gone is leaked by definition.
-fn collect_spills(layout: &StorageLayout) -> Result<(usize, u64), GcError> {
+fn collect_spills(
+    layout: &StorageLayout,
+    live: &BTreeSet<String>,
+    dry_run: bool,
+) -> Result<(usize, u64), GcError> {
     let root = layout.spills_dir();
     if !root.exists() {
         return Ok((0, 0));
@@ -128,11 +177,20 @@ fn collect_spills(layout: &StorageLayout) -> Result<(usize, u64), GcError> {
         if !path.is_dir() {
             continue;
         }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| live.contains(name))
+        {
+            continue;
+        }
         let size = directory_size(&path);
-        std::fs::remove_dir_all(&path).map_err(|source| GcError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        if !dry_run {
+            std::fs::remove_dir_all(&path).map_err(|source| GcError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
         removed += 1;
         bytes += size;
     }
@@ -204,8 +262,19 @@ fn directory_size(path: &Path) -> u64 {
 }
 
 fn print_summary(summary: &GcSummary) {
+    let verb = if summary.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+    if summary.protected_sessions > 0 {
+        println!(
+            "workbee gc: left {} live session(s) alone",
+            summary.protected_sessions
+        );
+    }
     println!(
-        "workbee gc: removed {} worktrees ({}), {} spill dirs ({}), {} transcripts ({})",
+        "workbee gc: {verb} {} worktrees ({}), {} spill dirs ({}), {} transcripts ({})",
         summary.worktrees_removed,
         human_bytes(summary.worktree_bytes),
         summary.spill_dirs_removed,
@@ -214,7 +283,12 @@ fn print_summary(summary: &GcSummary) {
         human_bytes(summary.transcript_bytes),
     );
     println!(
-        "workbee gc: reclaimed {} across {} entries",
+        "workbee gc: {} {} across {} entries",
+        if summary.dry_run {
+            "would reclaim"
+        } else {
+            "reclaimed"
+        },
         human_bytes(summary.reclaimed_bytes()),
         summary.removed_entries()
     );

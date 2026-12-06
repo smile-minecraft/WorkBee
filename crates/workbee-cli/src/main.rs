@@ -1,9 +1,10 @@
-//! `workbee`: one executable, four modes.
+//! `workbee`: one executable for agents and for the operator.
 //!
 //! - no arguments: ACP v1 over stdio ([`serve::run_acp`]),
 //! - `mcp`: Orchestrator MCP over stdio ([`serve::run_mcp`]),
 //! - `--broker`: the local UDS resource broker daemon ([`broker_daemon::run`]),
-//! - `init` / `doctor` / `gc`: operator commands.
+//! - operator commands: `status` (TUI), `ps`, `run`, `cancel`, `logs`, `broker`, `config`,
+//!   `worktrees`, `transcripts`, `usage`, `init`, `doctor`, `gc`, `completions`.
 //!
 //! Every client mode reaches the broker through the same self-exec spawner, so the single
 //! published binary is enough to run the whole swarm.
@@ -11,15 +12,19 @@
 mod broker_daemon;
 mod context;
 mod doctor;
+mod files;
 mod gc;
 mod init;
 mod logging;
+mod ops;
 mod serve;
+mod status;
+mod tui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use workbee_acp::AcpOverrides;
 use workbee_core::PolicyProfile;
 
@@ -28,11 +33,13 @@ use workbee_core::PolicyProfile;
     name = "workbee",
     version,
     about = "Lightweight single-binary Rust ACP/MCP swarm subagent harness",
-    long_about = "A headless ACP v1 agent and Orchestrator MCP server for dispatching concurrent \
-                  subagents onto a shared local resource broker.\n\n\
+    long_about = "An ACP v1 agent and Orchestrator MCP server for dispatching concurrent \
+                  subagents onto a shared local resource broker, plus the commands to run, \
+                  watch and manage that swarm.\n\n\
                   Running `workbee` with no arguments serves ACP v1 over stdin/stdout; `workbee \
                   mcp` serves the four-tool orchestrator surface; both start the broker on demand \
-                  by re-executing this same executable with `--broker`."
+                  by re-executing this same executable with `--broker`. `workbee status` shows \
+                  which orchestrator summoned which bees and what each one is working on."
 )]
 struct Cli {
     /// Run as the local Unix Domain Socket resource broker daemon.
@@ -125,6 +132,124 @@ impl Cli {
 enum Commands {
     /// Run the thin Orchestrator MCP server over stdio.
     Mcp,
+    /// Show the swarm: which orchestrator summoned which bees, and what each works on.
+    ///
+    /// Opens an interactive tree (broker → caller → work → bee) on a terminal; prints a text tree
+    /// otherwise. Never starts a broker.
+    Status {
+        /// Include finished bees still retained by the broker.
+        #[arg(long, short)]
+        all: bool,
+        /// Print the text tree instead of opening the TUI.
+        #[arg(long, conflicts_with_all = ["json", "mermaid", "html"])]
+        text: bool,
+        /// Print the snapshot as JSON.
+        #[arg(long, conflicts_with_all = ["mermaid", "html"])]
+        json: bool,
+        /// Print a Mermaid flowchart.
+        #[arg(long, conflicts_with = "html")]
+        mermaid: bool,
+        /// Write an HTML page that renders the Mermaid diagram (default `<data_dir>/status.html`).
+        #[arg(long, value_name = "PATH", num_args = 0..=1)]
+        html: Option<Option<PathBuf>>,
+        /// Open the HTML page in the browser (implies `--html`).
+        #[arg(long)]
+        open: bool,
+    },
+    /// List bees in a table.
+    Ps {
+        /// Include finished bees still retained by the broker.
+        #[arg(long, short)]
+        all: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one bee from the terminal and print its result.
+    Run {
+        /// Task for the bee; `-` reads it from stdin.
+        prompt: String,
+        /// Repository the bee works on (default: the current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Policy profile.
+        #[arg(long, value_enum, default_value = "scout")]
+        profile: ProfileFlag,
+        /// Glob the editor may write (repeatable).
+        #[arg(long = "scope", value_name = "GLOB")]
+        scope_paths: Vec<String>,
+        /// External work id recorded in telemetry.
+        #[arg(long)]
+        work_id: Option<String>,
+        /// External project id recorded in telemetry.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Keep the editor worktree so the changes can be reviewed and merged.
+        #[arg(long)]
+        keep_worktree: bool,
+        /// Step ceiling (clamped to config.toml).
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Timeout in seconds (clamped to config.toml).
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Label shown as the caller in `workbee status`.
+        #[arg(long)]
+        caller: Option<String>,
+        /// Print the final session status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel running bees.
+    Cancel {
+        /// Session ids (`sess_...`).
+        #[arg(required = true)]
+        session_ids: Vec<String>,
+        /// Also remove their worktrees.
+        #[arg(long)]
+        cleanup: bool,
+    },
+    /// Print the broker log (`<data_dir>/logs/broker.log`).
+    Logs {
+        /// Number of trailing lines.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Keep printing new lines.
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Inspect or control the broker daemon.
+    Broker {
+        #[command(subcommand)]
+        action: BrokerCommand,
+    },
+    /// Show, locate or validate config.toml.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Manage worktrees kept by editor bees.
+    Worktrees {
+        #[command(subcommand)]
+        action: WorktreeCommand,
+    },
+    /// Read persisted session transcripts.
+    Transcripts {
+        #[command(subcommand)]
+        action: TranscriptCommand,
+    },
+    /// Tokens and estimated cost per day and model, from telemetry.jsonl.
+    Usage {
+        /// Days to include, counting today.
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Write config.toml and prepare the data directory.
     Init {
         /// Data directory to use instead of `~/.workbee`.
@@ -136,11 +261,107 @@ enum Commands {
         /// Replace an existing config.toml instead of refusing to touch it.
         #[arg(long)]
         force: bool,
+        /// OpenAI-compatible base URL for `[llm] base_url`.
+        #[arg(long)]
+        llm_base_url: Option<String>,
+        /// Model for `[llm] model`.
+        #[arg(long)]
+        llm_model: Option<String>,
+        /// Environment variable holding the API key (`[llm] api_key_env`).
+        #[arg(long)]
+        llm_api_key_env: Option<String>,
+        /// Never prompt, even on a terminal.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
-    /// Diagnose the host: sandbox backend, git, rg, config, and data directory.
-    Doctor,
+    /// Diagnose the host: sandbox, git, rg, config, data directory, LLM endpoint, broker.
+    Doctor {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// Skip the network probe of the LLM endpoint.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Reclaim stale worktrees, spills, transcripts, and report telemetry rotation state.
-    Gc,
+    Gc {
+        /// Report what would be removed without removing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a shell completion script.
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrokerCommand {
+    /// Show pid, version, endpoints, queue, budget, and whether its config matches yours.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the daemon if it is not running.
+    Start,
+    /// Stop the daemon; refuses while bees run unless `--force` cancels them.
+    Stop {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop and start again, picking up config.toml changes.
+    Restart {
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the effective configuration, its source and environment overrides.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the config.toml path.
+    Path,
+    /// Parse and validate config.toml; exits non-zero on errors.
+    Validate,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeCommand {
+    /// List kept worktrees.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what a bee changed, including uncommitted edits.
+    Diff {
+        session_id: String,
+        /// Only print the diffstat.
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Remove a kept worktree (refused while the bee is still running).
+    Drop { session_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum TranscriptCommand {
+    /// List persisted transcripts.
+    List,
+    /// Print one session's transcript.
+    Show {
+        session_id: String,
+        /// Print the system prefix and untruncated tool output.
+        #[arg(long)]
+        full: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -155,9 +376,116 @@ fn main() -> ExitCode {
     match cli.command {
         None => run_async(serve::run_acp(cli.acp_overrides())),
         Some(Commands::Mcp) => run_async(serve::run_mcp()),
-        Some(Commands::Init { data_dir, force }) => init::run(data_dir, force),
-        Some(Commands::Doctor) => doctor::run(),
-        Some(Commands::Gc) => gc::run(),
+        Some(Commands::Status {
+            all,
+            text,
+            json,
+            mermaid,
+            html,
+            open,
+        }) => {
+            let format = if json {
+                status::StatusFormat::Json
+            } else if mermaid {
+                status::StatusFormat::Mermaid
+            } else if html.is_some() || open {
+                status::StatusFormat::Html {
+                    path: html.flatten(),
+                    open,
+                }
+            } else if text {
+                status::StatusFormat::Text
+            } else {
+                status::StatusFormat::Auto
+            };
+            status::run(format, all)
+        }
+        Some(Commands::Ps { all, json }) => ops::ps(all, json),
+        Some(Commands::Run {
+            prompt,
+            cwd,
+            profile,
+            scope_paths,
+            work_id,
+            project_id,
+            model,
+            keep_worktree,
+            max_steps,
+            timeout,
+            caller,
+            json,
+        }) => ops::run(ops::RunOptions {
+            prompt,
+            cwd,
+            profile: profile.into(),
+            scope_paths,
+            work_id,
+            project_id,
+            model,
+            keep_worktree,
+            max_steps,
+            timeout_secs: timeout,
+            caller,
+            json,
+        }),
+        Some(Commands::Cancel {
+            session_ids,
+            cleanup,
+        }) => ops::cancel(session_ids, cleanup),
+        Some(Commands::Logs { lines, follow }) => ops::logs(lines, follow),
+        Some(Commands::Broker { action }) => ops::broker(match action {
+            BrokerCommand::Status { json } => ops::BrokerAction::Status { json },
+            BrokerCommand::Start => ops::BrokerAction::Start,
+            BrokerCommand::Stop { force } => ops::BrokerAction::Stop { force },
+            BrokerCommand::Restart { force } => ops::BrokerAction::Restart { force },
+        }),
+        Some(Commands::Config { action }) => ops::config(match action {
+            ConfigCommand::Show { json } => ops::ConfigAction::Show { json },
+            ConfigCommand::Path => ops::ConfigAction::Path,
+            ConfigCommand::Validate => ops::ConfigAction::Validate,
+        }),
+        Some(Commands::Worktrees { action }) => files::worktrees(match action {
+            WorktreeCommand::List { json } => files::WorktreeAction::List { json },
+            WorktreeCommand::Diff { session_id, stat } => {
+                files::WorktreeAction::Diff { session_id, stat }
+            }
+            WorktreeCommand::Drop { session_id } => files::WorktreeAction::Drop { session_id },
+        }),
+        Some(Commands::Transcripts { action }) => files::transcripts(match action {
+            TranscriptCommand::List => files::TranscriptAction::List,
+            TranscriptCommand::Show { session_id, full } => {
+                files::TranscriptAction::Show { session_id, full }
+            }
+        }),
+        Some(Commands::Usage { days, json }) => files::usage(days, json),
+        Some(Commands::Init {
+            data_dir,
+            force,
+            llm_base_url,
+            llm_model,
+            llm_api_key_env,
+            yes,
+        }) => init::run(
+            data_dir,
+            force,
+            init::LlmSetup {
+                base_url: llm_base_url,
+                model: llm_model,
+                api_key_env: llm_api_key_env,
+            },
+            !yes,
+        ),
+        Some(Commands::Doctor { json, offline }) => doctor::run(json, offline),
+        Some(Commands::Gc { dry_run, json }) => gc::run(dry_run, json),
+        Some(Commands::Completions { shell }) => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "workbee",
+                &mut std::io::stdout(),
+            );
+            ExitCode::SUCCESS
+        }
     }
 }
 

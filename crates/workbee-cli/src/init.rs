@@ -5,6 +5,7 @@
 //! The `data_dir` is validated through [`StorageLayout::resolve`] *before* anything is created, so
 //! an unmounted external volume cannot produce directories on the system disk.
 
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,9 +27,101 @@ pub struct InitOutcome {
     pub ephemeral_fallback: bool,
 }
 
+/// `[llm]` values given to `workbee init`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LlmSetup {
+    /// `[llm] base_url`.
+    pub base_url: Option<String>,
+    /// `[llm] model`.
+    pub model: Option<String>,
+    /// `[llm] api_key_env`.
+    pub api_key_env: Option<String>,
+}
+
+impl LlmSetup {
+    /// Asks for missing values on a terminal. Empty answers keep the defaults; the API key itself
+    /// is never asked for, only the name of the variable that holds it.
+    fn prompt_missing(mut self, env: &EnvOverrides) -> std::io::Result<Self> {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut ask = |question: &str, default: Option<&str>| -> std::io::Result<Option<String>> {
+            match default {
+                Some(default) => eprint!("{question} [{default}]: "),
+                None => eprint!("{question}: "),
+            }
+            std::io::stderr().flush()?;
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            let answer = line.trim();
+            Ok(if answer.is_empty() {
+                default.map(str::to_string)
+            } else {
+                Some(answer.to_string())
+            })
+        };
+        eprintln!("workbee init: the LLM endpoint bees talk to (OpenAI-compatible /v1 API).");
+        if self.base_url.is_none() {
+            self.base_url = ask(
+                "  base URL, e.g. http://127.0.0.1:4000/v1 (empty to set later)",
+                env.llm_base_url.as_deref(),
+            )?;
+        }
+        if self.base_url.is_some() {
+            if self.model.is_none() {
+                self.model = ask(
+                    "  model",
+                    Some(
+                        env.llm_model
+                            .as_deref()
+                            .unwrap_or(workbee_core::DEFAULT_LLM_MODEL),
+                    ),
+                )?;
+            }
+            if self.api_key_env.is_none() {
+                self.api_key_env = ask(
+                    "  environment variable holding the API key",
+                    Some(workbee_core::ENV_WORKBEE_LLM_API_KEY),
+                )?;
+            }
+        }
+        Ok(self)
+    }
+
+    fn apply(&self, config: &mut WorkbeeConfig) {
+        if let Some(url) = &self.base_url {
+            config.llm.base_url = Some(url.trim().to_string());
+        }
+        if let Some(model) = &self.model {
+            config.llm.model = model.trim().to_string();
+        }
+        if let Some(name) = &self.api_key_env {
+            config.llm.api_key_env = Some(name.trim().to_string());
+        }
+    }
+}
+
 /// Runs `workbee init` against the process environment.
-pub fn run(data_dir: Option<PathBuf>, force: bool) -> ExitCode {
-    match initialise(&EnvOverrides::from_process_env(), data_dir, force) {
+///
+/// `interactive` allows prompting for the LLM endpoint when stdin and stderr are terminals.
+pub fn run(data_dir: Option<PathBuf>, force: bool, llm: LlmSetup, interactive: bool) -> ExitCode {
+    let env = EnvOverrides::from_process_env();
+    let llm = if interactive
+        && llm.base_url.is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+    {
+        match llm.prompt_missing(&env) {
+            Ok(llm) => llm,
+            Err(err) => {
+                eprintln!("workbee: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        llm
+    };
+    let has_llm = llm.base_url.is_some();
+    match initialise_with_llm(&env, data_dir, force, &llm) {
         Ok(outcome) => {
             if outcome.replaced_existing {
                 println!(
@@ -49,6 +142,13 @@ pub fn run(data_dir: Option<PathBuf>, force: bool) -> ExitCode {
             } else {
                 println!("workbee: data_dir is {}", outcome.data_dir.display());
             }
+            if !has_llm {
+                println!(
+                    "workbee: no LLM endpoint configured yet; set [llm] base_url in {} \
+                     (or re-run with --llm-base-url) before spawning bees",
+                    outcome.config_path.display()
+                );
+            }
             println!("workbee: run `workbee doctor` to verify the host");
             ExitCode::SUCCESS
         }
@@ -63,12 +163,23 @@ pub fn run(data_dir: Option<PathBuf>, force: bool) -> ExitCode {
 ///
 /// `env` is injected so tests can point the command at a throwaway home directory without touching
 /// the real one.
+#[cfg(test)]
 pub fn initialise(
     env: &EnvOverrides,
     data_dir: Option<PathBuf>,
     force: bool,
 ) -> Result<InitOutcome, InitError> {
-    initialise_with_checker(env, data_dir, force, &SystemMountChecker)
+    initialise_with_llm(env, data_dir, force, &LlmSetup::default())
+}
+
+/// [`initialise`] that also writes `[llm]` values.
+pub fn initialise_with_llm(
+    env: &EnvOverrides,
+    data_dir: Option<PathBuf>,
+    force: bool,
+    llm: &LlmSetup,
+) -> Result<InitOutcome, InitError> {
+    initialise_with_checker(env, data_dir, force, llm, &SystemMountChecker)
 }
 
 /// Same as [`initialise`], with an injected mount checker.
@@ -80,12 +191,15 @@ fn initialise_with_checker(
     env: &EnvOverrides,
     data_dir: Option<PathBuf>,
     force: bool,
+    llm: &LlmSetup,
     checker: &dyn MountChecker,
 ) -> Result<InitOutcome, InitError> {
     let home = env.home_dir.as_deref().ok_or(InitError::MissingHomeDir)?;
     let config_path = resolve_config_path(env, home)?;
 
-    let config = WorkbeeConfig::default();
+    let mut config = WorkbeeConfig::default();
+    llm.apply(&mut config);
+    config.validate().map_err(InitError::Core)?;
     let requested = data_dir.unwrap_or_else(|| default_data_dir(env, home));
     // Validate before writing: an unmounted `/Volumes/...` path must fail without creating the
     // config file or any directory.
@@ -103,7 +217,6 @@ fn initialise_with_checker(
         return Err(InitError::ConfigExists(config_path));
     }
 
-    let mut config = config;
     config.storage.data_dir = Some(layout.data_dir().to_path_buf());
     write_config(&config_path, &config)?;
     layout.ensure_dirs().map_err(InitError::Core)?;
@@ -165,6 +278,15 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
          # (--default-profile, --max-profile, --scope-to-cwd, --keep-worktree) override it per\n\
          # registration. For editor turns over a generic client, set scope_to_cwd and\n\
          # keep_worktree to true so writes are allowed under the cwd and survive the turn.\n\
+         # carry_turns replays that many earlier turns into a follow-up prompt (0 disables).\n\
+         #\n\
+         # [llm] is the OpenAI-compatible endpoint bees talk to. Without base_url no session can\n\
+         # run. The key is never stored here: name an environment variable (api_key_env), a 0600\n\
+         # file (api_key_file) or a command (api_key_command = [\"security\", ...]). Add\n\
+         # [llm.profiles.editor] (or scout/verifier) to route a profile to another model, and\n\
+         # [llm.pricing] for cost estimates in `workbee usage`. WORKBEE_LLM_BASE_URL and\n\
+         # WORKBEE_LLM_MODEL still override the file. After editing, run\n\
+         # `workbee broker restart` so the shared daemon picks the change up.\n\
          {body}"
     ))
 }
@@ -277,6 +399,7 @@ mod tests {
             &env_for(&home),
             Some(requested.clone()),
             false,
+            &LlmSetup::default(),
             &NeverMounted,
         )
         .expect_err("an unmounted volume must fail");
@@ -374,5 +497,47 @@ mod tests {
         ] {
             assert!(dir.is_dir(), "{} must exist", dir.display());
         }
+    }
+
+    #[test]
+    fn llm_settings_are_written_and_load_back_as_the_runner_endpoint() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let env = env_for(&home);
+        let llm = LlmSetup {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: Some("fast-coder".to_string()),
+            api_key_env: Some("MY_GATEWAY_KEY".to_string()),
+        };
+        let outcome =
+            initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
+        let raw = std::fs::read_to_string(&outcome.config_path).expect("config");
+        assert!(raw.contains("[llm]"), "{raw}");
+        assert!(
+            raw.contains("base_url = \"http://127.0.0.1:4000/v1\""),
+            "{raw}"
+        );
+
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("reload");
+        let endpoint = loaded
+            .config
+            .llm
+            .resolve(workbee_core::PolicyProfile::Scout, Some(&home))
+            .expect("endpoint");
+        assert_eq!(endpoint.model, "fast-coder");
+        assert_eq!(
+            endpoint.api_key,
+            workbee_core::ApiKeySource::Env {
+                name: "MY_GATEWAY_KEY".to_string()
+            }
+        );
+
+        let bad = LlmSetup {
+            base_url: Some("localhost:4000".to_string()),
+            ..LlmSetup::default()
+        };
+        let err = initialise_with_llm(&env, Some(tmp.path().join("data")), true, &bad)
+            .expect_err("a malformed URL is rejected before writing");
+        assert!(err.to_string().contains("base_url"), "{err}");
     }
 }

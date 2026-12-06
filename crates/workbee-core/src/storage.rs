@@ -263,16 +263,27 @@ impl StorageLayout {
 
     /// Runs transcript GC using the configured `transcripts_max_mb` and `transcripts_max_days`.
     pub fn gc_transcripts(&self, now: DateTime<Utc>) -> Result<GcReport, CoreError> {
-        let max_bytes = self
-            .retention
-            .transcripts_max_mb
-            .saturating_mul(1024 * 1024);
-        let max_age = Duration::from_secs(
-            self.retention
-                .transcripts_max_days
-                .saturating_mul(24 * 60 * 60),
-        );
+        let (max_bytes, max_age) = self.transcript_limits();
         self.gc_transcripts_with_limits(max_bytes, max_age, now)
+    }
+
+    /// Reports what [`Self::gc_transcripts`] would remove, without removing anything.
+    pub fn plan_transcript_gc(&self, now: DateTime<Utc>) -> Result<GcReport, CoreError> {
+        let (max_bytes, max_age) = self.transcript_limits();
+        self.transcript_gc(max_bytes, max_age, now, false)
+    }
+
+    fn transcript_limits(&self) -> (u64, Duration) {
+        (
+            self.retention
+                .transcripts_max_mb
+                .saturating_mul(1024 * 1024),
+            Duration::from_secs(
+                self.retention
+                    .transcripts_max_days
+                    .saturating_mul(24 * 60 * 60),
+            ),
+        )
     }
 
     /// Runs transcript GC with explicit byte and age ceilings (useful for tests).
@@ -281,6 +292,16 @@ impl StorageLayout {
         max_bytes: u64,
         max_age: Duration,
         now: DateTime<Utc>,
+    ) -> Result<GcReport, CoreError> {
+        self.transcript_gc(max_bytes, max_age, now, true)
+    }
+
+    fn transcript_gc(
+        &self,
+        max_bytes: u64,
+        max_age: Duration,
+        now: DateTime<Utc>,
+        delete: bool,
     ) -> Result<GcReport, CoreError> {
         let dir = self.transcripts_dir();
         if !dir.exists() {
@@ -321,10 +342,12 @@ impl StorageLayout {
         for (path, size, modified) in entries {
             let age = now_sys.duration_since(modified).unwrap_or(Duration::ZERO);
             if age > max_age {
-                std::fs::remove_file(&path).map_err(|source| CoreError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
+                if delete {
+                    std::fs::remove_file(&path).map_err(|source| CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                }
                 report.removed_files += 1;
                 report.reclaimed_bytes += size;
                 report.removed_paths.push(path);
@@ -341,10 +364,12 @@ impl StorageLayout {
             if total_bytes <= max_bytes {
                 break;
             }
-            std::fs::remove_file(&path).map_err(|source| CoreError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            if delete {
+                std::fs::remove_file(&path).map_err(|source| CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
             total_bytes = total_bytes.saturating_sub(size);
             report.removed_files += 1;
             report.reclaimed_bytes += size;

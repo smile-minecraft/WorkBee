@@ -62,7 +62,7 @@ const CARRIED_PROMPT_CHARS: usize = 1_000;
 /// Longest result text replayed per earlier turn.
 const CARRIED_RESULT_CHARS: usize = 2_000;
 
-/// Prepends earlier turns to `prompt` so a follow-up has the conversation's context.
+/// Appends earlier turns to `prompt` so a follow-up has the conversation's context.
 ///
 /// Each broker session starts from a fresh frozen prefix, so the history travels in the dynamic
 /// task text and never disturbs the shared KV-cache prefix.
@@ -77,8 +77,10 @@ fn with_history(history: &std::collections::VecDeque<(String, String)>, prompt: 
         }
         clipped
     };
-    let mut out = String::from(
-        "Earlier turns of this conversation, oldest first. Use them only as context.\n",
+    // The current request comes first so the model (and operator views, which show the first
+    // line) see what this turn is about; earlier turns follow as reference material.
+    let mut out = format!(
+        "{prompt}\n\n---\nEarlier turns of this conversation, oldest first, for context only:\n"
     );
     for (index, (request, result)) in history.iter().enumerate() {
         let turn = index + 1;
@@ -88,8 +90,6 @@ fn with_history(history: &std::collections::VecDeque<(String, String)>, prompt: 
             clip(result, CARRIED_RESULT_CHARS)
         ));
     }
-    out.push_str("\n[current request]\n");
-    out.push_str(prompt);
     out
 }
 
@@ -768,5 +768,19 @@ mod tests {
             state.set_config(&session, ConfigChange::Budget(Budget::Deep)),
             Err(AcpError::PromptInProgress(_))
         ));
+    }
+
+    #[test]
+    fn follow_ups_lead_with_the_current_request_and_keep_only_carried_turns() {
+        let mut history = std::collections::VecDeque::new();
+        assert_eq!(with_history(&history, "first"), "first");
+        history.push_back(("first".to_string(), "x".repeat(CARRIED_RESULT_CHARS + 50)));
+        let prompt = with_history(&history, "second");
+        assert!(prompt.starts_with("second\n\n---\n"), "{prompt}");
+        assert!(prompt.contains("[turn 1 request]\nfirst\n"), "{prompt}");
+        assert!(
+            prompt.ends_with(" …\n"),
+            "long results are clipped: {prompt}"
+        );
     }
 }

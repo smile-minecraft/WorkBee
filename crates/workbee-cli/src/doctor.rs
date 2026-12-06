@@ -8,13 +8,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use workbee_core::{CoreError, StorageLayout};
+use serde::Serialize;
+use workbee_broker::protocol::BrokerInfoResult;
+use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
+use workbee_core::{CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout};
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
 use crate::context::RuntimeContext;
 
 /// Severity of one diagnostic check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Level {
     /// The host satisfies the requirement.
     Ok,
@@ -44,7 +48,7 @@ impl Level {
 }
 
 /// One line of the diagnostic report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     /// Short name of the checked subsystem.
     pub name: &'static str,
@@ -55,7 +59,7 @@ pub struct Check {
 }
 
 /// Complete diagnostic report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Checks in reporting order.
     pub checks: Vec<Check>,
@@ -89,11 +93,24 @@ pub trait HostProbe: std::fmt::Debug {
 
     /// Returns the executable a self-exec broker spawner would launch.
     fn current_executable(&self) -> Result<PathBuf, String>;
+
+    /// Reads the key and lists models of one endpoint; `None` means the probe was skipped.
+    fn probe_llm(&self, _endpoint: &ResolvedLlmEndpoint) -> Option<Result<ProbeReport, String>> {
+        None
+    }
+
+    /// Reads `broker_info` from a running daemon without starting one (`Ok(None)`: not running).
+    fn broker_info(&self, _runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
+        Ok(None)
+    }
 }
 
 /// Real probe that inspects the host it runs on.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SystemProbe;
+pub struct SystemProbe {
+    /// Skip network probes of the LLM endpoint.
+    pub offline: bool,
+}
 
 impl HostProbe for SystemProbe {
     fn sandbox_capabilities(&self) -> SandboxCapabilities {
@@ -123,6 +140,38 @@ impl HostProbe for SystemProbe {
     fn current_executable(&self) -> Result<PathBuf, String> {
         std::env::current_exe().map_err(|err| err.to_string())
     }
+
+    fn probe_llm(&self, endpoint: &ResolvedLlmEndpoint) -> Option<Result<ProbeReport, String>> {
+        if self.offline {
+            return None;
+        }
+        let mut config = LlmClientConfig::from_resolved(endpoint);
+        // A doctor run should answer quickly even when the endpoint hangs.
+        config.stream_idle_timeout = config
+            .stream_idle_timeout
+            .min(std::time::Duration::from_secs(10));
+        let result = crate::ops::block_on(async move {
+            LlmClient::new(config)
+                .map_err(|err| err.to_string())?
+                .probe()
+                .await
+                .map_err(|err| err.to_string())
+        });
+        Some(result.unwrap_or_else(|err| Err(err.to_string())))
+    }
+
+    fn broker_info(&self, runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
+        let runtime = runtime.clone();
+        crate::ops::block_on(async move {
+            match workbee_broker::BrokerClient::connect(&runtime).await {
+                Ok(mut client) => client.broker_info().await.map(Some),
+                Err(workbee_broker::BrokerError::NotRunning) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+    }
 }
 
 /// The configuration and storage the other checks need, or the error that prevented loading them.
@@ -135,6 +184,12 @@ pub struct LoadedHostState {
     pub config_path: Option<PathBuf>,
     /// Validated storage layout.
     pub layout: StorageLayout,
+    /// `[llm]` section after environment overrides.
+    pub llm: LlmConfig,
+    /// Fingerprint of this shell's effective configuration.
+    pub fingerprint: String,
+    /// Runtime directory of the broker socket.
+    pub runtime: RuntimePaths,
 }
 
 impl From<RuntimeContext> for LoadedHostState {
@@ -142,14 +197,30 @@ impl From<RuntimeContext> for LoadedHostState {
         Self {
             config_path: context.config_path().map(Path::to_path_buf),
             layout: context.layout().clone(),
+            llm: context.config().llm.clone(),
+            fingerprint: context.fingerprint(),
+            runtime: context.runtime(),
         }
     }
 }
 
 /// Runs `workbee doctor` against the real host.
-pub fn run() -> ExitCode {
+pub fn run(json: bool, offline: bool) -> ExitCode {
     let loaded: LoadedHost = RuntimeContext::load(None).map(LoadedHostState::from);
-    let report = diagnose(&SystemProbe, &loaded);
+    let report = diagnose(&SystemProbe { offline }, &loaded);
+    if json {
+        let body = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "level": report.level(),
+            "checks": report.checks,
+        });
+        match serde_json::to_string_pretty(&body) {
+            Ok(text) => println!("{text}"),
+            Err(err) => eprintln!("workbee: {err}"),
+        }
+        return report.exit_code();
+    }
     println!("workbee doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
     println!(
@@ -192,6 +263,8 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
         Ok(state) => {
             checks.push(config_check(state.config_path.as_deref()));
             checks.push(storage_check(&state.layout));
+            checks.extend(llm_checks(probe, &state.llm));
+            checks.push(broker_check(probe, state));
         }
         Err(err) => {
             checks.push(Check {
@@ -203,6 +276,142 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
     }
 
     Report { checks }
+}
+
+/// One check per distinct endpoint: the key source, reachability and whether the model is listed.
+fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
+    if !llm.is_enabled() {
+        return vec![Check {
+            name: "llm",
+            level: Level::Fail,
+            detail: "no [llm] base_url is configured (nor WORKBEE_LLM_BASE_URL), so every bee \
+                     reports runner_unavailable; set it with `workbee init --force \
+                     --llm-base-url ...` or edit config.toml"
+                .to_string(),
+        }];
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut seen: Vec<(String, String, String)> = Vec::new();
+    let mut checks = Vec::new();
+    for profile in [
+        PolicyProfile::Scout,
+        PolicyProfile::Verifier,
+        PolicyProfile::Editor,
+    ] {
+        let name = crate::ops::profile_name(profile);
+        let Some(endpoint) = llm.resolve(profile, home.as_deref()) else {
+            checks.push(Check {
+                name: "llm",
+                level: Level::Warn,
+                detail: format!("{name}: no endpoint, so {name} bees cannot run"),
+            });
+            continue;
+        };
+        let key = (
+            endpoint.base_url.clone(),
+            endpoint.model.clone(),
+            endpoint.api_key.describe(),
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let target = format!(
+            "{} @ {} (key {})",
+            endpoint.model,
+            endpoint.base_url,
+            endpoint.api_key.describe()
+        );
+        let check = match probe.probe_llm(&endpoint) {
+            None => Check {
+                name: "llm",
+                level: Level::Ok,
+                detail: format!("{target}: configured; endpoint not probed (--offline)"),
+            },
+            Some(Err(err)) => Check {
+                name: "llm",
+                level: Level::Fail,
+                detail: format!("{target}: {err}"),
+            },
+            Some(Ok(report)) => {
+                let key_note = if report.key_found {
+                    "key found"
+                } else {
+                    "no key found (requests are sent unauthenticated)"
+                };
+                match report.model_listed {
+                    Some(true) | None => Check {
+                        name: "llm",
+                        level: if report.key_found || !endpoint.require_api_key {
+                            Level::Ok
+                        } else {
+                            Level::Fail
+                        },
+                        detail: format!("{target}: reachable, {key_note}"),
+                    },
+                    Some(false) => Check {
+                        name: "llm",
+                        level: Level::Warn,
+                        detail: format!(
+                            "{target}: reachable, {key_note}, but the endpoint does not list \
+                             model {} ({} models listed)",
+                            endpoint.model,
+                            report.models.len()
+                        ),
+                    },
+                }
+            }
+        };
+        checks.push(check);
+    }
+    checks
+}
+
+/// Whether a daemon is running and whether it loaded this shell's configuration.
+fn broker_check(probe: &dyn HostProbe, state: &LoadedHostState) -> Check {
+    match probe.broker_info(&state.runtime) {
+        Ok(None) => Check {
+            name: "broker",
+            level: Level::Ok,
+            detail: "not running; ACP/MCP clients start it on demand".to_string(),
+        },
+        Ok(Some(info)) if info.config_fingerprint.as_deref() != Some(&state.fingerprint) => Check {
+            name: "broker",
+            level: Level::Warn,
+            detail: format!(
+                "pid {} runs with a different configuration than this shell; \
+                 `workbee broker restart` applies config.toml",
+                info.pid
+            ),
+        },
+        Ok(Some(info)) if info.version != env!("CARGO_PKG_VERSION") => Check {
+            name: "broker",
+            level: Level::Warn,
+            detail: format!(
+                "pid {} is workbee {} but this binary is {}; `workbee broker restart`",
+                info.pid,
+                info.version,
+                env!("CARGO_PKG_VERSION")
+            ),
+        },
+        Ok(Some(info)) => Check {
+            name: "broker",
+            level: Level::Ok,
+            detail: format!(
+                "pid {} running, {} active session(s), log {}",
+                info.pid,
+                info.active_sessions,
+                info.log_file
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+        },
+        Err(err) => Check {
+            name: "broker",
+            level: Level::Warn,
+            detail: format!("socket present but the broker did not answer: {err}"),
+        },
+    }
 }
 
 const REQUIRED_GIT: &str = "worktrees and repository inspection need it";
@@ -399,7 +608,121 @@ mod tests {
         LoadedHostState {
             config_path: Some(data_dir.join("config.toml")),
             layout,
+            llm: configured_llm(),
+            fingerprint: "blake3:shell".to_string(),
+            runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         }
+    }
+
+    fn configured_llm() -> LlmConfig {
+        LlmConfig {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: "fast".to_string(),
+            ..LlmConfig::default()
+        }
+    }
+
+    #[derive(Debug)]
+    struct EndpointProbe {
+        llm: Result<ProbeReport, String>,
+        broker_fingerprint: Option<&'static str>,
+    }
+
+    impl HostProbe for EndpointProbe {
+        fn sandbox_capabilities(&self) -> SandboxCapabilities {
+            FakeProbe::healthy().capabilities
+        }
+        fn command_version(&self, program: &str) -> Result<String, String> {
+            FakeProbe::healthy().command_version(program)
+        }
+        fn current_executable(&self) -> Result<PathBuf, String> {
+            Ok(PathBuf::from("/usr/local/bin/workbee"))
+        }
+        fn probe_llm(
+            &self,
+            _endpoint: &ResolvedLlmEndpoint,
+        ) -> Option<Result<ProbeReport, String>> {
+            Some(self.llm.clone())
+        }
+        fn broker_info(&self, _runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
+            Ok(self.broker_fingerprint.map(|fingerprint| {
+                serde_json::from_value(serde_json::json!({
+                    "protocolVersion": 1, "pid": 77, "dataDir": "/d", "dataDirStatus": "ready",
+                    "dataDirEphemeral": false, "ramFreeRatio": 0.5, "minFreeRamRatio": 0.2,
+                    "ramThrottled": false,
+                    "queue": {"io": {"limit": 1, "inUse": 0, "available": 1},
+                              "exec": {"limit": 1, "inUse": 0, "available": 1},
+                              "ramThrottled": false, "ramFreeRatio": 0.5},
+                    "activeSessions": 0, "retainedSessions": 0, "allowedProfiles": [],
+                    "allowedPresets": [],
+                    "cache": {"entries": 0, "bytes": 0, "capacityBytes": 0, "hits": 0, "misses": 0, "evictions": 0},
+                    "worktrees": {"root": "/w", "shareBuildCaches": true, "staleTtlMins": 60, "retained": 0},
+                    "startedAt": "2026-12-06T00:00:00Z",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "configFingerprint": fingerprint,
+                }))
+                .expect("broker info")
+            }))
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_llm_is_a_blocking_failure() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig::default();
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let check = find(&report, "llm");
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.detail.contains("runner_unavailable"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_llm_probe_and_broker_fingerprint_are_reported() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let state = || Ok(state_at(tmp.path().to_path_buf()));
+        let reachable = EndpointProbe {
+            llm: Ok(ProbeReport {
+                key_found: true,
+                models: vec!["fast".to_string()],
+                model_listed: Some(true),
+            }),
+            broker_fingerprint: Some("blake3:shell"),
+        };
+        let report = diagnose(&reachable, &state());
+        assert_eq!(find(&report, "llm").level, Level::Ok);
+        assert_eq!(find(&report, "broker").level, Level::Ok);
+
+        let unknown_model = EndpointProbe {
+            llm: Ok(ProbeReport {
+                key_found: true,
+                models: vec!["other".to_string()],
+                model_listed: Some(false),
+            }),
+            broker_fingerprint: Some("blake3:someone-else"),
+        };
+        let report = diagnose(&unknown_model, &state());
+        assert_eq!(find(&report, "llm").level, Level::Warn);
+        let broker = find(&report, "broker");
+        assert_eq!(broker.level, Level::Warn);
+        assert!(
+            broker.detail.contains("broker restart"),
+            "{}",
+            broker.detail
+        );
+
+        let down = EndpointProbe {
+            llm: Err("LLM request failed: connection refused".to_string()),
+            broker_fingerprint: None,
+        };
+        let report = diagnose(&down, &state());
+        assert_eq!(find(&report, "llm").level, Level::Fail);
+        assert!(find(&report, "broker").detail.contains("not running"));
     }
 
     fn find<'a>(report: &'a Report, name: &str) -> &'a Check {
@@ -482,6 +805,9 @@ mod tests {
         let loaded = Ok(LoadedHostState {
             config_path: None,
             layout,
+            llm: configured_llm(),
+            fingerprint: String::new(),
+            runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         });
         let report = diagnose(&FakeProbe::healthy(), &loaded);
         let check = find(&report, "data_dir");

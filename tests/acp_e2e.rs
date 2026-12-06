@@ -1754,7 +1754,7 @@ async fn prompt_directives_set_tracking_narrow_scope_and_never_reach_the_model()
     // Tracking persists; the per-turn scope narrowing and skills do not. The follow-up replays
     // the first turn (`[acp] carry_turns`) without its directive.
     assert!(
-        turn2.prompt.ends_with("[current request]\nNow add a test."),
+        turn2.prompt.starts_with("Now add a test.\n\n---\n"),
         "{}",
         turn2.prompt
     );
