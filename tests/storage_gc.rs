@@ -380,6 +380,7 @@ fn frozen_prefix_consistency_and_policy_guard_end_to_end() {
         work_id: None,
         profile: PolicyProfile::Scout,
         scope_paths: Vec::new(),
+        allowed_presets: Vec::new(),
         worktree_path: repo.path().to_path_buf(),
         skills,
         objective: "Inspect repo".to_string(),

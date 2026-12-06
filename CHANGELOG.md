@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`[limits] preset_timeout_secs`** (default `300`). The ceiling for one `tools.runPreset` command, cut to the time left in the session. Existing `config.toml` files load unchanged.
+- Bees see which presets they may run: the task message lists them in an `allowed_presets:` line and `search_tools` types the `tools.runPreset` `preset` argument as the union of the allowed names.
+
+### Fixed
+
+- `tools.runPreset` was cut off after at most 10 seconds (the `execute_code` sandbox budget, under a hardcoded 30-second preset cap), so `cargo check` or `cargo test` on a large workspace always timed out. Waiting for a preset no longer counts against the sandbox budget.
+- A preset outside the allowlist (an empty name or a guess such as `__list__`) ended the whole session with `policy_denied`. It now returns an error listing the allowed presets and the model can retry; three such denials in a row still stop the session. Path, scope and sensitive-file denials still stop the session at once.
+
 ## 0.1.4 - 2026-12-06
 
 ### Added

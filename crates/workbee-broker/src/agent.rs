@@ -24,10 +24,10 @@ use workbee_codemode::{
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
     MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
-    PrefixCheckResult, PrefixHashGuard, RulesSource, RunTelemetry, SessionSpillGuard, StopReason,
-    TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole, TranscriptWriter,
-    WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash, generate_run_id,
-    load_explicit_skills, load_project_rules, resolve_and_validate_path,
+    PrefixCheckResult, PrefixHashGuard, PresetAllowlist, RulesSource, RunTelemetry,
+    SessionSpillGuard, StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole,
+    TranscriptWriter, WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash,
+    generate_run_id, load_explicit_skills, load_project_rules, resolve_and_validate_path,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
@@ -377,6 +377,14 @@ impl AgentLoopRunner {
             work_id: task.work_id.clone(),
             profile: task.limits.profile,
             scope_paths: task.scope_paths.clone(),
+            allowed_presets: PresetAllowlist::for_profile(
+                task.limits.profile,
+                &self.config.workbee.presets,
+            )
+            .allowed_presets()
+            .iter()
+            .cloned()
+            .collect(),
             worktree_path: task
                 .worktree_path
                 .clone()
@@ -443,7 +451,10 @@ impl AgentLoopRunner {
             env: task.env.clone(),
             skill_dirs: self.config.workbee.rules.skill_dirs.clone(),
             home_dir: self.config.home_dir.clone(),
-            timeout: Duration::from_secs(task.limits.timeout_secs.max(1)),
+            preset_timeout: Duration::from_secs(
+                self.config.workbee.limits.preset_timeout_secs.max(1),
+            ),
+            session_deadline: deadline,
         });
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
         let llm_config = self
@@ -530,6 +541,7 @@ impl AgentLoopRunner {
             noop: NoOpGuard::default(),
             breaker: workbee_core::LoopBreaker::default(),
             policy_denies: 0,
+            consecutive_preset_denies: 0,
             compaction_count: 0,
             compacted: false,
             max_steps_requested: false,
@@ -585,6 +597,8 @@ struct AgentSession {
     noop: NoOpGuard,
     breaker: workbee_core::LoopBreaker,
     policy_denies: u32,
+    /// Preset denials since the last successful tool call; see [`MAX_CONSECUTIVE_PRESET_DENIES`].
+    consecutive_preset_denies: u32,
     compaction_count: u32,
     compacted: bool,
     max_steps_requested: bool,
@@ -688,6 +702,7 @@ impl AgentSession {
                             self.meter.set_steps(steps);
                         }
                         self.breaker.record_success();
+                        self.consecutive_preset_denies = 0;
                         self.push_tool_result(&call, &output);
                         self.emit(
                             steps,
@@ -703,6 +718,21 @@ impl AgentSession {
                             stop_reason: StopReason::PolicyDenied,
                             summary: message,
                         });
+                    }
+                    Err(ToolError::PresetNotAllowed(message)) => {
+                        self.policy_denies = self.policy_denies.saturating_add(1);
+                        self.consecutive_preset_denies =
+                            self.consecutive_preset_denies.saturating_add(1);
+                        self.push_tool_result(&call, &message);
+                        if self.consecutive_preset_denies >= MAX_CONSECUTIVE_PRESET_DENIES {
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::PolicyDenied,
+                                summary: format!(
+                                    "{MAX_CONSECUTIVE_PRESET_DENIES} presets outside the allowlist in a row; last: {message}"
+                                ),
+                            });
+                        }
+                        self.emit(steps, "policy_deny", "preset outside the allowlist", None);
                     }
                     Err(ToolError::Cancelled) => {
                         return Ok(LoopDecision {
@@ -1117,9 +1147,24 @@ enum AgentError {
     },
 }
 
+/// Presets outside the allowlist tolerated in a row before the session stops with
+/// [`StopReason::PolicyDenied`]. A wrong name is a recoverable mistake (the error lists the
+/// allowed presets), but a model that keeps guessing is not converging.
+const MAX_CONSECUTIVE_PRESET_DENIES: u32 = 3;
+
+/// Timeout for one `tools.runPreset`: the configured ceiling, cut to what is left of the session.
+fn preset_timeout(ceiling: Duration, session_deadline: tokio::time::Instant) -> Duration {
+    ceiling
+        .min(session_deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .max(Duration::from_secs(1))
+}
+
 #[derive(Debug)]
 enum ToolError {
+    /// A security boundary was crossed (path escape, write outside scope); ends the session.
     Policy(String),
+    /// `tools.runPreset` named a preset outside the allowlist; the model may retry.
+    PresetNotAllowed(String),
     Cancelled,
     Preflight(String),
     Failed(String),
@@ -1129,6 +1174,7 @@ fn tool_error_from_code_mode(err: CodeModeError) -> ToolError {
     match err {
         CodeModeError::Cancelled => ToolError::Cancelled,
         CodeModeError::PolicyDenied { .. } => ToolError::Policy(err.to_string()),
+        CodeModeError::PresetNotAllowed { .. } => ToolError::PresetNotAllowed(err.to_string()),
         CodeModeError::PreflightRejected(rejection) => ToolError::Preflight(rejection.message),
         other => ToolError::Failed(other.to_string()),
     }
@@ -1272,7 +1318,10 @@ struct BrokerHostTools {
     env: BTreeMap<String, String>,
     skill_dirs: Vec<PathBuf>,
     home_dir: Option<PathBuf>,
-    timeout: Duration,
+    /// `[limits].preset_timeout_secs`: ceiling for one `tools.runPreset` command.
+    preset_timeout: Duration,
+    /// Wall-clock end of the session; no preset may outlive it.
+    session_deadline: tokio::time::Instant,
 }
 
 impl BrokerHostTools {
@@ -1665,7 +1714,7 @@ impl HostTools for BrokerHostTools {
                 preset: req.preset.clone(),
                 args: req.args.clone(),
                 env: self.env.clone(),
-                timeout: self.timeout.min(Duration::from_secs(30)),
+                timeout: preset_timeout(self.preset_timeout, self.session_deadline),
                 max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             };
             let output = self
@@ -1690,5 +1739,30 @@ impl HostTools for BrokerHostTools {
                 "timedOut": output.timed_out,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_timeout_is_the_ceiling_cut_to_the_session_remainder() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            preset_timeout(Duration::from_secs(300), now + Duration::from_secs(3_600)),
+            Duration::from_secs(300),
+            "a long session leaves the configured ceiling in charge"
+        );
+        let near_end = preset_timeout(Duration::from_secs(300), now + Duration::from_secs(20));
+        assert!(
+            near_end <= Duration::from_secs(20) && near_end > Duration::from_secs(15),
+            "{near_end:?}"
+        );
+        assert_eq!(
+            preset_timeout(Duration::from_secs(300), now),
+            Duration::from_secs(1),
+            "a spent session still hands the sandbox a non-zero timeout"
+        );
     }
 }

@@ -772,6 +772,128 @@ async fn editor_run_preset_accepts_shared_build_cache_env_vars() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_prompt_and_search_tools_list_only_the_profile_presets() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor = vec!["env".to_string(), "cargo check".to_string()];
+    harness.workbee.presets.verifier = vec!["verifier-only-preset".to_string()];
+    let search = json!({"query": "runPreset"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("search_tools", &search, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_preset_listing",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let requests = server.requests();
+    let task_prompt = requests[0]["messages"][1]["content"]
+        .as_str()
+        .expect("task prompt")
+        .to_string();
+    assert!(
+        task_prompt.contains("allowed_presets: \"cargo check\", \"env\""),
+        "{task_prompt}"
+    );
+    assert!(
+        !task_prompt.contains("verifier-only-preset"),
+        "{task_prompt}"
+    );
+
+    let outputs = tool_outputs(&harness, "sess_preset_listing").join("\n");
+    assert!(
+        outputs.contains("\\\"cargo check\\\" | \\\"env\\\""),
+        "{outputs}"
+    );
+    assert!(!outputs.contains("verifier-only-preset"), "{outputs}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_preset_outside_the_allowlist_is_recoverable() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor.push("env".to_string());
+    let bad = json!({"code": "return await tools.runPreset({ preset: '' });"});
+    let good = json!({"code": "return await tools.runPreset({ preset: 'env' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &bad, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &good, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_preset_recover",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(record.guardrails.policy_denies, 1);
+    assert_eq!(
+        server.requests().len(),
+        3,
+        "the model got a turn after the denial"
+    );
+
+    let outputs = tool_outputs(&harness, "sess_preset_recover");
+    assert!(
+        outputs[0].contains("allowed presets: \"env\""),
+        "{}",
+        outputs[0]
+    );
+    assert!(outputs[1].contains("PATH="), "{}", outputs[1]);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_preset_denials_stop_with_policy_denied() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor.push("env".to_string());
+    let server = MockLlmServer::start(
+        ["", "__list__", "nope"]
+            .into_iter()
+            .map(|preset| {
+                let code = json!({
+                    "code": format!("return await tools.runPreset({{ preset: '{preset}' }});")
+                });
+                MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1)))
+            })
+            .chain(std::iter::once(MockResponse::Chunks(text_chunks(
+                "done",
+                usage(10, 0, 0, 1),
+            ))))
+            .collect(),
+    )
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_preset_denied_thrice",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+    assert_eq!(reason, StopReason::PolicyDenied);
+    assert_eq!(record.guardrails.policy_denies, 3);
+    assert_eq!(server.requests().len(), 3, "no turn after the third denial");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transcript_tool_rows_carry_the_tool_name() {
     let harness = Harness::new(TranscriptsMode::All);
     let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
