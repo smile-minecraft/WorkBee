@@ -990,14 +990,27 @@ impl Broker {
                 .keep_worktree
                 .then(|| entry.record.worktree_path.clone())
                 .flatten()
-                .map(|path| (path, entry.record.base_commit.clone()))
+                .map(|path| {
+                    (
+                        path,
+                        entry.record.repo_root.clone(),
+                        entry.record.base_commit.clone(),
+                    )
+                })
         };
-        let pristine = match kept_worktree {
-            Some((path, base)) => tokio::task::spawn_blocking(move || {
-                WorktreeManager::is_pristine(&path, base.as_deref())
-            })
-            .await
-            .unwrap_or(false),
+        // The runner has returned, so nothing writes to the worktree any more; removing it here,
+        // before the final status is published, means no observer sees a finished session whose
+        // worktree is still on disk.
+        let pristine_removed = match kept_worktree {
+            Some((path, repo_root, base)) => {
+                let manager = self.worktrees.clone();
+                tokio::task::spawn_blocking(move || {
+                    WorktreeManager::is_pristine(&path, base.as_deref())
+                        && manager.remove_path(&repo_root, &path).is_ok()
+                })
+                .await
+                .unwrap_or(false)
+            }
             None => false,
         };
 
@@ -1012,16 +1025,16 @@ impl Broker {
             entry.record.finish(outcome);
             let tokens = entry.record.tokens;
             self.daily_usage().record(tokens.input + tokens.output);
-            let worktree = if !entry.keep_worktree || pristine {
+            let worktree = if entry.keep_worktree {
+                None
+            } else {
                 entry
                     .record
                     .worktree_path
                     .clone()
                     .zip(Some(entry.record.repo_root.clone()))
-            } else {
-                None
             };
-            if pristine {
+            if pristine_removed {
                 entry.record.worktree_path = None;
             }
             self.broadcast_session(&entry.record);
