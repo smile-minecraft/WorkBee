@@ -150,7 +150,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 - **一個常駐程式，一份設定。** 所有用戶端共用同一個 broker，而 broker 使用它啟動時載入的設定，並回報該設定的指紋。用戶端發現自己的設定不同時會記錄警告，`workbee status`、`workbee broker status` 與 `workbee doctor` 也會顯示。修改 `config.toml` 後請執行 `workbee broker restart`。
 - `WORKBEE_LLM_BASE_URL` 與 `WORKBEE_LLM_MODEL` 覆寫 `[llm] base_url`／`model`；`WORKBEE_DATA_DIR` 覆寫 `storage.data_dir`（皆未設定時回退至 `~/.workbee`）；`WORKBEE_RUNTIME_DIR` 覆寫 `broker.sock` 與 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` 與 `WORKBEE_KEEP_WORKTREE` 會覆蓋 `config.toml` 中 `[acp]` 的 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`）。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE` 與 `WORKBEE_REUSE_LINKED_WORKTREE` 會覆蓋 `config.toml` 中 `[acp]` 的 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`）。
 - `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/3` 且步數下限為 8、`2/3`、`1x`），且一律夾限在 `[limits]` 內。
 - `config.toml` 的 `[mcp.servers.<name>]` 讓工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 呼叫該 stdio MCP 伺服器的工具，並依角色過濾。只有本機管理者能宣告伺服器，詳見[下游 MCP 伺服器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 專案根目錄下的 `.workbee/RULES.md` 可放精簡的專案規則，並依內容雜湊納入共用前綴（上限 1,500 tokens）。預設不會自動把 `AGENTS.md` 或 `skills/` 目錄載入共用前綴。

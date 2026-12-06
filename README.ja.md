@@ -150,7 +150,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 - **デーモン 1 つに設定 1 つ。** すべてのクライアントは 1 つのブローカーを共有し、ブローカーは起動時に読み込んだ設定を使い、そのフィンガープリントを報告します。自分の設定と異なるクライアントは警告を記録し、`workbee status`、`workbee broker status`、`workbee doctor` にも表示されます。`config.toml` を編集したら `workbee broker restart` を実行してください。
 - `WORKBEE_LLM_BASE_URL` と `WORKBEE_LLM_MODEL` は `[llm] base_url`／`model` を、`WORKBEE_DATA_DIR` は `storage.data_dir`（どちらも未設定なら `~/.workbee`）を、`WORKBEE_RUNTIME_DIR` は `broker.sock` と `broker.lock` の置き場所 `/tmp/workbee-<uid>` を上書きします。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree` と同じ）。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree` と同じ）。
 - `config.toml` の `[budgets.quick]`、`[budgets.standard]`、`[budgets.deep]` で既定の予算比率（`1/3` かつ最小 8 ステップ、`2/3`、`1x`）を上書きできます（常に `[limits]` の上限以下にクランプされます）。
 - `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み）。サーバーを宣言できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
 - リポジトリ直下の `.workbee/RULES.md` に簡潔なワーカー向けルールを置くと、ハッシュでバージョン管理されて共有プレフィックスへ組み込まれます（上限 1,500 トークン）。`AGENTS.md` や `skills/` ディレクトリは既定では自動読み込みされません。

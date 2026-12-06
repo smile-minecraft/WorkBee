@@ -161,7 +161,7 @@ WorkBee editor result (changes are kept in a git worktree):
 - changed files vs base (2; M modified, A added, D deleted, ? untracked):
   M src/auth.rs
   ? src/auth_tests.rs
-Review, commit, or merge from that worktree; WorkBee reclaims it after 240 minutes.
+Review, commit, or merge from that worktree; WorkBee reclaims it after 1440 minutes.
 ```
 
 The changed-file list covers commits the worker made, uncommitted edits, deletions, and untracked files (up to 50 lines). The same location is in `_meta.telemetry` (`worktreePath`, `branchName`, `baseCommit`, `completedCommit`). When the worktree is **not** kept, the message says so instead: the worktree was removed with the turn and its changes were discarded, with a pointer to `--keep-worktree` / `[acp] keep_worktree`.
@@ -194,7 +194,7 @@ const pr = await tools.publishPr({
 // { commitSha, branchName, baseBranch, prUrl, created }
 ```
 
-- **Availability.** Only `editor` sessions, and only with a broker-managed worktree or a reused linked worktree; a session started with `useWorktree: false` cannot publish.
+- **Availability.** Only `editor` sessions inside a Git repository: a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout.
 - **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.
 - **Guards.** Branch names must not be `main`, `master`, or `HEAD`, and must be non-empty, non-flag-like, and free of `..`, whitespace, and control characters. The commit message, title, and body reject AI-tool trailers and work IDs. Paths such as `.env*`, keys, and local-only state are never pushed.
 - **Requirements.** `git` and an authenticated `gh` must exist on the broker host, and the worktree must have a remote. The call runs on the host, **outside the OS sandbox**, and uses the network for `git push` and `gh`; presets remain sandboxed. A worker can therefore publish only a feature branch within its scope, never a protected branch.

@@ -150,7 +150,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 - **데몬 하나, 설정 하나.** 모든 클라이언트는 하나의 브로커를 공유하고, 브로커는 시작할 때 불러온 설정을 사용하며 그 지문을 보고합니다. 자신의 설정과 다른 클라이언트는 경고를 남기고, `workbee status`, `workbee broker status`, `workbee doctor`에도 표시됩니다. `config.toml`을 고친 뒤에는 `workbee broker restart`를 실행하세요.
 - `WORKBEE_LLM_BASE_URL`과 `WORKBEE_LLM_MODEL`은 `[llm] base_url`／`model`을, `WORKBEE_DATA_DIR`은 `storage.data_dir`(둘 다 없으면 `~/.workbee`)을, `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 있는 `/tmp/workbee-<uid>`를 재정의합니다.
-- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`는 `config.toml`의 `[acp]` ACP 실행 기본값을 덮어씁니다(`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`와 동일).
+- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`는 `config.toml`의 `[acp]` ACP 실행 기본값을 덮어씁니다(`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, `--reuse-linked-worktree`와 동일).
 - `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/3`·최소 8단계 하한, `2/3`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
 - `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다. 서버는 로컬 운영자만 선언할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
 - 저장소 루트의 `.workbee/RULES.md`는 해시 버전 관리되는 간결한 워커 규칙을 제공합니다(1,500토큰 상한). `AGENTS.md` 및 `skills/` 디렉터리는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
