@@ -13,6 +13,7 @@ WorkBee は、高並列なサブエージェント群（swarm）向けに設計�
 - **単一バイナリで 2 つのプロトコルに対応**: 1 つの `workbee` バイナリだけで、stdio 経由の ACP v1 エージェント（`workbee`）、Orchestrator MCP サーバー（`workbee mcp`）、および共有ローカル Unix Domain Socket ブローカー（`workbee --broker`）を必要時に自己再実行で提供します。
 - **フェイルクローズな OS サンドボックス**: macOS Seatbelt（`.sb`）および Linux Landlock/`rlimit` による隔離、`process_group(0)` によるプロセスツリー一括クリーンアップ、正規化パスと `scopePaths` 境界チェック、3 つのプロファイル（`scout`、`editor`、`verifier`）を備えています。
 - **組み込み Code Mode サンドボックス**: モデルに公開するツールを `search_tools` と `execute_code` の 2 つだけに固定し、`rquickjs`（QuickJS-NG）上でプリフライト検証、16 MiB / 10 秒 / 12 ホスト呼び出し上限、6 KB 出力スピルを適用します。
+- **editor 成果の自律公開**: `editor` ワーカーは分離または再利用した linked Git worktree で動作し、`tools.editFile` による正確な文字列置換、`tools.readSpill` によるスピル出力の読み取り、`tools.publishPr` によるコミット・機能ブランチのプッシュ・PR 作成を実行できます。書き込み範囲、保護ブランチ、機密パス、コミットメッセージの検査で制限されます。
 - **KV キャッシュ統制**: ワーカー間でプロンプトプレフィックスをバイト単位で一致させ（`.workbee/RULES.md` は 1,500 トークン上限）、`blake3` Prefix Hash Guard でドリフトを検知、Loop Breaker で反復エラーを遮断し、読み取り専用結果をブローカー RAM にキャッシュします。
 - **ホスト保護と有界ストレージ**: I/O（`max_io_concurrency = 20`）と重いローカル実行（`max_exec_concurrency = 3`）の同時実行プールを分離し、RAM 圧迫時（`min_free_ram_ratio = 0.20`）に実行許可を抑制、macOS の `/Volumes/` マウント検証と `workbee gc` による保持上限管理を行います。
 
@@ -20,9 +21,9 @@ WorkBee は、高並列なサブエージェント群（swarm）向けに設計�
 
 ### インストール
 
-WorkBee `v0.1.4` は [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.4) で公開されており、macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）および Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）向けビルド済みバイナリと、`workbee-installer.sh`、`workbee.rb`、`sha256.sum` を同梱しています。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) も公開済みです。
+WorkBee `v0.1.5` は [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.5) で公開されており、macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）および Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）向けビルド済みバイナリと、`workbee-installer.sh`、`workbee.rb`、`sha256.sum` を同梱しています。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) も公開済みです。
 
-> **検証状況について**: Homebrew インストール（`brew install smile-minecraft/tap/workbee`）および `brew test` は macOS arm64 実機で検証済みです。シェルインストーラー、Intel macOS（`x86_64-apple-darwin`）、Linux 用バイナリは `v0.1.4` で配布されていますが、実機での動作検証は未実施です。
+> **検証状況について**: Homebrew インストール（`brew install smile-minecraft/tap/workbee`）および `brew test` は macOS arm64 実機で検証済みです。シェルインストーラー、Intel macOS（`x86_64-apple-darwin`）、Linux 用バイナリは `v0.1.5` で配布されていますが、実機での動作検証は未実施です。
 
 | 導入方法 | コマンド | 適した用途 |
 | :--- | :--- | :--- |
@@ -81,7 +82,7 @@ T3 Code は stdio 経由で ACP v1 を話します。引数なしの `workbee` �
 }
 ```
 
-エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定プロファイルをフェイルクローズな `scout` に設定して、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します。汎用 ACP クライアントの起動既定値は `config.toml` の `[acp]` セクション（`default_profile`・`max_profile`・`scope_to_cwd`・`keep_worktree`）で設定し、`--default-profile`・`--max-profile`・`--scope-to-cwd`・`--keep-worktree`（または環境変数 `WORKBEE_DEFAULT_PROFILE`・`WORKBEE_MAX_PROFILE`・`WORKBEE_SCOPE_TO_CWD`・`WORKBEE_KEEP_WORKTREE`）で登録ごとに上書きしてロール別の登録を作成したり、`session/set_config_option` で `profile` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、独立した行に置いた非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます（オーケストレーターが前置きを追加しても有効です）。`editor` の各ターン終了時には、保持された worktree・ブランチ・コミット・変更ファイルをプレーンテキストでも報告します。`_meta.workbee` は `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
+エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定プロファイルをフェイルクローズな `scout` に設定して、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します。汎用 ACP クライアントの起動既定値は `config.toml` の `[acp]` セクション（`default_profile`・`max_profile`・`scope_to_cwd`・`keep_worktree`・`reuse_linked_worktree`）で設定し、`--default-profile`・`--max-profile`・`--scope-to-cwd`・`--keep-worktree`・`--reuse-linked-worktree`（または環境変数 `WORKBEE_DEFAULT_PROFILE`・`WORKBEE_MAX_PROFILE`・`WORKBEE_SCOPE_TO_CWD`・`WORKBEE_KEEP_WORKTREE`・`WORKBEE_REUSE_LINKED_WORKTREE`）で登録ごとに上書きしてロール別の登録を作成したり、`session/set_config_option` で `profile` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、独立した行に置いた非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます（オーケストレーターが前置きを追加しても有効です）。`editor` の各ターン終了時には、保持された worktree・ブランチ・コミット・変更ファイルをプレーンテキストでも報告します。ワーカーは `tools.publishPr` で明示的にコミット・ブランチのプッシュ・PR 作成もできます。`_meta.workbee` は `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
 
 `workbee-scout` / `workbee-verifier` / `workbee-editor` の登録例、単一登録での動的切り替え、ディレクティブの絞り込み規則、ACP と `bee_spawn` MCP の使い分けについては、英語の[統合ガイド](docs/integration.md)を参照してください。
 
@@ -177,4 +178,7 @@ cargo build --release --bin workbee
 
 ## ライセンス
 
-MIT OR Apache-2.0 のデュアルライセンスで提供されています。
+本プロジェクトは MIT または Apache-2.0 のデュアルライセンスです。いずれかを選択できます：
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)

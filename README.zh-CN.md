@@ -13,6 +13,7 @@ WorkBee 是一个单可执行文件的轻量级 Rust ACP 代理与 Orchestrator 
 - **单一可执行文件，双协议入口**：一个 `workbee` 二进制文件同时充当 ACP v1 stdio 代理（`workbee`）、Orchestrator MCP 服务器（`workbee mcp`）以及本地 Unix Domain Socket broker（`workbee --broker`），按需自重启拉起守护进程，避免多组件版本不一致。
 - **失败关闭的 OS 沙箱**：在 macOS 使用 Seatbelt（`.sb`），在 Linux 使用 Landlock/`rlimit` 隔离，结合 `process_group(0)` 进程树清理、规范化路径与 `scopePaths` 边界校验，并提供三种内置配置文件（`scout`、`editor`、`verifier`）。
 - **嵌入式 Code Mode 沙箱**：仅暴露两个固定代理工具（`search_tools` 与 `execute_code`），由 `rquickjs`（QuickJS-NG）驱动，包含预检校验、16 MiB / 10 秒 / 12 次宿主调用上限以及 6 KB 输出溢写机制。
+- **自主发布 editor 成果**：`editor` 工蜂在独立或复用的 linked Git worktree 中工作，可用 `tools.editFile` 精确替换文本、用 `tools.readSpill` 读取溢写输出，并通过 `tools.publishPr` 一次完成 commit、推送功能分支与创建 PR；全程受写入范围、受保护分支、敏感路径与 commit 信息检查约束。
 - **KV-Cache 上下文治理**：保持蜂群间提示词前缀字节级一致（`.workbee/RULES.md` 上限 1,500 tokens），通过 `blake3` Prefix Hash Guard 检测漂移，借助 Loop Breaker 熔断重复错误，并在 broker 内存中缓存只读调用。
 - **主机保护与有界存储**：隔离 I/O（`max_io_concurrency = 20`）与本地重执行（`max_exec_concurrency = 3`）并发池，在内存承压时限制执行许可（`min_free_ram_ratio = 0.20`），写入前校验 macOS `/Volumes/` 挂载点，并通过 `workbee gc` 回收过期数据。
 
@@ -20,9 +21,9 @@ WorkBee 是一个单可执行文件的轻量级 Rust ACP 代理与 Orchestrator 
 
 ### 安装
 
-WorkBee `v0.1.4` 已在 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.4) 发布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）预编译二进制包，以及 `workbee-installer.sh`、`workbee.rb` 和 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 也已上线。
+WorkBee `v0.1.5` 已在 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.5) 发布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）预编译二进制包，以及 `workbee-installer.sh`、`workbee.rb` 和 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 也已上线。
 
-> **验证状态说明**：目前已在 macOS arm64 真机验证通过 Homebrew 安装（`brew install smile-minecraft/tap/workbee`）与 `brew test`。Shell 安装脚本、Intel macOS（`x86_64-apple-darwin`）及 Linux 发布包均已随 `v0.1.4` 发布，但尚未在对应目标硬件上完成实机验证。
+> **验证状态说明**：目前已在 macOS arm64 真机验证通过 Homebrew 安装（`brew install smile-minecraft/tap/workbee`）与 `brew test`。Shell 安装脚本、Intel macOS（`x86_64-apple-darwin`）及 Linux 发布包均已随 `v0.1.5` 发布，但尚未在对应目标硬件上完成实机验证。
 
 | 安装方式 | 命令 | 适用场景 |
 | :--- | :--- | :--- |
@@ -81,7 +82,7 @@ T3 Code 通过 stdio 使用 ACP v1 协议。配置自定义代理指向不带参
 }
 ```
 
-代理会返回 `agentInfo { name: "workbee", version }`，默认将每个会话设为失败关闭的 `scout` 配置，按步通过 `session/update` 流式输出进度，并立即响应 `session/cancel`。通用 ACP 客户端的启动默认值写在 `config.toml` 的 `[acp]` 区段（`default_profile`、`max_profile`、`scope_to_cwd`、`keep_worktree`），也可以用 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`（或环境变量 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`）按注册覆盖，借此注册多个角色分身，借助 `session/set_config_option` 切换 `profile` 与 `budget`（`quick`、`standard`、`deep`），或在提示词中独占一行放置不具提权能力的 `<!-- workbee: {...} -->` 标记传递追踪字段与收窄写入范围（即使编排器在前面加入了自己的指令也有效）。每次 `editor` 回合结束时，代理还会以纯文本报告改动所在位置：保留的 worktree、分支、commit 与变更文件。`_meta.workbee` 支持 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`maxSteps`、`maxContextTokens` 与 `timeoutSecs`；所有上限均受 `config.toml` 约束，任何收窄都会记录在 `_meta.telemetry.clampedFields` 中返回。
+代理会返回 `agentInfo { name: "workbee", version }`，默认将每个会话设为失败关闭的 `scout` 配置，按步通过 `session/update` 流式输出进度，并立即响应 `session/cancel`。通用 ACP 客户端的启动默认值写在 `config.toml` 的 `[acp]` 区段（`default_profile`、`max_profile`、`scope_to_cwd`、`keep_worktree`、`reuse_linked_worktree`），也可以用 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`（或环境变量 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE`）按注册覆盖，借此注册多个角色分身，借助 `session/set_config_option` 切换 `profile` 与 `budget`（`quick`、`standard`、`deep`），或在提示词中独占一行放置不具提权能力的 `<!-- workbee: {...} -->` 标记传递追踪字段与收窄写入范围（即使编排器在前面加入了自己的指令也有效）。每次 `editor` 回合结束时，代理还会以纯文本报告改动所在位置：保留的 worktree、分支、commit 与变更文件；工蜂也可以通过 `tools.publishPr` 显式 commit、推送分支并创建 PR。`_meta.workbee` 支持 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens` 与 `timeoutSecs`；所有上限均受 `config.toml` 约束，任何收窄都会记录在 `_meta.telemetry.clampedFields` 中返回。
 
 完整的多分身注册示例（`workbee-scout` / `workbee-verifier` / `workbee-editor`）、单入口动态切换配置、前导标记收窄规则以及 ACP 与 `bee_spawn` MCP 的选用时机，请参阅英文[集成指南](docs/integration.md)。
 
@@ -177,4 +178,7 @@ cargo build --release --bin workbee
 
 ## 许可证
 
-采用 MIT OR Apache-2.0 双重许可。
+本项目采用 MIT 或 Apache-2.0 双授权，您可任选其一：
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)

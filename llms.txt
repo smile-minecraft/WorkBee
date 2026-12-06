@@ -2,18 +2,18 @@
 
 > Single-binary Rust ACP v1 agent and Orchestrator MCP server for high-concurrency subagent swarms, featuring fail-closed OS sandboxing (macOS Seatbelt, Linux Landlock/rlimit), embedded QuickJS-NG Code Mode, KV-cache prefix governance, and bounded external storage.
 
-WorkBee is shipped as one executable (`workbee`) whose client modes auto-start and share a single local Unix Domain Socket resource broker (`workbee --broker`) arbitrated by `broker.lock`. Release `v0.1.4` is published on GitHub Releases, and the Homebrew tap (`smile-minecraft/homebrew-tap`) is live and verified on macOS arm64 (shell installer, Intel macOS, and Linux release artifacts are published but not yet verified on target hardware).
+WorkBee is shipped as one executable (`workbee`) whose client modes auto-start and share a single local Unix Domain Socket resource broker (`workbee --broker`) arbitrated by `broker.lock`. Release `v0.1.5` is published on GitHub Releases, and the Homebrew tap (`smile-minecraft/homebrew-tap`) is live and verified on macOS arm64 (shell installer, Intel macOS, and Linux release artifacts are published but not yet verified on target hardware).
 
 ## Install & Setup
 
 - Install via Homebrew (verified on macOS arm64): `brew install smile-minecraft/tap/workbee`
-- Install via shell installer (published in v0.1.4): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh | sh`
+- Install via shell installer (published in v0.1.5): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh | sh`
 - Build from source (Rust >= 1.95): `cargo install --path crates/workbee-cli`
 - Initialize configuration and verify the host: `workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData` (writes `~/.config/workbee/config.toml` or `$WORKBEE_CONFIG`; verifies macOS `/Volumes/...` mountpoints before creating files) followed by `workbee doctor`
 
 ## CLI Commands & Mounting
 
-- `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), with launch defaults from `[acp]` in `config.toml` (`default_profile`, `max_profile`, `scope_to_cwd`, `keep_worktree`) overridable by `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`), standard `session/set_config_option` (`profile` / `budget`), non-escalating line-opening `<!-- workbee: {...} -->` directives, a plain-text hand-off naming the kept `editor` worktree and changed files, and `_meta.workbee` clamping against `config.toml`.
+- `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), with launch defaults from `[acp]` in `config.toml` (`default_profile`, `max_profile`, `scope_to_cwd`, `keep_worktree`, `reuse_linked_worktree`) overridable by `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, and `--reuse-linked-worktree` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`), standard `session/set_config_option` (`profile` / `budget`), non-escalating line-opening `<!-- workbee: {...} -->` directives, a plain-text hand-off naming the kept `editor` worktree and changed files, `_meta.workbee` clamping against `config.toml` (including `branchName` for the editor branch and `tools.publishPr` push target), and explicit editor publishing with `tools.publishPr`.
 - `workbee mcp`: Runs the thin Orchestrator MCP server over stdio exposing only four tools: `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
 - `workbee --broker`: Runs the local UDS broker daemon explicitly (normally auto-started via `broker.lock` under `/tmp/workbee-<uid>` or `$WORKBEE_RUNTIME_DIR`).
 - `workbee status [--all] [--text|--mermaid|--html [PATH] [--open]|--json]`: Interactive TUI tree of broker → caller → work item → bee showing which orchestrator (ACP/MCP `clientInfo`, pid, launching process, optional `bee_spawn.caller` label) summoned each bee and which `workId`/`projectId` it works on; text, Mermaid, HTML, and JSON outputs for non-terminals. Never starts a broker.
@@ -28,7 +28,8 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 
 - **Fail-closed profiles**: Sessions default to `scout` (read-only workspace, read-only presets, no network). `editor` writes require `scopePaths` inside an isolated Git worktree unless explicitly configured; `verifier` permits only allowlisted verification presets and temporary session storage.
 - **MCP surface lock**: `workbee mcp` uses strict deserialization (`deny_unknown_fields`) and exposes no tool to edit `config.toml`, widen the sandbox, or enable network access.
-- **OS & Code Mode sandboxing**: External commands run under macOS Seatbelt or Linux Landlock/`rlimit` with `process_group(0)` cleanup; agent tool calls route through `search_tools` and `execute_code` (`rquickjs`, pre-flight validated, 16 MiB memory cap, 10s interrupt timeout, 12 host calls max, 6 KB output spill).
+- **OS & Code Mode sandboxing**: External commands run under macOS Seatbelt or Linux Landlock/`rlimit` with `process_group(0)` cleanup; agent tool calls route through `search_tools` and `execute_code` (`rquickjs`, pre-flight validated, 16 MiB memory cap, 10s interrupt timeout, 12 host calls max, 6 KB output spill) to nine host tools: `readFile`, `searchText`, `listFiles`, `readSkill`, `readSpill`, `applyPatch`, `editFile`, `runPreset`, and `publishPr`.
+- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is editor-only, requires a broker-managed or reused linked worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
 - **Host & disk ceilings**: Separate I/O (`max_io_concurrency = 20`) and exec (`max_exec_concurrency = 3`) pools, RAM pressure gate (`min_free_ram_ratio = 0.20`), and macOS `/Volumes/` mount checks prevent disk and RAM exhaustion.
 
 ## Docs
@@ -39,7 +40,7 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 - [Simplified Chinese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.zh-CN.md): Full documentation in Simplified Chinese.
 - [Japanese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ja.md): Full documentation in Japanese.
 - [Korean README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ko.md): Full documentation in Korean.
-- [WorkBee v0.1.4 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.4): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
+- [WorkBee v0.1.5 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.5): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
 - [Homebrew Tap](https://github.com/smile-minecraft/homebrew-tap): Manually maintained Homebrew tap serving `brew install smile-minecraft/tap/workbee`.
 
 ## Optional
