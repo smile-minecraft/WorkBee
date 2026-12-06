@@ -20,9 +20,9 @@ WorkBee는 고동시성 서브에이전트 스웜을 위해 설계된 경량 단
 
 ### 설치
 
-WorkBee `v0.1.3`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.3)에 게시되었으며, macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)도 활성화되어 있습니다.
+WorkBee `v0.1.4`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.4)에 게시되었으며, macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)도 활성화되어 있습니다.
 
-> **검증 현황**: Homebrew 설치(`brew install smile-minecraft/tap/workbee`) 및 `brew test`는 macOS arm64 실제 환경에서 검증되었습니다. 셸 인스톨러, Intel macOS(`x86_64-apple-darwin`), Linux 릴리스 아티팩트는 `v0.1.3`에 포함되어 배포되었으나 대상 하드웨어에서의 실기 검증은 아직 완료되지 않았습니다.
+> **검증 현황**: Homebrew 설치(`brew install smile-minecraft/tap/workbee`) 및 `brew test`는 macOS arm64 실제 환경에서 검증되었습니다. 셸 인스톨러, Intel macOS(`x86_64-apple-darwin`), Linux 릴리스 아티팩트는 `v0.1.4`에 포함되어 배포되었으나 대상 하드웨어에서의 실기 검증은 아직 완료되지 않았습니다.
 
 | 설치 경로 | 명령어 | 적합한 경우 |
 | :--- | :--- | :--- |
