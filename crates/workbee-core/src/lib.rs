@@ -60,7 +60,7 @@ pub use spill::{
 };
 pub use storage::{
     EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
-    extract_macos_volume_root,
+    extract_macos_volume_root, worktree_keep_marker,
 };
 pub use tags::{
     MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, MAX_TAGS, Tags, promote_tracking_ids, validate_tags,

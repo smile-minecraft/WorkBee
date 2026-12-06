@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use workbee_core::{PolicyProfile, PresetsConfig};
+use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
 
 pub mod env;
 pub mod error;
@@ -116,6 +116,8 @@ pub struct SandboxConfig {
     pub allow_network: bool,
     /// Linux `pre_exec` resource limits and optional cgroup v2 slice.
     pub linux_limits: LinuxResourceLimits,
+    /// Sensitive-path policy applied to path-like preset arguments (shared with host file tools).
+    pub sensitive: SensitivePathPolicy,
 }
 
 impl SandboxConfig {
@@ -130,6 +132,7 @@ impl SandboxConfig {
             require_network_isolation: false,
             allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         }
     }
 }
@@ -249,6 +252,7 @@ pub struct SandboxRunner {
     canonical_tmp: Option<PathBuf>,
     canonical_build_cache: Option<PathBuf>,
     presets: PresetsConfig,
+    sensitive: SensitivePathPolicy,
     require_network_isolation: bool,
     allow_network: bool,
     linux_limits: LinuxResourceLimits,
@@ -350,6 +354,7 @@ impl SandboxRunner {
             canonical_tmp,
             canonical_build_cache,
             presets: config.presets,
+            sensitive: config.sensitive,
             require_network_isolation: config.require_network_isolation,
             allow_network: config.allow_network,
             linux_limits: config.linux_limits,
@@ -387,6 +392,7 @@ impl SandboxRunner {
         let resolved = validate_and_resolve_preset(
             self.profile,
             &self.presets,
+            &self.sensitive,
             &self.canonical_workspace,
             &request.preset,
             &request.args,
@@ -625,6 +631,7 @@ mod tests {
             require_network_isolation: false,
             allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 
@@ -689,6 +696,7 @@ mod tests {
             require_network_isolation: false,
             allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 
@@ -755,6 +763,7 @@ mod tests {
             require_network_isolation: false,
             allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 

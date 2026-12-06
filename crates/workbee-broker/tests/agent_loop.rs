@@ -1865,6 +1865,39 @@ async fn write_move_delete_and_glob_list_files_work_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn free_search_tools_calls_are_capped_per_session() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let free = harness.workbee.permissions.free_search_tools_calls;
+    let mut responses: Vec<MockResponse> = (0..=free)
+        .map(|i| {
+            let query = json!({ "query": format!("file {i}") });
+            MockResponse::Chunks(tool_chunks("search_tools", &query, "", usage(10, 0, 0, 1)))
+        })
+        .collect();
+    responses.push(MockResponse::Chunks(text_chunks(
+        "done",
+        usage(10, 0, 0, 1),
+    )));
+    let server = MockLlmServer::start(responses).await;
+
+    let (reason, steps, _) = run_once(
+        &harness,
+        &server,
+        "sess_search_cap",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(
+        steps, 1,
+        "only the call past the free allowance of {free} consumes a step"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_tools_step_consumption_is_configurable() {
     let mut harness = Harness::new(TranscriptsMode::All);
     harness.workbee.permissions.search_tools_consumes_step = true;

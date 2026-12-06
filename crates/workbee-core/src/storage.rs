@@ -396,7 +396,9 @@ impl StorageLayout {
         Ok(report)
     }
 
-    /// Lists worktree directories under `<data_dir>/worktrees/` older than `stale_worktree_ttl_mins`.
+    /// Lists worktree directories under `<data_dir>/worktrees/` past their TTL:
+    /// `kept_worktree_ttl_mins` when a [`worktree_keep_marker`] exists (`0` never expires), and
+    /// `stale_worktree_ttl_mins` otherwise.
     pub fn list_stale_worktrees(&self, now: DateTime<Utc>) -> Result<Vec<PathBuf>, CoreError> {
         let dir = self.worktrees_dir();
         if !dir.exists() {
@@ -404,7 +406,7 @@ impl StorageLayout {
         }
 
         let now_sys: SystemTime = now.into();
-        let ttl = Duration::from_secs(self.retention.stale_worktree_ttl_mins.saturating_mul(60));
+        let mins = |m: u64| Duration::from_secs(m.saturating_mul(60));
         let mut stale = Vec::new();
 
         let read_dir = std::fs::read_dir(&dir).map_err(|source| CoreError::Io {
@@ -424,6 +426,14 @@ impl StorageLayout {
                 path: path.clone(),
                 source,
             })?;
+            let ttl = if worktree_keep_marker(&path).exists() {
+                match self.retention.kept_worktree_ttl_mins {
+                    0 => continue,
+                    kept => mins(kept),
+                }
+            } else {
+                mins(self.retention.stale_worktree_ttl_mins)
+            };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let age = now_sys.duration_since(modified).unwrap_or(Duration::ZERO);
             if age > ttl {
@@ -433,6 +443,17 @@ impl StorageLayout {
         stale.sort();
         Ok(stale)
     }
+}
+
+/// Sidecar marking a session worktree as kept: `<worktree>.keep`, a sibling outside the work tree
+/// so it never shows up in `git status` and survives broker restarts.
+pub fn worktree_keep_marker(worktree_path: &Path) -> PathBuf {
+    let mut name = worktree_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".keep");
+    worktree_path.with_file_name(name)
 }
 
 #[cfg(test)]

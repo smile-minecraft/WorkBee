@@ -724,7 +724,8 @@ async fn editor_session_runs_in_a_worktree_and_reports_it() {
                 .await?;
             let pending = cx.send_request(PromptRequest::new(
                 session.session_id,
-                vec![ContentBlock::Text(TextContent::new("update the readme"))],
+                // The turn changes files: an untouched kept worktree is removed when it ends.
+                vec![ContentBlock::Text(TextContent::new(EDIT_FILES))],
             ));
             script_runner.wait_started().await;
             let response = pending.block_task().await?;

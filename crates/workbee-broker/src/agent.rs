@@ -456,6 +456,7 @@ impl AgentLoopRunner {
                 require_network_isolation: false,
                 allow_network: self.config.workbee.permissions.allow_network,
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+                sensitive: policy.sensitive_policy().clone(),
             })
             .map_err(|err| AgentError::Sandbox(err.to_string()))?,
         );
@@ -605,7 +606,11 @@ impl AgentLoopRunner {
                 .max(1),
             compaction_count: 0,
             max_compactions: self.config.workbee.guardrails.max_compactions,
-            search_tools_consumes_step: self.config.workbee.permissions.search_tools_consumes_step,
+            free_search_tools_left: if self.config.workbee.permissions.search_tools_consumes_step {
+                0
+            } else {
+                self.config.workbee.permissions.free_search_tools_calls
+            },
             max_steps_requested: false,
             published_pr,
         })
@@ -668,7 +673,8 @@ struct AgentSession {
     max_consecutive_preset_denies: u32,
     compaction_count: u32,
     max_compactions: u32,
-    search_tools_consumes_step: bool,
+    /// `search_tools` calls that may still run without consuming a step.
+    free_search_tools_left: u32,
     max_steps_requested: bool,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -1037,11 +1043,18 @@ impl AgentSession {
                     &scoped_args,
                 )
                 .map_err(|err| ToolError::Failed(err.to_string()))?;
+                let consumes_step = match self.free_search_tools_left.checked_sub(1) {
+                    Some(left) => {
+                        self.free_search_tools_left = left;
+                        false
+                    }
+                    None => true,
+                };
                 if let Some(entry) = self.cache.get(&cache_key) {
                     self.meter.record_cache_hit();
                     return Ok((
                         String::from_utf8_lossy(&entry.payload).into_owned(),
-                        self.search_tools_consumes_step,
+                        consumes_step,
                     ));
                 }
                 self.meter.record_cache_miss();
@@ -1052,7 +1065,7 @@ impl AgentSession {
                 Ok((
                     serde_json::to_string(&response)
                         .map_err(|err| ToolError::Failed(err.to_string()))?,
-                    self.search_tools_consumes_step,
+                    consumes_step,
                 ))
             }
             "execute_code" => {
@@ -1634,6 +1647,13 @@ impl BrokerHostTools {
         self.cache.invalidate_repo(&self.workspace);
     }
 
+    /// Whether listing or search output must hide `path`, under the same policy `readFile` uses.
+    fn is_sensitive(&self, path: &Path) -> bool {
+        self.policy
+            .sensitive_policy()
+            .is_blocked_in_root(&self.workspace, path)
+    }
+
     fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
         let mut stack = vec![root.to_path_buf()];
         let mut files = Vec::new();
@@ -1645,7 +1665,7 @@ impl BrokerHostTools {
                 if name == ".git" || name == "target" || name == "node_modules" {
                     continue;
                 }
-                if workbee_core::is_sensitive_path(&path) {
+                if self.is_sensitive(&path) {
                     continue;
                 }
                 if path.is_dir() {
@@ -1768,7 +1788,7 @@ impl BrokerHostTools {
                 continue;
             };
             let path = Path::new(raw_path);
-            if workbee_core::is_sensitive_path(path) {
+            if self.is_sensitive(path) {
                 continue;
             }
             let rel = path
@@ -2296,6 +2316,26 @@ impl HostTools for BrokerHostTools {
         Box::pin(async move {
             let from = self.policy.check_write(Path::new(&req.from))?;
             let to = self.policy.check_write(Path::new(&req.to))?;
+            // Policy checks cover only the two paths, so a directory move would carry entries
+            // that were never checked; overwriting would silently drop the target's content.
+            let is_regular_file = tokio::fs::symlink_metadata(&from)
+                .await
+                .is_ok_and(|meta| meta.file_type().is_file());
+            if !is_regular_file {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.moveFile".to_string(),
+                    message: format!("source '{}' is not a regular file", req.from),
+                });
+            }
+            if tokio::fs::symlink_metadata(&to).await.is_ok() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.moveFile".to_string(),
+                    message: format!(
+                        "target '{}' already exists; delete it first to replace it",
+                        req.to
+                    ),
+                });
+            }
             if let Some(parent) = to.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|source| {
                     CodeModeError::Core(workbee_core::CoreError::Io {
@@ -3251,6 +3291,7 @@ mod tests {
                 require_network_isolation: false,
                 allow_network: false,
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+                sensitive: policy.sensitive_policy().clone(),
             })
             .expect("sandbox"),
         );
@@ -3417,6 +3458,42 @@ mod tests {
         assert!(summary.contains("recent_tool_calls:"));
         assert!(summary.contains("recent_errors:"));
         assert!(summary.contains("prior_notes:"));
+    }
+
+    #[tokio::test]
+    async fn move_file_only_moves_regular_files_without_overwriting() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("pkg")).expect("mkdir pkg");
+        std::fs::write(ws.path().join("pkg/.env"), "TOKEN=1").expect("env");
+        std::fs::write(ws.path().join("a.txt"), "a").expect("a");
+        std::fs::write(ws.path().join("b.txt"), "b").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+        let mv = |from: &str, to: &str| MoveFileRequest {
+            from: from.to_string(),
+            to: to.to_string(),
+        };
+
+        host.move_file(mv("pkg", "pkg2"))
+            .await
+            .expect_err("directories must not be moved wholesale");
+        assert!(ws.path().join("pkg/.env").exists());
+
+        host.move_file(mv("a.txt", "b.txt"))
+            .await
+            .expect_err("existing targets must not be overwritten");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("b.txt")).expect("b"),
+            "b"
+        );
+
+        host.move_file(mv("a.txt", "moved/a.txt"))
+            .await
+            .expect("regular file moves");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("moved/a.txt")).expect("moved"),
+            "a"
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use crate::config::PresetsConfig;
 use crate::error::CoreError;
 
 /// Default read-only command presets for [`PolicyProfile::Scout`].
-pub const SCOUT_PRESETS: [&str; 10] = [
+pub const SCOUT_PRESETS: [&str; 9] = [
     "rg",
     "git status",
     "git diff",
@@ -22,7 +22,6 @@ pub const SCOUT_PRESETS: [&str; 10] = [
     "head",
     "tail",
     "wc",
-    "find",
 ];
 
 impl PolicyProfile {
@@ -194,6 +193,9 @@ impl SensitivePathPolicy {
     }
 
     /// Returns `true` when `path` should be blocked as sensitive.
+    ///
+    /// Patterns are workspace-relative globs, so `path` should be relative to the workspace root;
+    /// a bare file name also matches. Use [`Self::is_blocked_in_root`] for arbitrary input paths.
     pub fn is_blocked(&self, path: &Path) -> bool {
         if matches_glob_set(&self.extra_block, path) {
             return true;
@@ -207,6 +209,24 @@ impl SensitivePathPolicy {
         }
         !matches_glob_set(&self.explicit_allow, path)
     }
+
+    /// Like [`Self::is_blocked`], but first rewrites `path` into its lexical workspace-relative
+    /// form under `canonical_root` (dropping `./` and the root prefix of absolute paths), so a
+    /// pattern such as `config/secret.json` also matches `./config/secret.json` or
+    /// `/abs/root/config/secret.json`.
+    pub fn is_blocked_in_root(&self, canonical_root: &Path, path: &Path) -> bool {
+        self.is_blocked(&workspace_relative(canonical_root, path))
+    }
+}
+
+/// Lexical workspace-relative form of `path`: strips `canonical_root` from absolute paths and drops
+/// `.` components. Paths outside the root keep their absolute form.
+fn workspace_relative(canonical_root: &Path, path: &Path) -> PathBuf {
+    let stripped = path.strip_prefix(canonical_root).unwrap_or(path);
+    stripped
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
 }
 
 fn compile_glob_list(patterns: &[String]) -> Result<GlobSet, CoreError> {
@@ -561,7 +581,7 @@ pub fn resolve_and_validate_path_with_policy(
     input: &Path,
     sensitive: &SensitivePathPolicy,
 ) -> Result<PathBuf, CoreError> {
-    if sensitive.is_blocked(input) {
+    if sensitive.is_blocked_in_root(canonical_root, input) {
         return Err(CoreError::SensitivePathBlocked {
             path: input.to_path_buf(),
         });
@@ -592,7 +612,7 @@ pub fn resolve_and_validate_path_with_policy(
         });
     }
 
-    if sensitive.is_blocked(&resolved) {
+    if sensitive.is_blocked_in_root(canonical_root, &resolved) {
         return Err(CoreError::SensitivePathBlocked { path: resolved });
     }
 
@@ -653,6 +673,52 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    #[test]
+    fn directory_sensitive_patterns_match_regardless_of_input_spelling() {
+        let ws = tempdir().expect("ws");
+        let root = std::fs::canonicalize(ws.path()).expect("canonical");
+        std::fs::create_dir_all(root.join("config")).expect("mkdir");
+        std::fs::write(root.join("config/secret.json"), "{}").expect("secret");
+        std::fs::write(root.join("config/.env"), "K=V").expect("env");
+        std::fs::write(root.join(".env"), "K=V").expect("root env");
+        let policy = SensitivePathPolicy::new(
+            &["config/secret.json".to_string()],
+            &["config/.env".to_string()],
+        )
+        .expect("policy");
+
+        let abs_secret = root.join("config/secret.json");
+        for input in [
+            "config/secret.json",
+            "./config/secret.json",
+            abs_secret.to_str().expect("utf8"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_and_validate_path_with_policy(&root, Path::new(input), &policy),
+                    Err(CoreError::SensitivePathBlocked { .. })
+                ),
+                "extra block must apply to {input}"
+            );
+        }
+
+        let abs_env = root.join("config/.env");
+        for input in [
+            "config/.env",
+            "./config/.env",
+            abs_env.to_str().expect("utf8"),
+        ] {
+            assert!(
+                resolve_and_validate_path_with_policy(&root, Path::new(input), &policy).is_ok(),
+                "explicit allow must apply to {input}"
+            );
+        }
+        assert!(matches!(
+            resolve_and_validate_path_with_policy(&root, Path::new(".env"), &policy),
+            Err(CoreError::SensitivePathBlocked { .. })
+        ));
+    }
 
     #[test]
     fn scout_blocks_all_writes_and_restricts_presets() {

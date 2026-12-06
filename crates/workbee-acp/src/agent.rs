@@ -519,7 +519,7 @@ async fn editor_delivery_report(
         }
         _ => Delivery::Discarded,
     };
-    let ttl = state.config().storage.retention.stale_worktree_ttl_mins;
+    let ttl = state.config().storage.retention.kept_worktree_ttl_mins;
     delivery::render(status, &delivery, ttl)
 }
 

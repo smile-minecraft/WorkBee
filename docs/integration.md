@@ -89,12 +89,15 @@ transcripts_max_mb = 50
 transcripts_max_days = 7
 telemetry_max_mb = 10
 telemetry_max_backups = 1
-# Kept editor worktrees are reclaimed after this many minutes; raise it if reviews take longer.
-stale_worktree_ttl_mins = 240
+# Leftover worktrees with no keep marker (crashed or discarded sessions) are reclaimed after this.
+stale_worktree_ttl_mins = 60
+# Kept editor worktrees (`keepWorktree`) are reclaimed after this many minutes; 0 keeps them until
+# removed. A kept worktree the session left unchanged is removed as soon as the session ends.
+kept_worktree_ttl_mins = 1440
 
 [presets]
 # All three profiles are configurable; practical defaults are pre-populated out of the box.
-scout = ["rg", "git status", "git diff", "git log"]
+scout = ["rg", "git status", "git diff", "git log", "ls", "cat", "head", "tail", "wc"]
 editor = ["rg", "git status", "git diff", "git log", "git add", "git commit", "cargo check", "cargo test", "cargo clippy", "cargo fmt", "bun test", "bun run", "npm test", "npm run", "pnpm test", "pnpm run", "pytest", "go test", "make"]
 verifier = ["rg", "git status", "git diff", "git log", "cargo check", "cargo test", "cargo clippy", "bun test", "npm test", "pnpm test", "pytest", "go test"]
 allow_shell = false
@@ -107,10 +110,14 @@ allow_protected_branch_in_place = false
 reuse_linked_worktree = true
 default_editor_scope_to_cwd = true
 allow_network = false
+# Workspace-relative globs (a bare file name matches anywhere). They apply to file tools,
+# tools.searchText / listFiles results, and path arguments of tools.runPreset alike.
 extra_sensitive_patterns = []
 allow_sensitive_patterns = []
 max_consecutive_policy_denies = 5
 search_tools_consumes_step = false
+# With search_tools_consumes_step = false, only this many search_tools calls per session are free.
+free_search_tools_calls = 8
 
 [code_mode]
 memory_limit_mb = 64
@@ -469,7 +476,7 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 
 ## Code Mode Host Tools
 
-`execute_code` exposes twelve built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call (up to `[code_mode].max_search_results`, default `16`) and does not consume a step by default (`[permissions].search_tools_consumes_step = false`).
+`execute_code` exposes twelve built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call (up to `[code_mode].max_search_results`, default `16`) and does not consume a step by default (`[permissions].search_tools_consumes_step = false`): the first `[permissions].free_search_tools_calls` calls (default `8`) in a session are free and every later call consumes one, so a model cannot search indefinitely.
 
 | Tool | Profiles | Purpose |
 | :--- | :--- | :--- |
@@ -483,7 +490,7 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 | `tools.editFile` | `editor` | Replace exact text or create a file inside `scopePaths`. |
 | `tools.writeFile` | `editor` | Create or overwrite a file (creating parent directories) inside `scopePaths`. |
 | `tools.deleteFile` | `editor` | Delete a file inside `scopePaths`. |
-| `tools.moveFile` | `editor` | Move or rename a file between two paths inside `scopePaths`. |
+| `tools.moveFile` | `editor` | Move or rename a regular file between two paths inside `scopePaths`; directories and existing targets are refused. |
 | `tools.publishPr` | `editor` | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). |
 
 Every call counts toward `[code_mode].max_host_calls` (default `64`) and `[code_mode].timeout_secs` (default `60s`), except that waits on `tools.runPreset`, `tools.publishPr`, and downstream MCP calls do not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.

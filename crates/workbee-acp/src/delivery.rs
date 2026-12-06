@@ -148,7 +148,7 @@ pub enum Delivery {
 }
 
 /// Renders the final hand-off message, or `None` when the turn had no worktree to report.
-pub fn render(status: &SessionStatus, delivery: &Delivery, stale_ttl_mins: u64) -> Option<String> {
+pub fn render(status: &SessionStatus, delivery: &Delivery, kept_ttl_mins: u64) -> Option<String> {
     if status.profile != PolicyProfile::Editor {
         return None;
     }
@@ -206,10 +206,16 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, stale_ttl_mins: u64) 
             text.push_str(&format!("- changed files: unavailable ({reason})\n"));
         }
     }
-    text.push_str(&format!(
-        "Review, commit, or merge from that worktree; WorkBee reclaims it after \
-         {stale_ttl_mins} minutes."
-    ));
+    if kept_ttl_mins == 0 {
+        text.push_str(
+            "Review, commit, or merge from that worktree; WorkBee keeps it until you remove it.",
+        );
+    } else {
+        text.push_str(&format!(
+            "Review, commit, or merge from that worktree; WorkBee reclaims it after \
+             {kept_ttl_mins} minutes."
+        ));
+    }
     Some(text)
 }
 
@@ -271,6 +277,8 @@ mod tests {
         assert!(text.contains("none (changes are not committed)"), "{text}");
         assert!(text.contains("  M src/lib.rs\n  ? notes.md\n"), "{text}");
         assert!(text.contains("after 60 minutes"), "{text}");
+        let never = render(&status, &delivery, 0).expect("editor turn reports");
+        assert!(never.contains("keeps it until you remove it"), "{never}");
 
         status.completed_commit = Some("def456".to_string());
         let text = render(&status, &delivery, 60).expect("editor turn reports");

@@ -195,6 +195,8 @@ pub struct RetentionConfig {
     pub telemetry_max_mb: u64,
     pub telemetry_max_backups: u32,
     pub stale_worktree_ttl_mins: u64,
+    /// TTL for worktrees a session asked to keep (`keep_worktree`); `0` never collects them.
+    pub kept_worktree_ttl_mins: u64,
 }
 
 impl Default for RetentionConfig {
@@ -206,6 +208,7 @@ impl Default for RetentionConfig {
             telemetry_max_mb: 10,
             telemetry_max_backups: 1,
             stale_worktree_ttl_mins: 60,
+            kept_worktree_ttl_mins: 1440,
         }
     }
 }
@@ -239,7 +242,6 @@ impl Default for PresetsConfig {
                 "head".to_string(),
                 "tail".to_string(),
                 "wc".to_string(),
-                "find".to_string(),
             ],
             editor: vec![
                 "rg".to_string(),
@@ -310,6 +312,9 @@ pub struct PermissionsConfig {
     pub max_consecutive_policy_denies: u32,
     /// Whether `search_tools` consumes a step from `max_steps` (off by default).
     pub search_tools_consumes_step: bool,
+    /// With `search_tools_consumes_step = false`, how many `search_tools` calls per session are
+    /// free; every later call consumes a step so a model cannot search forever.
+    pub free_search_tools_calls: u32,
 }
 
 impl Default for PermissionsConfig {
@@ -325,6 +330,7 @@ impl Default for PermissionsConfig {
             allow_sensitive_patterns: Vec::new(),
             max_consecutive_policy_denies: 5,
             search_tools_consumes_step: false,
+            free_search_tools_calls: 8,
         }
     }
 }

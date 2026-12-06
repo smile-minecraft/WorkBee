@@ -163,7 +163,9 @@ impl BuiltinTool {
                 "Create or overwrite a UTF-8 file atomically within allowed scope paths"
             }
             Self::DeleteFile => "Delete a file within allowed scope paths",
-            Self::MoveFile => "Move or rename a file within allowed scope paths",
+            Self::MoveFile => {
+                "Move or rename a regular file within allowed scope paths (never over an existing file)"
+            }
             Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
             Self::PublishPr => {
                 "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"

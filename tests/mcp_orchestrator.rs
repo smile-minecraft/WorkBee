@@ -145,6 +145,12 @@ impl SessionRunner for ScriptedRunner {
         if task.prompt == "telemetry" {
             return self.record_and_complete(&task);
         }
+        if task.prompt == "edit"
+            && let Some(worktree) = &task.worktree_path
+        {
+            // A worktree the session never changed is removed even when kept.
+            std::fs::write(worktree.join("EDITED.md"), "edited\n").expect("edit worktree");
+        }
         Ok(SessionOutcome::completed(
             1,
             format!("done: {}", task.prompt),
