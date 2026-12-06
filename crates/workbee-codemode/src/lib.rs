@@ -13,8 +13,8 @@ pub mod sandbox;
 pub use engine::{CodeModeEngine, ExecuteCodeOutput, ExecuteCodeRequest, ExecuteCodeResponse};
 pub use error::{CodeModeError, PreflightRejection, PreflightRejectionKind};
 pub use host::{
-    ApplyPatchRequest, HostFuture, HostTools, ListFilesRequest, PublishPrRequest, ReadFileRequest,
-    ReadSkillRequest, RunPresetRequest, SearchTextRequest,
+    ApplyPatchRequest, EditFileRequest, HostFuture, HostTools, ListFilesRequest, PublishPrRequest,
+    ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
 };
 pub use mcp::{
     DiscoveredMcpTool, McpBridge, McpServerStdioConfig, McpToolKindConfig, classify_mcp_tool,

@@ -28,6 +28,49 @@ pub struct SpillPreview {
     pub path: PathBuf,
 }
 
+impl SpillPreview {
+    /// Returns the safe filename identifier inside the session spill directory
+    /// (e.g. `0001-execute_code.txt`) used by `tools.readSpill`.
+    pub fn spill_id(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("output.txt")
+            .to_string()
+    }
+}
+
+/// Builds a bounded preview of `content`. When `content` has more lines than `max_lines` and
+/// `max_lines >= 4`, keeps both the head and the tail separated by an omission marker line so
+/// build/test errors at the end of long logs are never lost.
+fn build_head_tail_preview(content: &str, max_lines: usize) -> (String, usize) {
+    let all_lines: Vec<&str> = content.lines().collect();
+    if all_lines.len() <= max_lines {
+        let count = all_lines.len();
+        return (all_lines.join("\n"), count);
+    }
+    if max_lines < 4 {
+        let slice = &all_lines[..max_lines];
+        return (slice.join("\n"), slice.len());
+    }
+
+    // Reserve 1 line for the omission marker, ~40% for head, ~60% for tail (errors are usually at
+    // the end of compiler/test output).
+    let content_budget = max_lines - 1;
+    let head_count = (content_budget * 2 / 5).max(1);
+    let tail_count = content_budget - head_count;
+    let omitted = all_lines.len() - head_count - tail_count;
+
+    let mut preview_lines = Vec::with_capacity(max_lines);
+    preview_lines.extend_from_slice(&all_lines[..head_count]);
+    let marker = format!("... ({omitted} lines omitted) ...");
+    preview_lines.push(marker.as_str());
+    preview_lines.extend_from_slice(&all_lines[all_lines.len() - tail_count..]);
+
+    let count = preview_lines.len();
+    (preview_lines.join("\n"), count)
+}
+
 /// Outcome of [`SessionSpillGuard::spill_if_needed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpillOutcome {
@@ -104,9 +147,7 @@ impl SessionSpillGuard {
             source,
         })?;
 
-        let preview_vec: Vec<&str> = content.lines().take(self.preview_lines).collect();
-        let preview_lines = preview_vec.len();
-        let preview = preview_vec.join("\n");
+        let (preview, preview_lines) = build_head_tail_preview(content, self.preview_lines);
 
         self.spill_count = self.spill_count.saturating_add(1);
 
@@ -185,6 +226,19 @@ mod tests {
                     assert_eq!(sp.total_bytes, large.len());
                     assert_eq!(sp.preview_lines, DEFAULT_PREVIEW_LINES);
                     assert_eq!(sp.preview.lines().count(), DEFAULT_PREVIEW_LINES);
+                    assert_eq!(sp.spill_id(), "0001-execute_code.txt");
+                    assert!(
+                        sp.preview.contains("line-001:"),
+                        "head must be preserved in preview"
+                    );
+                    assert!(
+                        sp.preview.contains("... (96 lines omitted) ..."),
+                        "omission marker must be present in preview"
+                    );
+                    assert!(
+                        sp.preview.contains("line-120:"),
+                        "tail must be preserved in preview"
+                    );
                     assert!(sp.path.starts_with(&session_dir));
                     assert!(sp.path.is_file());
                     let on_disk = std::fs::read_to_string(&sp.path).expect("read spill");

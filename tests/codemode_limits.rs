@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
-    ApplyPatchRequest, CodeModeEngine, CodeModeError, ExecuteCodeOutput, ExecuteCodeRequest,
-    HostFuture, HostTools, ListFilesRequest, MAX_HOST_CALLS, MAX_SCRIPT_BYTES, MAX_SEARCH_RESULTS,
-    McpBridge, PreflightRejectionKind, PublishPrRequest, ReadFileRequest, ReadSkillRequest,
-    RunPresetRequest, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIMEOUT_SECS, SandboxConfig,
-    SearchTextRequest, SearchToolsRequest, ToolNamespace,
+    ApplyPatchRequest, CodeModeEngine, CodeModeError, EditFileRequest, ExecuteCodeOutput,
+    ExecuteCodeRequest, HostFuture, HostTools, ListFilesRequest, MAX_HOST_CALLS, MAX_SCRIPT_BYTES,
+    MAX_SEARCH_RESULTS, McpBridge, PreflightRejectionKind, PublishPrRequest, ReadFileRequest,
+    ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SANDBOX_MEMORY_LIMIT_BYTES,
+    SANDBOX_TIMEOUT_SECS, SandboxConfig, SearchTextRequest, SearchToolsRequest, ToolNamespace,
 };
 use workbee_core::{
     DEFAULT_PREVIEW_LINES, DEFAULT_SPILL_THRESHOLD_BYTES, McpToolKind, PolicyConfig, PolicyEngine,
@@ -83,10 +83,24 @@ impl HostTools for MockHostTools {
         })
     }
 
+    fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "id": req.id, "content": "spilled content" }))
+        })
+    }
+
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "patched": req.path, "ok": true }))
+        })
+    }
+
+    fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "path": req.path, "replacements": 1 }))
         })
     }
 
@@ -261,7 +275,7 @@ async fn search_tools_filters_by_profile_and_caps_at_8_results() {
 
     let engine = CodeModeEngine::new(policy, host, Arc::clone(&bridge));
 
-    // Scout must NOT see tools.applyPatch.
+    // Scout must NOT see tools.applyPatch or tools.editFile.
     let built_in_res = engine.search_tools(&SearchToolsRequest {
         query: String::new(),
         namespace: Some(ToolNamespace::Tools),
@@ -270,18 +284,18 @@ async fn search_tools_filters_by_profile_and_caps_at_8_results() {
         built_in_res
             .tools
             .iter()
-            .all(|hit| hit.name != "tools.applyPatch"),
-        "scout must not expose tools.applyPatch"
+            .all(|hit| hit.name != "tools.applyPatch" && hit.name != "tools.editFile"),
+        "scout must not expose tools.applyPatch or tools.editFile"
     );
-    assert_eq!(built_in_res.tools.len(), 5);
+    assert_eq!(built_in_res.tools.len(), 6);
 
-    // Unfiltered search across 5 built-ins + 12 MCP tools must cap at 8 hits.
+    // Unfiltered search across 6 built-ins + 12 MCP tools must cap at 8 hits.
     let all_res = engine.search_tools(&SearchToolsRequest {
         query: String::new(),
         namespace: None,
     });
     assert_eq!(all_res.tools.len(), MAX_SEARCH_RESULTS);
-    assert_eq!(all_res.total_matches, 17);
+    assert_eq!(all_res.total_matches, 18);
     assert!(all_res.truncated);
     assert_eq!(engine.metrics().search_calls, 2);
 
@@ -1202,4 +1216,99 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
         }
         other => panic!("expected inline output, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn edit_file_and_read_spill_enforce_profile_scope_and_traversal_rules() {
+    let ws = tempdir().expect("ws");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(ws.path().join("src/lib.rs"), "pub fn f() {}").expect("write lib.rs");
+
+    // 1. Scout cannot call editFile (preflight denied), and readSpill rejects path traversal.
+    let scout_policy =
+        Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
+    let scout_host = Arc::new(MockHostTools::default());
+    let scout_engine = CodeModeEngine::new(
+        scout_policy,
+        scout_host.clone(),
+        Arc::new(McpBridge::empty()),
+    );
+
+    let err = scout_engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.editFile({ path: "src/lib.rs", oldText: "f", newText: "g" });"#
+                    .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("scout must not allow editFile");
+    assert!(matches!(
+        err,
+        CodeModeError::PreflightRejected(ref r) if r.kind == PreflightRejectionKind::ProfileDenied
+    ));
+
+    let err = scout_engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.readSpill({ id: "../secret.txt" });"#.to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("readSpill must reject traversal");
+    assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    assert_eq!(scout_host.call_count(), 0);
+
+    // 2. Editor enforces scope_paths on editFile.
+    let editor_policy = Arc::new(
+        PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+        })
+        .unwrap(),
+    );
+    let editor_host = Arc::new(MockHostTools::default());
+    let editor_engine = CodeModeEngine::new(
+        editor_policy,
+        editor_host.clone(),
+        Arc::new(McpBridge::empty()),
+    );
+
+    let err = editor_engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.editFile({ path: "Cargo.toml", oldText: "a", newText: "b" });"#
+                    .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("out-of-scope editFile must be denied");
+    assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    assert_eq!(editor_host.call_count(), 0);
+
+    let ok = editor_engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.editFile({ path: "src/lib.rs", oldText: "f", newText: "g" });"#
+                    .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("in-scope editFile must succeed");
+    assert_eq!(ok.host_calls, 1);
+    assert_eq!(editor_host.call_count(), 1);
 }

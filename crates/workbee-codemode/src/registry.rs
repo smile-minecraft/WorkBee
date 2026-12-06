@@ -27,19 +27,23 @@ pub enum BuiltinTool {
     SearchText,
     ListFiles,
     ReadSkill,
+    ReadSpill,
     ApplyPatch,
+    EditFile,
     RunPreset,
     PublishPr,
 }
 
 impl BuiltinTool {
-    /// All 7 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 7] = [
+    /// All 9 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 9] = [
         BuiltinTool::ReadFile,
         BuiltinTool::SearchText,
         BuiltinTool::ListFiles,
         BuiltinTool::ReadSkill,
+        BuiltinTool::ReadSpill,
         BuiltinTool::ApplyPatch,
+        BuiltinTool::EditFile,
         BuiltinTool::RunPreset,
         BuiltinTool::PublishPr,
     ];
@@ -51,7 +55,9 @@ impl BuiltinTool {
             Self::SearchText => "searchText",
             Self::ListFiles => "listFiles",
             Self::ReadSkill => "readSkill",
+            Self::ReadSpill => "readSpill",
             Self::ApplyPatch => "applyPatch",
+            Self::EditFile => "editFile",
             Self::RunPreset => "runPreset",
             Self::PublishPr => "publishPr",
         }
@@ -64,7 +70,9 @@ impl BuiltinTool {
             Self::SearchText => "tools.searchText",
             Self::ListFiles => "tools.listFiles",
             Self::ReadSkill => "tools.readSkill",
+            Self::ReadSpill => "tools.readSpill",
             Self::ApplyPatch => "tools.applyPatch",
+            Self::EditFile => "tools.editFile",
             Self::RunPreset => "tools.runPreset",
             Self::PublishPr => "tools.publishPr",
         }
@@ -77,7 +85,9 @@ impl BuiltinTool {
             "searchText" => Some(Self::SearchText),
             "listFiles" => Some(Self::ListFiles),
             "readSkill" => Some(Self::ReadSkill),
+            "readSpill" => Some(Self::ReadSpill),
             "applyPatch" => Some(Self::ApplyPatch),
+            "editFile" => Some(Self::EditFile),
             "runPreset" => Some(Self::RunPreset),
             "publishPr" => Some(Self::PublishPr),
             _ => None,
@@ -97,8 +107,14 @@ impl BuiltinTool {
                 "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<any>"
             }
             Self::ReadSkill => "tools.readSkill(args: { name: string }): Promise<any>",
+            Self::ReadSpill => {
+                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<any>"
+            }
             Self::ApplyPatch => {
                 "tools.applyPatch(args: { path: string, patch: string }): Promise<any>"
+            }
+            Self::EditFile => {
+                "tools.editFile(args: { path: string, oldText: string, newText: string, replaceAll?: boolean }): Promise<any>"
             }
             Self::RunPreset => {
                 "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
@@ -116,8 +132,12 @@ impl BuiltinTool {
             Self::SearchText => "Search text patterns across workspace files",
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
+            Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
             Self::ApplyPatch => {
-                "Apply a patch to update or create a file within allowed scope paths"
+                "Apply a unified diff patch to update or create a file within allowed scope paths"
+            }
+            Self::EditFile => {
+                "Replace exact text in a file (or create a new file) within allowed scope paths"
             }
             Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
             Self::PublishPr => {
@@ -128,15 +148,18 @@ impl BuiltinTool {
 
     /// Returns whether this built-in tool is allowed to be exposed under `profile`.
     ///
-    /// Fail-closed: `applyPatch` and `publishPr` are only exposed under [`PolicyProfile::Editor`].
+    /// Fail-closed: `applyPatch`, `editFile`, and `publishPr` are only exposed under [`PolicyProfile::Editor`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
             | Self::SearchText
             | Self::ListFiles
             | Self::ReadSkill
+            | Self::ReadSpill
             | Self::RunPreset => true,
-            Self::ApplyPatch | Self::PublishPr => matches!(profile, PolicyProfile::Editor),
+            Self::ApplyPatch | Self::EditFile | Self::PublishPr => {
+                matches!(profile, PolicyProfile::Editor)
+            }
         }
     }
 }

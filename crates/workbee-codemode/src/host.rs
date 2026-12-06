@@ -61,12 +61,34 @@ pub struct ReadSkillRequest {
     pub name: String,
 }
 
+/// Arguments for `tools.readSpill`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSpillRequest {
+    pub id: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
 /// Arguments for `tools.applyPatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyPatchRequest {
     pub path: String,
     pub patch: String,
+}
+
+/// Arguments for `tools.editFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditFileRequest {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub replace_all: bool,
 }
 
 /// Arguments for `tools.runPreset`.
@@ -101,7 +123,9 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, Value>;
     fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value>;
     fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value>;
+    fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value>;
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
+    fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value>;
 }
@@ -178,8 +202,44 @@ pub(crate) fn enforce_builtin_policy(
             }
             Ok(())
         }
+        "readSpill" => {
+            let req: ReadSpillRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            let id = req.id.trim();
+            if id.is_empty()
+                || id.contains('/')
+                || id.contains('\\')
+                || id.contains("..")
+                || id.contains('\0')
+            {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: format!("invalid spill id '{}'", req.id),
+                });
+            }
+            Ok(())
+        }
         "applyPatch" => {
             let req: ApplyPatchRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            Ok(())
+        }
+        "editFile" => {
+            let req: EditFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
                     tool: format!("tools.{tool_name}"),
                     message: format!("invalid arguments: {err}"),
@@ -276,6 +336,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.read_skill(req).await
         }
+        "readSpill" => {
+            let req: ReadSpillRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.read_spill(req).await
+        }
         "applyPatch" => {
             let req: ApplyPatchRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -283,6 +351,14 @@ pub(crate) async fn dispatch_builtin_tool(
                     message: format!("invalid arguments: {err}"),
                 })?;
             host_tools.apply_patch(req).await
+        }
+        "editFile" => {
+            let req: EditFileRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.edit_file(req).await
         }
         "runPreset" => {
             let req: RunPresetRequest =
