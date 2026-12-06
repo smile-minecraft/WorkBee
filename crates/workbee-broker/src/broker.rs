@@ -1019,6 +1019,9 @@ impl Broker {
             let Some(entry) = sessions.get_mut(session_id) else {
                 return;
             };
+            if pristine_removed {
+                entry.record.worktree_path = None;
+            }
             if entry.record.is_finished() {
                 return;
             }
@@ -1034,9 +1037,6 @@ impl Broker {
                     .clone()
                     .zip(Some(entry.record.repo_root.clone()))
             };
-            if pristine_removed {
-                entry.record.worktree_path = None;
-            }
             self.broadcast_session(&entry.record);
             worktree
         };

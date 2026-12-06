@@ -1661,9 +1661,14 @@ impl BrokerHostTools {
                 if self.policy.is_sensitive(&path) {
                     continue;
                 }
-                if path.is_dir() {
+                // Like `rg`, never follow symlinks: a link's own name says nothing about whether
+                // its target is sensitive or even inside the workspace.
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
                     stack.push(path);
-                } else if path.is_file() {
+                } else if file_type.is_file() {
                     files.push(path);
                     if files.len() >= max_results {
                         return Ok(files);
@@ -3451,6 +3456,24 @@ mod tests {
         assert!(summary.contains("recent_tool_calls:"));
         assert!(summary.contains("recent_errors:"));
         assert!(summary.contains("prior_notes:"));
+    }
+
+    #[test]
+    fn walk_files_skips_symlinks() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::write(ws.path().join(".env"), "TOKEN=1").expect("env");
+        std::fs::write(ws.path().join("plain.txt"), "x").expect("plain");
+        std::os::unix::fs::symlink(".env", ws.path().join("harmless.txt")).expect("symlink");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let names: Vec<String> = host
+            .walk_files(&host.workspace, 100)
+            .expect("walk")
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["plain.txt".to_string()]);
     }
 
     #[tokio::test]
