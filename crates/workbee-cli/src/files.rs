@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use workbee_broker::protocol::ListSessionsParams;
-use workbee_broker::{WorktreeManager, linked_repo_root};
+use workbee_broker::{RuntimePaths, SingleInstanceLock, WorktreeManager, linked_repo_root};
 use workbee_core::{
     PolicyProfile, ResolvedLlmEndpoint, RunTelemetry, StorageLayout, TranscriptEntry,
     TranscriptRole,
@@ -24,21 +25,62 @@ fn load() -> Result<RuntimeContext, ExitCode> {
     RuntimeContext::load(None).map_err(|err| fail(format!("configuration error: {err}")))
 }
 
-/// Session ids the running broker still considers live (empty when no broker runs).
-pub fn live_sessions(context: &RuntimeContext) -> BTreeSet<String> {
+/// How long `live_sessions` waits for a running broker to list its sessions.
+const LIVE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Session ids a running broker still owns.
+///
+/// Fails closed: the set is empty only when no broker can be running, meaning the socket refuses
+/// connections *and* the single-instance lock is free. A broker that holds the lock but does not
+/// answer (starting, overloaded or wedged) is an error, so callers that delete never mistake it for
+/// "nothing is live".
+pub fn live_sessions(context: &RuntimeContext) -> Result<BTreeSet<String>, String> {
+    let runtime = context.runtime();
     block_on(async {
-        let Ok(Some(mut client)) = connect_existing(context).await else {
-            return BTreeSet::new();
-        };
-        client
-            .list_sessions(ListSessionsParams {
-                include_finished: false,
-            })
-            .await
-            .map(|list| list.sessions.into_iter().map(|s| s.session_id).collect())
-            .unwrap_or_default()
+        match connect_existing(context).await {
+            Ok(Some(mut client)) => {
+                let params = ListSessionsParams {
+                    include_finished: false,
+                };
+                let list = tokio::time::timeout(LIVE_QUERY_TIMEOUT, client.list_sessions(params))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "the broker did not list its sessions within {LIVE_QUERY_TIMEOUT:?}"
+                        )
+                    })?
+                    .map_err(|err| format!("the broker could not list its sessions: {err}"))?;
+                Ok(list.sessions.into_iter().map(|s| s.session_id).collect())
+            }
+            Ok(None) => no_broker_is_running(&runtime),
+            Err(err) => Err(format!("cannot reach the broker: {err}")),
+        }
     })
-    .unwrap_or_default()
+    .map_err(|err| err.to_string())?
+}
+
+/// Confirms an unreachable socket really means no broker, by taking (and releasing) its lock.
+fn no_broker_is_running(runtime: &RuntimePaths) -> Result<BTreeSet<String>, String> {
+    if !runtime.dir().exists() {
+        return Ok(BTreeSet::new());
+    }
+    match SingleInstanceLock::try_acquire(runtime.lock_path()) {
+        Ok(Some(_released_on_drop)) => Ok(BTreeSet::new()),
+        Ok(None) => Err(
+            "a broker holds the instance lock but does not accept connections \
+                         (it is starting or unresponsive)"
+                .to_string(),
+        ),
+        Err(err) => Err(format!("cannot check the broker lock: {err}")),
+    }
+}
+
+/// Error for commands that refuse to delete while the live sessions are unknown.
+pub fn live_sessions_unknown(err: &str) -> ExitCode {
+    fail(format!(
+        "cannot tell which sessions are still running ({err}); refusing to delete anything. \
+         Check `workbee broker status` or restart it with `workbee broker restart`"
+    ))
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -68,10 +110,11 @@ pub struct WorktreeEntry {
     pub head: Option<String>,
     pub dirty_files: usize,
     pub modified: Option<DateTime<Utc>>,
-    pub live: bool,
+    /// Whether a running broker still owns the session; `None` when the broker could not say.
+    pub live: Option<bool>,
 }
 
-fn list_worktrees(layout: &StorageLayout, live: &BTreeSet<String>) -> Vec<WorktreeEntry> {
+fn list_worktrees(layout: &StorageLayout, live: Option<&BTreeSet<String>>) -> Vec<WorktreeEntry> {
     let Ok(entries) = std::fs::read_dir(layout.worktrees_dir()) else {
         return Vec::new();
     };
@@ -86,7 +129,7 @@ fn list_worktrees(layout: &StorageLayout, live: &BTreeSet<String>) -> Vec<Worktr
                 .map(|status| status.lines().count())
                 .unwrap_or(0);
             Some(WorktreeEntry {
-                live: live.contains(&session_id),
+                live: live.map(|live| live.contains(&session_id)),
                 repo_root: linked_repo_root(&path),
                 branch: git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
                 head: git(&path, &["rev-parse", "--short", "HEAD"]),
@@ -122,7 +165,13 @@ pub fn worktrees(action: WorktreeAction) -> ExitCode {
     let layout = context.layout().clone();
     match action {
         WorktreeAction::List { json } => {
-            let entries = list_worktrees(&layout, &live_sessions(&context));
+            // Listing deletes nothing, so an unknown live set only blanks the LIVE column.
+            let live = live_sessions(&context)
+                .inspect_err(|err| {
+                    eprintln!("workbee: cannot tell which sessions are still running ({err})");
+                })
+                .ok();
+            let entries = list_worktrees(&layout, live.as_ref());
             if json {
                 return match serde_json::to_string_pretty(&entries) {
                     Ok(text) => {
@@ -147,7 +196,11 @@ pub fn worktrees(action: WorktreeAction) -> ExitCode {
                 println!(
                     "{:<30} {:<5} {:<32} {:>5}  {:<16} {}",
                     entry.session_id,
-                    if entry.live { "yes" } else { "no" },
+                    match entry.live {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "?",
+                    },
                     clip(entry.branch.as_deref().unwrap_or("?"), 32),
                     entry.dirty_files,
                     entry
@@ -222,7 +275,11 @@ pub fn worktrees(action: WorktreeAction) -> ExitCode {
                 Ok(path) => path,
                 Err(code) => return code,
             };
-            if live_sessions(&context).contains(&session_id) {
+            let live = match live_sessions(&context) {
+                Ok(live) => live,
+                Err(err) => return live_sessions_unknown(&err),
+            };
+            if live.contains(&session_id) {
                 return fail(format!(
                     "{session_id} is still running; cancel it first (`workbee cancel {session_id}`)"
                 ));
@@ -243,8 +300,17 @@ pub fn worktrees(action: WorktreeAction) -> ExitCode {
     }
 }
 
+/// Whether `value` has the shape of a broker session id (`sess_` + ASCII alphanumerics/`_`).
+///
+/// An allowlist, so no separator, `..`, NUL or other path syntax can reach a filesystem join.
+fn is_session_id(value: &str) -> bool {
+    value.strip_prefix("sess_").is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 fn worktree_path(layout: &StorageLayout, session_id: &str) -> Result<PathBuf, ExitCode> {
-    if !session_id.starts_with("sess_") || session_id.contains('/') || session_id.contains("..") {
+    if !is_session_id(session_id) {
         return Err(fail(format!("{session_id} is not a session id")));
     }
     let path = layout.worktree_path(session_id);
@@ -310,7 +376,7 @@ pub fn transcripts(action: TranscriptAction) -> ExitCode {
             ExitCode::SUCCESS
         }
         TranscriptAction::Show { session_id, full } => {
-            if session_id.contains('/') || session_id.contains("..") {
+            if !is_session_id(&session_id) {
                 return fail(format!("{session_id} is not a session id"));
             }
             let path = layout.transcript_path(&session_id);
@@ -411,10 +477,8 @@ pub fn aggregate_usage(
 }
 
 fn read_telemetry(layout: &StorageLayout) -> Vec<RunTelemetry> {
-    let mut paths = vec![layout.telemetry_path()];
-    paths.extend((1..=9).map(|index| layout.telemetry_backup_path(index)));
     let mut records = Vec::new();
-    for path in paths {
+    for path in layout.telemetry_files() {
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -497,6 +561,41 @@ pub fn usage(days: u32, json: bool) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_well_formed_session_ids_reach_a_path() {
+        assert!(is_session_id("sess_01JABCDEF"));
+        assert!(is_session_id("sess_a_b"));
+        for bad in [
+            "sess_",
+            "01JABC",
+            "sess_../x",
+            "sess_a/b",
+            "sess_a\0b",
+            "sess_a.b",
+            "sess_ä",
+            "SESS_a",
+        ] {
+            assert!(!is_session_id(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_broker_counts_as_stopped_only_when_its_lock_is_free() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        assert_eq!(no_broker_is_running(&runtime), Ok(BTreeSet::new()));
+
+        runtime.ensure_dir().expect("dir");
+        let held = SingleInstanceLock::try_acquire(runtime.lock_path())
+            .expect("lock")
+            .expect("free");
+        let err = no_broker_is_running(&runtime).expect_err("a held lock means a broker");
+        assert!(err.contains("starting or unresponsive"), "{err}");
+        drop(held);
+        assert_eq!(no_broker_is_running(&runtime), Ok(BTreeSet::new()));
+    }
+
     use super::*;
     use workbee_core::{LlmConfig, LlmPricing, TokenMetrics};
 

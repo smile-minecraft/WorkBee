@@ -1,12 +1,15 @@
 //! OpenAI-compatible streaming chat client used by the Agent Loop.
 //!
 //! Only `reqwest` features `rustls`, `stream`, and `json` are enabled, so the daemon has no
-//! native-OpenSSL dependency and builds on macOS and Linux. The API key is read directly from the
-//! environment for each request and is never stored, logged, or included in an error message.
+//! native-OpenSSL dependency and builds on macOS and Linux. The API key is read from its configured
+//! source (environment variable, file, or command) for each request and is never logged or
+//! included in an error message; only a command's output is cached, for five minutes.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -147,24 +150,35 @@ impl LlmClientConfig {
     }
 }
 
+/// Future returned by [`ApiKeyProvider::api_key`].
+pub type ApiKeyFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+
 /// Supplies the bearer token for one request.
 ///
 /// Production code uses [`SourceApiKeyProvider`], which reads the key from its configured source
 /// for every request and never stores it beyond a short command cache. Tests inject a fixed
-/// provider so endpoints can assert the header without mutating process-wide state.
+/// provider so endpoints can assert the header without mutating process-wide state. The lookup is
+/// asynchronous because a key command (a keychain prompt, a password manager) can take seconds and
+/// must never pin a Tokio worker that other bees share.
 pub trait ApiKeyProvider: std::fmt::Debug + Send + Sync {
     /// Returns the API key, or `None` for endpoints that do not authenticate.
-    fn api_key(&self) -> Option<String>;
+    fn api_key(&self) -> ApiKeyFuture<'_>;
 }
 
 /// How long a key produced by `api_key_command` is reused before the command runs again.
 const COMMAND_KEY_TTL: Duration = Duration::from_secs(300);
 
+/// Longest an `api_key_command` may run before it is killed and the key counts as missing.
+const COMMAND_KEY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default [`ApiKeyProvider`]: reads an [`ApiKeySource`] on each call.
 #[derive(Debug)]
 pub struct SourceApiKeyProvider {
     source: ApiKeySource,
-    command_cache: Mutex<Option<(Instant, String)>>,
+    /// Held across the command run, so concurrent bees on a cold cache wait for one command
+    /// instead of each starting their own (and each raising its own keychain prompt).
+    command_cache: tokio::sync::Mutex<Option<(Instant, String)>>,
+    command_timeout: Duration,
 }
 
 impl SourceApiKeyProvider {
@@ -172,7 +186,8 @@ impl SourceApiKeyProvider {
     pub fn new(source: ApiKeySource) -> Self {
         Self {
             source,
-            command_cache: Mutex::new(None),
+            command_cache: tokio::sync::Mutex::new(None),
+            command_timeout: COMMAND_KEY_TIMEOUT,
         }
     }
 
@@ -181,32 +196,62 @@ impl SourceApiKeyProvider {
         Self::new(ApiKeySource::Env { name: name.into() })
     }
 
-    fn read_file(path: &PathBuf) -> Option<String> {
-        let raw = std::fs::read_to_string(path).ok()?;
+    /// Replaces the `api_key_command` timeout (tests use a short one).
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
+
+    async fn read_file(path: &Path) -> Option<String> {
+        let raw = tokio::fs::read_to_string(path).await.ok()?;
         first_line(&raw)
     }
 
-    fn run_command(&self, argv: &[String]) -> Option<String> {
-        if let Ok(cache) = self.command_cache.lock()
-            && let Some((at, key)) = cache.as_ref()
+    async fn run_command(&self, argv: &[String]) -> Option<String> {
+        let mut cache = self.command_cache.lock().await;
+        if let Some((at, key)) = cache.as_ref()
             && at.elapsed() < COMMAND_KEY_TTL
         {
             return Some(key.clone());
         }
         let (program, args) = argv.split_first()?;
-        let output = std::process::Command::new(program)
+        let child = tokio::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+            .kill_on_drop(true)
+            .spawn();
+        let child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(program = %program, error = %err, "api_key_command did not start");
+                return None;
+            }
+        };
+        let output =
+            match tokio::time::timeout(self.command_timeout, child.wait_with_output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    tracing::warn!(program = %program, error = %err, "api_key_command failed");
+                    return None;
+                }
+                Err(_) => {
+                    // Dropping the future kills the child (`kill_on_drop`).
+                    tracing::warn!(
+                        program = %program,
+                        timeout = ?self.command_timeout,
+                        "api_key_command timed out and was killed"
+                    );
+                    return None;
+                }
+            };
         if !output.status.success() {
+            tracing::warn!(program = %program, status = %output.status, "api_key_command exited unsuccessfully");
             return None;
         }
         let key = first_line(&String::from_utf8_lossy(&output.stdout))?;
-        if let Ok(mut cache) = self.command_cache.lock() {
-            *cache = Some((Instant::now(), key.clone()));
-        }
+        *cache = Some((Instant::now(), key.clone()));
         Some(key)
     }
 }
@@ -219,15 +264,17 @@ fn first_line(raw: &str) -> Option<String> {
 }
 
 impl ApiKeyProvider for SourceApiKeyProvider {
-    fn api_key(&self) -> Option<String> {
-        match &self.source {
-            ApiKeySource::Env { name } => std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
-            ApiKeySource::File { path } => Self::read_file(path),
-            ApiKeySource::Command { argv } => self.run_command(argv),
-        }
+    fn api_key(&self) -> ApiKeyFuture<'_> {
+        Box::pin(async move {
+            match &self.source {
+                ApiKeySource::Env { name } => std::env::var(name)
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty()),
+                ApiKeySource::File { path } => Self::read_file(path).await,
+                ApiKeySource::Command { argv } => self.run_command(argv).await,
+            }
+        })
     }
 }
 
@@ -393,8 +440,8 @@ impl LlmClient {
         &self.config
     }
 
-    fn bearer(&self) -> Result<Option<String>, LlmError> {
-        match self.keys.api_key() {
+    async fn bearer(&self) -> Result<Option<String>, LlmError> {
+        match self.keys.api_key().await {
             Some(key) => Ok(Some(key)),
             None if self.config.require_api_key => {
                 Err(LlmError::MissingApiKey(self.config.api_key.describe()))
@@ -408,7 +455,7 @@ impl LlmClient {
     /// A non-success status is an error; an endpoint that answers but does not return an
     /// OpenAI-style list reports `model_listed: None`.
     pub async fn probe(&self) -> Result<ProbeReport, LlmError> {
-        let key = self.keys.api_key();
+        let key = self.keys.api_key().await;
         if key.is_none() && self.config.require_api_key {
             return Err(LlmError::MissingApiKey(self.config.api_key.describe()));
         }
@@ -455,7 +502,7 @@ impl LlmClient {
             return Err(LlmError::Cancelled);
         }
         let endpoint = self.config.endpoint()?;
-        let api_key = self.bearer()?;
+        let api_key = self.bearer().await?;
 
         let tools: Vec<Value> = tools
             .iter()
@@ -1003,8 +1050,8 @@ mod tests {
     #[derive(Debug)]
     struct NoKey;
     impl ApiKeyProvider for NoKey {
-        fn api_key(&self) -> Option<String> {
-            None
+        fn api_key(&self) -> ApiKeyFuture<'_> {
+            Box::pin(async { None })
         }
     }
 
@@ -1068,23 +1115,23 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    #[test]
-    fn key_sources_read_files_and_commands_without_storing_them_in_config() {
+    #[tokio::test]
+    async fn key_sources_read_files_and_commands_without_storing_them_in_config() {
         let tmp = tempfile::tempdir().expect("tmp");
         let file = tmp.path().join("key");
         std::fs::write(&file, "sk-file\nignored\n").expect("write");
         let from_file = SourceApiKeyProvider::new(ApiKeySource::File { path: file });
-        assert_eq!(from_file.api_key().as_deref(), Some("sk-file"));
+        assert_eq!(from_file.api_key().await.as_deref(), Some("sk-file"));
 
         let from_command = SourceApiKeyProvider::new(ApiKeySource::Command {
             argv: vec!["/bin/echo".to_string(), "sk-command".to_string()],
         });
-        assert_eq!(from_command.api_key().as_deref(), Some("sk-command"));
+        assert_eq!(from_command.api_key().await.as_deref(), Some("sk-command"));
 
         let missing = SourceApiKeyProvider::new(ApiKeySource::File {
             path: tmp.path().join("absent"),
         });
-        assert_eq!(missing.api_key(), None);
+        assert_eq!(missing.api_key().await, None);
         assert_eq!(
             ApiKeySource::Command {
                 argv: vec!["security".to_string(), "secret".to_string()]
@@ -1092,5 +1139,51 @@ mod tests {
             .describe(),
             "command:security"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hung_key_command_is_killed_without_blocking_the_runtime() {
+        let provider = SourceApiKeyProvider::new(ApiKeySource::Command {
+            argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+        })
+        .with_command_timeout(Duration::from_millis(200));
+        // On a single-threaded runtime a blocking lookup would starve this ticker.
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        let started = Instant::now();
+        assert_eq!(provider.api_key().await, None);
+        ticker.abort();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_on_a_cold_cache_run_the_key_command_once() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runs = tmp.path().join("runs");
+        let script = format!("echo run >> '{}'; sleep 0.2; echo sk-once", runs.display());
+        let provider = Arc::new(SourceApiKeyProvider::new(ApiKeySource::Command {
+            argv: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+        }));
+        let lookups = (0..8).map(|_| {
+            let provider = Arc::clone(&provider);
+            tokio::spawn(async move { provider.api_key().await })
+        });
+        for lookup in lookups.collect::<Vec<_>>() {
+            assert_eq!(lookup.await.expect("join").as_deref(), Some("sk-once"));
+        }
+        let count = std::fs::read_to_string(&runs)
+            .expect("runs")
+            .lines()
+            .count();
+        assert_eq!(count, 1, "the command ran {count} times");
     }
 }

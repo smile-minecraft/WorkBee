@@ -49,7 +49,7 @@ workbee run "Summarise this repository"
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `workbee status` | **브로커 → 호출자 → 작업 항목 → bee** 대화형 TUI 트리. 각 bee를 어떤 오케스트레이터(ACP/MCP 핸드셰이크의 클라이언트 이름, pid, 이를 실행한 프로세스)가 불러냈는지, 어떤 `workId`/`projectId`에서 일하는지, 프로필·상태·단계·토큰·프롬프트를 보여 줍니다. `c`는 선택한 bee 취소, `m`은 Mermaid 페이지 열기, `a`는 종료된 bee 표시 전환입니다. `--text`, `--mermaid`, `--html [PATH] [--open]`, `--json`은 터미널 없이 같은 트리를 출력합니다. 브로커를 시작하지 않습니다. |
+| `workbee status` | **브로커 → 호출자 → 작업 항목 → bee** 대화형 TUI 트리. 각 bee를 어떤 오케스트레이터(ACP/MCP 핸드셰이크의 클라이언트 이름, pid, 이를 실행한 프로세스)가 불러냈는지, 어떤 `workId`/`projectId`에서 일하는지, 프로필·상태·단계·토큰·프롬프트를 보여 줍니다. `c`는 선택한 bee 취소, `m`은 Mermaid 페이지 열기, `a`는 종료된 bee 표시 전환입니다. `--text`, `--mermaid`, `--html [PATH] [--open]`, `--json`은 터미널 없이 같은 트리를 출력합니다. HTML 페이지는 Mermaid를 jsDelivr CDN에서 불러오므로 오프라인에서는 다이어그램 소스와 표만 표시됩니다. 브로커를 시작하지 않습니다. |
 | `workbee ps [-a] [--json]` | 같은 bee를 표로 나열합니다. |
 | `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 터미널에서 bee 하나를 실행하고 단계를 stderr로 스트리밍하며 결과를 출력합니다(`-`는 stdin에서 작업을 읽음). Ctrl-C로 취소합니다. |
 | `workbee cancel <session>... [--cleanup]` | 실행 중인 bee를 취소합니다. |
@@ -136,7 +136,7 @@ input_per_mtok = 0.5
 output_per_mtok = 1.5
 
 [limits]
-daily_token_budget = 5_000_000          # optional: refuse new bees once today's tokens are spent
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
 
 [broker]
 idle_timeout_secs = 300                 # 0 keeps the daemon alive

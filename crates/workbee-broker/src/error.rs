@@ -50,9 +50,18 @@ pub enum BrokerError {
     #[error("session runner is not configured: set [llm] base_url in config.toml")]
     RunnerUnavailable,
 
-    /// `[limits] daily_token_budget` is spent for today (UTC).
-    #[error("daily token budget exhausted ({used} of {budget} tokens used today, UTC)")]
-    BudgetExhausted { used: u64, budget: u64 },
+    /// `[limits] daily_token_budget` is spent for today (UTC), counting an estimate for the bees
+    /// still running.
+    #[error(
+        "daily token budget exhausted: {used} tokens used today (UTC) plus about {reserved} \
+         estimated for {running} running bee(s) and this one, of {budget}"
+    )]
+    BudgetExhausted {
+        used: u64,
+        reserved: u64,
+        running: usize,
+        budget: u64,
+    },
 
     /// `shutdown` without `force` while sessions are still active.
     #[error("{0} session(s) still active; retry with force to cancel them")]

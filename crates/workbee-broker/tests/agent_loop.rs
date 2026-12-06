@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use workbee_broker::protocol::{Event, EventFrame};
 use workbee_broker::{
-    AgentLoopConfig, AgentLoopRunner, ApiKeyProvider, FixedMemoryProbe, LlmClientConfig, RamGate,
-    ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
+    AgentLoopConfig, AgentLoopRunner, ApiKeyFuture, ApiKeyProvider, FixedMemoryProbe,
+    LlmClientConfig, RamGate, ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
 };
 use workbee_core::{
     LimitsConfig, McpServerConfig, McpToolKind, MissingDataDirPolicy, PolicyProfile,
@@ -272,8 +272,8 @@ fn usage(input: u64, cache_read: u64, cache_write: u64, output: u64) -> Value {
 struct StaticKeys(&'static str);
 
 impl ApiKeyProvider for StaticKeys {
-    fn api_key(&self) -> Option<String> {
-        Some(self.0.to_string())
+    fn api_key(&self) -> ApiKeyFuture<'_> {
+        Box::pin(async move { Some(self.0.to_string()) })
     }
 }
 

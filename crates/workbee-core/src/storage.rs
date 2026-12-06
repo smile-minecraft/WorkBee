@@ -239,6 +239,23 @@ impl StorageLayout {
         self.data_dir.join(format!("telemetry.jsonl.{index}"))
     }
 
+    /// `telemetry.jsonl` and its rotated backups (`.1`, `.2`, …) that exist, newest first.
+    ///
+    /// Rotation shifts backups up by one, so they are contiguous from `.1`; the scan stops at the
+    /// first missing index.
+    pub fn telemetry_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Some(self.telemetry_path())
+            .filter(|path| path.is_file())
+            .into_iter()
+            .collect();
+        files.extend(
+            (1..=1000)
+                .map(|index| self.telemetry_backup_path(index))
+                .take_while(|path| path.is_file()),
+        );
+        files
+    }
+
     /// Returns the local IPC runtime directory (`/tmp/workbee-<uid>` on Unix).
     ///
     /// Always kept off external drives to avoid macOS 104-byte Unix socket path limits and exFAT issues.

@@ -71,7 +71,10 @@ pub struct LimitsConfig {
     pub scout_max_steps: u32,
     pub default_timeout_secs: u64,
     pub max_context_tokens: usize,
-    /// Tokens (input + output) all sessions may spend per UTC day; `None` is unlimited.
+    /// Tokens (input + output) per UTC day above which new sessions are refused; `None` is
+    /// unlimited. Checked at admission, charging each running session (and the new one) today's
+    /// average per finished session; running sessions are never stopped, so the first wave of a day
+    /// can overshoot by what it spends.
     pub daily_token_budget: Option<u64>,
 }
 
@@ -286,10 +289,15 @@ impl LoadedConfig {
     /// (after environment overrides) and the resolved data directory.
     ///
     /// Clients compare it with `broker_info.configFingerprint` to detect a daemon that was
-    /// started with different settings than their own.
+    /// started with different settings than their own. `[acp]` is left out: only the ACP process
+    /// reads it, so editing it never needs a broker restart and must not raise the warning.
     pub fn fingerprint(&self) -> String {
+        let mut config = serde_json::to_value(&self.config).unwrap_or_default();
+        if let Some(sections) = config.as_object_mut() {
+            sections.remove("acp");
+        }
         let value = serde_json::json!({
-            "config": serde_json::to_value(&self.config).unwrap_or_default(),
+            "config": config,
             "dataDir": self.raw_data_dir,
         });
         let canonical = crate::canonicalize_json(&value).unwrap_or_else(|_| value.to_string());
@@ -420,6 +428,29 @@ mod tests {
     use super::*;
     use crate::budget::{Budget, BudgetLimits};
     use tempfile::tempdir;
+
+    #[test]
+    fn the_fingerprint_ignores_client_only_acp_settings() {
+        let loaded = |config: WorkbeeConfig| LoadedConfig {
+            config,
+            config_path: None,
+            raw_data_dir: PathBuf::from("/data"),
+            env_overrides: Vec::new(),
+        };
+        let base = loaded(WorkbeeConfig::default()).fingerprint();
+
+        let mut acp_only = WorkbeeConfig::default();
+        acp_only.acp.carry_turns = 9;
+        acp_only.acp.keep_worktree = true;
+        assert_eq!(loaded(acp_only).fingerprint(), base);
+
+        let mut broker_side = WorkbeeConfig::default();
+        broker_side.llm.model = "other-model".to_string();
+        assert_ne!(loaded(broker_side).fingerprint(), base);
+        let mut limits = WorkbeeConfig::default();
+        limits.limits.daily_token_budget = Some(1);
+        assert_ne!(loaded(limits).fingerprint(), base);
+    }
 
     #[test]
     fn acp_section_defaults_to_fail_closed_scout_and_parses_overrides() {

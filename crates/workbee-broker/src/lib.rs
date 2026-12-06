@@ -25,8 +25,9 @@ pub use cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp};
 pub use client::{BrokerClient, BrokerLauncher, BrokerSpawner, ProcessSpawner, local_caller};
 pub use error::BrokerError;
 pub use llm::{
-    ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
-    ProbeReport, SourceApiKeyProvider, ToolCall, ToolFunction, WORKBEE_LLM_API_KEY_ENV,
+    ApiKeyFuture, ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig,
+    LlmError, LlmUsage, ProbeReport, SourceApiKeyProvider, ToolCall, ToolFunction,
+    WORKBEE_LLM_API_KEY_ENV,
 };
 pub use protocol::{Request, Response, ServerFrame};
 pub use runtime::{

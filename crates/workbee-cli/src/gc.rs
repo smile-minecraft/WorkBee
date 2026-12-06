@@ -69,7 +69,10 @@ pub fn run(dry_run: bool, json: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let live = crate::files::live_sessions(&context);
+    let live = match crate::files::live_sessions(&context) {
+        Ok(live) => live,
+        Err(err) => return crate::files::live_sessions_unknown(&err),
+    };
     match collect_with(context.layout(), Utc::now(), &live, dry_run) {
         Ok(summary) => {
             if json {

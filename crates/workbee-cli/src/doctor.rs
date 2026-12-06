@@ -11,7 +11,9 @@ use std::process::{Command, ExitCode};
 use serde::Serialize;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
-use workbee_core::{CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout};
+use workbee_core::{
+    ApiKeySource, CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout,
+};
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
 use crate::context::RuntimeContext;
@@ -322,6 +324,11 @@ fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
             endpoint.base_url,
             endpoint.api_key.describe()
         );
+        if let ApiKeySource::File { path } = &endpoint.api_key
+            && let Some(check) = key_file_check(path)
+        {
+            checks.push(check);
+        }
         let check = match probe.probe_llm(&endpoint) {
             None => Check {
                 name: "llm",
@@ -365,6 +372,25 @@ fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
         checks.push(check);
     }
     checks
+}
+
+/// Warns when an `api_key_file` is readable or writable by group or others.
+///
+/// The key is only as private as the file; `0600` (or `0400`) keeps it to the owner.
+fn key_file_check(path: &Path) -> Option<Check> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then(|| Check {
+        name: "llm",
+        level: Level::Warn,
+        detail: format!(
+            "api_key_file {} has mode {mode:04o}, so other users can read the key; \
+             run `chmod 600 {}`",
+            path.display(),
+            path.display()
+        ),
+    })
 }
 
 /// Whether a daemon is running and whether it loaded this shell's configuration.
@@ -547,6 +573,23 @@ fn probe_write(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_key_file_others_can_read_is_flagged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let key = tmp.path().join("key");
+        std::fs::write(&key, "sk-test\n").expect("write");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let check = key_file_check(&key).expect("0644 is flagged");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("0644"), "{}", check.detail);
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(key_file_check(&key).is_none());
+        assert!(key_file_check(&tmp.path().join("absent")).is_none());
+    }
+
     use super::*;
     use workbee_core::{MissingDataDirPolicy, RetentionConfig};
 

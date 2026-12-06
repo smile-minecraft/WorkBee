@@ -9,8 +9,9 @@
 //!       └─ bee (session: profile, state, steps, tokens, prompt)
 //! ```
 //!
-//! and rendered as an interactive TUI ([`crate::tui`]), plain text, a Mermaid flowchart, or a
-//! self-contained HTML page that renders that flowchart.
+//! and rendered as an interactive TUI ([`crate::tui`]), plain text, a Mermaid flowchart, or an
+//! HTML page that renders that flowchart. The page loads Mermaid from the jsDelivr CDN; offline it
+//! still shows the diagram source and the bee table.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -419,7 +420,10 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Self-contained page: the Mermaid diagram plus a table of every bee.
+/// Single-file page: the Mermaid diagram plus a table of every bee.
+///
+/// Mermaid itself comes from the jsDelivr CDN, so the diagram needs network access; offline the
+/// `<pre class="mermaid">` source and the table still render.
 pub fn render_html(snapshot: &Snapshot) -> String {
     let mut rows = String::new();
     for caller in snapshot.tree() {

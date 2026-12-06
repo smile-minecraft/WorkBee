@@ -4,11 +4,11 @@
 
 ### Added
 
-- **`[llm]` and `[broker]` in `config.toml`.** The endpoint bees talk to (`base_url`, `model`), where its key comes from (`api_key_env`, a `0600` `api_key_file`, or an `api_key_command` such as a keychain lookup), timeouts, retries, optional `[llm.pricing]` and per-profile routing (`[llm.profiles.editor]`). `[broker]` sets the idle timeout, log level and log rotation. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file.
+- **`[llm]` and `[broker]` in `config.toml`.** The endpoint bees talk to (`base_url`, `model`), where its key comes from (`api_key_env`, a `0600` `api_key_file` that `doctor` warns about when others can read it, or an `api_key_command` such as a keychain lookup, run asynchronously with a 10 s timeout and cached for five minutes), timeouts, retries, optional `[llm.pricing]` and per-profile routing (`[llm.profiles.editor]`). `[broker]` sets the idle timeout, log level and log rotation. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file.
 - **`workbee status`.** An interactive tree of broker → caller → work item → bee: which orchestrator summoned each bee (client name from the ACP/MCP handshake, pid, the process that launched it, or a `bee_spawn.caller` label), what work it is on, and its state, steps, tokens and prompt. Cancel a bee or open a Mermaid page from the view; `--text`, `--mermaid`, `--html [--open]` and `--json` print the same tree.
-- **Operator commands.** `workbee ps`, `run`, `cancel`, `logs`, `broker status|start|stop|restart`, `config show|path|validate`, `worktrees list|diff|drop`, `transcripts list|show`, `usage` and `completions`.
+- **Operator commands.** `workbee ps`, `run` (Ctrl+C cancels the bee, a second Ctrl+C detaches), `cancel`, `logs` (`-f` follows rotation), `broker status|start|stop|restart`, `config show|path|validate`, `worktrees list|diff|drop`, `transcripts list|show`, `usage` and `completions`.
 - **Broker IPC.** `list_sessions` and `shutdown` methods, caller identity, prompt preview, model and repository on every session, and `version`, `configFingerprint`, endpoint summary, log path and daily token use in `broker_info`.
-- **`[limits] daily_token_budget`.** New bees are refused once today's (UTC) input + output tokens reach the budget; the count survives broker restarts through `telemetry.jsonl`.
+- **`[limits] daily_token_budget`.** A ceiling on admitting new bees: one is refused when today's (UTC) input + output tokens, plus today's average per bee for each bee still running and for the new one, would exceed the budget. Bees already running are never stopped, so the first wave of a day (no average yet) can overshoot by what that wave spends. The count survives broker restarts through `telemetry.jsonl` and its rotated backups.
 - **ACP follow-ups keep context.** `[acp] carry_turns` (default `3`) replays earlier turns of the same session after the current request.
 - **`doctor`** probes the LLM endpoint (key, reachability, model) and the running broker (version, configuration fingerprint), and prints `--json`. **`init`** writes `[llm]` from `--llm-*` flags or terminal prompts. **`gc`** gains `--dry-run` and `--json`.
 
@@ -18,7 +18,7 @@
 - The broker writes its log and panics to `<data_dir>/logs/broker.log`, and a broker that fails to start leaves the reason for the client that launched it instead of a bare startup timeout.
 - Clients warn when the running broker loaded a different configuration than theirs (one broker serves every client and used to keep the first client's environment silently).
 - LLM requests retry transport errors and HTTP 408/409/429/5xx with exponential backoff and `Retry-After`, and time out when the endpoint stays silent.
-- `workbee gc` leaves the worktrees and spills of sessions a running broker still owns alone.
+- `workbee gc` and `workbee worktrees drop` leave the worktrees and spills of sessions a running broker still owns alone, and refuse to delete anything when a broker holds its lock but cannot list its sessions.
 
 ### Removed
 

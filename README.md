@@ -49,7 +49,7 @@ workbee run "Summarise this repository"
 
 | Command | What it does |
 | :--- | :--- |
-| `workbee status` | Interactive TUI tree of **broker → caller → work item → bee**: which orchestrator (client name from the ACP/MCP handshake, pid, and the process that launched it) summoned each bee, the `workId`/`projectId` it works on, its profile, state, steps, tokens and prompt. `c` cancels the selected bee, `m` opens the Mermaid page, `a` toggles finished bees. `--text`, `--mermaid`, `--html [PATH] [--open]` and `--json` print the same tree without a terminal. Never starts a broker. |
+| `workbee status` | Interactive TUI tree of **broker → caller → work item → bee**: which orchestrator (client name from the ACP/MCP handshake, pid, and the process that launched it) summoned each bee, the `workId`/`projectId` it works on, its profile, state, steps, tokens and prompt. `c` cancels the selected bee, `m` opens the Mermaid page, `a` toggles finished bees. `--text`, `--mermaid`, `--html [PATH] [--open]` and `--json` print the same tree without a terminal; the HTML page loads Mermaid from the jsDelivr CDN, so offline it shows the diagram source and the table only. Never starts a broker. |
 | `workbee ps [-a] [--json]` | The same bees as a table. |
 | `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | Runs one bee from the terminal, streams its steps to stderr and prints its result (`-` reads the task from stdin). Ctrl-C cancels it. |
 | `workbee cancel <session>... [--cleanup]` | Cancels running bees. |
@@ -136,7 +136,7 @@ input_per_mtok = 0.5
 output_per_mtok = 1.5
 
 [limits]
-daily_token_budget = 5_000_000          # optional: refuse new bees once today's tokens are spent
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
 
 [broker]
 idle_timeout_secs = 300                 # 0 keeps the daemon alive

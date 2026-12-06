@@ -217,6 +217,15 @@ pub struct Broker {
 struct DailyUsage {
     day: chrono::NaiveDate,
     used: u64,
+    /// Sessions that finished today, for the per-bee estimate.
+    finished: u64,
+}
+
+/// Outcome of [`DailyUsage::admit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Admit,
+    Refuse { used: u64, reserved: u64 },
 }
 
 impl DailyUsage {
@@ -224,6 +233,7 @@ impl DailyUsage {
         Self {
             day: Utc::now().date_naive(),
             used: 0,
+            finished: 0,
         }
     }
 
@@ -234,38 +244,68 @@ impl DailyUsage {
             *self = Self {
                 day: today,
                 used: 0,
+                finished: 0,
             };
         }
         self.used
     }
 
-    /// Seeds today's counter from `telemetry.jsonl` so a restarted daemon keeps enforcing the
-    /// budget. Unreadable files and malformed lines are skipped; they only make the seed smaller.
-    fn seed_from_telemetry(path: &std::path::Path) -> Self {
+    /// Adds one finished session's tokens.
+    fn record(&mut self, tokens: u64) {
+        self.current();
+        self.used = self.used.saturating_add(tokens);
+        self.finished = self.finished.saturating_add(1);
+    }
+
+    /// Decides whether one more bee fits in `budget` while `running` bees are still spending.
+    ///
+    /// Tokens are only known once a bee finishes, so each running bee and the new one are charged
+    /// the average of today's finished bees. Before any bee finished the estimate is zero, so the
+    /// first wave is admitted on the finished total alone; the budget is a ceiling on admission,
+    /// not a kill switch for bees already running.
+    fn admit(&mut self, budget: u64, running: usize) -> Admission {
+        let used = self.current();
+        let average = self.used.checked_div(self.finished).unwrap_or(0);
+        let reserved = average.saturating_mul(running as u64 + 1);
+        if used >= budget || used.saturating_add(reserved) > budget {
+            Admission::Refuse { used, reserved }
+        } else {
+            Admission::Admit
+        }
+    }
+
+    /// Seeds today's counter from `telemetry.jsonl` and its rotated backups, so a restarted daemon
+    /// keeps enforcing the budget. Unreadable files and malformed lines are skipped; they only make
+    /// the seed smaller.
+    fn seed_from_telemetry(files: &[std::path::PathBuf]) -> Self {
+        use std::io::BufRead;
+
         let mut usage = Self::today();
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return usage;
-        };
         let today = usage.day.to_string();
-        for line in raw.lines() {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        for path in files {
+            let Ok(file) = std::fs::File::open(path) else {
                 continue;
             };
-            let ended_today = value
-                .get("endedAt")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|ended| ended.starts_with(&today));
-            if !ended_today {
-                continue;
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let ended_today = value
+                    .get("endedAt")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|ended| ended.starts_with(&today));
+                if !ended_today {
+                    continue;
+                }
+                let tokens = value.get("tokens");
+                let field = |name: &str| {
+                    tokens
+                        .and_then(|tokens| tokens.get(name))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                };
+                usage.record(field("input") + field("output"));
             }
-            let tokens = value.get("tokens");
-            let field = |name: &str| {
-                tokens
-                    .and_then(|tokens| tokens.get(name))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            };
-            usage.used = usage.used.saturating_add(field("input") + field("output"));
         }
         usage
     }
@@ -659,9 +699,19 @@ impl Broker {
             .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
         let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         if let Some(budget) = self.config.limits.daily_token_budget {
-            let used = self.daily_usage().current();
-            if used >= budget {
-                return Err(BrokerError::BudgetExhausted { used, budget });
+            let running = self
+                .sessions()
+                .values()
+                .filter(|entry| !entry.record.is_finished())
+                .count();
+            if let Admission::Refuse { used, reserved } = self.daily_usage().admit(budget, running)
+            {
+                return Err(BrokerError::BudgetExhausted {
+                    used,
+                    reserved,
+                    running,
+                    budget,
+                });
             }
         }
         let session_id = workbee_core::generate_session_id();
@@ -824,11 +874,7 @@ impl Broker {
             }
             entry.record.finish(outcome);
             let tokens = entry.record.tokens;
-            {
-                let mut daily = self.daily_usage();
-                daily.current();
-                daily.used = daily.used.saturating_add(tokens.input + tokens.output);
-            }
+            self.daily_usage().record(tokens.input + tokens.output);
             let remove = !entry.keep_worktree;
             let worktree = if remove {
                 entry
@@ -1275,7 +1321,7 @@ impl BrokerBuilder {
         let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
-        let daily = DailyUsage::seed_from_telemetry(&self.config.layout.telemetry_path());
+        let daily = DailyUsage::seed_from_telemetry(&self.config.layout.telemetry_files());
 
         let broker = Arc::new(Broker {
             config: self.config,
@@ -1870,14 +1916,18 @@ mod tests {
             config.limits.daily_token_budget = Some(100);
             let today = Utc::now().to_rfc3339();
             let yesterday = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-            let lines = [
-                serde_json::json!({"endedAt": today, "tokens": {"input": 70, "output": 40}}),
+            let current = [
+                serde_json::json!({"endedAt": today, "tokens": {"input": 30, "output": 10}}),
                 serde_json::json!({"endedAt": yesterday, "tokens": {"input": 9000, "output": 9000}}),
-            ]
-            .iter()
-            .map(|line| format!("{line}\n"))
-            .collect::<String>();
-            std::fs::write(config.layout.telemetry_path(), lines).expect("seed telemetry");
+            ];
+            // Today's earlier records already rotated into the backup still count.
+            let rotated = [serde_json::json!({"endedAt": today, "tokens": {"input": 40, "output": 30}})];
+            let lines = |records: &[serde_json::Value]| {
+                records.iter().map(|line| format!("{line}\n")).collect::<String>()
+            };
+            std::fs::write(config.layout.telemetry_path(), lines(&current)).expect("seed telemetry");
+            std::fs::write(config.layout.telemetry_backup_path(1), lines(&rotated))
+                .expect("seed rotated telemetry");
             config
         })
         .await;
@@ -1898,5 +1948,33 @@ mod tests {
             "{err}"
         );
         harness.stop().await;
+    }
+
+    #[test]
+    fn running_bees_are_charged_todays_average_before_another_is_admitted() {
+        let mut usage = DailyUsage::today();
+        // Nothing finished yet: no estimate, so the first wave is admitted on the total alone.
+        assert_eq!(usage.admit(1_000, 20), Admission::Admit);
+
+        usage.record(100);
+        usage.record(300);
+        // used 400, average 200: 2 running + this one reserve 600 -> exactly 1_000 fits.
+        assert_eq!(usage.admit(1_000, 2), Admission::Admit);
+        // A third running bee would push the estimate past the budget.
+        assert_eq!(
+            usage.admit(1_000, 3),
+            Admission::Refuse {
+                used: 400,
+                reserved: 800
+            }
+        );
+        usage.record(600);
+        assert_eq!(
+            usage.admit(1_000, 0),
+            Admission::Refuse {
+                used: 1_000,
+                reserved: 333
+            }
+        );
     }
 }

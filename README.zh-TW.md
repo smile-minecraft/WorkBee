@@ -49,7 +49,7 @@ workbee run "Summarise this repository"
 
 | 指令 | 說明 |
 | :--- | :--- |
-| `workbee status` | 互動式 TUI 樹狀圖：**broker → 召喚者 → 工作項目 → bee**。每隻 bee 是哪個 orchestrator 叫出來的（ACP/MCP 握手時的 client 名稱、pid 與啟動它的上層程序）、在哪個 `workId`/`projectId` 上工作，以及 profile、狀態、步數、tokens 與 prompt。`c` 取消選取的 bee、`m` 開啟 Mermaid 頁面、`a` 切換是否顯示已結束的 bee。`--text`、`--mermaid`、`--html [PATH] [--open]` 與 `--json` 可在非終端機環境輸出同一棵樹。不會啟動 broker。 |
+| `workbee status` | 互動式 TUI 樹狀圖：**broker → 召喚者 → 工作項目 → bee**。每隻 bee 是哪個 orchestrator 叫出來的（ACP/MCP 握手時的 client 名稱、pid 與啟動它的上層程序）、在哪個 `workId`/`projectId` 上工作，以及 profile、狀態、步數、tokens 與 prompt。`c` 取消選取的 bee、`m` 開啟 Mermaid 頁面、`a` 切換是否顯示已結束的 bee。`--text`、`--mermaid`、`--html [PATH] [--open]` 與 `--json` 可在非終端機環境輸出同一棵樹；HTML 頁面從 jsDelivr CDN 載入 Mermaid，離線時只會顯示圖表原始碼與表格。不會啟動 broker。 |
 | `workbee ps [-a] [--json]` | 以表格列出相同的 bee。 |
 | `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 從終端機直接執行一隻 bee，將步驟串流到 stderr 並印出結果（`-` 代表從 stdin 讀取任務），Ctrl-C 可取消。 |
 | `workbee cancel <session>... [--cleanup]` | 取消執行中的 bee。 |
@@ -136,7 +136,7 @@ input_per_mtok = 0.5
 output_per_mtok = 1.5
 
 [limits]
-daily_token_budget = 5_000_000          # optional: refuse new bees once today's tokens are spent
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
 
 [broker]
 idle_timeout_secs = 300                 # 0 keeps the daemon alive

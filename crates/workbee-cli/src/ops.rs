@@ -427,7 +427,8 @@ pub fn run(options: RunOptions) -> ExitCode {
         Err(err) => return fail(err),
     };
     match runtime.block_on(run_async(&context, task, options.json)) {
-        Ok(status) => {
+        Ok(None) => ExitCode::from(130),
+        Ok(Some(status)) => {
             if status.stop_reason == Some(StopReason::Completed) {
                 ExitCode::SUCCESS
             } else {
@@ -438,11 +439,15 @@ pub fn run(options: RunOptions) -> ExitCode {
     }
 }
 
+/// How long `workbee run` waits for the broker to acknowledge a Ctrl+C cancel.
+const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs one bee to completion. `Ok(None)` means the user detached with a second Ctrl+C.
 async fn run_async(
     context: &RuntimeContext,
     task: SpawnTask,
     json: bool,
-) -> Result<SessionStatus, BrokerError> {
+) -> Result<Option<SessionStatus>, BrokerError> {
     let launcher = context
         .launcher()
         .map_err(|err| BrokerError::SpawnFailed(err.to_string()))?;
@@ -464,16 +469,42 @@ async fn run_async(
             .unwrap_or_default()
     );
 
+    // One SIGINT stream for the whole run, so a second Ctrl+C pressed while the cancel request is
+    // in flight is not lost between `select!` iterations.
+    let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|err| BrokerError::SpawnFailed(format!("cannot watch Ctrl+C: {err}")))?;
+    let mut cancel_sent = false;
+    let detach = |session_id: &str| {
+        eprintln!(
+            "workbee run: detached; {session_id} keeps winding down in the broker \
+             (`workbee ps`, `workbee cancel {session_id}`)"
+        );
+        None
+    };
     let finished = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("workbee run: cancelling {session_id}");
-                control
-                    .cancel_session(CancelSessionParams {
-                        session_ids: vec![session_id.clone()],
-                        cleanup_worktrees: false,
-                    })
-                    .await?;
+            _ = interrupts.recv() => {
+                if cancel_sent {
+                    return Ok(detach(&session_id));
+                }
+                cancel_sent = true;
+                eprintln!("workbee run: cancelling {session_id} (Ctrl+C again to detach)");
+                let cancel = control.cancel_session(CancelSessionParams {
+                    session_ids: vec![session_id.clone()],
+                    cleanup_worktrees: false,
+                });
+                tokio::select! {
+                    acked = tokio::time::timeout(CANCEL_ACK_TIMEOUT, cancel) => match acked {
+                        Ok(result) => {
+                            result?;
+                        }
+                        Err(_) => eprintln!(
+                            "workbee run: the broker did not acknowledge the cancel within \
+                             {CANCEL_ACK_TIMEOUT:?}; Ctrl+C again to detach"
+                        ),
+                    },
+                    _ = interrupts.recv() => return Ok(detach(&session_id)),
+                }
             }
             frame = events.next_event() => {
                 match frame?.event {
@@ -523,7 +554,7 @@ async fn run_async(
             );
         }
     }
-    Ok(finished)
+    Ok(Some(finished))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -567,28 +598,76 @@ fn print_tail(path: &Path, lines: usize) -> std::io::Result<()> {
 
 /// Follows `path` like `tail -F`, reopening it after rotation.
 fn follow_file(path: &Path) -> ! {
-    let mut offset = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut follower = LogFollower::at_end(path);
+    let mut stdout = std::io::stdout();
     loop {
         std::thread::sleep(Duration::from_millis(300));
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() < offset {
-            offset = 0; // rotated
+        follower.poll(&mut stdout);
+    }
+}
+
+/// `tail -F` for the broker log: copies new bytes as they are, and follows rotation by inode.
+///
+/// Bytes are passed through undecoded, so a multi-byte character split across two writes, or a
+/// non-UTF-8 panic message, can never stall the follower.
+struct LogFollower {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl LogFollower {
+    /// Starts at the current end of `path` (or waits for it to appear).
+    fn at_end(path: &Path) -> Self {
+        let file = std::fs::File::open(path).ok().and_then(|mut file| {
+            file.seek(SeekFrom::End(0)).ok()?;
+            Some(file)
+        });
+        Self {
+            path: path.to_path_buf(),
+            file,
         }
-        if meta.len() == offset {
-            continue;
+    }
+
+    /// Writes everything appended since the last poll to `out`.
+    fn poll(&mut self, out: &mut impl Write) {
+        if let Some(file) = self.file.as_mut() {
+            // Truncated in place: start again from the top.
+            if let (Ok(meta), Ok(position)) = (file.metadata(), file.stream_position())
+                && meta.len() < position
+            {
+                let _ = file.seek(SeekFrom::Start(0));
+            }
+            copy_new_bytes(file, out);
         }
-        if let Ok(mut file) = std::fs::File::open(path)
-            && file.seek(SeekFrom::Start(offset)).is_ok()
-        {
-            let mut chunk = String::new();
-            if file.read_to_string(&mut chunk).is_ok() {
-                print!("{chunk}");
-                let _ = std::io::stdout().flush();
-                offset += chunk.len() as u64;
+        let on_disk = std::fs::metadata(&self.path)
+            .ok()
+            .map(|meta| file_id(&meta));
+        let open = self
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|meta| file_id(&meta));
+        if on_disk.is_some() && on_disk != open {
+            // Rotated (the old file, already drained above, became `broker.log.1`) or created:
+            // read the new file from its first byte.
+            self.file = std::fs::File::open(&self.path).ok();
+            if let Some(file) = self.file.as_mut() {
+                copy_new_bytes(file, out);
             }
         }
+    }
+}
+
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+fn copy_new_bytes(file: &mut std::fs::File, out: &mut impl Write) {
+    let mut chunk = Vec::new();
+    if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+        let _ = out.write_all(&chunk);
+        let _ = out.flush();
     }
 }
 
@@ -677,5 +756,47 @@ pub fn config(action: ConfigAction) -> ExitCode {
             print!("{body}");
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_follower_passes_bytes_through_and_follows_rotation() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join("broker.log");
+        std::fs::write(&path, b"before start\n").expect("seed");
+        let mut follower = LogFollower::at_end(&path);
+        let mut out = Vec::new();
+
+        let append = |bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open");
+            file.write_all(bytes).expect("append");
+        };
+        // A character split across two writes and an invalid byte both pass straight through.
+        let snowman = "\u{2603}".as_bytes();
+        append(&snowman[..1]);
+        follower.poll(&mut out);
+        append(&snowman[1..]);
+        append(b" \xff\n");
+        follower.poll(&mut out);
+
+        // Lines written just before rotation are drained from the old file, then the new file is
+        // read from its first byte even when it is already longer than the old offset.
+        append(b"last old line\n");
+        std::fs::rename(&path, tmp.path().join("broker.log.1")).expect("rotate");
+        std::fs::write(&path, b"first new line, longer than anything before it\n").expect("new");
+        follower.poll(&mut out);
+
+        let mut expected = snowman.to_vec();
+        expected.extend_from_slice(
+            b" \xff\nlast old line\nfirst new line, longer than anything before it\n",
+        );
+        assert_eq!(out, expected);
     }
 }

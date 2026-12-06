@@ -49,7 +49,7 @@ workbee run "Summarise this repository"
 
 | コマンド | 内容 |
 | :--- | :--- |
-| `workbee status` | **ブローカー → 呼び出し元 → 作業項目 → bee** の対話型 TUI ツリー。各 bee をどのオーケストレーター（ACP/MCP ハンドシェイクのクライアント名、pid、それを起動したプロセス）が呼び出し、どの `workId`/`projectId` で作業しているか、プロファイル・状態・ステップ・トークン・プロンプトを表示します。`c` で選択中の bee をキャンセル、`m` で Mermaid ページを開き、`a` で終了済み bee の表示を切り替えます。`--text`、`--mermaid`、`--html [PATH] [--open]`、`--json` は端末なしで同じツリーを出力します。ブローカーは起動しません。 |
+| `workbee status` | **ブローカー → 呼び出し元 → 作業項目 → bee** の対話型 TUI ツリー。各 bee をどのオーケストレーター（ACP/MCP ハンドシェイクのクライアント名、pid、それを起動したプロセス）が呼び出し、どの `workId`/`projectId` で作業しているか、プロファイル・状態・ステップ・トークン・プロンプトを表示します。`c` で選択中の bee をキャンセル、`m` で Mermaid ページを開き、`a` で終了済み bee の表示を切り替えます。`--text`、`--mermaid`、`--html [PATH] [--open]`、`--json` は端末なしで同じツリーを出力します。HTML ページは Mermaid を jsDelivr CDN から読み込むため、オフラインでは図のソースと表だけが表示されます。ブローカーは起動しません。 |
 | `workbee ps [-a] [--json]` | 同じ bee を表形式で一覧表示します。 |
 | `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 端末から bee を 1 体実行し、ステップを stderr に流して結果を表示します（`-` で stdin からタスクを読み込み）。Ctrl-C でキャンセルします。 |
 | `workbee cancel <session>... [--cleanup]` | 実行中の bee をキャンセルします。 |
@@ -136,7 +136,7 @@ input_per_mtok = 0.5
 output_per_mtok = 1.5
 
 [limits]
-daily_token_budget = 5_000_000          # optional: refuse new bees once today's tokens are spent
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
 
 [broker]
 idle_timeout_secs = 300                 # 0 keeps the daemon alive
