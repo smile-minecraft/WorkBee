@@ -75,18 +75,33 @@ pub fn probe_capabilities() -> SandboxCapabilities {
     }
 }
 
+/// Parameters for building a macOS sandboxed [`Command`].
+#[derive(Debug)]
+pub struct MacosCommandSpec<'a> {
+    pub profile: PolicyProfile,
+    pub canonical_workspace: &'a Path,
+    pub canonical_tmp: Option<&'a Path>,
+    pub canonical_build_cache: Option<&'a Path>,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
+    pub allow_network: bool,
+}
+
 /// Builds a macOS sandboxed [`Command`] wrapped in `taskpolicy -b` and `sandbox-exec -p`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_sandboxed_command(
-    profile: PolicyProfile,
-    canonical_workspace: &Path,
-    canonical_tmp: Option<&Path>,
-    canonical_build_cache: Option<&Path>,
-    program: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
-    allow_network: bool,
+    spec: MacosCommandSpec<'_>,
 ) -> Result<(Command, NetworkIsolationStatus), SandboxError> {
+    let MacosCommandSpec {
+        profile,
+        canonical_workspace,
+        canonical_tmp,
+        canonical_build_cache,
+        program,
+        args,
+        env,
+        allow_network,
+    } = spec;
     if !Path::new(SANDBOX_EXEC_PATH).exists() {
         return Err(SandboxError::PlatformSandbox(format!(
             "{SANDBOX_EXEC_PATH} not found"

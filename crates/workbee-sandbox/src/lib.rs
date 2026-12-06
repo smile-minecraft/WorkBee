@@ -516,16 +516,16 @@ impl SandboxRunner {
         #[cfg(target_os = "macos")]
         {
             let _ = (&self.linux_limits, self.require_network_isolation);
-            macos::build_sandboxed_command(
-                self.profile,
-                &self.canonical_workspace,
-                self.canonical_tmp.as_deref(),
-                self.canonical_build_cache.as_deref(),
+            macos::build_sandboxed_command(macos::MacosCommandSpec {
+                profile: self.profile,
+                canonical_workspace: &self.canonical_workspace,
+                canonical_tmp: self.canonical_tmp.as_deref(),
+                canonical_build_cache: self.canonical_build_cache.as_deref(),
                 program,
                 args,
                 env,
-                self.allow_network,
-            )
+                allow_network: self.allow_network,
+            })
         }
         #[cfg(target_os = "linux")]
         {
