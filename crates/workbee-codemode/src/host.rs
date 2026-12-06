@@ -11,7 +11,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use workbee_core::PolicyEngine;
+use workbee_core::{PolicyEngine, PolicyProfile};
 
 use crate::error::CodeModeError;
 
@@ -78,6 +78,20 @@ pub struct RunPresetRequest {
     pub args: Vec<String>,
 }
 
+/// Arguments for `tools.publishPr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishPrRequest {
+    pub commit_message: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub draft: Option<bool>,
+}
+
 /// Host-provided async callbacks backing the `tools.*` namespace inside QuickJS.
 ///
 /// All calls are first validated against [`PolicyEngine`] by `workbee-codemode` before
@@ -89,6 +103,7 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value>;
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
+    fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value>;
 }
 
 /// Enforces the Rust host-layer [`PolicyEngine`] check before dispatching a built-in tool call.
@@ -194,6 +209,27 @@ pub(crate) fn enforce_builtin_policy(
                 })?;
             Ok(())
         }
+        "publishPr" => {
+            if policy.profile() != PolicyProfile::Editor {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: "publishPr is only permitted under editor profile".to_string(),
+                });
+            }
+            let req: PublishPrRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if req.commit_message.trim().is_empty() || req.title.trim().is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "commitMessage and title must not be empty".to_string(),
+                });
+            }
+            Ok(())
+        }
         _ => Err(CodeModeError::PolicyDenied {
             tool: format!("tools.{tool_name}"),
             reason: "unknown built-in tool".to_string(),
@@ -255,6 +291,14 @@ pub(crate) async fn dispatch_builtin_tool(
                     message: format!("invalid arguments: {err}"),
                 })?;
             host_tools.run_preset(req).await
+        }
+        "publishPr" => {
+            let req: PublishPrRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.publish_pr(req).await
         }
         _ => Err(CodeModeError::PolicyDenied {
             tool: format!("tools.{tool_name}"),

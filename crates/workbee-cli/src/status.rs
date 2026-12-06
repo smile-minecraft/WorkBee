@@ -616,6 +616,7 @@ pub(crate) mod fixtures {
             branch_name: Some(format!("workbee/{id}")),
             base_commit: None,
             completed_commit: None,
+            pr_url: None,
             tags: workbee_core::Tags::new(),
             summary: None,
             caller,

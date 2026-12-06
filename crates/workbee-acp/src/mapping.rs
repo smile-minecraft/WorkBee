@@ -117,6 +117,9 @@ pub fn telemetry_meta(
     if let Some(branch) = status.branch_name.as_ref() {
         telemetry.insert("branchName".to_string(), Value::from(branch.clone()));
     }
+    if let Some(pr_url) = status.pr_url.as_ref() {
+        telemetry.insert("prUrl".to_string(), Value::from(pr_url.clone()));
+    }
 
     let mut meta = Map::new();
     meta.insert("telemetry".to_string(), Value::Object(telemetry));
@@ -153,6 +156,7 @@ mod tests {
             branch_name: Some("workbee/sess_test".to_string()),
             base_commit: Some("a".repeat(40)),
             completed_commit: Some("b".repeat(40)),
+            pr_url: None,
             tags: workbee_core::Tags::new(),
             summary: Some("stopped at the step ceiling".to_string()),
             caller: None,

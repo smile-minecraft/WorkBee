@@ -175,6 +175,7 @@ impl SessionRunner for ScriptedRunner {
                     steps: 1,
                     summary: Some("cancelled while running".to_string()),
                     telemetry_summary: None,
+                    pr_url: None,
                 });
             }
             return Ok(SessionOutcome::completed(1, "done: slow".to_string()));
@@ -187,6 +188,7 @@ impl SessionRunner for ScriptedRunner {
                 steps: 1,
                 summary: Some("cancelled by the ACP client".to_string()),
                 telemetry_summary: None,
+                pr_url: None,
             });
         }
         if task.prompt == EDIT_FILES {
@@ -208,6 +210,7 @@ impl SessionRunner for ScriptedRunner {
                 steps: 1,
                 summary: Some("cancelled while running".to_string()),
                 telemetry_summary: None,
+                pr_url: None,
             });
         }
         meter.set_steps(3);

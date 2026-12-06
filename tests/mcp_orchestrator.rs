@@ -116,6 +116,7 @@ impl ScriptedRunner {
                 broker_read_cache_misses: 0,
                 tokens,
             }),
+            pr_url: None,
         })
     }
 }
@@ -138,6 +139,7 @@ impl SessionRunner for ScriptedRunner {
                 steps: 1,
                 summary: Some("cancelled by orchestrator".to_string()),
                 telemetry_summary: None,
+                pr_url: None,
             });
         }
         if task.prompt == "telemetry" {

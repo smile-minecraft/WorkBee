@@ -112,6 +112,9 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, stale_ttl_mins: u64) 
         Some(commit) => text.push_str(&format!("- completed commit: {commit}\n")),
         None => text.push_str("- completed commit: none (changes are not committed)\n"),
     }
+    if let Some(pr_url) = &status.pr_url {
+        text.push_str(&format!("- pull request: {pr_url}\n"));
+    }
     match changes {
         WorktreeChanges::Listed(lines) if lines.is_empty() => {
             text.push_str("- changed files: none\n");

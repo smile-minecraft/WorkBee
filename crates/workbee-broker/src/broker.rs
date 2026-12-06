@@ -858,6 +858,7 @@ impl Broker {
                 steps: meter.steps(),
                 summary: Some(err.to_string()),
                 telemetry_summary: None,
+                pr_url: None,
             },
         };
         self.finalize_session(&session_id, outcome).await;
@@ -1060,6 +1061,7 @@ impl Broker {
                             steps: entry.record.meter.steps(),
                             summary: Some("cancelled after grace period".to_string()),
                             telemetry_summary: None,
+                            pr_url: None,
                         });
                         entry.record.task = None;
                     }
@@ -1388,6 +1390,7 @@ mod tests {
                     steps: 1,
                     summary: Some("cancelled by test".to_string()),
                     telemetry_summary: None,
+                    pr_url: None,
                 });
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1397,6 +1400,7 @@ mod tests {
                     steps: 1,
                     summary: Some("cancelled while running".to_string()),
                     telemetry_summary: None,
+                    pr_url: None,
                 });
             }
             if task.prompt == "commit" {

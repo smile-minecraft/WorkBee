@@ -184,6 +184,7 @@ pub(crate) struct SessionRecord {
     pub(crate) branch_name: Option<String>,
     pub(crate) base_commit: Option<String>,
     pub(crate) completed_commit: Option<String>,
+    pub(crate) pr_url: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) ended_at: Option<DateTime<Utc>>,
@@ -224,6 +225,7 @@ impl SessionRecord {
             branch_name: None,
             base_commit: None,
             completed_commit: None,
+            pr_url: None,
             created_at: Utc::now(),
             started_at: None,
             ended_at: None,
@@ -285,6 +287,7 @@ impl SessionRecord {
             branch_name: self.branch_name.clone(),
             base_commit: self.base_commit.clone(),
             completed_commit: self.completed_commit.clone(),
+            pr_url: self.pr_url.clone(),
             tags: self.tags.clone(),
             summary: self.summary.clone(),
             caller: self.caller.clone(),
@@ -315,6 +318,9 @@ impl SessionRecord {
             .worktree_path
             .as_deref()
             .and_then(|path| crate::worktree::completed_commit(path, self.base_commit.as_deref()));
+        if outcome.pr_url.is_some() {
+            self.pr_url = outcome.pr_url;
+        }
     }
 }
 
