@@ -554,7 +554,8 @@ fn inject_tools_object<'js>(
 
     for builtin in allowed_builtins {
         let js_name = builtin.js_name();
-        let pauses_script_clock = matches!(builtin, BuiltinTool::RunPreset);
+        let pauses_script_clock =
+            matches!(builtin, BuiltinTool::RunPreset | BuiltinTool::PublishPr);
         let policy = Arc::clone(policy);
         let host_tools = Arc::clone(host_tools);
         let state = Arc::clone(state);

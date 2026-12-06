@@ -1137,7 +1137,10 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
             query: "publishPr".to_string(),
             namespace: Some(ToolNamespace::Tools),
         });
-        assert!(search.tools.is_empty(), "{profile:?} must not expose publishPr");
+        assert!(
+            search.tools.is_empty(),
+            "{profile:?} must not expose publishPr"
+        );
 
         let err = engine
             .execute_code(
@@ -1175,7 +1178,11 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
         namespace: Some(ToolNamespace::Tools),
     });
     assert_eq!(
-        search.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        search
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["tools.publishPr"]
     );
     let out = editor_engine
