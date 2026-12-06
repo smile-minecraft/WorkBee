@@ -20,9 +20,9 @@ WorkBee 是以 Rust 寫成的單一執行檔 ACP 代理與 Orchestrator MCP 伺�
 
 ### 安裝方式
 
-WorkBee `v0.1.3` 已於 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.3) 正式發布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）與 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）預編譯檔，以及 `workbee-installer.sh`、`workbee.rb` 與 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 亦已上線。
+WorkBee `v0.1.4` 已於 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.4) 正式發布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）與 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）預編譯檔，以及 `workbee-installer.sh`、`workbee.rb` 與 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 亦已上線。
 
-> **實測狀態說明**：目前僅在 macOS arm64 實機驗證過 Homebrew 安裝（`brew install smile-minecraft/tap/workbee`）與 `brew test`。Shell 安裝腳本、Intel macOS（`x86_64-apple-darwin`）與 Linux 預編譯檔皆已隨 `v0.1.3` 發布，但尚未於目標實機完成驗證。
+> **實測狀態說明**：目前僅在 macOS arm64 實機驗證過 Homebrew 安裝（`brew install smile-minecraft/tap/workbee`）與 `brew test`。Shell 安裝腳本、Intel macOS（`x86_64-apple-darwin`）與 Linux 預編譯檔皆已隨 `v0.1.4` 發布，但尚未於目標實機完成驗證。
 
 | 安裝途徑 | 指令 | 適用情境 |
 | :--- | :--- | :--- |
