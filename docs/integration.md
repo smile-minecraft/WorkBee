@@ -109,7 +109,7 @@ With this file, a registration needs no flags or environment variables at all. F
 
 ### Where `editor` Changes End Up
 
-Over ACP, `editor` runs in an isolated Git worktree under `<data_dir>/worktrees/`, never in the client's checkout, unless `--reuse-linked-worktree` reuses an existing linked worktree (see below). WorkBee never commits on its own. After every `editor` turn the agent sends a final plain-text message, after the model's summary, so clients that ignore `_meta` still see the outcome:
+Over ACP, `editor` runs in an isolated Git worktree under `<data_dir>/worktrees/`, never in the client's checkout, unless `--reuse-linked-worktree` reuses an existing linked worktree (see below). WorkBee never commits on its own; a worker can commit, push, and open a PR explicitly with `tools.publishPr` (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). After every `editor` turn the agent sends a final plain-text message, after the model's summary, so clients that ignore `_meta` still see the outcome:
 
 ```text
 WorkBee editor result (changes are kept in a git worktree):
@@ -136,6 +136,28 @@ Orchestrators such as T3 Code may create the Git worktree themselves (`isolation
 - the branch is not `main`, `master`, or `HEAD`.
 
 `useWorktree: true` still forces a nested worktree, and any other `cwd` keeps the previous behaviour (an isolated worktree, or an error for `useWorktree: false`). In a reused worktree nothing is recorded as broker-managed: `worktreePath` is omitted, and `branchName` / `baseCommit` report the external branch and its `HEAD`. The external worktree is never deleted when the session finishes or is cancelled, so `_meta.workbee.branchName` (defaulting to the reused branch) is what `tools.publishPr` pushes.
+
+### Publishing an Editor Branch (`tools.publishPr`)
+
+An `editor` worker can turn its worktree into a pull request in one call:
+
+```js
+const pr = await tools.publishPr({
+  commitMessage: "fix: keep the cache key tenant-scoped", // required
+  title: "Fix tenant cache key",                          // required
+  body: "Adds a regression test.",                        // optional
+  branchName: "fix/tenant-cache-key",                     // optional; defaults to the worktree branch
+  baseBranch: "main",                                     // optional
+  draft: true,                                            // optional
+});
+// { commitSha, branchName, baseBranch, prUrl, created }
+```
+
+- **Availability.** Only `editor` sessions, and only with a broker-managed worktree or a reused linked worktree; a session started with `useWorktree: false` cannot publish.
+- **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.
+- **Guards.** Branch names must not be `main`, `master`, or `HEAD`, and must be non-empty, non-flag-like, and free of `..`, whitespace, and control characters. The commit message, title, and body reject AI-tool trailers and work IDs. Paths such as `.env*`, keys, and local-only state are never pushed.
+- **Requirements.** `git` and an authenticated `gh` must exist on the broker host, and the worktree must have a remote. The call runs on the host, **outside the OS sandbox**, and uses the network for `git push` and `gh`; presets remain sandboxed. A worker can therefore publish only a feature branch within its scope, never a protected branch.
+- **Failure.** A missing `gh`, an unauthenticated session, a refused branch, or a path outside the scope returns an error naming the cause; the worker can fix it and retry.
 
 ### Role-Based Registration (`workbee-scout`, `workbee-editor`, `workbee-verifier`)
 
@@ -364,7 +386,7 @@ Each finished run appends a single JSON line (`schemaVersion: 1`) to `<data_dir>
 **`completedCommit` semantics**:
 
 - `baseCommit` records the worktree's `HEAD` SHA when the worktree is created for an `editor` session (`None` outside a worktree).
-- WorkBee **never auto-commits** uncommitted edits. `completedCommit` is populated **only** when the worktree's `HEAD` at session end differs from `baseCommit` (because a commit was created inside the worktree during the run); otherwise `completedCommit` is omitted.
+- WorkBee never commits by itself: `completedCommit` is populated **only** when the worktree's `HEAD` at session end differs from `baseCommit`, because the worker ran `git commit` or called `tools.publishPr` during the run; otherwise `completedCommit` is omitted.
 
 **Live/response surfaces**:
 
@@ -413,6 +435,24 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 
 ---
 
+## Code Mode Host Tools
+
+`execute_code` exposes nine built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call.
+
+| Tool | Profiles | Purpose |
+| :--- | :--- | :--- |
+| `tools.readFile` | all | Read UTF-8 file content within the workspace, with an optional line range. |
+| `tools.searchText` | all | Search with `rg --json`, a fixed-string retry, and a Rust globset fallback; 2 MB per file, 20,000-file fallback cap. |
+| `tools.listFiles` | all | List workspace files, optionally filtered by path or glob. |
+| `tools.readSkill` | all | Read an explicitly requested skill document. |
+| `tools.readSpill` | all | Read up to 200 lines from the current session's spilled output. |
+| `tools.runPreset` | all (profile allowlist) | Run an allowlisted command in the OS sandbox; `scout` has fixed read-only presets. |
+| `tools.applyPatch` | `editor` | Apply a unified diff inside `scopePaths`, including new files. |
+| `tools.editFile` | `editor` | Replace exact text or create a file inside `scopePaths`. |
+| `tools.publishPr` | `editor` | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). |
+
+Every call counts toward the 12-host-call and 10-second `execute_code` limits, except that a `tools.runPreset` or `tools.publishPr` wait is bounded by its own timeout and does not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.
+
 ## Command Presets (`tools.runPreset`)
 
 A bee runs commands only through `tools.runPreset({ preset, args? })`, and `preset` must be one of the names its profile allows: the fixed read-only set for `scout` (`rg`, `git status`, `git diff`, `git log`), and `[presets].editor` or `[presets].verifier` from `config.toml` for the other two profiles. A bee never sees another profile's presets.
@@ -428,4 +468,5 @@ A bee runs commands only through `tools.runPreset({ preset, args? })`, and `pres
 - **Fail-closed default**: ACP sessions without `--default-profile`, `_meta.workbee.profile`, or `session/set_config_option` always start in read-only `scout`.
 - **Client `mcpServers` are never proxied**: Any `mcpServers` entries passed in ACP `session/new` are counted in `_meta.telemetry.mcpServers` for observability only. The model still sees only `search_tools` and `execute_code`, and the only downstream MCP servers a worker can reach are those the operator declared under `[mcp.servers]`.
 - **Non-escalating prompts**: `<!-- workbee: {...} -->` directives can only attach tracking metadata, request bounded explicit `skills`, or narrow an already non-empty `scopePaths`.
+- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is `editor`-only, requires a broker-managed or reused linked worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
 - **No extra disk state**: Telemetry and transcripts stay inside `<data_dir>` under existing retention limits.

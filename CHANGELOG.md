@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 - 2026-12-06
 
 ### Added
 
+- **`tools.publishPr` for `editor` sessions.** A worker can commit its worktree, push a feature branch, and open a pull request in one call, returning `commitSha`, `branchName`, `baseBranch`, `prUrl`, and `created`. It reuses an existing open PR for the branch, refuses `main`/`master`/`HEAD`, flag-like or malformed branch names, sensitive or local-only paths, and AI-tool trailers or work IDs in the commit message, title, or body. `git` and an authenticated `gh` are required on the broker host.
+- **`tools.editFile`.** Exact-text replacement (or file creation) inside `scopePaths`, for edits that are awkward to express as a unified diff.
+- **`tools.readSpill`.** Reads a line range from the current session's spilled output (200 lines per call), so a truncated tool result can be inspected without re-running the tool.
 - **ACP branch selection.** `_meta.workbee.branchName` and the `<!-- workbee: {"branchName": ...} -->` directive choose the `editor` worktree branch (and the `tools.publishPr` push target). Names that are empty, flag-like, contain `..`, whitespace or control characters, or are `main`, `master`, or `HEAD` are rejected; a directive with such a name is ignored and reported.
 - **`[acp] reuse_linked_worktree` / `--reuse-linked-worktree`.** An `editor` session whose `cwd` is an external linked git worktree (`.git` is a file) on a feature branch writes there in place instead of nesting a second worktree inside it. The external worktree is never deleted with the session, and `tools.publishPr` works from it.
 - **`tools.publishPr` `branchName`.** The push target can be chosen per call; it must not be `main`, `master`, or `HEAD` (`baseBranch` may still be).
@@ -12,10 +15,16 @@
 
 ### Changed
 
+- **Repeatable structured compaction.** A session above 75% of its context ceiling is compacted in up to 8 passes; each pass keeps the two most recent complete assistant/tool turns and summarizes dropped files, tool calls, errors, and notes. This replaces the previous single hash-only compaction and keeps long sessions working.
+- **Faster, more reliable `tools.searchText`.** Searches use `rg --json` (2 MB per file cap), retry a regex error with `--fixed-strings`, and fall back to a Rust globset walk (20,000 files) when `rg` is missing; other `rg` failures surface as errors instead of an empty result.
+- **Spill previews show the head and tail** with an omission marker, so the start and end of a large result are both visible.
 - Session worktree branches are `workbee/<sessionId>`; external work or project ids no longer leak into a branch name that is pushed to a remote.
 
 ### Fixed
 
+- **Rules and repo summary now reach the model.** The system message carried only the base system prompt; `.workbee/RULES.md` and the repo summary were hashed into the prefix but never sent. Both are now part of the system message.
+- **`tools.applyPatch` hunk handling.** `@@` offsets, blank context lines, and drifted hunks are parsed correctly, and pure insertions (`@@ -0,0`, mid-file `@@ -N,0`) land at the right line.
+- **Concurrent edits to one file no longer share a staging path**, so two `applyPatch` or `editFile` calls cannot overwrite each other's temporary file.
 - `tools.runPreset` was cut off after at most 10 seconds (the `execute_code` sandbox budget, under a hardcoded 30-second preset cap), so `cargo check` or `cargo test` on a large workspace always timed out. Waiting for a preset no longer counts against the sandbox budget.
 - A preset outside the allowlist (an empty name or a guess such as `__list__`) ended the whole session with `policy_denied`. It now returns an error listing the allowed presets and the model can retry; three such denials in a row still stop the session. Path, scope and sensitive-file denials still stop the session at once.
 
