@@ -24,7 +24,7 @@
 - **Flexible workspace and worktree handling for `editor` sessions.** Non-git directories can be edited in place (`allow_non_git_editor = true`), linked Git worktrees on feature branches are reused by default across both ACP and MCP (`reuse_linked_worktree = true`), newly `git init`ed repositories with an unborn `HEAD` use `git worktree add --orphan`, and protected branches (`main`/`master`) remain isolated in a worktree unless `allow_protected_branch_in_place = true`.
 - **Recoverable policy denials and paused QuickJS clock on downstream MCP I/O.** Single policy denials (such as a path outside `scopePaths` or a sensitive-path block) return a tool error so the worker can adjust and continue; the session stops with `policy_denied` only after `[permissions].max_consecutive_policy_denies` (default `5`) consecutive denials. Downstream MCP calls pause the QuickJS execution timer while waiting on I/O, matching `tools.runPreset` and `tools.publishPr`.
 - **Per-session ceiling on free `search_tools` calls.** `search_tools` remains free by default (`[permissions].search_tools_consumes_step = false`), but only the first `[permissions].free_search_tools_calls` (`8`) calls per session are free; subsequent calls consume one step each so a model cannot search indefinitely.
-- **Immediate cleanup for untouched kept worktrees.** When a kept `editor` worktree ends with `HEAD` unmoved and a clean working tree, the broker removes it before publishing the final status and stops reporting its `worktreePath` / `branchName`.
+- **Immediate cleanup for untouched kept worktrees.** When a kept `editor` worktree ends with `HEAD` unmoved and a clean working tree, the broker removes it before publishing the final status and stops reporting its `worktreePath`.
 
 ### Fixed
 
