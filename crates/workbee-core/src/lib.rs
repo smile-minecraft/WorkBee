@@ -39,8 +39,8 @@ pub use mcp_config::{
     McpConfig, McpServerConfig,
 };
 pub use policy::{
-    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, is_sensitive_path,
-    resolve_and_validate_path,
+    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, describe_presets,
+    is_sensitive_path, resolve_and_validate_path,
 };
 pub use prompt::{
     BYTES_PER_TOKEN, DEFAULT_SYSTEM_PROMPT, DynamicTaskPrompt, FrozenPrefix, LoadedRules,

@@ -91,6 +91,26 @@ impl PresetAllowlist {
     pub fn allowed_presets(&self) -> &BTreeSet<String> {
         &self.allowed
     }
+
+    /// Renders the allowlist for prompts and error messages, e.g. `"cargo test", "git diff"`.
+    pub fn describe(&self) -> String {
+        describe_presets(self.allowed.iter().map(String::as_str))
+    }
+}
+
+/// Renders preset names as a comma-separated list of quoted strings, or `none` when empty.
+///
+/// Each name is quoted as a JSON string, which is also a valid TypeScript string literal.
+pub fn describe_presets<'a>(presets: impl IntoIterator<Item = &'a str>) -> String {
+    let quoted: Vec<String> = presets
+        .into_iter()
+        .map(|name| serde_json::Value::String(name.to_string()).to_string())
+        .collect();
+    if quoted.is_empty() {
+        "none".to_string()
+    } else {
+        quoted.join(", ")
+    }
 }
 
 /// Classification of upstream MCP tools for profile filtering (§4.1).
@@ -281,7 +301,10 @@ impl PolicyEngine {
         } else {
             Err(CoreError::PolicyDenied {
                 profile: self.profile.as_str().to_string(),
-                reason: format!("preset '{preset}' is not in the allowlist"),
+                reason: format!(
+                    "preset '{preset}' is not in the allowlist; allowed presets: {}",
+                    self.preset_allowlist.describe()
+                ),
             })
         }
     }
@@ -437,6 +460,32 @@ mod tests {
         }
         assert!(engine.check_run_preset("cargo test").is_err());
         assert!(engine.check_run_preset("rm -rf /").is_err());
+
+        let denial = engine
+            .check_run_preset("")
+            .expect_err("an empty preset is never allowed")
+            .to_string();
+        assert!(
+            denial.contains(r#"allowed presets: "git diff", "git log", "git status", "rg""#),
+            "{denial}"
+        );
+    }
+
+    #[test]
+    fn describe_presets_quotes_names_and_reports_an_empty_allowlist() {
+        let editor_only = PresetsConfig {
+            editor: vec!["cargo test".to_string(), "  ".to_string()],
+            verifier: vec!["bun test".to_string()],
+        };
+        assert_eq!(
+            PresetAllowlist::for_profile(PolicyProfile::Editor, &editor_only).describe(),
+            r#""cargo test""#
+        );
+        assert_eq!(
+            PresetAllowlist::for_profile(PolicyProfile::Editor, &PresetsConfig::default())
+                .describe(),
+            "none"
+        );
     }
 
     #[test]

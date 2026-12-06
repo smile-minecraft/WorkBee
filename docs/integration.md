@@ -62,6 +62,8 @@ min_free_ram_ratio = 0.2
 default_max_steps = 16
 scout_max_steps = 10
 default_timeout_secs = 180
+# Ceiling for one tools.runPreset command (cargo check, cargo test, ...); also cut to the time left in the session.
+preset_timeout_secs = 300
 max_context_tokens = 32000
 
 [rules]
@@ -389,6 +391,16 @@ Lifecycle and process environment:
 - WorkBee validates the `[mcp]` table at startup and refuses to start on invalid server names, empty commands, unknown fields or tool classes, an empty `profiles` list, `editor_allow` on a server whose `profiles` excludes `editor`, or more than 8 servers.
 
 Trust boundary: downstream servers run as ordinary host processes, outside the OS sandbox that confines `tools.runPreset`. WorkBee only decides which tools a worker may call, not what those tools do. Declare only servers you trust as much as the broker itself, and keep `mutating` tools out of `editor_allow` unless you intend workers to use them.
+
+---
+
+## Command Presets (`tools.runPreset`)
+
+A bee runs commands only through `tools.runPreset({ preset, args? })`, and `preset` must be one of the names its profile allows: the fixed read-only set for `scout` (`rg`, `git status`, `git diff`, `git log`), and `[presets].editor` or `[presets].verifier` from `config.toml` for the other two profiles. A bee never sees another profile's presets.
+
+- **The bee is told the list up front.** The task message carries an `allowed_presets:` line, and the `tools.runPreset` signature returned by `search_tools` types `preset` as the union of the allowed names (`never` when the profile may run nothing).
+- **A wrong name is recoverable.** A preset outside the allowlist fails that `execute_code` call with `tools.runPreset: preset '<name>' is not allowed for the <profile> profile; allowed presets: ...`, and the model gets another turn. The denial counts toward `guardrails.policyDenies`. After three such denials in a row with no successful tool call in between, the session stops with `stopReason: "policy_denied"`. Every other policy denial (a path outside the worktree, a write outside `scopePaths`, a sensitive file) still stops the session immediately.
+- **Timeouts.** One preset may run for `[limits].preset_timeout_secs` (default `300`), or until the session's own timeout, whichever comes first. Time spent waiting for a preset does not count against the 10-second `execute_code` budget, which still bounds the JavaScript around it. A preset that runs out of time is killed and reported with `timedOut: true`.
 
 ---
 

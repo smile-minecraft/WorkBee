@@ -92,6 +92,18 @@ pub enum CodeModeError {
     #[error("policy denied for '{tool}': {reason}")]
     PolicyDenied { tool: String, reason: String },
 
+    /// `tools.runPreset` named a preset outside the profile allowlist. Unlike
+    /// [`Self::PolicyDenied`] this crosses no security boundary: the model guessed a name and can
+    /// retry with one from `allowed`.
+    #[error(
+        "tools.runPreset: preset '{preset}' is not allowed for the {profile} profile; allowed presets: {allowed}"
+    )]
+    PresetNotAllowed {
+        preset: String,
+        profile: String,
+        allowed: String,
+    },
+
     /// A host tool callback returned an execution error.
     #[error("host tool '{tool}' failed: {message}")]
     HostToolError { tool: String, message: String },

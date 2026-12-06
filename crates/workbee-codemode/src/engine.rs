@@ -173,3 +173,247 @@ impl CodeModeEngine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use workbee_core::{PolicyConfig, PolicyProfile, PresetsConfig};
+
+    use super::*;
+    use crate::host::{
+        ApplyPatchRequest, HostFuture, ListFilesRequest, ReadFileRequest, ReadSkillRequest,
+        RunPresetRequest, SearchTextRequest,
+    };
+
+    /// Host whose `readFile` and `runPreset` each take `delay` before succeeding.
+    #[derive(Debug)]
+    struct SlowHost {
+        delay: Duration,
+    }
+
+    impl SlowHost {
+        fn after_delay(&self, value: Value) -> HostFuture<'_, Value> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Ok(value)
+            })
+        }
+    }
+
+    impl HostTools for SlowHost {
+        fn read_file(&self, _req: ReadFileRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!("file"))
+        }
+        fn search_text(&self, _req: SearchTextRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!([]))
+        }
+        fn list_files(&self, _req: ListFilesRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!([]))
+        }
+        fn read_skill(&self, _req: ReadSkillRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!(""))
+        }
+        fn apply_patch(&self, _req: ApplyPatchRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!({}))
+        }
+        fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!({ "preset": req.preset, "exitCode": 0 }))
+        }
+    }
+
+    fn engine(root: PathBuf, delay: Duration, timeout: Duration) -> CodeModeEngine {
+        let policy = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: root,
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig {
+                editor: vec!["cargo test".to_string(), "cargo check".to_string()],
+                verifier: vec!["verifier-only".to_string()],
+            },
+            mcp_allowlist: Default::default(),
+        })
+        .expect("policy");
+        CodeModeEngine::with_config(
+            Arc::new(policy),
+            Arc::new(SlowHost { delay }),
+            Arc::new(McpBridge::empty()),
+            SandboxConfig {
+                timeout,
+                ..SandboxConfig::default()
+            },
+        )
+    }
+
+    async fn run(
+        engine: &CodeModeEngine,
+        code: &str,
+    ) -> Result<ExecuteCodeResponse, CodeModeError> {
+        engine
+            .execute_code(
+                &ExecuteCodeRequest {
+                    code: code.to_string(),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    fn inline(response: &ExecuteCodeResponse) -> &str {
+        match &response.output {
+            ExecuteCodeOutput::Inline(text) => text,
+            ExecuteCodeOutput::Spilled(preview) => &preview.preview,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_preset_may_outlast_the_script_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(1_500),
+            Duration::from_secs(1),
+        );
+        let response = run(
+            &engine,
+            "const a = await tools.runPreset({ preset: 'cargo test' });\n\
+             const b = await tools.runPreset({ preset: 'cargo check' });\n\
+             return [a.preset, b.preset].join(',');",
+        )
+        .await
+        .expect("time spent inside runPreset must not count against the script timeout");
+        assert!(inline(&response).contains("cargo test,cargo check"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_host_calls_and_plain_js_still_time_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(1_500),
+            Duration::from_secs(1),
+        );
+        let slow_read = run(
+            &engine,
+            "return await tools.readFile({ path: 'src/lib.rs' });",
+        )
+        .await;
+        assert!(
+            matches!(slow_read, Err(CodeModeError::Timeout { .. })),
+            "{slow_read:?}"
+        );
+
+        let started = Instant::now();
+        let spin = run(
+            &engine,
+            "await tools.runPreset({ preset: 'cargo test' }); while (true) {}",
+        )
+        .await;
+        assert!(
+            matches!(spin, Err(CodeModeError::Timeout { .. })),
+            "{spin:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the JS budget resumes after the preset returns: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unawaited_preset_does_not_shield_spinning_js() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let started = Instant::now();
+        let spin = run(
+            &engine,
+            "tools.runPreset({ preset: 'cargo test' }); while (true) {}",
+        )
+        .await;
+        assert!(
+            matches!(spin, Err(CodeModeError::Timeout { .. })),
+            "{spin:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "JS that keeps running while a preset is pending stays on the script budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn denied_preset_is_recoverable_and_lists_the_allowlist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        let err = run(
+            &engine,
+            "return await tools.runPreset({ preset: '__list__' });",
+        )
+        .await
+        .expect_err("a preset outside the allowlist is denied");
+        let message = err.to_string();
+        assert!(
+            message.contains("allowed presets: \"cargo check\", \"cargo test\""),
+            "{message}"
+        );
+        assert!(!message.contains("verifier-only"), "{message}");
+        assert!(
+            !matches!(err, CodeModeError::PolicyDenied { .. }),
+            "a preset denial must not be classified as a hard policy denial: {err:?}"
+        );
+
+        let write = run(
+            &engine,
+            "return await tools.applyPatch({ path: '.git/config', patch: '+x' });",
+        )
+        .await;
+        assert!(
+            matches!(write, Err(CodeModeError::PolicyDenied { .. })),
+            "{write:?}"
+        );
+    }
+
+    #[test]
+    fn search_tools_shows_the_profile_preset_allowlist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        let response = engine.search_tools(&SearchToolsRequest {
+            query: "runPreset".to_string(),
+            namespace: None,
+        });
+        let hit = response
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.runPreset")
+            .expect("runPreset is listed");
+        assert!(
+            hit.signature
+                .contains("preset: \"cargo check\" | \"cargo test\""),
+            "{}",
+            hit.signature
+        );
+        assert!(
+            !hit.signature.contains("verifier-only"),
+            "{}",
+            hit.signature
+        );
+    }
+}

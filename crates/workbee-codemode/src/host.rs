@@ -187,9 +187,10 @@ pub(crate) fn enforce_builtin_policy(
             })?;
             policy
                 .check_run_preset(&req.preset)
-                .map_err(|err| CodeModeError::PolicyDenied {
-                    tool: format!("tools.{tool_name}"),
-                    reason: err.to_string(),
+                .map_err(|_| CodeModeError::PresetNotAllowed {
+                    preset: req.preset.clone(),
+                    profile: policy.profile().as_str().to_string(),
+                    allowed: policy.preset_allowlist().describe(),
                 })?;
             Ok(())
         }

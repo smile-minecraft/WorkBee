@@ -422,6 +422,8 @@ pub struct DynamicTaskPrompt {
     pub work_id: Option<String>,
     pub profile: PolicyProfile,
     pub scope_paths: Vec<String>,
+    /// Presets `tools.runPreset` accepts under `profile`, so the model never has to guess.
+    pub allowed_presets: Vec<String>,
     pub worktree_path: PathBuf,
     pub skills: Vec<LoadedSkill>,
     pub objective: String,
@@ -441,6 +443,10 @@ impl DynamicTaskPrompt {
         if !self.scope_paths.is_empty() {
             buf.push_str(&format!("scope_paths: {}\n", self.scope_paths.join(", ")));
         }
+        buf.push_str(&format!(
+            "allowed_presets: {} (the only values tools.runPreset accepts)\n",
+            crate::policy::describe_presets(self.allowed_presets.iter().map(String::as_str))
+        ));
         if !self.skills.is_empty() {
             buf.push_str("\n[EXPLICIT_SKILLS]\n");
             for skill in &self.skills {
@@ -598,12 +604,18 @@ mod tests {
                 work_id: Some(format!("W-{i}")),
                 profile: PolicyProfile::Editor,
                 scope_paths: vec![format!("src/mod_{i}.rs")],
+                allowed_presets: vec!["cargo test".to_string()],
                 worktree_path: PathBuf::from(format!("/tmp/wt-{i}")),
                 skills,
                 objective: format!("Task {i}"),
                 acceptance: vec!["passes tests".to_string()],
             };
-            assert!(tail.render().contains(&format!("Task {i}")));
+            let rendered = tail.render();
+            assert!(rendered.contains(&format!("Task {i}")));
+            assert!(
+                rendered.contains("allowed_presets: \"cargo test\""),
+                "{rendered}"
+            );
             assert!(prefix.prefix_hash().starts_with("blake3:"));
             assert_eq!(prefix.prefix_hash().len(), "blake3:".len() + 64);
             hashes.push(prefix.prefix_hash().to_string());

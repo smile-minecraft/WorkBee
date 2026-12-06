@@ -70,6 +70,9 @@ pub struct LimitsConfig {
     pub default_max_steps: u32,
     pub scout_max_steps: u32,
     pub default_timeout_secs: u64,
+    /// Wall-clock ceiling for one `tools.runPreset` command. A run is also cut off by the
+    /// session's remaining time, whichever comes first.
+    pub preset_timeout_secs: u64,
     pub max_context_tokens: usize,
     /// Tokens (input + output) per UTC day above which new sessions are refused; `None` is
     /// unlimited. Checked at admission, charging each running session (and the new one) today's
@@ -87,6 +90,7 @@ impl Default for LimitsConfig {
             default_max_steps: 16,
             scout_max_steps: 10,
             default_timeout_secs: 180,
+            preset_timeout_secs: 300,
             max_context_tokens: 32_000,
             daily_token_budget: None,
         }
@@ -365,6 +369,11 @@ impl WorkbeeConfig {
                 "[broker].log_level must not be empty".to_string(),
             ));
         }
+        if self.limits.preset_timeout_secs == 0 {
+            return Err(CoreError::Config(
+                "[limits].preset_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
         if self.limits.daily_token_budget == Some(0) {
             return Err(CoreError::Config(
                 "[limits].daily_token_budget must be greater than 0 (omit it for no limit)"
@@ -484,6 +493,7 @@ mod tests {
         assert_eq!(cfg.limits.default_max_steps, 16);
         assert_eq!(cfg.limits.scout_max_steps, 10);
         assert_eq!(cfg.limits.default_timeout_secs, 180);
+        assert_eq!(cfg.limits.preset_timeout_secs, 300);
         assert_eq!(cfg.limits.max_context_tokens, 32_000);
 
         assert_eq!(cfg.rules.rules_file, PathBuf::from(".workbee/RULES.md"));
@@ -611,6 +621,10 @@ editor = ["cargo fmt"]
         let cfg: WorkbeeConfig = toml::from_str(raw).expect("parse legacy config");
 
         assert_eq!(cfg.limits.default_max_steps, 8);
+        assert_eq!(
+            cfg.limits.preset_timeout_secs, 300,
+            "configs written before preset_timeout_secs existed keep loading"
+        );
         assert_eq!(cfg.budgets, BudgetsConfig::default());
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard),
@@ -667,6 +681,20 @@ max_context_tokens = 128_000
                 timeout_secs: 180,
                 max_context_tokens: 32_000,
             }
+        );
+    }
+
+    #[test]
+    fn preset_timeout_secs_parses_and_rejects_zero() {
+        let cfg: WorkbeeConfig =
+            toml::from_str("[limits]\npreset_timeout_secs = 900\n").expect("parse");
+        assert_eq!(cfg.limits.preset_timeout_secs, 900);
+        cfg.validate().expect("a positive preset timeout is valid");
+
+        let zero: WorkbeeConfig =
+            toml::from_str("[limits]\npreset_timeout_secs = 0\n").expect("parse");
+        assert!(
+            matches!(zero.validate(), Err(CoreError::Config(msg)) if msg.contains("preset_timeout_secs"))
         );
     }
 

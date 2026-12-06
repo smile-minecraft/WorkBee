@@ -191,6 +191,23 @@ pub enum SymbolStatus {
     Unknown,
 }
 
+/// `tools.runPreset` signature whose `preset` type is the union of the presets `policy` allows,
+/// so `search_tools` tells the model exactly which names exist (`never` when none do).
+fn run_preset_signature(policy: &PolicyEngine) -> String {
+    let literals: Vec<String> = policy
+        .preset_allowlist()
+        .allowed_presets()
+        .iter()
+        .map(|name| serde_json::Value::String(name.clone()).to_string())
+        .collect();
+    let preset_type = if literals.is_empty() {
+        "never".to_string()
+    } else {
+        literals.join(" | ")
+    };
+    format!("tools.runPreset(args: {{ preset: {preset_type}, args?: string[] }}): Promise<any>")
+}
+
 /// Deterministic, profile-aware index of all built-in and downstream MCP tools.
 #[derive(Debug, Clone)]
 pub struct ToolRegistry {
@@ -208,12 +225,16 @@ impl ToolRegistry {
         for builtin in BuiltinTool::ALL {
             let allowed = builtin.is_allowed_in_profile(profile);
             let qualified_name = builtin.qualified_name().to_string();
+            let ts_signature = match builtin {
+                BuiltinTool::RunPreset => run_preset_signature(policy),
+                other => other.ts_signature().to_string(),
+            };
             entries.insert(
                 qualified_name.clone(),
                 ToolEntry {
                     namespace: ToolNamespace::Tools,
                     qualified_name,
-                    ts_signature: builtin.ts_signature().to_string(),
+                    ts_signature,
                     summary: builtin.summary().to_string(),
                     allowed,
                     mcp_server: None,

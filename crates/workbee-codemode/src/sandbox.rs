@@ -9,12 +9,13 @@
 //! - Hard runtime limits:
 //!   1. `set_memory_limit(16 MiB)` -> `CodeModeError::MemoryLimitExceeded` + `sandboxOomKills`
 //!   2. `set_interrupt_handler` (10 s wall-clock + external `CancellationToken`, also
-//!      cancelling in-flight host futures) -> `CodeModeError::Timeout` / `Cancelled`
+//!      cancelling in-flight host futures) -> `CodeModeError::Timeout` / `Cancelled`.
+//!      Time spent awaiting `tools.runPreset` does not count: the preset's own timeout bounds it.
 //!   3. `max_host_calls = 12` -> immediate abort with `CodeModeError::HostCallLimitExceeded`
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic;
@@ -81,9 +82,101 @@ type SandboxIntrinsics = (
     intrinsic::DOMException,
 );
 
+/// How often the watcher re-checks the script clock while a `runPreset` holds it paused.
+const PAUSED_CLOCK_POLL: Duration = Duration::from_millis(100);
+
+/// Wall-clock budget of one `execute_code` run that stops while `tools.runPreset` is awaited.
+///
+/// A preset (`cargo check`, `cargo test`) is bounded by its own timeout, so letting the script's
+/// 10 s budget also cut it off would cap every preset at 10 s. Paused time is credited back to the
+/// deadline whenever a preset returns, so the script keeps exactly its own budget for JS work.
+#[derive(Debug)]
+struct ScriptClock {
+    state: StdMutex<ClockState>,
+}
+
+#[derive(Debug)]
+struct ClockState {
+    deadline: Instant,
+    /// Number of `runPreset` calls in flight.
+    paused: usize,
+    /// When the current pause (or the slice of it not yet credited) began.
+    paused_since: Option<Instant>,
+}
+
+impl ScriptClock {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            state: StdMutex::new(ClockState {
+                deadline: Instant::now() + timeout,
+                paused: 0,
+                paused_since: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ClockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops the clock until the returned guard drops (also when the host future is cancelled).
+    fn pause(&self) -> ClockPause<'_> {
+        let mut state = self.lock();
+        if state.paused == 0 {
+            state.paused_since = Some(Instant::now());
+        }
+        state.paused += 1;
+        ClockPause(self)
+    }
+
+    fn resume(&self) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        // Credit the paused slice on every return, not only the last one, so JS that runs
+        // between two concurrent presets settling is not judged against a stale deadline.
+        if let Some(since) = state.paused_since.take() {
+            state.deadline += now.saturating_duration_since(since);
+        }
+        state.paused = state.paused.saturating_sub(1);
+        if state.paused > 0 {
+            state.paused_since = Some(now);
+        }
+    }
+
+    /// Time left for the watcher to sleep, or `None` while a preset holds the clock paused.
+    fn remaining(&self) -> Option<Duration> {
+        let state = self.lock();
+        (state.paused == 0).then(|| state.deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Whether the budget is spent; never while a preset holds the clock paused.
+    fn expired(&self) -> bool {
+        self.remaining().is_some_and(|left| left.is_zero())
+    }
+
+    /// Whether running JS has used up the budget, for the QuickJS interrupt handler.
+    ///
+    /// No JS runs while a script awaits a preset, and each preset credits its pause before its
+    /// promise settles, so the uncredited part of a pause is ignored here: a script that starts a
+    /// preset without awaiting it and then spins still stops at the original deadline.
+    fn js_over_budget(&self) -> bool {
+        Instant::now() >= self.lock().deadline
+    }
+}
+
+/// Keeps a [`ScriptClock`] paused while alive.
+#[derive(Debug)]
+struct ClockPause<'a>(&'a ScriptClock);
+
+impl Drop for ClockPause<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
 /// Shared cancellation, limit, and error state for a single `execute_code` run.
 struct ExecState {
-    deadline: Instant,
+    clock: ScriptClock,
     timeout: Duration,
     max_host_calls: usize,
     host_calls: AtomicUsize,
@@ -175,7 +268,7 @@ pub(crate) async fn execute_in_sandbox(
 
     let exec_cancel = external_cancel.child_token();
     let state = Arc::new(ExecState {
-        deadline: Instant::now() + config.timeout,
+        clock: ScriptClock::new(config.timeout),
         timeout: config.timeout,
         max_host_calls: config.max_host_calls,
         host_calls: AtomicUsize::new(0),
@@ -195,16 +288,23 @@ pub(crate) async fn execute_in_sandbox(
     let watcher_done = CancellationToken::new();
     let watcher_done_child = watcher_done.clone();
     let watcher = tokio::spawn(async move {
-        tokio::select! {
-            () = tokio::time::sleep(watcher_state.timeout) => {
-                watcher_state.timed_out.store(true, Ordering::Release);
-                watcher_state.exec_cancel.cancel();
+        loop {
+            let wait = watcher_state.clock.remaining().unwrap_or(PAUSED_CLOCK_POLL);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {
+                    if watcher_state.clock.expired() {
+                        watcher_state.timed_out.store(true, Ordering::Release);
+                        watcher_state.exec_cancel.cancel();
+                        break;
+                    }
+                }
+                () = watcher_state.external_cancel.cancelled() => {
+                    watcher_state.cancelled.store(true, Ordering::Release);
+                    watcher_state.exec_cancel.cancel();
+                    break;
+                }
+                () = watcher_done_child.cancelled() => break,
             }
-            () = watcher_state.external_cancel.cancelled() => {
-                watcher_state.cancelled.store(true, Ordering::Release);
-                watcher_state.exec_cancel.cancel();
-            }
-            () = watcher_done_child.cancelled() => {}
         }
     });
 
@@ -296,7 +396,7 @@ async fn run_quickjs_async(
                 int_state.exec_cancel.cancel();
                 return true;
             }
-            if Instant::now() >= int_state.deadline {
+            if int_state.clock.js_over_budget() {
                 int_state.timed_out.store(true, Ordering::Release);
                 int_state.exec_cancel.cancel();
                 return true;
@@ -454,6 +554,7 @@ fn inject_tools_object<'js>(
 
     for builtin in allowed_builtins {
         let js_name = builtin.js_name();
+        let pauses_script_clock = matches!(builtin, BuiltinTool::RunPreset);
         let policy = Arc::clone(policy);
         let host_tools = Arc::clone(host_tools);
         let state = Arc::clone(state);
@@ -479,6 +580,7 @@ fn inject_tools_object<'js>(
                     }
 
                     let exec_cancel = state.exec_cancel.clone();
+                    let _clock_pause = pauses_script_clock.then(|| state.clock.pause());
                     let call_res = tokio::select! {
                         res = dispatch_builtin_tool(host_tools.as_ref(), js_name, args_json) => res,
                         () = exec_cancel.cancelled() => {
