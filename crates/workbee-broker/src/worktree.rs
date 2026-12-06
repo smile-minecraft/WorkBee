@@ -4,8 +4,9 @@
 //! - `scout` and `verifier` never get one.
 //! - `editor` gets `<data_dir>/worktrees/<sessionId>/` with shared build caches injected.
 //! - `keepWorktree = false` removes the worktree (`remove --force` + `prune`) as soon as the session
-//!   settles; `keepWorktree = true` retains it for SmileWork `verify_run` until an explicit cleanup
-//!   or until it becomes older than `stale_worktree_ttl_mins`.
+//!   settles; `keepWorktree = true` retains it (marked by a `<sessionId>.keep` sidecar) for
+//!   SmileWork `verify_run` until an explicit cleanup or until it becomes older than
+//!   `kept_worktree_ttl_mins`. A kept worktree the session left untouched is removed right away.
 //!
 //! Garbage collection only ever touches directory entries directly under
 //! `<data_dir>/worktrees/` that are registered git linked worktrees of a real repository, so it can
@@ -132,17 +133,34 @@ impl WorktreeManager {
             )));
         }
 
-        run_git(
-            &repo,
-            [
-                "worktree",
-                "add",
-                "-b",
-                branch,
-                path.to_string_lossy().as_ref(),
-                "HEAD",
-            ],
-        )?;
+        // Newly `git init`ed repositories have an unborn `HEAD` with no commit yet; use
+        // `git worktree add --orphan` so editor sessions work without requiring a dummy commit.
+        let base_commit = head_sha(&repo)?;
+        if base_commit.is_some() {
+            run_git(
+                &repo,
+                [
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    path.to_string_lossy().as_ref(),
+                    "HEAD",
+                ],
+            )?;
+        } else {
+            run_git(
+                &repo,
+                [
+                    "worktree",
+                    "add",
+                    "--orphan",
+                    "-b",
+                    branch,
+                    path.to_string_lossy().as_ref(),
+                ],
+            )?;
+        }
 
         let env = self.build_cache_env();
         for key in ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"] {
@@ -150,10 +168,6 @@ impl WorktreeManager {
                 std::fs::create_dir_all(dir).map_err(|source| BrokerError::io(dir, source))?;
             }
         }
-
-        // `worktree add ... HEAD` starts the worktree at the repository's current commit, so that
-        // commit is the base every later `completedCommit` comparison is made against.
-        let base_commit = head_sha(&repo)?;
 
         Ok(ManagedWorktree {
             session_id: session_id.to_string(),
@@ -163,6 +177,14 @@ impl WorktreeManager {
             base_commit,
             env,
         })
+    }
+
+    /// Persists that the worktree at `path` must outlive its session (see
+    /// [`workbee_core::worktree_keep_marker`]), so GC applies `kept_worktree_ttl_mins` even after a
+    /// broker restart.
+    pub fn mark_kept(&self, path: &Path) -> Result<(), BrokerError> {
+        let marker = workbee_core::worktree_keep_marker(path);
+        std::fs::write(&marker, b"").map_err(|source| BrokerError::io(&marker, source))
     }
 
     /// Removes `worktree` with `git worktree remove --force` followed by `git worktree prune`.
@@ -195,7 +217,27 @@ impl WorktreeManager {
         if path.exists() {
             std::fs::remove_dir_all(path).map_err(|source| BrokerError::io(path, source))?;
         }
-        Ok(())
+        let marker = workbee_core::worktree_keep_marker(path);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(BrokerError::io(&marker, source)),
+        }
+    }
+
+    /// Whether the worktree at `path` holds no session work: `HEAD` still equals `base_commit` and
+    /// `git status --porcelain` is empty. Any doubt (no base, git failure) counts as changed.
+    pub fn is_pristine(path: &Path, base_commit: Option<&str>) -> bool {
+        let Some(base) = base_commit else {
+            return false;
+        };
+        if head_sha(path).ok().flatten().as_deref() != Some(base) {
+            return false;
+        }
+        matches!(
+            run_git(path, ["status", "--porcelain"]),
+            Ok(status) if status.trim().is_empty()
+        )
     }
 
     /// Removes every worktree registered to `live` sessions that is no longer active.
@@ -353,6 +395,50 @@ fn git_output(command: &mut Command) -> Result<Option<String>, BrokerError> {
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!text.is_empty()).then_some(text))
+}
+
+/// Git repository state inspected for a session's `cwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitCheckoutState {
+    /// `cwd` is not inside any git work tree.
+    NotAGitRepo,
+    /// `cwd` lies inside a git work tree (either primary checkout or linked worktree).
+    GitRepo {
+        /// Owning primary repository root.
+        repo_root: PathBuf,
+        /// Top-level directory of this work tree.
+        toplevel: PathBuf,
+        /// `true` when `.git` is a file pointing at `<repo>/.git/worktrees/<name>`.
+        is_linked_worktree: bool,
+        /// Attached branch name, or `None` on detached `HEAD`.
+        branch: Option<String>,
+        /// Whether the repository has at least one commit (`HEAD` resolves).
+        has_commits: bool,
+    },
+}
+
+/// Inspects `cwd` to determine whether it is a plain directory, a primary git checkout, or a
+/// linked git worktree, along with its attached branch (if any).
+pub fn inspect_git_checkout(cwd: &Path) -> Result<GitCheckoutState, BrokerError> {
+    let Some(toplevel) = git_toplevel(cwd)? else {
+        return Ok(GitCheckoutState::NotAGitRepo);
+    };
+    let is_linked_worktree =
+        std::fs::symlink_metadata(toplevel.join(".git")).is_ok_and(|metadata| metadata.is_file());
+    let repo_root = if is_linked_worktree {
+        linked_repo_root(&toplevel).unwrap_or_else(|| toplevel.clone())
+    } else {
+        toplevel.clone()
+    };
+    let branch = attached_branch(&toplevel)?;
+    let has_commits = head_sha(&toplevel)?.is_some();
+    Ok(GitCheckoutState::GitRepo {
+        repo_root,
+        toplevel,
+        is_linked_worktree,
+        branch,
+        has_commits,
+    })
 }
 
 /// An externally created linked git worktree a session may reuse in place.
@@ -675,6 +761,100 @@ mod tests {
     }
 
     #[test]
+    fn gc_applies_the_kept_ttl_to_worktrees_with_a_keep_marker() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, default_layout) = manager(tmp.path());
+        let layout_with = |kept_worktree_ttl_mins| {
+            StorageLayout::resolve_with_checker(
+                default_layout.data_dir().to_path_buf(),
+                workbee_core::MissingDataDirPolicy::Fail,
+                workbee_core::RetentionConfig {
+                    kept_worktree_ttl_mins,
+                    ..workbee_core::RetentionConfig::default()
+                },
+                &workbee_core::SystemMountChecker,
+                tmp.path(),
+            )
+            .expect("layout")
+        };
+        let age = |path: &Path, hours: i64| {
+            let stamp = (Utc::now() - chrono::Duration::hours(hours)).format("%Y%m%d%H%M.%S");
+            let touched = Command::new("touch")
+                .arg("-t")
+                .arg(stamp.to_string())
+                .arg(path)
+                .status()
+                .expect("touch");
+            assert!(touched.success(), "touch -t failed");
+        };
+        let live = BTreeSet::new();
+
+        let kept = manager
+            .create(&repo, "sess_01JKEPT", "workbee/kept")
+            .expect("create kept");
+        manager.mark_kept(&kept.path).expect("mark kept");
+        let marker = workbee_core::worktree_keep_marker(&kept.path);
+        assert!(marker.is_file());
+        assert!(
+            run_git(&kept.path, ["status", "--porcelain"])
+                .expect("status")
+                .is_empty(),
+            "the marker lives outside the work tree"
+        );
+
+        // Past the 60-minute stale TTL but inside the default 24-hour kept TTL.
+        age(&kept.path, 3);
+        let report = manager
+            .gc_stale(&layout_with(1440), Utc::now(), &live)
+            .expect("gc");
+        assert!(report.removed_paths.is_empty());
+        assert!(kept.path.is_dir(), "kept worktree outlives the stale TTL");
+
+        // `0` never collects a kept worktree, however old.
+        age(&kept.path, 24 * 30);
+        let report = manager
+            .gc_stale(&layout_with(0), Utc::now(), &live)
+            .expect("gc");
+        assert!(report.removed_paths.is_empty());
+        assert!(kept.path.is_dir());
+
+        // Past the kept TTL it is reclaimed together with its marker.
+        let report = manager
+            .gc_stale(&layout_with(1440), Utc::now(), &live)
+            .expect("gc");
+        assert_eq!(report.removed_paths, vec![kept.path.clone()]);
+        assert!(!kept.path.exists());
+        assert!(!marker.exists(), "removal deletes the keep marker");
+    }
+
+    #[test]
+    fn pristine_means_unmoved_head_and_clean_status() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, _layout) = manager(tmp.path());
+        let wt = manager
+            .create(&repo, "sess_01JPRISTINE", "workbee/pristine")
+            .expect("create");
+        let base = wt.base_commit.as_deref();
+
+        assert!(WorktreeManager::is_pristine(&wt.path, base));
+        assert!(!WorktreeManager::is_pristine(&wt.path, None));
+        std::fs::write(wt.path.join("new.txt"), "x").expect("write");
+        assert!(!WorktreeManager::is_pristine(&wt.path, base));
+        run_git(&wt.path, ["add", "."]).expect("add");
+        run_git(&wt.path, ["commit", "--quiet", "-m", "work"]).expect("commit");
+        assert!(
+            !WorktreeManager::is_pristine(&wt.path, base),
+            "a committed change is not pristine even with a clean status"
+        );
+    }
+
+    #[test]
     fn gc_skips_worktrees_of_live_sessions() {
         let tmp = tempdir().expect("tmp");
         let repo = tmp.path().join("repo");
@@ -721,6 +901,31 @@ mod tests {
             .create(&plain, "sess_01JPLAIN", "workbee/plain")
             .expect_err("non-repo must fail");
         assert!(matches!(err, BrokerError::Worktree(_)));
+    }
+
+    #[test]
+    fn create_handles_newly_initialized_repo_with_unborn_head() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("empty-repo");
+        std::fs::create_dir_all(&repo).expect("mkdir empty-repo");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet", "-b", "main"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let (manager, _layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JUNBORN", "feat/first")
+            .expect("unborn HEAD repo must still create an orphan worktree");
+        assert!(worktree.path.is_dir());
+        assert_eq!(worktree.base_commit, None);
+        assert_eq!(worktree.branch, "feat/first");
+
+        manager.remove(&worktree).expect("remove orphan worktree");
+        assert!(!worktree.path.exists());
     }
 
     #[test]

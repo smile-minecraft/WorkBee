@@ -25,6 +25,10 @@ pub struct SessionRequest {
     pub options: SessionOptions,
     /// Number of client-offered `mcpServers` (reported only).
     pub mcp_servers: usize,
+    /// Optional per-session system instructions supplied via ACP `session/new.systemPrompt`.
+    pub system_prompt_append: Option<String>,
+    /// Validated additional read-only roots supplied via ACP `session/new.additionalDirectories`.
+    pub additional_directories: Vec<PathBuf>,
 }
 
 /// A config option change requested through `session/set_config_option`.
@@ -57,16 +61,16 @@ struct SessionEntry {
     pending_prompt: Option<String>,
 }
 
-/// Longest request text replayed per earlier turn.
-const CARRIED_PROMPT_CHARS: usize = 1_000;
-/// Longest result text replayed per earlier turn.
-const CARRIED_RESULT_CHARS: usize = 2_000;
-
 /// Appends earlier turns to `prompt` so a follow-up has the conversation's context.
 ///
 /// Each broker session starts from a fresh frozen prefix, so the history travels in the dynamic
 /// task text and never disturbs the shared KV-cache prefix.
-fn with_history(history: &std::collections::VecDeque<(String, String)>, prompt: &str) -> String {
+fn with_history(
+    history: &std::collections::VecDeque<(String, String)>,
+    prompt: &str,
+    max_prompt_chars: usize,
+    max_result_chars: usize,
+) -> String {
     if history.is_empty() {
         return prompt.to_string();
     }
@@ -86,8 +90,8 @@ fn with_history(history: &std::collections::VecDeque<(String, String)>, prompt: 
         let turn = index + 1;
         out.push_str(&format!(
             "\n[turn {turn} request]\n{}\n[turn {turn} result]\n{}\n",
-            clip(request, CARRIED_PROMPT_CHARS),
-            clip(result, CARRIED_RESULT_CHARS)
+            clip(request, max_prompt_chars.max(1)),
+            clip(result, max_result_chars.max(1))
         ));
     }
     out
@@ -155,14 +159,17 @@ impl ConnectionState {
         request: &SessionRequest,
         settings: SessionSettings,
     ) -> Result<ResolvedSession, AcpError> {
-        resolve_session(
+        let mut resolved = resolve_session(
             &request.cwd,
             &request.options,
             settings,
             request.mcp_servers,
             &self.config,
             &self.defaults,
-        )
+        )?;
+        resolved.system_prompt_append = request.system_prompt_append.clone();
+        resolved.additional_directories = request.additional_directories.clone();
+        Ok(resolved)
     }
 
     /// Records whether the client advertised `clientCapabilities.subagents`.
@@ -319,6 +326,21 @@ impl ConnectionState {
             Some(directive) => self.apply_directive(entry, directive),
             None => entry.resolved.clone(),
         };
+        // Enforce non-git editor restriction at prompt time (not `session/new`) so clients can
+        // open a session in a non-git directory and switch to `scout`/`verifier` first.
+        if turn.profile == PolicyProfile::Editor
+            && !self.config.permissions.allow_non_git_editor
+            && workbee_broker::worktree::git_toplevel(&turn.cwd)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            return Err(AcpError::Options(format!(
+                "editor profile requires a git repository when [permissions].allow_non_git_editor \
+                 is false, but cwd '{}' is not inside a git work tree",
+                turn.cwd.display()
+            )));
+        }
         // A directive that stayed plain text is reported too, so a client sees why nothing applied.
         turn.ignored_directives.extend(
             parsed
@@ -334,7 +356,12 @@ impl ConnectionState {
         // address the finished run instead of this one.
         entry.broker_session = None;
         entry.cancel = Some(tokio_util::sync::CancellationToken::new());
-        let prompt = with_history(&entry.history, &parsed.text);
+        let prompt = with_history(
+            &entry.history,
+            &parsed.text,
+            self.config.acp.carry_prompt_chars,
+            self.config.acp.carry_result_chars,
+        );
         entry.pending_prompt = Some(parsed.text);
         drop(sessions);
         let mut task = turn.spawn_task(prompt);
@@ -563,6 +590,8 @@ mod tests {
                 ..SessionOptions::default()
             },
             mcp_servers: 0,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -623,6 +652,8 @@ mod tests {
                 ..SessionOptions::default()
             },
             mcp_servers: 0,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -643,7 +674,7 @@ mod tests {
             )
             .expect("begin");
         assert_eq!(task.prompt, "Fix login.");
-        assert_eq!(task.profile, Some(PolicyProfile::Scout));
+        assert_eq!(task.profile, Some(PolicyProfile::Editor));
         assert_eq!(task.work_id.as_deref(), Some("SW-42"));
         assert_eq!(task.tags.get("team").map(String::as_str), Some("core"));
         assert_eq!(
@@ -653,7 +684,7 @@ mod tests {
         assert_eq!(task.skills, ["base".to_string(), "rust-idioms".to_string()]);
         assert_eq!(
             task.max_steps,
-            Some(WorkbeeConfig::default().limits.scout_max_steps)
+            Some(WorkbeeConfig::default().limits.default_max_steps)
         );
         let mut ignored: Vec<&str> = turn
             .ignored_directives
@@ -684,7 +715,7 @@ mod tests {
         let (turn, task) = state
             .begin_prompt(
                 &session,
-                "<!-- workbee: {\"scopePaths\":[\"../etc\"],\"skills\":[\"a\",\"b\",\"c\"]} --> go"
+                "<!-- workbee: {\"scopePaths\":[\"../etc\"],\"skills\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\"]} --> go"
                     .to_string(),
             )
             .expect("begin");
@@ -774,6 +805,7 @@ mod tests {
         let tmp = tempdir_in("/tmp").expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let defaults = AcpDefaults::new(workbee_core::AcpConfig {
+            default_profile: PolicyProfile::Scout,
             max_profile: PolicyProfile::Verifier,
             ..workbee_core::AcpConfig::default()
         })
@@ -818,14 +850,50 @@ mod tests {
     #[test]
     fn follow_ups_lead_with_the_current_request_and_keep_only_carried_turns() {
         let mut history = std::collections::VecDeque::new();
-        assert_eq!(with_history(&history, "first"), "first");
-        history.push_back(("first".to_string(), "x".repeat(CARRIED_RESULT_CHARS + 50)));
-        let prompt = with_history(&history, "second");
+        assert_eq!(with_history(&history, "first", 400, 1_200), "first");
+        history.push_back(("first".to_string(), "x".repeat(1_250)));
+        let prompt = with_history(&history, "second", 400, 1_200);
         assert!(prompt.starts_with("second\n\n---\n"), "{prompt}");
         assert!(prompt.contains("[turn 1 request]\nfirst\n"), "{prompt}");
         assert!(
             prompt.ends_with(" …\n"),
             "long results are clipped: {prompt}"
         );
+    }
+
+    #[test]
+    fn non_git_editor_restriction_defers_to_prompt_so_profile_can_be_switched() {
+        let tmp = tempdir_in("/tmp").expect("tmp");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let mut config = WorkbeeConfig::default();
+        config.permissions.allow_non_git_editor = false;
+        let state = ConnectionState::new(config, BrokerLauncher::new(runtime));
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir plain");
+        let (session, resolved) = state
+            .open_session(SessionRequest {
+                cwd: plain,
+                options: SessionOptions::default(),
+                mcp_servers: 0,
+                system_prompt_append: Some("Be concise.".to_string()),
+                additional_directories: vec![tmp.path().to_path_buf()],
+            })
+            .expect("session/new succeeds even when non-git editor is disabled");
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+
+        let err = state
+            .begin_prompt(&session, "edit file".to_string())
+            .expect_err("editor prompt fails when allow_non_git_editor = false");
+        assert!(err.to_string().contains("allow_non_git_editor"), "{err}");
+
+        state
+            .set_config(&session, ConfigChange::Profile(PolicyProfile::Scout))
+            .expect("switch to scout");
+        let (_, task) = state
+            .begin_prompt(&session, "inspect".to_string())
+            .expect("scout prompt succeeds after switching");
+        assert_eq!(task.system_prompt_append.as_deref(), Some("Be concise."));
+        assert_eq!(task.additional_directories.len(), 1);
     }
 }

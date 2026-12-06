@@ -27,9 +27,6 @@ use crate::PolicyProfile;
 use crate::error::CoreError;
 use crate::policy::McpToolKind;
 
-/// Maximum number of downstream MCP servers one config may declare.
-pub const MAX_MCP_SERVERS: usize = 8;
-
 /// Upper bound for `connect_timeout_secs`.
 pub const MAX_MCP_CONNECT_TIMEOUT_SECS: u64 = 60;
 
@@ -67,9 +64,13 @@ pub struct McpServerConfig {
     /// Per-tool classification. Unlisted tools fall back to MCP annotations, then `mutating`.
     #[serde(default)]
     pub tools: BTreeMap<String, McpToolKind>,
-    /// Tools an `editor` session may call. `editor` sees nothing from this server otherwise.
+    /// Tools an `editor` session may call. Include `"*"` (or set `editor_allow_all = true`) to
+    /// allow every tool on this server; otherwise `editor` sees only listed tools.
     #[serde(default)]
     pub editor_allow: Vec<String>,
+    /// When `true`, an `editor` session may call every tool exposed by this server.
+    #[serde(default)]
+    pub editor_allow_all: bool,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
 }
@@ -98,25 +99,23 @@ impl McpConfig {
             .filter(move |(_, server)| server.serves(profile))
     }
 
-    /// `"<server>.<tool>"` names an `editor` session may call, for `PolicyConfig::mcp_allowlist`.
+    /// `"<server>.<tool>"` (or `"<server>.*"`) names an `editor` session may call, for
+    /// `PolicyConfig::mcp_allowlist`.
     pub fn editor_allowlist(&self) -> BTreeSet<String> {
-        self.servers_for(PolicyProfile::Editor)
-            .flat_map(|(name, server)| {
-                server
-                    .editor_allow
-                    .iter()
-                    .map(move |tool| format!("{name}.{tool}"))
-            })
-            .collect()
+        let mut allowed = BTreeSet::new();
+        for (name, server) in self.servers_for(PolicyProfile::Editor) {
+            if server.editor_allow_all || server.editor_allow.iter().any(|t| t.trim() == "*") {
+                allowed.insert(format!("{name}.*"));
+            } else {
+                for tool in &server.editor_allow {
+                    allowed.insert(format!("{name}.{tool}"));
+                }
+            }
+        }
+        allowed
     }
 
     pub(crate) fn validate(&self) -> Result<(), CoreError> {
-        if self.servers.len() > MAX_MCP_SERVERS {
-            return Err(invalid(format!(
-                "[mcp.servers] declares {} servers; at most {MAX_MCP_SERVERS} are allowed",
-                self.servers.len()
-            )));
-        }
         for (name, server) in &self.servers {
             if !is_identifier(name) {
                 return Err(invalid(format!(
@@ -162,7 +161,9 @@ impl McpServerConfig {
                 return Err(invalid(format!("{} has an invalid tool name", at("tools"))));
             }
         }
-        if !self.editor_allow.is_empty() && !self.serves(PolicyProfile::Editor) {
+        if (!self.editor_allow.is_empty() || self.editor_allow_all)
+            && !self.serves(PolicyProfile::Editor)
+        {
             return Err(invalid(format!(
                 "{} is set but `profiles` excludes editor",
                 at("editor_allow")
@@ -281,10 +282,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_too_many_servers() {
-        let raw: String = (0..=MAX_MCP_SERVERS)
-            .map(|i| format!("[servers.s{i}]\ncommand = \"x\"\n"))
+    fn allows_arbitrary_number_of_mcp_servers_and_wildcard_editor_allow() {
+        let raw: String = (0..25)
+            .map(|i| format!("[servers.s{i}]\ncommand = \"x\"\neditor_allow = [\"*\"]\n"))
             .collect();
-        assert!(parse(&raw).is_err());
+        let config = parse(&raw).expect("no hard cap on MCP server count");
+        assert_eq!(config.servers.len(), 25);
+        assert!(config.editor_allowlist().contains("s0.*"));
+        assert!(config.editor_allowlist().contains("s24.*"));
     }
 }

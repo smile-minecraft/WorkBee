@@ -202,6 +202,8 @@ mod tests {
             clamped: vec!["maxSteps".to_string()],
             ignored_directives: vec!["profile: not settable from a prompt directive".to_string()],
             mcp_servers: 1,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 

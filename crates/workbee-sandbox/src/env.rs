@@ -39,14 +39,42 @@ pub const ALLOWED_CALLER_ENV_KEYS: [&str; 8] = [
 /// Fallback `PATH` when the host process has none.
 const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// Environment keys that must never be forwarded even if listed in `env_passthrough`.
+const FORBIDDEN_PASSTHROUGH_KEYS: [&str; 6] = [
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH_COMMAND",
+];
+
 /// Builds the complete child environment from the host allowlist and validated caller entries.
 ///
 /// The returned map is applied after `env_clear()`; `TMPDIR` is set separately by each backend.
 pub fn build_child_env(
     caller_env: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, SandboxError> {
+    build_child_env_with_passthrough(caller_env, &[])
+}
+
+/// Like [`build_child_env`], also inheriting host environment variables named in
+/// `extra_passthrough` (configured via `[presets] env_passthrough`).
+pub fn build_child_env_with_passthrough(
+    caller_env: &BTreeMap<String, String>,
+    extra_passthrough: &[String],
+) -> Result<BTreeMap<String, String>, SandboxError> {
     let mut env = BTreeMap::new();
     for key in INHERITED_ENV_KEYS {
+        if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    for raw_key in extra_passthrough {
+        let key = raw_key.trim();
+        if key.is_empty() || FORBIDDEN_PASSTHROUGH_KEYS.contains(&key) {
+            continue;
+        }
         if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
             env.insert(key.to_string(), value);
         }

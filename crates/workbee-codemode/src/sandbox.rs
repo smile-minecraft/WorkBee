@@ -33,19 +33,24 @@ use crate::host::{HostTools, dispatch_builtin_tool, enforce_builtin_policy};
 use crate::mcp::McpBridge;
 use crate::metrics::CodeModeMetricsCollector;
 use crate::registry::{BuiltinTool, ToolEntry, ToolRegistry};
-use crate::{MAX_HOST_CALLS, MAX_SCRIPT_BYTES, SANDBOX_MEMORY_LIMIT_BYTES, SANDBOX_TIMEOUT_SECS};
+use crate::{
+    MAX_HOST_CALLS, MAX_SCRIPT_BYTES, MAX_SEARCH_RESULTS, SANDBOX_MEMORY_LIMIT_BYTES,
+    SANDBOX_TIMEOUT_SECS,
+};
 
-/// Configurable runtime limits for the QuickJS sandbox (defaults match the v1 spec).
+/// Configurable runtime limits for the QuickJS sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
-    /// Hard QuickJS memory limit in bytes (default: 16 MiB).
+    /// Hard QuickJS memory limit in bytes (default: 64 MiB).
     pub memory_limit_bytes: usize,
-    /// Hard script byte length cap enforced during pre-flight (default: 16 KiB).
+    /// Hard script byte length cap enforced during pre-flight (default: 64 KiB).
     pub max_script_bytes: usize,
-    /// Maximum host tool / MCP calls allowed per `execute_code` invocation (default: 12).
+    /// Maximum host tool / MCP calls allowed per `execute_code` invocation (default: 64).
     pub max_host_calls: usize,
-    /// Wall-clock timeout per `execute_code` invocation (default: 10 s).
+    /// Wall-clock timeout per `execute_code` invocation (default: 60 s).
     pub timeout: Duration,
+    /// Maximum tool signatures returned by `search_tools` (default: 16).
+    pub max_search_results: usize,
 }
 
 impl Default for SandboxConfig {
@@ -55,6 +60,20 @@ impl Default for SandboxConfig {
             max_script_bytes: MAX_SCRIPT_BYTES,
             max_host_calls: MAX_HOST_CALLS,
             timeout: Duration::from_secs(SANDBOX_TIMEOUT_SECS),
+            max_search_results: MAX_SEARCH_RESULTS,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Builds a [`SandboxConfig`] from the `[code_mode]` section of `config.toml`.
+    pub fn from_code_mode_config(cfg: &workbee_core::CodeModeConfig) -> Self {
+        Self {
+            memory_limit_bytes: cfg.memory_limit_mb.max(1).saturating_mul(1024 * 1024),
+            max_script_bytes: cfg.max_script_bytes.max(1),
+            max_host_calls: cfg.max_host_calls.max(1),
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
+            max_search_results: cfg.max_search_results.max(1),
         }
     }
 }
@@ -669,6 +688,7 @@ fn inject_mcp_object<'js>(
                             .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
 
                         let exec_cancel = state.exec_cancel.clone();
+                        let _clock_pause = state.clock.pause();
                         let call_res = tokio::select! {
                             res = bridge.call_tool(&policy, &srv, &tool, args_json) => res,
                             () = exec_cancel.cancelled() => {

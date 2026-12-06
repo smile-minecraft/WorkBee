@@ -24,9 +24,10 @@ pub use branch::{
 };
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
-    AcpConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides, LimitsConfig, LoadedConfig,
-    MissingDataDirPolicy, PresetsConfig, RetentionConfig, RulesConfig, StorageConfig,
-    TranscriptsMode, WorkbeeConfig, expand_tilde,
+    AcpConfig, CodeModeConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides,
+    GuardrailsConfig, LimitsConfig, LoadedConfig, MissingDataDirPolicy, PermissionsConfig,
+    PresetsConfig, RetentionConfig, RulesConfig, StorageConfig, TranscriptsMode, WorkbeeConfig,
+    expand_tilde,
 };
 pub use error::CoreError;
 pub use guard::{
@@ -39,12 +40,13 @@ pub use llm_config::{
     LlmProfiles, ResolvedLlmEndpoint,
 };
 pub use mcp_config::{
-    DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_SERVERS, MCP_BASE_ENV,
-    McpConfig, McpServerConfig,
+    DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MCP_BASE_ENV, McpConfig,
+    McpServerConfig,
 };
 pub use policy::{
-    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, describe_presets,
-    is_sensitive_path, resolve_and_validate_path,
+    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, SensitivePathPolicy,
+    describe_presets, escape_glob_literal, is_sensitive_path, resolve_and_validate_path,
+    resolve_and_validate_path_with_policy,
 };
 pub use prompt::{
     BYTES_PER_TOKEN, DEFAULT_SYSTEM_PROMPT, DynamicTaskPrompt, FrozenPrefix, LoadedRules,
@@ -58,7 +60,7 @@ pub use spill::{
 };
 pub use storage::{
     EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
-    extract_macos_volume_root,
+    extract_macos_volume_root, worktree_keep_marker,
 };
 pub use tags::{
     MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, MAX_TAGS, Tags, promote_tracking_ids, validate_tags,

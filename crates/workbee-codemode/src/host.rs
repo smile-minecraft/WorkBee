@@ -91,6 +91,29 @@ pub struct EditFileRequest {
     pub replace_all: bool,
 }
 
+/// Arguments for `tools.writeFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteFileRequest {
+    pub path: String,
+    pub content: String,
+}
+
+/// Arguments for `tools.deleteFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFileRequest {
+    pub path: String,
+}
+
+/// Arguments for `tools.moveFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveFileRequest {
+    pub from: String,
+    pub to: String,
+}
+
 /// Arguments for `tools.runPreset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +152,30 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value>;
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
+    fn write_file(&self, _req: WriteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.writeFile".to_string(),
+                message: "writeFile is not implemented by this host".to_string(),
+            })
+        })
+    }
+    fn delete_file(&self, _req: DeleteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.deleteFile".to_string(),
+                message: "deleteFile is not implemented by this host".to_string(),
+            })
+        })
+    }
+    fn move_file(&self, _req: MoveFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.moveFile".to_string(),
+                message: "moveFile is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value>;
 }
@@ -256,6 +303,57 @@ pub(crate) fn enforce_builtin_policy(
             })?;
             Ok(())
         }
+        "writeFile" => {
+            let req: WriteFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            Ok(())
+        }
+        "deleteFile" => {
+            let req: DeleteFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            Ok(())
+        }
+        "moveFile" => {
+            let req: MoveFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy.check_write(Path::new(&req.from)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            policy
+                .check_write(Path::new(&req.to))
+                .map_err(|err| CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                })?;
+            Ok(())
+        }
         "runPreset" => {
             let req: RunPresetRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
@@ -362,6 +460,30 @@ pub(crate) async fn dispatch_builtin_tool(
                     message: format!("invalid arguments: {err}"),
                 })?;
             host_tools.edit_file(req).await
+        }
+        "writeFile" => {
+            let req: WriteFileRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.write_file(req).await
+        }
+        "deleteFile" => {
+            let req: DeleteFileRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.delete_file(req).await
+        }
+        "moveFile" => {
+            let req: MoveFileRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.move_file(req).await
         }
         "runPreset" => {
             let req: RunPresetRequest =

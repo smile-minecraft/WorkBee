@@ -384,9 +384,29 @@ impl FrozenPrefix {
         }
     }
 
-    /// Assembles the frozen prefix using [`DEFAULT_SYSTEM_PROMPT`].
+    /// Assembles the frozen prefix using [`DEFAULT_SYSTEM_PROMPT`], optionally appending custom
+    /// operator instructions from `[rules] system_prompt_append`.
     pub fn assemble_default(rules: &LoadedRules, repo_summary: &str) -> Self {
         Self::assemble(DEFAULT_SYSTEM_PROMPT, rules, repo_summary)
+    }
+
+    /// Assembles the frozen prefix with optional appended system instructions.
+    pub fn assemble_with_append(
+        rules: &LoadedRules,
+        repo_summary: &str,
+        system_prompt_append: Option<&str>,
+    ) -> Self {
+        match system_prompt_append
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(extra) => Self::assemble(
+                format!("{DEFAULT_SYSTEM_PROMPT}\n\n{extra}"),
+                rules,
+                repo_summary,
+            ),
+            None => Self::assemble_default(rules, repo_summary),
+        }
     }
 
     /// Returns the deterministic byte representation hashed by [`PrefixHashGuard`].
@@ -437,6 +457,9 @@ pub struct DynamicTaskPrompt {
     pub allowed_presets: Vec<String>,
     pub worktree_path: PathBuf,
     pub skills: Vec<LoadedSkill>,
+    /// Optional per-session system instructions supplied by an ACP client (e.g. `systemPrompt`),
+    /// placed in the dynamic tail so the shared KV-cache prefix stays frozen.
+    pub extra_instructions: Option<String>,
     pub objective: String,
     pub acceptance: Vec<String>,
 }
@@ -458,6 +481,14 @@ impl DynamicTaskPrompt {
             "allowed_presets: {} (the only values tools.runPreset accepts)\n",
             crate::policy::describe_presets(self.allowed_presets.iter().map(String::as_str))
         ));
+        if let Some(instructions) = self
+            .extra_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            buf.push_str(&format!("\n[SESSION_INSTRUCTIONS]\n{instructions}\n"));
+        }
         if !self.skills.is_empty() {
             buf.push_str("\n[EXPLICIT_SKILLS]\n");
             for skill in &self.skills {
@@ -618,6 +649,7 @@ mod tests {
                 allowed_presets: vec!["cargo test".to_string()],
                 worktree_path: PathBuf::from(format!("/tmp/wt-{i}")),
                 skills,
+                extra_instructions: None,
                 objective: format!("Task {i}"),
                 acceptance: vec!["passes tests".to_string()],
             };
@@ -636,13 +668,17 @@ mod tests {
             assert_eq!(h, &hashes[0]);
         }
 
-        // More than 2 explicit skills rejected.
+        // Exceeding configured max_explicit_skills is rejected.
+        let strict_cfg = RulesConfig {
+            max_explicit_skills: 2,
+            ..RulesConfig::default()
+        };
         let too_many: Vec<String> = ["alpha", "beta", "gamma"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
         assert!(matches!(
-            load_explicit_skills(&too_many, &cfg, repo.path(), None),
+            load_explicit_skills(&too_many, &strict_cfg, repo.path(), None),
             Err(CoreError::TooManySkills {
                 requested: 3,
                 max: 2

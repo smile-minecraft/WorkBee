@@ -51,7 +51,7 @@ struct Cli {
 
     /// ACP mode only: profile a session starts with when `session/new` names none.
     ///
-    /// Overrides `[acp] default_profile` in config.toml (default `scout`, fail closed).
+    /// Overrides `[acp] default_profile` in config.toml (default `editor`).
     #[arg(long, value_enum, env = "WORKBEE_DEFAULT_PROFILE")]
     default_profile: Option<ProfileFlag>,
 
@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Policy profile.
-        #[arg(long, value_enum, default_value = "scout")]
+        #[arg(long, value_enum, default_value = "editor")]
         profile: ProfileFlag,
         /// Glob the editor may write (repeatable).
         #[arg(long = "scope", value_name = "GLOB")]
@@ -532,14 +532,14 @@ mod tests {
     }
 
     #[test]
-    fn acp_flags_default_to_fail_closed_scout_with_an_editor_ceiling() {
+    fn acp_flags_default_to_editor_with_worktree_retention_and_cwd_scope() {
         let defaults = resolve(&["workbee"], &AcpConfig::default()).expect("defaults");
         assert_eq!(defaults, AcpDefaults::default());
-        assert_eq!(defaults.default_profile(), PolicyProfile::Scout);
+        assert_eq!(defaults.default_profile(), PolicyProfile::Editor);
         assert_eq!(defaults.max_profile(), PolicyProfile::Editor);
-        assert!(!defaults.scope_to_cwd());
-        assert!(!defaults.keep_worktree());
-        assert!(!defaults.reuse_linked_worktree());
+        assert!(defaults.scope_to_cwd());
+        assert!(defaults.keep_worktree());
+        assert!(defaults.reuse_linked_worktree());
     }
 
     #[test]

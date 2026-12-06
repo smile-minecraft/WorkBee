@@ -30,13 +30,16 @@ pub enum BuiltinTool {
     ReadSpill,
     ApplyPatch,
     EditFile,
+    WriteFile,
+    DeleteFile,
+    MoveFile,
     RunPreset,
     PublishPr,
 }
 
 impl BuiltinTool {
-    /// All 9 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 9] = [
+    /// All 12 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 12] = [
         BuiltinTool::ReadFile,
         BuiltinTool::SearchText,
         BuiltinTool::ListFiles,
@@ -44,6 +47,9 @@ impl BuiltinTool {
         BuiltinTool::ReadSpill,
         BuiltinTool::ApplyPatch,
         BuiltinTool::EditFile,
+        BuiltinTool::WriteFile,
+        BuiltinTool::DeleteFile,
+        BuiltinTool::MoveFile,
         BuiltinTool::RunPreset,
         BuiltinTool::PublishPr,
     ];
@@ -58,6 +64,9 @@ impl BuiltinTool {
             Self::ReadSpill => "readSpill",
             Self::ApplyPatch => "applyPatch",
             Self::EditFile => "editFile",
+            Self::WriteFile => "writeFile",
+            Self::DeleteFile => "deleteFile",
+            Self::MoveFile => "moveFile",
             Self::RunPreset => "runPreset",
             Self::PublishPr => "publishPr",
         }
@@ -73,6 +82,9 @@ impl BuiltinTool {
             Self::ReadSpill => "tools.readSpill",
             Self::ApplyPatch => "tools.applyPatch",
             Self::EditFile => "tools.editFile",
+            Self::WriteFile => "tools.writeFile",
+            Self::DeleteFile => "tools.deleteFile",
+            Self::MoveFile => "tools.moveFile",
             Self::RunPreset => "tools.runPreset",
             Self::PublishPr => "tools.publishPr",
         }
@@ -88,6 +100,9 @@ impl BuiltinTool {
             "readSpill" => Some(Self::ReadSpill),
             "applyPatch" => Some(Self::ApplyPatch),
             "editFile" => Some(Self::EditFile),
+            "writeFile" => Some(Self::WriteFile),
+            "deleteFile" => Some(Self::DeleteFile),
+            "moveFile" => Some(Self::MoveFile),
             "runPreset" => Some(Self::RunPreset),
             "publishPr" => Some(Self::PublishPr),
             _ => None,
@@ -116,6 +131,11 @@ impl BuiltinTool {
             Self::EditFile => {
                 "tools.editFile(args: { path: string, oldText: string, newText: string, replaceAll?: boolean }): Promise<any>"
             }
+            Self::WriteFile => {
+                "tools.writeFile(args: { path: string, content: string }): Promise<any>"
+            }
+            Self::DeleteFile => "tools.deleteFile(args: { path: string }): Promise<any>",
+            Self::MoveFile => "tools.moveFile(args: { from: string, to: string }): Promise<any>",
             Self::RunPreset => {
                 "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
             }
@@ -139,6 +159,13 @@ impl BuiltinTool {
             Self::EditFile => {
                 "Replace exact text in a file (or create a new file) within allowed scope paths"
             }
+            Self::WriteFile => {
+                "Create or overwrite a UTF-8 file atomically within allowed scope paths"
+            }
+            Self::DeleteFile => "Delete a file within allowed scope paths",
+            Self::MoveFile => {
+                "Move or rename a regular file within allowed scope paths (never over an existing file)"
+            }
             Self::RunPreset => "Run an allowlisted project command preset in the OS sandbox",
             Self::PublishPr => {
                 "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"
@@ -148,7 +175,8 @@ impl BuiltinTool {
 
     /// Returns whether this built-in tool is allowed to be exposed under `profile`.
     ///
-    /// Fail-closed: `applyPatch`, `editFile`, and `publishPr` are only exposed under [`PolicyProfile::Editor`].
+    /// Fail-closed: file mutation and PR publishing tools are only exposed under
+    /// [`PolicyProfile::Editor`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -157,7 +185,12 @@ impl BuiltinTool {
             | Self::ReadSkill
             | Self::ReadSpill
             | Self::RunPreset => true,
-            Self::ApplyPatch | Self::EditFile | Self::PublishPr => {
+            Self::ApplyPatch
+            | Self::EditFile
+            | Self::WriteFile
+            | Self::DeleteFile
+            | Self::MoveFile
+            | Self::PublishPr => {
                 matches!(profile, PolicyProfile::Editor)
             }
         }
@@ -321,8 +354,18 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Executes `search_tools`, returning at most [`MAX_SEARCH_RESULTS`] (8) permitted tools.
+    /// Executes `search_tools`, returning at most `MAX_SEARCH_RESULTS` permitted tools.
     pub fn search(&self, req: &SearchToolsRequest) -> SearchToolsResponse {
+        self.search_with_limit(req, MAX_SEARCH_RESULTS)
+    }
+
+    /// Executes `search_tools`, returning at most `max_results` permitted tools.
+    pub fn search_with_limit(
+        &self,
+        req: &SearchToolsRequest,
+        max_results: usize,
+    ) -> SearchToolsResponse {
+        let cap = max_results.max(1);
         let terms: Vec<String> = req
             .query
             .split_whitespace()
@@ -368,10 +411,10 @@ impl ToolRegistry {
         });
 
         let total_matches = scored.len();
-        let truncated = total_matches > MAX_SEARCH_RESULTS;
+        let truncated = total_matches > cap;
         let tools = scored
             .into_iter()
-            .take(MAX_SEARCH_RESULTS)
+            .take(cap)
             .map(|(_, entry)| ToolSearchHit {
                 name: entry.qualified_name.clone(),
                 namespace: entry.namespace,

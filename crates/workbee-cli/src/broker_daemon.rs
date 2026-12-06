@@ -277,6 +277,8 @@ mod tests {
                 keep_worktree: false,
             },
             acceptance: Vec::new(),
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
             env: std::collections::BTreeMap::new(),
             worktree_path: None,
             branch_name: None,

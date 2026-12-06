@@ -16,11 +16,14 @@ use workbee_broker::{BrokerClient, BrokerLauncher};
 use workbee_core::WorkbeeConfig;
 
 use crate::ORCHESTRATOR_TOOLS;
-use crate::ceiling::{validate_and_clamp_status, validate_cancel, validate_spawn_batch};
+use crate::ceiling::{
+    validate_and_clamp_spawn_task, validate_and_clamp_status, validate_batch_bounds,
+    validate_cancel, validate_spawn_batch,
+};
 use crate::error::McpServerError;
 use crate::schema::{
-    BeeBrokerInfoInput, BeeCancelInput, BeeSpawnInput, BeeSpawnItem, BeeStatusInput,
-    orchestrator_tools,
+    BeeBrokerInfoInput, BeeCancelInput, BeeSpawnFailure, BeeSpawnInput, BeeSpawnItem,
+    BeeSpawnResultItem, BeeStatusInput, orchestrator_tools,
 };
 
 /// Thin Orchestrator MCP server forwarding strictly validated swarm calls to the local broker.
@@ -93,8 +96,6 @@ impl OrchestratorMcpServer {
         input: BeeSpawnInput,
         client: Option<&rmcp::model::Implementation>,
     ) -> Result<CallToolResult, McpServerError> {
-        // Validate and clamp the entire batch before touching the broker so an invalid entry
-        // never leaves partially spawned orphan sessions.
         let label = crate::ceiling::validate_caller_label(input.caller)?;
         let caller = workbee_broker::local_caller(
             workbee_broker::protocol::CallerKind::Mcp,
@@ -102,39 +103,95 @@ impl OrchestratorMcpServer {
             client.map(|info| info.version.clone()),
             label,
         );
-        let validated = validate_spawn_batch(input.tasks, &self.config)?;
 
-        let mut broker = self.connect_broker().await?;
-        let mut items: Vec<BeeSpawnItem> = Vec::with_capacity(validated.len());
-        for entry in validated {
+        if input.atomic {
+            let validated = validate_spawn_batch(input.tasks, &self.config)?;
+            let mut broker = self.connect_broker().await?;
+            let mut items: Vec<BeeSpawnItem> = Vec::with_capacity(validated.len());
+            for entry in validated {
+                let project_id = entry.spawn_task.project_id.clone();
+                let tags = entry.spawn_task.tags.clone();
+                let mut task = entry.spawn_task;
+                task.caller = Some(caller.clone());
+                let receipt = match broker.spawn_session(SpawnSessionParams { task }).await {
+                    Ok(receipt) => receipt,
+                    Err(err) => {
+                        rollback_spawned(&mut broker, &items).await;
+                        return Err(err.into());
+                    }
+                };
+                items.push(BeeSpawnItem {
+                    session_id: receipt.session_id,
+                    work_id: receipt.work_id,
+                    project_id,
+                    tags,
+                    worktree_path: receipt.worktree_path,
+                    branch_name: receipt.branch_name,
+                    state: receipt.state,
+                    effective_limits: receipt.effective_limits,
+                    clamped: entry.clamped,
+                });
+            }
+            return json_result(&items);
+        }
+
+        // Default non-atomic mode: validate each task independently so one invalid or
+        // broker-rejected entry does not discard sibling tasks.
+        validate_batch_bounds(input.tasks.len(), &self.config)?;
+        let mut results: Vec<BeeSpawnResultItem> = Vec::with_capacity(input.tasks.len());
+        let mut broker: Option<BrokerClient> = None;
+
+        for (index, raw_task) in input.tasks.into_iter().enumerate() {
+            let fallback_work_id = raw_task.work_id.clone();
+            let fallback_project_id = raw_task.project_id.clone();
+            let entry = match validate_and_clamp_spawn_task(raw_task, &self.config) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    results.push(BeeSpawnResultItem::Failed(BeeSpawnFailure {
+                        index,
+                        work_id: fallback_work_id,
+                        project_id: fallback_project_id,
+                        error: err.to_string(),
+                    }));
+                    continue;
+                }
+            };
+
+            if broker.is_none() {
+                broker = Some(self.connect_broker().await?);
+            }
+            let client = broker.as_mut().expect("broker connected");
             let project_id = entry.spawn_task.project_id.clone();
+            let work_id = entry.spawn_task.work_id.clone();
             let tags = entry.spawn_task.tags.clone();
             let mut task = entry.spawn_task;
             task.caller = Some(caller.clone());
-            let admitted = broker.spawn_session(SpawnSessionParams { task }).await;
-            let receipt = match admitted {
-                Ok(receipt) => receipt,
-                Err(err) => {
-                    // The broker can still refuse an entry (worktree creation, full session
-                    // table). Keep the batch all-or-nothing by tearing down what it admitted.
-                    rollback_spawned(&mut broker, &items).await;
-                    return Err(err.into());
+            match client.spawn_session(SpawnSessionParams { task }).await {
+                Ok(receipt) => {
+                    results.push(BeeSpawnResultItem::Admitted(Box::new(BeeSpawnItem {
+                        session_id: receipt.session_id,
+                        work_id: receipt.work_id,
+                        project_id,
+                        tags,
+                        worktree_path: receipt.worktree_path,
+                        branch_name: receipt.branch_name,
+                        state: receipt.state,
+                        effective_limits: receipt.effective_limits,
+                        clamped: entry.clamped,
+                    })));
                 }
-            };
-            items.push(BeeSpawnItem {
-                session_id: receipt.session_id,
-                work_id: receipt.work_id,
-                project_id,
-                tags,
-                worktree_path: receipt.worktree_path,
-                branch_name: receipt.branch_name,
-                state: receipt.state,
-                effective_limits: receipt.effective_limits,
-                clamped: entry.clamped,
-            });
+                Err(err) => {
+                    results.push(BeeSpawnResultItem::Failed(BeeSpawnFailure {
+                        index,
+                        work_id,
+                        project_id,
+                        error: err.to_string(),
+                    }));
+                }
+            }
         }
 
-        json_result(&items)
+        json_result(&results)
     }
 
     async fn handle_status(&self, input: BeeStatusInput) -> Result<CallToolResult, McpServerError> {
@@ -253,4 +310,144 @@ fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpServ
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(serialized);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::tempdir_in;
+    use workbee_broker::protocol::{SessionOutcome, ShutdownParams};
+    use workbee_broker::{
+        BrokerBuilder, BrokerConfig, BrokerError, BrokerLauncher, RuntimePaths, SessionMeter,
+        SessionRunner, SessionTask,
+    };
+    use workbee_core::{
+        MissingDataDirPolicy, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
+    };
+
+    use super::*;
+    use crate::schema::BeeSpawnTaskInput;
+
+    #[derive(Debug)]
+    struct InstantRunner;
+
+    impl SessionRunner for InstantRunner {
+        async fn run(
+            &self,
+            _task: SessionTask,
+            _meter: Arc<SessionMeter>,
+        ) -> Result<SessionOutcome, BrokerError> {
+            Ok(SessionOutcome {
+                stop_reason: StopReason::Completed,
+                steps: 1,
+                summary: Some("ok".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+            })
+        }
+    }
+
+    fn task_input(cwd: &std::path::Path, prompt: &str) -> BeeSpawnTaskInput {
+        BeeSpawnTaskInput {
+            project_id: Some("proj".to_string()),
+            work_id: Some("W-1".to_string()),
+            cwd: cwd.display().to_string(),
+            profile: None,
+            scope_paths: Vec::new(),
+            prompt: prompt.to_string(),
+            model: None,
+            skills: Vec::new(),
+            acceptance: Vec::new(),
+            use_worktree: None,
+            keep_worktree: None,
+            max_steps: None,
+            timeout_secs: None,
+            max_context_tokens: None,
+            branch_name: None,
+            tags: workbee_core::Tags::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_atomic_batch_spawns_valid_tasks_and_reports_failed_entries() {
+        let tmp = tempdir_in("/tmp").expect("tmp");
+        let runtime = RuntimePaths::new(tmp.path().join("rt"));
+        let data_dir = tmp.path().join("data");
+        let layout = StorageLayout::resolve(
+            data_dir,
+            MissingDataDirPolicy::Fail,
+            RetentionConfig::default(),
+        )
+        .expect("layout");
+        layout.ensure_dirs().expect("dirs");
+
+        let config = WorkbeeConfig::default();
+        let mut broker_cfg = BrokerConfig::new(layout).with_workbee_config(&config);
+        broker_cfg.runtime = runtime.clone();
+        let broker = BrokerBuilder::new(broker_cfg)
+            .runner(Arc::new(InstantRunner))
+            .build()
+            .expect("broker");
+        let handle = tokio::spawn(async move { broker.run().await });
+
+        for _ in 0..50 {
+            if runtime.socket_path().exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let server = OrchestratorMcpServer::new(BrokerLauncher::new(runtime.clone()), config);
+        let work_dir = tmp.path().join("plain");
+        std::fs::create_dir_all(&work_dir).expect("mkdir");
+
+        let good = task_input(&work_dir, "do good work");
+        let mut bad = task_input(&work_dir, "invalid max steps");
+        bad.work_id = Some("W-bad".to_string());
+        bad.max_steps = Some(0);
+
+        let result = server
+            .handle_spawn(
+                BeeSpawnInput {
+                    tasks: vec![good.clone(), bad.clone()],
+                    caller: Some("test".to_string()),
+                    atomic: false,
+                },
+                None,
+            )
+            .await
+            .expect("non-atomic batch returns per-entry results");
+        let structured = result.structured_content.expect("structured");
+        let entries: Vec<BeeSpawnResultItem> =
+            serde_json::from_value(structured).expect("parse entries");
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(entries[0], BeeSpawnResultItem::Admitted(_)));
+        match &entries[1] {
+            BeeSpawnResultItem::Failed(failure) => {
+                assert_eq!(failure.index, 1);
+                assert_eq!(failure.work_id.as_deref(), Some("W-bad"));
+                assert!(failure.error.contains("maxSteps"), "{}", failure.error);
+            }
+            other => panic!("expected failure entry, got {other:?}"),
+        }
+
+        let err = server
+            .handle_spawn(
+                BeeSpawnInput {
+                    tasks: vec![good, bad],
+                    caller: Some("test".to_string()),
+                    atomic: true,
+                },
+                None,
+            )
+            .await
+            .expect_err("atomic mode rejects the whole batch");
+        assert!(err.to_string().contains("tasks[1]"), "{err}");
+
+        if let Ok(mut client) = BrokerClient::connect(&runtime).await {
+            let _ = client.shutdown(ShutdownParams { force: true }).await;
+        }
+        let _ = handle.await;
+    }
 }
