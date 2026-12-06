@@ -219,6 +219,16 @@ impl StorageLayout {
         self.transcripts_dir().join(format!("{session_id}.jsonl"))
     }
 
+    /// Returns `<data_dir>/logs`.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// Returns `<data_dir>/logs/broker.log`.
+    pub fn broker_log_path(&self) -> PathBuf {
+        self.logs_dir().join("broker.log")
+    }
+
     /// Returns `<data_dir>/telemetry.jsonl`.
     pub fn telemetry_path(&self) -> PathBuf {
         self.data_dir.join("telemetry.jsonl")
@@ -229,6 +239,23 @@ impl StorageLayout {
         self.data_dir.join(format!("telemetry.jsonl.{index}"))
     }
 
+    /// `telemetry.jsonl` and its rotated backups (`.1`, `.2`, …) that exist, newest first.
+    ///
+    /// Rotation shifts backups up by one, so they are contiguous from `.1`; the scan stops at the
+    /// first missing index.
+    pub fn telemetry_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Some(self.telemetry_path())
+            .filter(|path| path.is_file())
+            .into_iter()
+            .collect();
+        files.extend(
+            (1..=1000)
+                .map(|index| self.telemetry_backup_path(index))
+                .take_while(|path| path.is_file()),
+        );
+        files
+    }
+
     /// Returns the local IPC runtime directory (`/tmp/workbee-<uid>` on Unix).
     ///
     /// Always kept off external drives to avoid macOS 104-byte Unix socket path limits and exFAT issues.
@@ -236,13 +263,15 @@ impl StorageLayout {
         PathBuf::from(format!("/tmp/workbee-{uid}"))
     }
 
-    /// Creates the standard subdirectories (`worktrees/`, `spills/`, `transcripts/`) under `data_dir`.
+    /// Creates the standard subdirectories (`worktrees/`, `spills/`, `transcripts/`, `logs/`)
+    /// under `data_dir`.
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         for dir in [
             self.data_dir.clone(),
             self.worktrees_dir(),
             self.spills_dir(),
             self.transcripts_dir(),
+            self.logs_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io { path: dir, source })?;
         }
@@ -251,16 +280,27 @@ impl StorageLayout {
 
     /// Runs transcript GC using the configured `transcripts_max_mb` and `transcripts_max_days`.
     pub fn gc_transcripts(&self, now: DateTime<Utc>) -> Result<GcReport, CoreError> {
-        let max_bytes = self
-            .retention
-            .transcripts_max_mb
-            .saturating_mul(1024 * 1024);
-        let max_age = Duration::from_secs(
-            self.retention
-                .transcripts_max_days
-                .saturating_mul(24 * 60 * 60),
-        );
+        let (max_bytes, max_age) = self.transcript_limits();
         self.gc_transcripts_with_limits(max_bytes, max_age, now)
+    }
+
+    /// Reports what [`Self::gc_transcripts`] would remove, without removing anything.
+    pub fn plan_transcript_gc(&self, now: DateTime<Utc>) -> Result<GcReport, CoreError> {
+        let (max_bytes, max_age) = self.transcript_limits();
+        self.transcript_gc(max_bytes, max_age, now, false)
+    }
+
+    fn transcript_limits(&self) -> (u64, Duration) {
+        (
+            self.retention
+                .transcripts_max_mb
+                .saturating_mul(1024 * 1024),
+            Duration::from_secs(
+                self.retention
+                    .transcripts_max_days
+                    .saturating_mul(24 * 60 * 60),
+            ),
+        )
     }
 
     /// Runs transcript GC with explicit byte and age ceilings (useful for tests).
@@ -269,6 +309,16 @@ impl StorageLayout {
         max_bytes: u64,
         max_age: Duration,
         now: DateTime<Utc>,
+    ) -> Result<GcReport, CoreError> {
+        self.transcript_gc(max_bytes, max_age, now, true)
+    }
+
+    fn transcript_gc(
+        &self,
+        max_bytes: u64,
+        max_age: Duration,
+        now: DateTime<Utc>,
+        delete: bool,
     ) -> Result<GcReport, CoreError> {
         let dir = self.transcripts_dir();
         if !dir.exists() {
@@ -309,10 +359,12 @@ impl StorageLayout {
         for (path, size, modified) in entries {
             let age = now_sys.duration_since(modified).unwrap_or(Duration::ZERO);
             if age > max_age {
-                std::fs::remove_file(&path).map_err(|source| CoreError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
+                if delete {
+                    std::fs::remove_file(&path).map_err(|source| CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                }
                 report.removed_files += 1;
                 report.reclaimed_bytes += size;
                 report.removed_paths.push(path);
@@ -329,10 +381,12 @@ impl StorageLayout {
             if total_bytes <= max_bytes {
                 break;
             }
-            std::fs::remove_file(&path).map_err(|source| CoreError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            if delete {
+                std::fs::remove_file(&path).map_err(|source| CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
             total_bytes = total_bytes.saturating_sub(size);
             report.removed_files += 1;
             report.reclaimed_bytes += size;

@@ -21,10 +21,11 @@ use crate::cache::ReadCache;
 use crate::error::BrokerError;
 use crate::protocol::{
     self, BrokerInfoResult, BrokerShutdown, CacheStatus, CancelSessionParams, CancelSessionResult,
-    CancellationOutcome, DataDirStatus, Event, EventFrame, GetStatusParams, GetStatusResult,
+    CancellationOutcome, DailyTokens, DataDirStatus, Event, EventFrame, GetStatusParams,
+    GetStatusResult, ListSessionsParams, ListSessionsResult, LlmEndpointInfo, LlmInfo,
     ProfilePresets, QueueStatus, Request, RequestBody, Response, SessionOutcome, SessionState,
-    ShutdownReason, SpawnSessionParams, SpawnSessionResult, SubscribeEventsResult, WaitMode,
-    WorktreeStatus, error_code, worktree_branch_name,
+    ShutdownParams, ShutdownReason, ShutdownResult, SpawnSessionParams, SpawnSessionResult,
+    SubscribeEventsResult, WaitMode, WorktreeStatus, error_code, worktree_branch_name,
 };
 use crate::runtime::RuntimePaths;
 use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Scheduler, SysinfoProbe};
@@ -72,6 +73,12 @@ pub struct BrokerConfig {
     pub cache_bytes: usize,
     /// Grace period granted to a runner after a cancel request.
     pub cancel_grace: Duration,
+    /// Fingerprint of the configuration this daemon loaded, reported by `broker_info`.
+    pub config_fingerprint: Option<String>,
+    /// Secret-free endpoint summary reported by `broker_info`.
+    pub llm: Option<LlmInfo>,
+    /// Daemon log file reported by `broker_info`.
+    pub log_file: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -90,6 +97,9 @@ impl BrokerConfig {
             session_retention: DEFAULT_SESSION_RETENTION,
             cache_bytes: crate::BROKER_READ_CACHE_MAX_BYTES,
             cancel_grace: DEFAULT_CANCEL_GRACE,
+            config_fingerprint: None,
+            llm: None,
+            log_file: None,
         }
     }
 
@@ -99,7 +109,52 @@ impl BrokerConfig {
         self.rules = config.rules.clone();
         self.presets = config.presets.clone();
         self.share_build_caches = config.storage.share_build_caches;
+        self.idle_timeout = match config.broker.idle_timeout_secs {
+            0 => None,
+            secs => Some(Duration::from_secs(secs)),
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let endpoints: Vec<LlmEndpointInfo> = [
+            PolicyProfile::Scout,
+            PolicyProfile::Verifier,
+            PolicyProfile::Editor,
+        ]
+        .into_iter()
+        .filter_map(|profile| {
+            config
+                .llm
+                .resolve(profile, home.as_deref())
+                .map(|endpoint| LlmEndpointInfo {
+                    profile,
+                    base_url: endpoint.base_url,
+                    model: endpoint.model,
+                    api_key: endpoint.api_key.describe(),
+                })
+        })
+        .collect();
+        self.llm = (!endpoints.is_empty()).then_some(LlmInfo { endpoints });
         self
+    }
+
+    /// Records the configuration fingerprint reported by `broker_info`.
+    pub fn with_config_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.config_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Records the daemon log file reported by `broker_info`.
+    pub fn with_log_file(mut self, path: PathBuf) -> Self {
+        self.log_file = Some(path);
+        self
+    }
+
+    fn model_for(&self, profile: PolicyProfile) -> Option<String> {
+        self.llm.as_ref().and_then(|llm| {
+            llm.endpoints
+                .iter()
+                .find(|endpoint| endpoint.profile == profile)
+                .map(|endpoint| endpoint.model.clone())
+        })
     }
 
     /// Returns the retention settings of the bound layout.
@@ -154,6 +209,106 @@ pub struct Broker {
     shutdown: CancellationToken,
     started_at: chrono::DateTime<Utc>,
     last_activity: Mutex<Instant>,
+    daily: Mutex<DailyUsage>,
+}
+
+/// Tokens spent by finished sessions on one UTC day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DailyUsage {
+    day: chrono::NaiveDate,
+    used: u64,
+    /// Sessions that finished today, for the per-bee estimate.
+    finished: u64,
+}
+
+/// Outcome of [`DailyUsage::admit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Admit,
+    Refuse { used: u64, reserved: u64 },
+}
+
+impl DailyUsage {
+    fn today() -> Self {
+        Self {
+            day: Utc::now().date_naive(),
+            used: 0,
+            finished: 0,
+        }
+    }
+
+    /// Rolls over to a fresh counter when the UTC date changed.
+    fn current(&mut self) -> u64 {
+        let today = Utc::now().date_naive();
+        if self.day != today {
+            *self = Self {
+                day: today,
+                used: 0,
+                finished: 0,
+            };
+        }
+        self.used
+    }
+
+    /// Adds one finished session's tokens.
+    fn record(&mut self, tokens: u64) {
+        self.current();
+        self.used = self.used.saturating_add(tokens);
+        self.finished = self.finished.saturating_add(1);
+    }
+
+    /// Decides whether one more bee fits in `budget` while `running` bees are still spending.
+    ///
+    /// Tokens are only known once a bee finishes, so each running bee and the new one are charged
+    /// the average of today's finished bees. Before any bee finished the estimate is zero, so the
+    /// first wave is admitted on the finished total alone; the budget is a ceiling on admission,
+    /// not a kill switch for bees already running.
+    fn admit(&mut self, budget: u64, running: usize) -> Admission {
+        let used = self.current();
+        let average = self.used.checked_div(self.finished).unwrap_or(0);
+        let reserved = average.saturating_mul(running as u64 + 1);
+        if used >= budget || used.saturating_add(reserved) > budget {
+            Admission::Refuse { used, reserved }
+        } else {
+            Admission::Admit
+        }
+    }
+
+    /// Seeds today's counter from `telemetry.jsonl` and its rotated backups, so a restarted daemon
+    /// keeps enforcing the budget. Unreadable files and malformed lines are skipped; they only make
+    /// the seed smaller.
+    fn seed_from_telemetry(files: &[std::path::PathBuf]) -> Self {
+        use std::io::BufRead;
+
+        let mut usage = Self::today();
+        let today = usage.day.to_string();
+        for path in files {
+            let Ok(file) = std::fs::File::open(path) else {
+                continue;
+            };
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let ended_today = value
+                    .get("endedAt")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|ended| ended.starts_with(&today));
+                if !ended_today {
+                    continue;
+                }
+                let tokens = value.get("tokens");
+                let field = |name: &str| {
+                    tokens
+                        .and_then(|tokens| tokens.get(name))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                };
+                usage.record(field("input") + field("output"));
+            }
+        }
+        usage
+    }
 }
 
 impl Broker {
@@ -512,6 +667,13 @@ impl Broker {
             RequestBody::BrokerInfo(_) => {
                 serde_json::to_value(self.broker_info()).map_err(BrokerError::from)
             }
+            RequestBody::ListSessions(params) => {
+                serde_json::to_value(self.list_sessions(params)).map_err(BrokerError::from)
+            }
+            RequestBody::Shutdown(params) => self
+                .request_shutdown(params)
+                .await
+                .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
         };
 
         match result {
@@ -536,6 +698,22 @@ impl Broker {
         workbee_core::validate_tags(&task.tags)
             .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
         let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
+        if let Some(budget) = self.config.limits.daily_token_budget {
+            let running = self
+                .sessions()
+                .values()
+                .filter(|entry| !entry.record.is_finished())
+                .count();
+            if let Admission::Refuse { used, reserved } = self.daily_usage().admit(budget, running)
+            {
+                return Err(BrokerError::BudgetExhausted {
+                    used,
+                    reserved,
+                    running,
+                    budget,
+                });
+            }
+        }
         let session_id = workbee_core::generate_session_id();
 
         let branch = task
@@ -580,6 +758,12 @@ impl Broker {
         );
         record.cancel = cancel.clone();
         record.meter = Arc::clone(&meter);
+        record.caller = task.caller.clone();
+        record.prompt_preview = crate::session::prompt_preview(&task.prompt, 120);
+        record.model = task
+            .model
+            .clone()
+            .or_else(|| self.config.model_for(effective.profile));
         record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
         record.branch_name = worktree.as_ref().map(|worktree| worktree.branch.clone());
         record.base_commit = worktree
@@ -689,6 +873,8 @@ impl Broker {
                 return;
             }
             entry.record.finish(outcome);
+            let tokens = entry.record.tokens;
+            self.daily_usage().record(tokens.input + tokens.output);
             let remove = !entry.keep_worktree;
             let worktree = if remove {
                 entry
@@ -741,6 +927,62 @@ impl Broker {
         Ok(GetStatusResult {
             sessions: statuses,
             queue: self.queue_status(),
+        })
+    }
+
+    fn daily_usage(&self) -> MutexGuard<'_, DailyUsage> {
+        self.daily
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Every retained session in admission order, optionally without finished ones.
+    pub fn list_sessions(&self, params: ListSessionsParams) -> ListSessionsResult {
+        let mut sessions: Vec<_> = self
+            .sessions()
+            .values()
+            .filter(|entry| params.include_finished || !entry.record.is_finished())
+            .map(|entry| entry.record.status())
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        ListSessionsResult {
+            sessions,
+            queue: self.queue_status(),
+        }
+    }
+
+    /// Stops the daemon after the response is written; refuses while sessions are active unless
+    /// `force` cancels them first.
+    async fn request_shutdown(
+        self: &Arc<Self>,
+        params: ShutdownParams,
+    ) -> Result<ShutdownResult, BrokerError> {
+        let active: Vec<String> = self
+            .sessions()
+            .iter()
+            .filter(|(_, entry)| !entry.record.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !active.is_empty() && !params.force {
+            return Err(BrokerError::SessionsActive(active.len()));
+        }
+        for id in &active {
+            self.cancel_one(id, false).await;
+        }
+        let stop = self.shutdown.clone();
+        tokio::spawn(async move {
+            // Let the connection task flush this response before the listener closes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.cancel();
+        });
+        tracing::info!(cancelled = active.len(), "shutdown requested over IPC");
+        Ok(ShutdownResult {
+            pid: std::process::id(),
+            cancelled: active,
         })
     }
 
@@ -916,6 +1158,14 @@ impl Broker {
             },
             idle_timeout_secs: self.config.idle_timeout.map(|timeout| timeout.as_secs()),
             started_at: self.started_at,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            config_fingerprint: self.config.config_fingerprint.clone(),
+            llm: self.config.llm.clone(),
+            log_file: self.config.log_file.clone(),
+            daily_tokens: DailyTokens {
+                used: self.daily_usage().current(),
+                budget: self.config.limits.daily_token_budget,
+            },
         }
     }
 
@@ -1071,6 +1321,7 @@ impl BrokerBuilder {
         let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
+        let daily = DailyUsage::seed_from_telemetry(&self.config.layout.telemetry_files());
 
         let broker = Arc::new(Broker {
             config: self.config,
@@ -1085,6 +1336,7 @@ impl BrokerBuilder {
             shutdown: CancellationToken::new(),
             started_at: Utc::now(),
             last_activity: Mutex::new(Instant::now()),
+            daily: Mutex::new(daily),
         });
         Ok(broker)
     }
@@ -1163,6 +1415,10 @@ mod tests {
 
     impl TestBroker {
         async fn start() -> Self {
+            Self::start_with(|config| config).await
+        }
+
+        async fn start_with(customize: impl FnOnce(BrokerConfig) -> BrokerConfig) -> Self {
             let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
             let runtime = RuntimePaths::new(tmp.path().join("runtime"));
             let layout = StorageLayout::resolve(
@@ -1178,6 +1434,7 @@ mod tests {
                 .with_idle_timeout(None)
                 .with_worktree_gc_interval(None)
                 .with_ram_check_interval(Duration::from_secs(3600));
+            let config = customize(config);
             let broker = Broker::builder(config)
                 .runner(Arc::new(FakeRunner))
                 .memory_probe(Arc::new(FixedMemoryProbe::new(0.8)))
@@ -1233,6 +1490,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: workbee_core::Tags::new(),
+            caller: None,
         }
     }
 
@@ -1590,5 +1848,133 @@ mod tests {
         );
 
         test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn list_sessions_shows_callers_and_shutdown_needs_force_while_bees_run() {
+        let mut harness = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        let mut task = spawn_task("hold\nsecond line", repo.path(), None);
+        task.work_id = Some("W-1".to_string());
+        task.caller = Some(crate::protocol::CallerInfo {
+            kind: crate::protocol::CallerKind::Mcp,
+            client_name: Some("claude-code".to_string()),
+            client_version: Some("2.0".to_string()),
+            pid: 4242,
+            parent_pid: Some(1),
+            parent_name: Some("claude".to_string()),
+            label: None,
+        });
+        let spawned = harness
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn");
+
+        let listed = harness
+            .client
+            .list_sessions(ListSessionsParams::default())
+            .await
+            .expect("list");
+        assert_eq!(listed.sessions.len(), 1);
+        let bee = &listed.sessions[0];
+        assert_eq!(bee.session_id, spawned.session_id);
+        assert_eq!(bee.work_id.as_deref(), Some("W-1"));
+        assert_eq!(bee.prompt_preview.as_deref(), Some("hold"));
+        assert_eq!(
+            bee.caller.as_ref().map(|caller| caller.display_name()),
+            Some("claude-code".to_string())
+        );
+        assert_eq!(bee.repo_root.as_deref(), Some(repo.path()));
+
+        let refused = harness
+            .client
+            .shutdown(ShutdownParams { force: false })
+            .await
+            .expect_err("active sessions block a plain shutdown");
+        assert!(
+            refused.to_string().contains(error_code::SESSIONS_ACTIVE),
+            "{refused}"
+        );
+
+        let stopped = harness
+            .client
+            .shutdown(ShutdownParams { force: true })
+            .await
+            .expect("forced shutdown");
+        assert_eq!(stopped.cancelled, vec![spawned.session_id.clone()]);
+        timeout(Duration::from_secs(5), harness.task)
+            .await
+            .expect("daemon stops after shutdown")
+            .expect("join")
+            .expect("run");
+    }
+
+    #[tokio::test]
+    async fn the_daily_token_budget_is_seeded_from_telemetry_and_refuses_new_bees() {
+        let mut harness = TestBroker::start_with(|mut config| {
+            config.limits.daily_token_budget = Some(100);
+            let today = Utc::now().to_rfc3339();
+            let yesterday = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+            let current = [
+                serde_json::json!({"endedAt": today, "tokens": {"input": 30, "output": 10}}),
+                serde_json::json!({"endedAt": yesterday, "tokens": {"input": 9000, "output": 9000}}),
+            ];
+            // Today's earlier records already rotated into the backup still count.
+            let rotated = [serde_json::json!({"endedAt": today, "tokens": {"input": 40, "output": 30}})];
+            let lines = |records: &[serde_json::Value]| {
+                records.iter().map(|line| format!("{line}\n")).collect::<String>()
+            };
+            std::fs::write(config.layout.telemetry_path(), lines(&current)).expect("seed telemetry");
+            std::fs::write(config.layout.telemetry_backup_path(1), lines(&rotated))
+                .expect("seed rotated telemetry");
+            config
+        })
+        .await;
+        let info = harness.client.broker_info().await.expect("info");
+        assert_eq!(info.daily_tokens.used, 110);
+        assert_eq!(info.daily_tokens.budget, Some(100));
+
+        let repo = tempdir_in("/tmp").expect("repo");
+        let err = harness
+            .client
+            .spawn_session(SpawnSessionParams {
+                task: spawn_task("work", repo.path(), None),
+            })
+            .await
+            .expect_err("budget spent");
+        assert!(
+            err.to_string().contains(error_code::BUDGET_EXHAUSTED),
+            "{err}"
+        );
+        harness.stop().await;
+    }
+
+    #[test]
+    fn running_bees_are_charged_todays_average_before_another_is_admitted() {
+        let mut usage = DailyUsage::today();
+        // Nothing finished yet: no estimate, so the first wave is admitted on the total alone.
+        assert_eq!(usage.admit(1_000, 20), Admission::Admit);
+
+        usage.record(100);
+        usage.record(300);
+        // used 400, average 200: 2 running + this one reserve 600 -> exactly 1_000 fits.
+        assert_eq!(usage.admit(1_000, 2), Admission::Admit);
+        // A third running bee would push the estimate past the budget.
+        assert_eq!(
+            usage.admit(1_000, 3),
+            Admission::Refuse {
+                used: 400,
+                reserved: 800
+            }
+        );
+        usage.record(600);
+        assert_eq!(
+            usage.admit(1_000, 0),
+            Admission::Refuse {
+                used: 1_000,
+                reserved: 333
+            }
+        );
     }
 }

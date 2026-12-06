@@ -35,25 +35,34 @@ WorkBee `v0.1.3`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee
 ### 첫 실행
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData
+workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
+  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
 workbee doctor
+workbee run "Summarise this repository"
 ```
 
-`workbee init`은 `~/.config/workbee/config.toml`(또는 `WORKBEE_CONFIG` 경로)을 생성하고 데이터 디렉터리(기본값 `~/.workbee`, 또는 `WORKBEE_DATA_DIR` / `--data-dir`)를 준비합니다. `--data-dir`는 외장 드라이브 경로로 지정하는 것을 권장하며, macOS에서는 `/Volumes/...` 경로가 실제 마운트 지점인지 쓰기 전에 먼저 검증해 마운트되지 않은 드라이브가 시스템 디스크에 기록되는 것을 방지합니다.
+`workbee init`은 bee가 연결할 `[llm]` 엔드포인트를 포함해 `~/.config/workbee/config.toml`(또는 `WORKBEE_CONFIG` 경로)을 작성하고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. 터미널에서 `--llm-*` 플래그를 생략하면 엔드포인트를 대화식으로 묻고, `-y`를 주면 묻지 않습니다. API 키 자체는 설정에 기록되지 않으며, `[llm]`에는 키를 담은 환경 변수, `0600` 파일(`api_key_file`), 또는 키를 출력하는 명령(`api_key_command`)만 기록됩니다. `--data-dir`은 외장 드라이브를 권장합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다.
 
-`workbee doctor`는 호스트의 샌드박스 백엔드, `git`, `rg`, `workbee` 실행 파일, `config.toml`, `data_dir`을 진단합니다. 차단 수준의 오류가 있으면 0이 아닌 종료 코드를 반환하므로 스크립트의 사전 점검 단계로 바로 사용할 수 있습니다.
+`workbee doctor`는 샌드박스, `git`, `rg`, 실행 파일, `config.toml`, `data_dir`, LLM 엔드포인트(키 존재, 연결 가능 여부, 모델 존재; `--offline`은 네트워크 검사 생략), 실행 중인 브로커(버전과 같은 설정을 불러왔는지)를 점검합니다. 차단 문제가 있으면 0이 아닌 코드로 종료하며 `--json`으로 스크립트에서 쓰기 쉽습니다.
 
 ### 운영 명령어
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `workbee` | stdio를 통해 ACP v1을 제공합니다(하위 명령어가 없을 때의 기본 모드). |
-| `workbee mcp` | stdio를 통해 경량 Orchestrator MCP 서버를 실행합니다. |
-| `workbee --broker` | 로컬 Unix Domain Socket 리소스 브로커 데몬으로 실행합니다(일반적으로 클라이언트가 자동 시작하며, 사전 예열이나 프로세스 관리자 제어 시에만 직접 실행). |
-| `workbee init [--data-dir <DATA_DIR>] [--force]` | 데이터 디렉터리를 검증하고 `config.toml`을 생성합니다. `--force`가 없으면 기존 설정 파일을 보존합니다. |
-| `workbee doctor` | 샌드박스 백엔드, `git`, `rg`, 실행 파일, `config.toml`, 데이터 디렉터리를 실시간 진단합니다. |
-| `workbee gc` | 실행 중인 브로커 없이도 오래된 worktree, 누수된 스필, 만료된 트랜스크립트를 회수하고 텔레메트리 로테이션 상태를 보고합니다. |
-| `workbee help [COMMAND]` | CLI 도움말(`-h` / `--help`)을 출력하며, `-V` / `--version`은 바이너리 버전을 출력합니다. |
+| `workbee status` | **브로커 → 호출자 → 작업 항목 → bee** 대화형 TUI 트리. 각 bee를 어떤 오케스트레이터(ACP/MCP 핸드셰이크의 클라이언트 이름, pid, 이를 실행한 프로세스)가 불러냈는지, 어떤 `workId`/`projectId`에서 일하는지, 프로필·상태·단계·토큰·프롬프트를 보여 줍니다. `c`는 선택한 bee 취소, `m`은 Mermaid 페이지 열기, `a`는 종료된 bee 표시 전환입니다. `--text`, `--mermaid`, `--html [PATH] [--open]`, `--json`은 터미널 없이 같은 트리를 출력합니다. HTML 페이지는 Mermaid를 jsDelivr CDN에서 불러오므로 오프라인에서는 다이어그램 소스와 표만 표시됩니다. 브로커를 시작하지 않습니다. |
+| `workbee ps [-a] [--json]` | 같은 bee를 표로 나열합니다. |
+| `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 터미널에서 bee 하나를 실행하고 단계를 stderr로 스트리밍하며 결과를 출력합니다(`-`는 stdin에서 작업을 읽음). Ctrl-C로 취소합니다. |
+| `workbee cancel <session>... [--cleanup]` | 실행 중인 bee를 취소합니다. |
+| `workbee logs [-n 100] [-f]` | 데몬 로그 `<data_dir>/logs/broker.log`(`[broker] log_max_mb`에서 회전)를 출력합니다. |
+| `workbee broker status\|start\|stop\|restart [--force]` | 공유 데몬을 확인하거나 제어합니다. bee가 실행 중이면 `stop`은 거부하며 `--force`로 취소할 수 있고, `restart`는 `config.toml` 변경을 적용합니다. |
+| `workbee config show\|path\|validate` | 적용 중인 설정과 출처, 환경 변수 재정의, 지문을 출력합니다. 검증 시 알 수 없는 키를 거부합니다. |
+| `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee가 남긴 worktree를 검토하고 삭제합니다(`diff`는 커밋되지 않은 파일과 새 파일도 포함하며, 실행 중인 bee의 `drop`은 거부). |
+| `workbee transcripts list\|show <session> [--full]` | 저장된 세션 트랜스크립트를 읽습니다. |
+| `workbee usage [--days 7] [--json]` | `telemetry.jsonl`에서 일별·모델별 토큰을 집계하고, `[llm.pricing]`이 있으면 예상 비용도 표시합니다. |
+| `workbee init` / `workbee doctor [--json] [--offline]` | 초기 설정과 진단(위 참고). |
+| `workbee gc [--dry-run] [--json]` | 오래된 worktree, 남은 스필, 만료된 트랜스크립트를 회수합니다. 실행 중인 브로커가 보유한 세션은 건드리지 않습니다. |
+| `workbee completions <bash\|zsh\|fish\|…>` | 셸 자동 완성 스크립트를 출력합니다. |
+| `workbee` / `workbee mcp` / `workbee --broker` | stdio ACP v1(기본), Orchestrator MCP 서버, 브로커 데몬(보통 필요할 때 자동 시작). |
 
 ## WorkBee 연동하기
 
@@ -108,9 +117,38 @@ WorkBee는 외부 의존성 없이 단독으로 동작하며 외부 트래커 �
 
 ## 설정
 
-- `WORKBEE_CONFIG`는 기본 설정 파일 경로(`~/.config/workbee/config.toml`)를 재정의합니다.
-- `WORKBEE_DATA_DIR`은 `config.toml`의 `storage.data_dir`을 재정의합니다(둘 다 미설정 시 `~/.workbee` 사용).
-- `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 위치하는 `/tmp/workbee-<uid>`를 재정의합니다.
+모든 설정은 `config.toml`(`~/.config/workbee/config.toml` 또는 `WORKBEE_CONFIG`)에 있습니다. 알 수 없는 키는 거부되므로 오타가 조용히 무시되지 않고 오류가 납니다. 환경 변수는 프로세스별 재정의로 계속 쓸 수 있으며, `workbee config show`로 활성화된 재정의를 확인할 수 있습니다.
+
+```toml
+[llm]
+base_url = "http://127.0.0.1:4000/v1"   # OpenAI-compatible; without it bees report runner_unavailable
+model = "fast-coder"
+api_key_env = "MY_LLM_KEY"              # or api_key_file = "~/.config/workbee/llm.key"
+                                        # or api_key_command = ["security", "find-generic-password", "-s", "llm", "-w"]
+max_retries = 2                         # transport errors, 408/409/429 and 5xx, honouring Retry-After
+stream_idle_timeout_secs = 120
+
+[llm.profiles.editor]                   # optional per-profile routing (scout / verifier / editor)
+model = "strong-coder"
+
+[llm.pricing]                           # optional, USD per million tokens, for `workbee usage`
+input_per_mtok = 0.5
+output_per_mtok = 1.5
+
+[limits]
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
+
+[broker]
+idle_timeout_secs = 300                 # 0 keeps the daemon alive
+log_level = "info"
+log_max_mb = 5
+
+[acp]
+carry_turns = 3                         # earlier ACP turns replayed into a follow-up (0 = independent turns)
+```
+
+- **데몬 하나, 설정 하나.** 모든 클라이언트는 하나의 브로커를 공유하고, 브로커는 시작할 때 불러온 설정을 사용하며 그 지문을 보고합니다. 자신의 설정과 다른 클라이언트는 경고를 남기고, `workbee status`, `workbee broker status`, `workbee doctor`에도 표시됩니다. `config.toml`을 고친 뒤에는 `workbee broker restart`를 실행하세요.
+- `WORKBEE_LLM_BASE_URL`과 `WORKBEE_LLM_MODEL`은 `[llm] base_url`／`model`을, `WORKBEE_DATA_DIR`은 `storage.data_dir`(둘 다 없으면 `~/.workbee`)을, `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 있는 `/tmp/workbee-<uid>`를 재정의합니다.
 - `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`는 `config.toml`의 `[acp]` ACP 실행 기본값을 덮어씁니다(`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`와 동일).
 - `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/4`, `1/2`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
 - `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다. 서버는 로컬 운영자만 선언할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
@@ -124,7 +162,7 @@ WorkBee는 외부 의존성 없이 단독으로 동작하며 외부 트래커 �
 - `crates/workbee-broker`: 로컬 Unix Domain Socket 브로커, 이중 세마포어, RAM 압박 게이트, RAM 전용 읽기 캐시, Git worktree/GC 관리자.
 - `crates/workbee-acp`: 안정적인 ACP v1 에이전트 구현, 경량 stdio shim, `subagent_update` 스트리밍, 선택적 `unstable_protocol_v2` 라우터 훅.
 - `crates/workbee-mcp`: 경량 Orchestrator MCP 서버(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
-- `crates/workbee-cli`: 단일 바이너리 진입점(`workbee`, `workbee mcp`, `workbee --broker`, `workbee init`, `workbee doctor`, `workbee gc`). `cargo-dist`가 `workbee` 이름의 실행 파일을 배포하도록 패키지 이름을 `workbee`로 지정했으며, 디렉터리는 `-cli` 접미사를 유지합니다.
+- `crates/workbee-cli`: 단일 바이너리 진입점(`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`). `cargo-dist`가 `workbee` 이름의 실행 파일을 배포하도록 패키지 이름을 `workbee`로 지정했으며, 디렉터리는 `-cli` 접미사를 유지합니다.
 
 ## 개발 및 테스트
 

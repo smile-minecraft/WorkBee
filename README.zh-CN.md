@@ -35,25 +35,34 @@ WorkBee `v0.1.3` 已在 [GitHub Releases](https://github.com/smile-minecraft/Wor
 ### 首次运行
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData
+workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
+  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
 workbee doctor
+workbee run "Summarise this repository"
 ```
 
-`workbee init` 会生成 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径）并初始化数据目录（默认为 `~/.workbee`，也可由 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定）。建议将 `--data-dir` 固定到外接硬盘；在 macOS 上，写入前会校验 `/Volumes/...` 路径是否为真实挂载点，未挂载时将失败关闭，避免写入系统盘。
+`workbee init` 会写入 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径），其中包含 bee 要连接的 `[llm]` 端点，并准备数据目录（默认 `~/.workbee`，也可通过 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定）。在终端中省略 `--llm-*` 参数时会交互式询问端点；加上 `-y` 则从不询问。API 密钥本身永远不会写入配置：`[llm]` 只记录保存密钥的环境变量、`0600` 权限文件（`api_key_file`）或获取密钥的命令（`api_key_command`）。建议把 `--data-dir` 放在外置硬盘上；在 macOS 上，任何 `/Volumes/...` 路径都会在写入前验证是否为真实挂载点，硬盘未挂载时直接失败，不会误写系统盘。
 
-`workbee doctor` 会检查主机沙箱后端、`git`、`rg`、`workbee` 可执行文件、`config.toml` 和 `data_dir`。若阻断性检查失败将返回非零退出码，适合用作脚本前置检查。
+`workbee doctor` 会检查沙箱后端、`git`、`rg`、可执行文件、`config.toml`、`data_dir`、LLM 端点（能否找到密钥、能否连通、模型是否存在；`--offline` 跳过网络探测）以及正在运行的 broker（版本以及是否加载了相同配置）。出现阻断性问题时返回非零退出码，`--json` 便于脚本使用。
 
 ### 运维命令
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 | :--- | :--- |
-| `workbee` | 通过 stdio 提供 ACP v1 服务（未提供子命令时的默认模式）。 |
-| `workbee mcp` | 通过 stdio 运行轻量 Orchestrator MCP 服务器。 |
-| `workbee --broker` | 作为本地 Unix Domain Socket 资源 broker 守护进程运行（通常由客户端按需自动启动，仅在预热或进程监管时显式运行）。 |
-| `workbee init [--data-dir <DATA_DIR>] [--force]` | 校验数据目录并写入 `config.toml`。除非指定 `--force`，否则保留现有配置文件。 |
-| `workbee doctor` | 对沙箱后端、`git`、`rg`、可执行文件、`config.toml` 和数据目录执行实时诊断。 |
-| `workbee gc` | 回收过期 worktree、残留溢写文件与过期会话记录，并报告遥测日志轮替状态；无需运行 broker。 |
-| `workbee help [COMMAND]` | 打印 CLI 帮助（`-h` / `--help`）；`-V` / `--version` 打印版本号。 |
+| `workbee status` | 交互式 TUI 树状图：**broker → 召唤者 → 工作项 → bee**。每只 bee 由哪个 orchestrator 召唤（ACP/MCP 握手中的 client 名称、pid 及启动它的上层进程）、在哪个 `workId`/`projectId` 上工作，以及 profile、状态、步数、tokens 与 prompt。`c` 取消选中的 bee，`m` 打开 Mermaid 页面，`a` 切换是否显示已结束的 bee。`--text`、`--mermaid`、`--html [PATH] [--open]` 与 `--json` 可在非终端环境输出同一棵树；HTML 页面从 jsDelivr CDN 加载 Mermaid，离线时只显示图表源码和表格。不会启动 broker。 |
+| `workbee ps [-a] [--json]` | 以表格列出相同的 bee。 |
+| `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 在终端直接运行一只 bee，把步骤流式输出到 stderr 并打印结果（`-` 表示从 stdin 读取任务），Ctrl-C 可取消。 |
+| `workbee cancel <session>... [--cleanup]` | 取消正在运行的 bee。 |
+| `workbee logs [-n 100] [-f]` | 打印守护进程日志 `<data_dir>/logs/broker.log`（按 `[broker] log_max_mb` 轮转）。 |
+| `workbee broker status\|start\|stop\|restart [--force]` | 查看或控制共享的守护进程。bee 运行时 `stop` 会拒绝，除非 `--force` 取消它们；`restart` 会应用 `config.toml` 的修改。 |
+| `workbee config show\|path\|validate` | 打印实际生效的配置、来源、环境变量覆盖与指纹；校验时拒绝未知字段。 |
+| `workbee worktrees list\|diff <session>\|drop <session>` | 查看并删除 `editor` bee 保留的 worktree（`diff` 包含未提交与新建的文件；bee 运行中时 `drop` 会拒绝）。 |
+| `workbee transcripts list\|show <session> [--full]` | 阅读已保存的 session 对话记录。 |
+| `workbee usage [--days 7] [--json]` | 从 `telemetry.jsonl` 统计每天、每个模型的 tokens，配置 `[llm.pricing]` 时附带费用估算。 |
+| `workbee init` / `workbee doctor [--json] [--offline]` | 初始化与诊断（见上文）。 |
+| `workbee gc [--dry-run] [--json]` | 回收过期 worktree、残留溢写文件与过期对话记录。正在运行的 broker 仍持有的 session 不会被动到。 |
+| `workbee completions <bash\|zsh\|fish\|…>` | 打印 shell 补全脚本。 |
+| `workbee` / `workbee mcp` / `workbee --broker` | 通过 stdio 提供 ACP v1（默认）、Orchestrator MCP 服务器，以及 broker 守护进程（通常按需自动启动）。 |
 
 ## 挂载 WorkBee
 
@@ -108,9 +117,38 @@ WorkBee 自身零外部依赖，不会读写任何外部工单系统数据库。
 
 ## 配置说明
 
-- `WORKBEE_CONFIG` 覆盖默认配置文件路径（`~/.config/workbee/config.toml`）。
-- `WORKBEE_DATA_DIR` 覆盖 `config.toml` 中的 `storage.data_dir`（两者均未设置时回退到 `~/.workbee`）。
-- `WORKBEE_RUNTIME_DIR` 覆盖存放 `broker.sock` 和 `broker.lock` 的 `/tmp/workbee-<uid>`。
+所有配置都在 `config.toml`（`~/.config/workbee/config.toml`，或 `WORKBEE_CONFIG`）。未知字段会被拒绝，拼写错误会直接报错，而不是被静默忽略。环境变量仍可作为单个进程的覆盖，`workbee config show` 会列出当前生效的覆盖。
+
+```toml
+[llm]
+base_url = "http://127.0.0.1:4000/v1"   # OpenAI-compatible; without it bees report runner_unavailable
+model = "fast-coder"
+api_key_env = "MY_LLM_KEY"              # or api_key_file = "~/.config/workbee/llm.key"
+                                        # or api_key_command = ["security", "find-generic-password", "-s", "llm", "-w"]
+max_retries = 2                         # transport errors, 408/409/429 and 5xx, honouring Retry-After
+stream_idle_timeout_secs = 120
+
+[llm.profiles.editor]                   # optional per-profile routing (scout / verifier / editor)
+model = "strong-coder"
+
+[llm.pricing]                           # optional, USD per million tokens, for `workbee usage`
+input_per_mtok = 0.5
+output_per_mtok = 1.5
+
+[limits]
+daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
+
+[broker]
+idle_timeout_secs = 300                 # 0 keeps the daemon alive
+log_level = "info"
+log_max_mb = 5
+
+[acp]
+carry_turns = 3                         # earlier ACP turns replayed into a follow-up (0 = independent turns)
+```
+
+- **一个守护进程，一份配置。** 所有客户端共享同一个 broker，而 broker 使用它启动时加载的配置，并报告该配置的指纹。客户端发现自己的配置不同会记录警告，`workbee status`、`workbee broker status` 与 `workbee doctor` 也会显示。修改 `config.toml` 后请运行 `workbee broker restart`。
+- `WORKBEE_LLM_BASE_URL` 与 `WORKBEE_LLM_MODEL` 覆盖 `[llm] base_url`／`model`；`WORKBEE_DATA_DIR` 覆盖 `storage.data_dir`（都未设置时回退到 `~/.workbee`）；`WORKBEE_RUNTIME_DIR` 覆盖 `broker.sock` 与 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` 与 `WORKBEE_KEEP_WORKTREE` 会覆盖 `config.toml` 中 `[acp]` 的 ACP 启动默认值（对应 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`）。
 - `config.toml` 中的 `[budgets.quick]`、`[budgets.standard]` 与 `[budgets.deep]` 可覆盖内置预算比例（`1/4`、`1/2`、`1x`），且始终受 `[limits]` 夹限。
 - `config.toml` 中的 `[mcp.servers.<name>]` 让工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 调用该 stdio MCP 服务器的工具，并按角色过滤。只有本机管理员能声明服务器，详见[下游 MCP 服务器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
@@ -124,7 +162,7 @@ WorkBee 自身零外部依赖，不会读写任何外部工单系统数据库。
 - `crates/workbee-broker`：本地 Unix Domain Socket broker、双信号量限流、内存压力门控、纯内存只读缓存以及 Git worktree／GC 管理器。
 - `crates/workbee-acp`：稳定的 ACP v1 代理实现、薄 stdio shim、`subagent_update` 流式输出以及可选的 `unstable_protocol_v2` 路由钩子。
 - `crates/workbee-mcp`：轻量 Orchestrator MCP 服务器（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）。
-- `crates/workbee-cli`：单二进制入口（`workbee`、`workbee mcp`、`workbee --broker`、`workbee init`、`workbee doctor`、`workbee gc`）。包名设为 `workbee` 以使 `cargo-dist` 发布名为 `workbee` 的可执行文件，目录名保留 `-cli` 后缀。
+- `crates/workbee-cli`：单二进制入口（`workbee`、`workbee mcp`、`workbee --broker`、`workbee status`、`workbee run`、`workbee ps`、`workbee broker`、`workbee config`、`workbee init`、`workbee doctor`、`workbee gc`）。包名设为 `workbee` 以使 `cargo-dist` 发布名为 `workbee` 的可执行文件，目录名保留 `-cli` 后缀。
 
 ## 开发与测试
 

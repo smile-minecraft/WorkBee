@@ -89,6 +89,7 @@ impl AcpDefaults {
             max_profile: overrides.max_profile.unwrap_or(config.max_profile),
             scope_to_cwd: overrides.scope_to_cwd.unwrap_or(config.scope_to_cwd),
             keep_worktree: overrides.keep_worktree.unwrap_or(config.keep_worktree),
+            carry_turns: config.carry_turns,
         })
     }
 
@@ -195,6 +196,7 @@ impl ResolvedSession {
             timeout_secs: Some(self.timeout_secs),
             max_context_tokens: Some(self.max_context_tokens),
             branch_name: None,
+            caller: None,
         }
     }
 }
@@ -832,6 +834,7 @@ mod tests {
             max_profile,
             scope_to_cwd,
             keep_worktree: false,
+            ..Default::default()
         })
         .expect("defaults")
     }

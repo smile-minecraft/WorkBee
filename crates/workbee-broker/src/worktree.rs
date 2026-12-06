@@ -211,20 +211,15 @@ impl WorktreeManager {
         Ok(removed)
     }
 
-    /// Reclaims worktrees older than `stale_worktree_ttl_mins` that no live session owns.
-    ///
-    /// Only directory entries directly under `worktrees_root` whose names start with `sess_` and
-    /// that are registered linked git worktrees are considered, so unrelated directories are safe.
-    pub fn gc_stale(
+    /// Stale worktrees [`Self::gc_stale`] would remove: `(path, repository, bytes)`.
+    pub fn plan_stale(
         &self,
         layout: &StorageLayout,
         now: DateTime<Utc>,
         live_sessions: &BTreeSet<String>,
-    ) -> Result<GcReport, BrokerError> {
-        let stale = layout.list_stale_worktrees(now)?;
-        let mut report = GcReport::default();
-
-        for path in stale {
+    ) -> Result<Vec<(PathBuf, PathBuf, u64)>, BrokerError> {
+        let mut plan = Vec::new();
+        for path in layout.list_stale_worktrees(now)? {
             let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -237,8 +232,24 @@ impl WorktreeManager {
             let Some(repo_root) = linked_repo_root(&path) else {
                 continue;
             };
-
             let bytes = directory_size(&path);
+            plan.push((path, repo_root, bytes));
+        }
+        Ok(plan)
+    }
+
+    /// Reclaims worktrees older than `stale_worktree_ttl_mins` that no live session owns.
+    ///
+    /// Only directory entries directly under `worktrees_root` whose names start with `sess_` and
+    /// that are registered linked git worktrees are considered, so unrelated directories are safe.
+    pub fn gc_stale(
+        &self,
+        layout: &StorageLayout,
+        now: DateTime<Utc>,
+        live_sessions: &BTreeSet<String>,
+    ) -> Result<GcReport, BrokerError> {
+        let mut report = GcReport::default();
+        for (path, repo_root, bytes) in self.plan_stale(layout, now, live_sessions)? {
             match self.remove_path(&repo_root, &path) {
                 Ok(()) => {
                     report.removed_files += 1;

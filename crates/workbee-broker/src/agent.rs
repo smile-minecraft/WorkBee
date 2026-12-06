@@ -36,8 +36,8 @@ use workbee_sandbox::{
 use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
 use crate::error::BrokerError;
 use crate::llm::{
-    ApiKeyProvider, ChatCompletion, ChatMessage, EnvApiKeyProvider, LlmClient, LlmClientConfig,
-    LlmError, LlmUsage, ToolCall,
+    ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
+    SourceApiKeyProvider, ToolCall,
 };
 use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
 use crate::scheduler::Scheduler;
@@ -47,8 +47,9 @@ use crate::worktree::{completed_commit, head_sha};
 /// Configuration shared by every session created by one [`AgentLoopRunner`].
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
-    /// LLM endpoint configuration. The API key is read from the environment per request.
-    pub llm: LlmClientConfig,
+    /// Fixed endpoint for every profile (tests pointing at a mock server). `None` resolves the
+    /// endpoint per profile from `workbee.llm`.
+    pub llm: Option<LlmClientConfig>,
     /// WorkBee limits, rules, presets, and transcript mode.
     pub workbee: WorkbeeConfig,
     /// Resolved data directory layout used for telemetry, transcripts, spills, and temp files.
@@ -61,7 +62,7 @@ impl AgentLoopConfig {
     /// Builds a config from loaded WorkBee configuration and its resolved data directory.
     pub fn new(workbee: WorkbeeConfig, storage: workbee_core::StorageLayout) -> Self {
         Self {
-            llm: LlmClientConfig::default(),
+            llm: None,
             workbee,
             storage,
             home_dir: env::var_os("HOME").map(PathBuf::from),
@@ -70,8 +71,29 @@ impl AgentLoopConfig {
 
     /// Overrides the LLM client configuration (used by tests pointing at a local mock server).
     pub fn with_llm(mut self, llm: LlmClientConfig) -> Self {
-        self.llm = llm;
+        self.llm = Some(llm);
         self
+    }
+
+    /// Endpoint a session of `profile` talks to, with the session's model override applied.
+    fn endpoint_for(
+        &self,
+        profile: workbee_core::PolicyProfile,
+        model: Option<&str>,
+    ) -> Option<LlmClientConfig> {
+        let mut endpoint = match &self.llm {
+            Some(fixed) => fixed.clone(),
+            None => LlmClientConfig::from_resolved(
+                &self
+                    .workbee
+                    .llm
+                    .resolve(profile, self.home_dir.as_deref())?,
+            ),
+        };
+        if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+            endpoint.model = model.to_string();
+        }
+        Some(endpoint)
     }
 }
 
@@ -82,7 +104,12 @@ pub struct AgentLoopRunner {
     scheduler: Arc<Scheduler>,
     cache: Arc<ReadCache>,
     events: broadcast::Sender<EventFrame>,
-    keys: Arc<dyn ApiKeyProvider>,
+    /// Explicit key provider (tests); `None` reads each endpoint's configured source.
+    keys: Option<Arc<dyn ApiKeyProvider>>,
+    /// One provider per key source, so `api_key_command` results are cached across sessions.
+    key_cache: std::sync::Mutex<
+        std::collections::HashMap<workbee_core::ApiKeySource, Arc<SourceApiKeyProvider>>,
+    >,
 }
 
 impl AgentLoopRunner {
@@ -93,8 +120,14 @@ impl AgentLoopRunner {
         cache: Arc<ReadCache>,
         events: broadcast::Sender<EventFrame>,
     ) -> Self {
-        let keys = Arc::new(EnvApiKeyProvider::new(config.llm.api_key_env.clone()));
-        Self::with_api_key_provider(config, scheduler, cache, events, keys)
+        Self {
+            config,
+            scheduler,
+            cache,
+            events,
+            keys: None,
+            key_cache: std::sync::Mutex::default(),
+        }
     }
 
     /// Creates a runner with an explicit [`ApiKeyProvider`] (tests use this to avoid env mutation).
@@ -110,8 +143,23 @@ impl AgentLoopRunner {
             scheduler,
             cache,
             events,
-            keys,
+            keys: Some(keys),
+            key_cache: std::sync::Mutex::default(),
         }
+    }
+
+    fn keys_for(&self, endpoint: &LlmClientConfig) -> Arc<dyn ApiKeyProvider> {
+        if let Some(keys) = &self.keys {
+            return Arc::clone(keys);
+        }
+        let mut cache = self
+            .key_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let provider = cache
+            .entry(endpoint.api_key.clone())
+            .or_insert_with(|| Arc::new(SourceApiKeyProvider::new(endpoint.api_key.clone())));
+        Arc::clone(provider) as Arc<dyn ApiKeyProvider>
     }
 
     async fn run_session(
@@ -245,10 +293,11 @@ impl AgentLoopRunner {
             tags: task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
-            model: task
-                .model
-                .clone()
-                .unwrap_or_else(|| self.config.llm.model.clone()),
+            model: self
+                .config
+                .endpoint_for(task.limits.profile, task.model.as_deref())
+                .map(|endpoint| endpoint.model)
+                .unwrap_or_else(|| task.model.clone().unwrap_or_default()),
             profile: task.limits.profile,
             prompt_prefix_hash: prefix_hash,
             started_at: *started_at,
@@ -397,14 +446,17 @@ impl AgentLoopRunner {
             timeout: Duration::from_secs(task.limits.timeout_secs.max(1)),
         });
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
-        let llm_config = LlmClientConfig {
-            model: task
-                .model
-                .clone()
-                .unwrap_or_else(|| self.config.llm.model.clone()),
-            ..self.config.llm.clone()
-        };
-        let llm = LlmClient::with_api_key_provider(llm_config, Arc::clone(&self.keys))?;
+        let llm_config = self
+            .config
+            .endpoint_for(task.limits.profile, task.model.as_deref())
+            .ok_or_else(|| {
+                LlmError::InvalidConfig(format!(
+                    "no [llm] endpoint is configured for the {:?} profile",
+                    task.limits.profile
+                ))
+            })?;
+        let keys = self.keys_for(&llm_config);
+        let llm = LlmClient::with_api_key_provider(llm_config, keys)?;
 
         // Started last so a session that cannot run never spawns server processes.
         let (mcp_bridge, mcp_warnings) = connect_mcp_servers(

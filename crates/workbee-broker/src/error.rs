@@ -47,8 +47,25 @@ pub enum BrokerError {
     TooManySkills { requested: usize, max: usize },
 
     /// No session runner was configured on this broker instance.
-    #[error("session runner is not configured")]
+    #[error("session runner is not configured: set [llm] base_url in config.toml")]
     RunnerUnavailable,
+
+    /// `[limits] daily_token_budget` is spent for today (UTC), counting an estimate for the bees
+    /// still running.
+    #[error(
+        "daily token budget exhausted: {used} tokens used today (UTC) plus about {reserved} \
+         estimated for {running} running bee(s) and this one, of {budget}"
+    )]
+    BudgetExhausted {
+        used: u64,
+        reserved: u64,
+        running: usize,
+        budget: u64,
+    },
+
+    /// `shutdown` without `force` while sessions are still active.
+    #[error("{0} session(s) still active; retry with force to cancel them")]
+    SessionsActive(usize),
 
     /// A git worktree operation failed.
     #[error("git worktree error: {0}")]
@@ -102,6 +119,8 @@ impl BrokerError {
             Self::SessionTableFull { .. } => code::SESSION_TABLE_FULL,
             Self::TooManySkills { .. } => code::TOO_MANY_SKILLS,
             Self::RunnerUnavailable => code::RUNNER_UNAVAILABLE,
+            Self::BudgetExhausted { .. } => code::BUDGET_EXHAUSTED,
+            Self::SessionsActive(_) => code::SESSIONS_ACTIVE,
             Self::Worktree(_) => code::WORKTREE,
             Self::RunnerPanic(_) => code::RUNNER_PANIC,
             Self::TaskJoin(_) => code::INTERNAL,

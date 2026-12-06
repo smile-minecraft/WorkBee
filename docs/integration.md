@@ -13,6 +13,22 @@ One `workbee` binary exposes both protocol faces over stdio and routes both to t
 | **ACP v1** | `workbee [ACP flags]` | Interactive, single-task sessions inside a generic ACP orchestrator (such as T3 Code); switching `profile`/`budget` with `session/set_config_option`; scoping writes to `cwd` with `--scope-to-cwd`; passing `<!-- workbee: {...} -->` directives or `_meta.workbee`; streaming per-step `session/update` progress. |
 | **Orchestrator MCP** | `workbee mcp` | Multi-agent swarm orchestration (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`) when you need to spawn a batch of parallel sessions in one call, set per-task `keepWorktree`, `branchName`, and `acceptance` criteria, block-wait with `bee_status` (`waitMode: "all"` or `"any"`), or cancel sessions and clean up worktrees with `bee_cancel`. |
 
+
+### The LLM Endpoint Both Faces Share
+
+Bees talk to the OpenAI-compatible endpoint in `[llm]` of `config.toml` (`base_url`, `model`, and where the key comes from: `api_key_env`, `api_key_file`, or `api_key_command`). `[llm.profiles.<profile>]` can route `scout`, `verifier`, or `editor` to another model or endpoint. Because every ACP and MCP process shares one broker, the endpoint belongs in `config.toml` rather than in each client registration's `env`: the broker reports a fingerprint of the configuration it loaded, clients with a different configuration log a warning, and `workbee broker restart` applies an edited file. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file for the process that starts the broker.
+
+### Who Summoned Which Bee
+
+Every session records its caller, which `workbee status` (TUI, `--text`, `--mermaid`, `--html`, `--json`), `workbee ps`, and `list_sessions` report:
+
+| Face | Caller name | Also recorded |
+| :--- | :--- | :--- |
+| ACP | `initialize.clientInfo.name` / `version` (for example `t3code`) | pid of the `workbee` ACP process and the process that launched it |
+| MCP | `initialize.clientInfo.name` / `version` (for example `claude-code`), or the optional `bee_spawn.caller` label (64 printable characters) | pid of `workbee mcp` and the process that launched it |
+| CLI | `workbee run --caller <label>` | pid of `workbee run` |
+
+Bees are then grouped by the `workId` / `projectId` the caller attached. The caller is identity for operators only: it grants nothing and cannot change limits.
 ---
 
 ## Registering WorkBee in T3 Code (ACP)
@@ -262,6 +278,7 @@ Investigate token refresh edge cases under src/auth and add unit tests.
 ### Persistence Across Turns
 
 - **`tags`, `workId`, and `projectId` persist across turns**: Tracking fields set or updated by a directive remain active on subsequent turns of the same ACP session (`tags` are merged into the session's tag map and re-validated as a whole; an invalid `tags` update is ignored while preserving previously stored tags).
+- **Earlier turns are replayed as context**: With `[acp] carry_turns = N` (default `3`), each prompt carries the request and result of up to `N` earlier turns of the same session after the current request (requests clipped to 1,000 and results to 2,000 characters). Every turn is still a fresh broker session with the same frozen prefix, so the history never disturbs the shared KV-cache prefix. Set `0` to make turns independent.
 - **`skills` and `scopePaths` apply to the current turn only**: Subsequent turns without those fields revert to the session's base `skills` and `scopePaths`. Directive `skills` are appended (deduplicated) to the session's `skills` and checked against `rules.max_explicit_skills` in `config.toml` (default `2`); exceeding the limit causes the directive's `skills` to be ignored.
 
 ### `scopePaths` Narrowing Rules

@@ -76,6 +76,10 @@ impl From<WaitModeArg> for WaitMode {
 pub struct BeeSpawnInput {
     /// Non-empty batch of subagent tasks to spawn asynchronously via the local broker.
     pub tasks: Vec<BeeSpawnTaskInput>,
+    /// Optional label naming who dispatches this batch (for example `claude-code` or the
+    /// orchestrator's thread name). Operators see it in `workbee status`; it grants nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// Single subagent task entry inside `bee_spawn.tasks`.

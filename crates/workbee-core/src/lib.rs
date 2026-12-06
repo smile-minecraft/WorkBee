@@ -8,6 +8,7 @@ pub mod budget;
 pub mod config;
 pub mod error;
 pub mod guard;
+pub mod llm_config;
 pub mod mcp_config;
 pub mod policy;
 pub mod prompt;
@@ -27,6 +28,11 @@ pub use error::CoreError;
 pub use guard::{
     DEFAULT_LOOP_BREAKER_THRESHOLD, DEFAULT_NOOP_THRESHOLD, LoopBreaker, LoopBreakerDecision,
     NoOpDecision, NoOpGuard, error_fingerprint, normalize_error,
+};
+pub use llm_config::{
+    ApiKeySource, BrokerSettings, DEFAULT_LLM_MODEL, ENV_WORKBEE_LLM_API_KEY,
+    ENV_WORKBEE_LLM_BASE_URL, ENV_WORKBEE_LLM_MODEL, LlmConfig, LlmEndpointOverride, LlmPricing,
+    LlmProfiles, ResolvedLlmEndpoint,
 };
 pub use mcp_config::{
     DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_SERVERS, MCP_BASE_ENV,

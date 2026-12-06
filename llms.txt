@@ -16,9 +16,12 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 - `workbee` (no arguments): Serves ACP v1 over stdio (`agentInfo { name: "workbee", version }`), with launch defaults from `[acp]` in `config.toml` (`default_profile`, `max_profile`, `scope_to_cwd`, `keep_worktree`) overridable by `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (`WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`), standard `session/set_config_option` (`profile` / `budget`), non-escalating line-opening `<!-- workbee: {...} -->` directives, a plain-text hand-off naming the kept `editor` worktree and changed files, and `_meta.workbee` clamping against `config.toml`.
 - `workbee mcp`: Runs the thin Orchestrator MCP server over stdio exposing only four tools: `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
 - `workbee --broker`: Runs the local UDS broker daemon explicitly (normally auto-started via `broker.lock` under `/tmp/workbee-<uid>` or `$WORKBEE_RUNTIME_DIR`).
-- `workbee init [--data-dir <DATA_DIR>] [--force]`: Validates `data_dir` and writes `config.toml` (refusing to overwrite an existing config unless `--force` is given).
-- `workbee doctor`: Checks the OS sandbox backend, `git`, `rg`, executable, `config.toml`, and `data_dir`, exiting non-zero on blocking failures.
-- `workbee gc`: Reclaims stale worktrees, leaked spills, and expired transcripts, and reports telemetry rotation state without requiring a broker.
+- `workbee status [--all] [--text|--mermaid|--html [PATH] [--open]|--json]`: Interactive TUI tree of broker → caller → work item → bee showing which orchestrator (ACP/MCP `clientInfo`, pid, launching process, optional `bee_spawn.caller` label) summoned each bee and which `workId`/`projectId` it works on; text, Mermaid, HTML, and JSON outputs for non-terminals. Never starts a broker.
+- `workbee ps`, `workbee run "<task>"`, `workbee cancel <session>`, `workbee logs [-f]`: List, run, cancel bees and read `<data_dir>/logs/broker.log`.
+- `workbee broker status|start|stop|restart [--force]`, `workbee config show|path|validate`, `workbee worktrees list|diff|drop`, `workbee transcripts list|show`, `workbee usage`, `workbee completions <shell>`: Daemon lifecycle, effective configuration with fingerprint, kept editor worktrees, transcripts, per-day token and cost reports, and shell completions.
+- `workbee init [--data-dir <DATA_DIR>] [--force] [--llm-base-url URL --llm-model M --llm-api-key-env VAR] [-y]`: Validates `data_dir` and writes `config.toml` including the `[llm]` endpoint (prompting on a terminal; refusing to overwrite an existing config unless `--force` is given).
+- `workbee doctor [--json] [--offline]`: Checks the OS sandbox backend, `git`, `rg`, executable, `config.toml`, `data_dir`, the LLM endpoint (key, reachability, model), and the running broker (version, configuration fingerprint), exiting non-zero on blocking failures.
+- `workbee gc [--dry-run] [--json]`: Reclaims stale worktrees, leaked spills, and expired transcripts while protecting sessions a running broker still owns, and reports telemetry rotation state.
 - `workbee help [COMMAND]` / `-h` / `--help` / `-V` / `--version`: Displays CLI help or binary version.
 
 ## Safety Boundaries
@@ -41,8 +44,9 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 
 ## Optional
 
-- [CLI Entrypoint](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-cli/src/main.rs): `clap` command definitions for `workbee`, `mcp`, `init`, `doctor`, `gc`, and `--broker`.
-- [Configuration & Precedence](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/config.rs): Default limits, `WORKBEE_CONFIG`, `WORKBEE_DATA_DIR`, retention ceilings, and `.workbee/RULES.md` settings.
+- [CLI Entrypoint](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-cli/src/main.rs): `clap` command definitions for `workbee`, `mcp`, `--broker`, and every operator command (`status`, `ps`, `run`, `broker`, `config`, `init`, `doctor`, `gc`, …).
+- [Configuration & Precedence](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/config.rs): Default limits, `WORKBEE_CONFIG`, `WORKBEE_DATA_DIR`, retention ceilings, `.workbee/RULES.md` settings, and strict (`deny_unknown_fields`) parsing.
+- [LLM & Broker Settings](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/llm_config.rs): `[llm]` endpoint, key sources (`api_key_env`, `api_key_file`, `api_key_command`), retries, timeouts, pricing, per-profile routing, and `[broker]` lifecycle and logging.
 - [Policy Profiles](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-core/src/policy.rs): Definitions for `scout`, `editor`, and `verifier` execution boundaries.
 - [Orchestrator MCP Schema](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-mcp/src/schema.rs): Strict JSON schemas for `bee_spawn`, `bee_status`, `bee_cancel`, and `bee_broker_info`.
 - [ACP Session Options](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-acp/src/options.rs): `_meta.workbee` parsing, validation, and ceiling clamping.

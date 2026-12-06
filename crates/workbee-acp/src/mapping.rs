@@ -155,6 +155,10 @@ mod tests {
             completed_commit: Some("b".repeat(40)),
             tags: workbee_core::Tags::new(),
             summary: Some("stopped at the step ceiling".to_string()),
+            caller: None,
+            repo_root: None,
+            prompt_preview: None,
+            model: None,
             telemetry_summary: Some(SessionTelemetrySummary {
                 steps: 6,
                 max_steps: 6,

@@ -51,6 +51,46 @@ struct SessionEntry {
     /// from the moment the turn starts, so such a cancellation is still delivered instead of
     /// silently dropped, which would let the run continue to completion.
     cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Finished turns (request, result), oldest first, capped at `[acp] carry_turns`.
+    history: std::collections::VecDeque<(String, String)>,
+    /// Request text of the running turn, recorded into `history` when it finishes.
+    pending_prompt: Option<String>,
+}
+
+/// Longest request text replayed per earlier turn.
+const CARRIED_PROMPT_CHARS: usize = 1_000;
+/// Longest result text replayed per earlier turn.
+const CARRIED_RESULT_CHARS: usize = 2_000;
+
+/// Appends earlier turns to `prompt` so a follow-up has the conversation's context.
+///
+/// Each broker session starts from a fresh frozen prefix, so the history travels in the dynamic
+/// task text and never disturbs the shared KV-cache prefix.
+fn with_history(history: &std::collections::VecDeque<(String, String)>, prompt: &str) -> String {
+    if history.is_empty() {
+        return prompt.to_string();
+    }
+    let clip = |text: &str, max: usize| {
+        let mut clipped: String = text.trim().chars().take(max).collect();
+        if text.trim().chars().count() > max {
+            clipped.push_str(" …");
+        }
+        clipped
+    };
+    // The current request comes first so the model (and operator views, which show the first
+    // line) see what this turn is about; earlier turns follow as reference material.
+    let mut out = format!(
+        "{prompt}\n\n---\nEarlier turns of this conversation, oldest first, for context only:\n"
+    );
+    for (index, (request, result)) in history.iter().enumerate() {
+        let turn = index + 1;
+        out.push_str(&format!(
+            "\n[turn {turn} request]\n{}\n[turn {turn} result]\n{}\n",
+            clip(request, CARRIED_PROMPT_CHARS),
+            clip(result, CARRIED_RESULT_CHARS)
+        ));
+    }
+    out
 }
 
 /// Shared state for one ACP connection: configuration, broker link, and session registry.
@@ -66,6 +106,8 @@ pub struct ConnectionState {
     subagents: AtomicBool,
     closed: AtomicBool,
     next_session: AtomicU64,
+    /// `clientInfo` (name, version) from `initialize`, reported as the caller of every bee.
+    client_info: Mutex<Option<(String, String)>>,
 }
 
 impl ConnectionState {
@@ -88,6 +130,7 @@ impl ConnectionState {
             subagents: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             next_session: AtomicU64::new(0),
+            client_info: Mutex::new(None),
         }
     }
 
@@ -127,6 +170,47 @@ impl ConnectionState {
         self.subagents.store(capable, Ordering::SeqCst);
     }
 
+    /// Records the client's `initialize.clientInfo`.
+    pub fn set_client_info(&self, name: String, version: String) {
+        *self
+            .client_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((name, version));
+    }
+
+    fn caller(&self) -> workbee_broker::protocol::CallerInfo {
+        let info = self
+            .client_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        workbee_broker::local_caller(
+            workbee_broker::protocol::CallerKind::Acp,
+            info.as_ref().map(|(name, _)| name.clone()),
+            info.map(|(_, version)| version),
+            None,
+        )
+    }
+
+    /// Records the finished turn's result so later turns can replay it (`[acp] carry_turns`).
+    pub fn record_turn(&self, session_id: &str, result: &str) {
+        let carry = self.config.acp.carry_turns;
+        let mut sessions = self.sessions();
+        let Some(entry) = sessions.get_mut(session_id) else {
+            return;
+        };
+        let Some(prompt) = entry.pending_prompt.take() else {
+            return;
+        };
+        if carry == 0 {
+            return;
+        }
+        entry.history.push_back((prompt, result.to_string()));
+        while entry.history.len() > carry {
+            entry.history.pop_front();
+        }
+    }
+
     /// Returns whether `session/update` may carry `subagent_update` entries.
     pub fn subagents_enabled(&self) -> bool {
         self.subagents.load(Ordering::SeqCst)
@@ -164,6 +248,8 @@ impl ConnectionState {
                 broker_session: None,
                 running: false,
                 cancel: None,
+                history: std::collections::VecDeque::new(),
+                pending_prompt: None,
             },
         );
         Ok((session_id, resolved))
@@ -248,7 +334,11 @@ impl ConnectionState {
         // address the finished run instead of this one.
         entry.broker_session = None;
         entry.cancel = Some(tokio_util::sync::CancellationToken::new());
-        let task = turn.spawn_task(parsed.text);
+        let prompt = with_history(&entry.history, &parsed.text);
+        entry.pending_prompt = Some(parsed.text);
+        drop(sessions);
+        let mut task = turn.spawn_task(prompt);
+        task.caller = Some(self.caller());
         Ok((turn, task))
     }
 
@@ -678,5 +768,19 @@ mod tests {
             state.set_config(&session, ConfigChange::Budget(Budget::Deep)),
             Err(AcpError::PromptInProgress(_))
         ));
+    }
+
+    #[test]
+    fn follow_ups_lead_with_the_current_request_and_keep_only_carried_turns() {
+        let mut history = std::collections::VecDeque::new();
+        assert_eq!(with_history(&history, "first"), "first");
+        history.push_back(("first".to_string(), "x".repeat(CARRIED_RESULT_CHARS + 50)));
+        let prompt = with_history(&history, "second");
+        assert!(prompt.starts_with("second\n\n---\n"), "{prompt}");
+        assert!(prompt.contains("[turn 1 request]\nfirst\n"), "{prompt}");
+        assert!(
+            prompt.ends_with(" …\n"),
+            "long results are clipped: {prompt}"
+        );
     }
 }
