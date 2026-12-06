@@ -383,6 +383,19 @@ impl PolicyEngine {
         &self.sensitive
     }
 
+    /// Whether `path` must be hidden from listings and search results: the sensitive policy is
+    /// matched relative to the worktree root and to every extra read root containing `path`, and
+    /// any match blocks.
+    pub fn is_sensitive(&self, path: &Path) -> bool {
+        std::iter::once(&self.canonical_worktree_root)
+            .chain(
+                self.canonical_extra_read_roots
+                    .iter()
+                    .filter(|root| path.starts_with(root)),
+            )
+            .any(|root| self.sensitive.is_blocked_in_root(root, path))
+    }
+
     /// Validates a file read against `worktree_root` (or any configured `extra_read_roots`) and
     /// sensitive-path rules.
     ///
@@ -718,6 +731,29 @@ mod tests {
             resolve_and_validate_path_with_policy(&root, Path::new(".env"), &policy),
             Err(CoreError::SensitivePathBlocked { .. })
         ));
+    }
+
+    #[test]
+    fn listing_filter_applies_directory_patterns_inside_extra_read_roots() {
+        let ws = tempdir().expect("ws");
+        let extra = tempdir().expect("extra");
+        let extra_root = std::fs::canonicalize(extra.path()).expect("canonical extra");
+        std::fs::create_dir_all(extra_root.join("config")).expect("mkdir");
+        std::fs::write(extra_root.join("config/secret.json"), "{}").expect("secret");
+        let engine = PolicyEngine::new(PolicyConfig {
+            extra_read_roots: vec![extra_root.clone()],
+            extra_sensitive_patterns: vec!["config/secret.json".to_string()],
+            ..PolicyConfig::scout(ws.path().to_path_buf())
+        })
+        .expect("engine");
+
+        assert!(engine.is_sensitive(&extra_root.join("config/secret.json")));
+        assert!(!engine.is_sensitive(&extra_root.join("config/public.json")));
+        assert!(
+            engine
+                .check_read(&extra_root.join("config/secret.json"))
+                .is_err()
+        );
     }
 
     #[test]

@@ -1647,13 +1647,6 @@ impl BrokerHostTools {
         self.cache.invalidate_repo(&self.workspace);
     }
 
-    /// Whether listing or search output must hide `path`, under the same policy `readFile` uses.
-    fn is_sensitive(&self, path: &Path) -> bool {
-        self.policy
-            .sensitive_policy()
-            .is_blocked_in_root(&self.workspace, path)
-    }
-
     fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
         let mut stack = vec![root.to_path_buf()];
         let mut files = Vec::new();
@@ -1665,7 +1658,7 @@ impl BrokerHostTools {
                 if name == ".git" || name == "target" || name == "node_modules" {
                     continue;
                 }
-                if self.is_sensitive(&path) {
+                if self.policy.is_sensitive(&path) {
                     continue;
                 }
                 if path.is_dir() {
@@ -1788,7 +1781,7 @@ impl BrokerHostTools {
                 continue;
             };
             let path = Path::new(raw_path);
-            if self.is_sensitive(path) {
+            if self.policy.is_sensitive(path) {
                 continue;
             }
             let rel = path
