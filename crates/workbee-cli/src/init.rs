@@ -221,6 +221,7 @@ mod tests {
             workbee_data_dir: None,
             workbee_config: None,
             home_dir: Some(home.to_path_buf()),
+            ..EnvOverrides::default()
         }
     }
 
@@ -348,6 +349,7 @@ mod tests {
             workbee_data_dir: Some(tmp.path().join("env-data")),
             workbee_config: Some(custom_config.clone()),
             home_dir: Some(home.clone()),
+            ..EnvOverrides::default()
         };
         let outcome = initialise(&env, None, false).expect("init");
         assert_eq!(outcome.config_path, custom_config);

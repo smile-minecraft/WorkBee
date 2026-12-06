@@ -1440,6 +1440,7 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
         max_profile: PolicyProfile::Editor,
         scope_to_cwd: true,
         keep_worktree: false,
+        ..Default::default()
     })
     .expect("defaults");
 
@@ -1482,6 +1483,7 @@ async fn a_generic_client_gets_kept_editor_changes_reported_in_plain_text() {
         max_profile: PolicyProfile::Editor,
         scope_to_cwd: true,
         keep_worktree: true,
+        ..Default::default()
     })
     .expect("defaults");
     let agent = harness.agent_with(defaults);
@@ -1749,8 +1751,19 @@ async fn prompt_directives_set_tracking_narrow_scope_and_never_reach_the_model()
     ignored.sort();
     assert_eq!(ignored, ["maxSteps", "timeoutSecs"]);
 
-    // Tracking persists; the per-turn scope narrowing and skills do not.
-    assert_eq!(turn2.prompt, "Now add a test.");
+    // Tracking persists; the per-turn scope narrowing and skills do not. The follow-up replays
+    // the first turn (`[acp] carry_turns`) without its directive.
+    assert!(
+        turn2.prompt.ends_with("[current request]\nNow add a test."),
+        "{}",
+        turn2.prompt
+    );
+    assert!(
+        turn2.prompt.contains("[turn 1 request]"),
+        "{}",
+        turn2.prompt
+    );
+    assert!(!turn2.prompt.contains("workbee:"), "{}", turn2.prompt);
     assert_eq!(turn2.work_id.as_deref(), Some("SW-42"));
     assert_eq!(turn2.project_id.as_deref(), Some("P-7"));
     assert_eq!(turn2.tags.get("team").map(String::as_str), Some("core"));

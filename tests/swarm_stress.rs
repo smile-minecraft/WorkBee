@@ -782,6 +782,7 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         max_context_tokens: None,
         branch_name: None,
         tags: workbee_core::Tags::new(),
+        caller: None,
     }
 }
 

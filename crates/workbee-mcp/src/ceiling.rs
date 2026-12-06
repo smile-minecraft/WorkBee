@@ -133,6 +133,7 @@ pub fn validate_and_clamp_spawn_task(
         max_context_tokens: Some(max_context_tokens),
         branch_name: normalize_optional_string(input.branch_name),
         tags: input.tags,
+        caller: None,
     };
 
     Ok(ValidatedSpawnTask {
@@ -354,4 +355,20 @@ fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Longest accepted `bee_spawn.caller` label.
+pub const MAX_CALLER_LABEL_CHARS: usize = 64;
+
+/// Validates the optional `bee_spawn.caller` label: trimmed, printable, at most 64 characters.
+pub fn validate_caller_label(label: Option<String>) -> Result<Option<String>, McpServerError> {
+    let Some(label) = normalize_optional_string(label) else {
+        return Ok(None);
+    };
+    if label.chars().count() > MAX_CALLER_LABEL_CHARS || label.chars().any(char::is_control) {
+        return Err(McpServerError::InvalidInput(format!(
+            "caller must be at most {MAX_CALLER_LABEL_CHARS} printable characters"
+        )));
+    }
+    Ok(Some(label))
 }

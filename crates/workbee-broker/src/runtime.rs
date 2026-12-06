@@ -68,6 +68,12 @@ impl RuntimePaths {
     }
 
     /// Returns `<runtime_dir>/broker.lock`.
+    /// File where a daemon that failed before it could open its log writes the reason, so the
+    /// client that launched it can report something better than a startup timeout.
+    pub fn startup_error_path(&self) -> PathBuf {
+        self.dir.join("broker-startup-error.txt")
+    }
+
     pub fn lock_path(&self) -> PathBuf {
         self.dir.join(LOCK_FILE_NAME)
     }

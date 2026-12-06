@@ -21,8 +21,9 @@ use crate::broker::ENV_WORKBEE_RUNTIME_DIR;
 use crate::error::BrokerError;
 use crate::protocol::{
     BrokerInfoParams, BrokerInfoResult, CancelSessionParams, CancelSessionResult, EventFrame,
-    GetStatusParams, GetStatusResult, Request, RequestBody, ServerFrame, SpawnSessionParams,
-    SpawnSessionResult, SubscribeEventsParams, SubscribeEventsResult, encode_frame,
+    GetStatusParams, GetStatusResult, ListSessionsParams, ListSessionsResult, Request, RequestBody,
+    ServerFrame, ShutdownParams, ShutdownResult, SpawnSessionParams, SpawnSessionResult,
+    SubscribeEventsParams, SubscribeEventsResult, encode_frame,
 };
 use crate::runtime::{RuntimePaths, SingleInstanceLock};
 
@@ -106,6 +107,8 @@ pub struct BrokerLauncher {
     spawner: Arc<dyn BrokerSpawner>,
     startup_timeout: Duration,
     poll_interval: Duration,
+    expected_fingerprint: Option<String>,
+    fingerprint_checked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BrokerLauncher {
@@ -121,6 +124,39 @@ impl BrokerLauncher {
             spawner: Arc::new(ProcessSpawner::default()),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             poll_interval: DEFAULT_CONNECT_POLL_INTERVAL,
+            expected_fingerprint: None,
+            fingerprint_checked: Arc::default(),
+        }
+    }
+
+    /// Compares the daemon's `configFingerprint` with `fingerprint` on the first connection and
+    /// logs a warning when they differ.
+    ///
+    /// One daemon serves every client, so a second client with a different `config.toml` or
+    /// different `WORKBEE_*` variables would otherwise silently run on the first client's
+    /// settings.
+    pub fn with_expected_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.expected_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    async fn check_fingerprint(&self, client: &mut BrokerClient) {
+        let Some(expected) = &self.expected_fingerprint else {
+            return;
+        };
+        if self.fingerprint_checked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match client.broker_info().await {
+            Ok(info) if info.config_fingerprint.as_deref() != Some(expected.as_str()) => {
+                tracing::warn!(
+                    broker_pid = info.pid,
+                    "the running workbee broker was started with a different configuration than \
+                     this client; run `workbee broker restart` to apply the current config.toml"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => tracing::debug!(error = %err, "could not read the broker fingerprint"),
         }
     }
 
@@ -165,6 +201,12 @@ impl BrokerLauncher {
 
     /// Connects to a live broker, starting one only when no shim has done so already.
     pub async fn connect_or_spawn(&self) -> Result<BrokerClient, BrokerError> {
+        let mut client = self.connect_or_spawn_unchecked().await?;
+        self.check_fingerprint(&mut client).await;
+        Ok(client)
+    }
+
+    async fn connect_or_spawn_unchecked(&self) -> Result<BrokerClient, BrokerError> {
         if let Ok(client) = BrokerClient::connect(&self.runtime).await {
             return Ok(client);
         }
@@ -178,6 +220,14 @@ impl BrokerLauncher {
                 Err(err) => return Err(err),
             }
             if Instant::now() >= deadline {
+                if let Ok(reason) = std::fs::read_to_string(self.runtime.startup_error_path())
+                    && !reason.trim().is_empty()
+                {
+                    return Err(BrokerError::SpawnFailed(format!(
+                        "broker exited during startup: {}",
+                        reason.trim()
+                    )));
+                }
                 return Err(BrokerError::StartupTimeout(self.startup_timeout));
             }
             tokio::time::sleep(self.poll_interval).await;
@@ -286,6 +336,22 @@ impl BrokerClient {
             .await
     }
 
+    /// Lists retained sessions (`list_sessions`).
+    pub async fn list_sessions(
+        &mut self,
+        params: ListSessionsParams,
+    ) -> Result<ListSessionsResult, BrokerError> {
+        self.request(RequestBody::ListSessions(params)).await
+    }
+
+    /// Asks the daemon to stop (`shutdown`).
+    pub async fn shutdown(
+        &mut self,
+        params: ShutdownParams,
+    ) -> Result<ShutdownResult, BrokerError> {
+        self.request(RequestBody::Shutdown(params)).await
+    }
+
     /// Returns the next buffered or streamed event frame.
     pub async fn next_event(&mut self) -> Result<EventFrame, BrokerError> {
         if let Some(event) = self.pending_events.pop_front() {
@@ -310,6 +376,71 @@ impl BrokerClient {
         }
         crate::protocol::decode_server_frame(line.trim_end())
     }
+}
+
+/// Interpreters and shells that usually wrap the real orchestrator; [`local_caller`] looks one
+/// process further up when the direct parent is one of them.
+const WRAPPER_PROCESSES: &[&str] = &[
+    "node", "bun", "deno", "python", "python3", "sh", "bash", "zsh", "fish", "env", "npx",
+];
+
+/// Builds the [`CallerInfo`] of this client process: its pid, the orchestrator that launched it,
+/// and what the client announced in its handshake.
+pub fn local_caller(
+    kind: crate::protocol::CallerKind,
+    client_name: Option<String>,
+    client_version: Option<String>,
+    label: Option<String>,
+) -> crate::protocol::CallerInfo {
+    let (parent_pid, parent_name) = launching_process();
+    crate::protocol::CallerInfo {
+        kind,
+        client_name: client_name.filter(|name| !name.trim().is_empty()),
+        client_version: client_version.filter(|version| !version.trim().is_empty()),
+        pid: std::process::id(),
+        parent_pid,
+        parent_name,
+        label: label.filter(|label| !label.trim().is_empty()),
+    }
+}
+
+/// Parent process of this one, skipping a single wrapper such as `node` or `sh`. Cached: the
+/// parent of a running process does not change.
+fn launching_process() -> (Option<u32>, Option<String>) {
+    static CACHE: std::sync::OnceLock<(Option<u32>, Option<String>)> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+            let parent = std::os::unix::process::parent_id();
+            let Ok(mut system) = System::new() else {
+                return (Some(parent), None);
+            };
+            let mut lookup = |pid: u32| {
+                let pid = Pid::from_u32(pid);
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                system.process(pid).map(|process| {
+                    (
+                        process.name().to_string_lossy().into_owned(),
+                        process.parent().map(Pid::as_u32),
+                    )
+                })
+            };
+            let Some((name, grandparent)) = lookup(parent) else {
+                return (Some(parent), None);
+            };
+            if WRAPPER_PROCESSES.contains(&name.as_str())
+                && let Some(grandparent) = grandparent.filter(|pid| *pid > 1)
+                && let Some((outer, _)) = lookup(grandparent)
+            {
+                return (Some(grandparent), Some(format!("{outer} ({name})")));
+            }
+            (Some(parent), Some(name))
+        })
+        .clone()
 }
 
 #[cfg(test)]

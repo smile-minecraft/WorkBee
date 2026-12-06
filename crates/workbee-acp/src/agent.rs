@@ -120,6 +120,9 @@ impl AcpAgent {
                             _connection: ConnectionTo<Client>| {
                     initialize_state
                         .set_subagent_capability(request.client_capabilities.subagents.is_some());
+                    if let Some(info) = &request.client_info {
+                        initialize_state.set_client_info(info.name.clone(), info.version.clone());
+                    }
                     let supported = supported_protocol_versions();
                     // Only v1 is implemented, so an unknown or newer request is answered with the
                     // highest version this agent speaks; the client decides whether to continue.
@@ -420,6 +423,7 @@ async fn drive_running_turn(
     };
 
     let reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
+    state.record_turn(session_id, status.summary.as_deref().unwrap_or(""));
     if let Some(summary) = status.summary.as_deref()
         && !summary.trim().is_empty()
     {

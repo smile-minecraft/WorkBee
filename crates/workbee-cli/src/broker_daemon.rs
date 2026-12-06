@@ -93,16 +93,43 @@ impl From<workbee_core::CoreError> for DaemonError {
 }
 
 async fn serve() -> Result<(), DaemonError> {
-    let context = crate::context::RuntimeContext::load(None)?;
-    let layout = context.layout().clone();
-    layout.ensure_dirs()?;
-
     // `ENV_WORKBEE_RUNTIME_DIR` is honoured here: the self-exec spawner of every client mode sets
     // it, and this is the same resolution the launcher used to pick the socket it waits for.
     let runtime = runtime_paths_from_env();
+    let _ = std::fs::remove_file(runtime.startup_error_path());
+
+    let context = crate::context::RuntimeContext::load(None).inspect_err(|err| {
+        record_startup_error(&runtime, &format!("configuration error: {err}"))
+    })?;
+    let layout = context.layout().clone();
+    layout
+        .ensure_dirs()
+        .inspect_err(|err| record_startup_error(&runtime, &format!("data directory: {err}")))?;
+
+    let settings = &context.config().broker;
+    let log_path = layout.broker_log_path();
+    if let Err(err) = crate::logging::init_file(
+        &log_path,
+        settings.log_max_mb.saturating_mul(1024 * 1024),
+        &settings.log_level,
+    ) {
+        crate::logging::init_stderr();
+        tracing::warn!(error = %err, path = %log_path.display(), "cannot open the broker log");
+    }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        config = ?context.config_path(),
+        env_overrides = ?context.env_overrides(),
+        llm_enabled = context.config().llm.is_enabled(),
+        "workbee broker starting"
+    );
+
     let config = BrokerConfig::new(layout.clone())
         .with_workbee_config(context.config())
-        .with_runtime(runtime.clone());
+        .with_runtime(runtime.clone())
+        .with_config_fingerprint(context.fingerprint())
+        .with_log_file(log_path);
 
     let events = tokio::sync::broadcast::channel(256).0;
     let scheduler = Arc::new(Scheduler::new(
@@ -145,6 +172,12 @@ async fn serve() -> Result<(), DaemonError> {
     }
 }
 
+/// Leaves the reason a daemon could not start where its launcher looks after a timeout.
+fn record_startup_error(runtime: &RuntimePaths, reason: &str) {
+    let _ = runtime.ensure_dir();
+    let _ = std::fs::write(runtime.startup_error_path(), reason);
+}
+
 /// Holds `broker.lock` for the daemon's lifetime.
 ///
 /// A launcher keeps the lock from `try_spawn` until its first successful connection, so the daemon
@@ -174,8 +207,8 @@ async fn hold_single_instance_lock(runtime: &RuntimePaths) -> Option<SingleInsta
     }
 }
 
-/// Wires the real Agent Loop when an LLM endpoint is configured, and reports `runner_unavailable`
-/// otherwise instead of pretending a session ran.
+/// Wires the real Agent Loop when `[llm]` (or `WORKBEE_LLM_BASE_URL`) configures an endpoint, and
+/// reports `runner_unavailable` otherwise instead of pretending a session ran.
 fn build_runner(
     config: &WorkbeeConfig,
     layout: &StorageLayout,
@@ -183,10 +216,7 @@ fn build_runner(
     cache: Arc<ReadCache>,
     events: tokio::sync::broadcast::Sender<EventFrame>,
 ) -> Arc<dyn DynSessionRunner> {
-    if std::env::var(workbee_broker::WORKBEE_LLM_BASE_URL_ENV)
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
+    if config.llm.is_enabled() {
         let loop_config = AgentLoopConfig::new(config.clone(), layout.clone());
         Arc::new(AgentLoopRunner::new(loop_config, scheduler, cache, events))
     } else {

@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::PolicyProfile;
 use crate::budget::BudgetsConfig;
 use crate::error::CoreError;
+use crate::llm_config::{
+    BrokerSettings, ENV_WORKBEE_LLM_BASE_URL, ENV_WORKBEE_LLM_MODEL, LlmConfig,
+};
 use crate::mcp_config::McpConfig;
 
 /// Environment variable overriding `storage.data_dir`.
@@ -44,7 +47,7 @@ pub enum TranscriptsMode {
 
 /// Top-level WorkBee configuration (`~/.config/workbee/config.toml`).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorkbeeConfig {
     pub limits: LimitsConfig,
     pub budgets: BudgetsConfig,
@@ -53,11 +56,13 @@ pub struct WorkbeeConfig {
     pub presets: PresetsConfig,
     pub acp: AcpConfig,
     pub mcp: McpConfig,
+    pub llm: LlmConfig,
+    pub broker: BrokerSettings,
 }
 
 /// Resource and execution ceilings (`[limits]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
     pub max_io_concurrency: usize,
     pub max_exec_concurrency: usize,
@@ -66,6 +71,8 @@ pub struct LimitsConfig {
     pub scout_max_steps: u32,
     pub default_timeout_secs: u64,
     pub max_context_tokens: usize,
+    /// Tokens (input + output) all sessions may spend per UTC day; `None` is unlimited.
+    pub daily_token_budget: Option<u64>,
 }
 
 impl Default for LimitsConfig {
@@ -78,6 +85,7 @@ impl Default for LimitsConfig {
             scout_max_steps: 10,
             default_timeout_secs: 180,
             max_context_tokens: 32_000,
+            daily_token_budget: None,
         }
     }
 }
@@ -119,7 +127,7 @@ impl LimitsConfig {
 
 /// Project rules and explicit skill loading settings (`[rules]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RulesConfig {
     pub rules_file: PathBuf,
     pub rules_max_tokens: usize,
@@ -145,7 +153,7 @@ impl Default for RulesConfig {
 
 /// Storage root and external drive behavior (`[storage]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     pub data_dir: Option<PathBuf>,
     pub on_missing_data_dir: MissingDataDirPolicy,
@@ -166,7 +174,7 @@ impl Default for StorageConfig {
 
 /// Retention and GC limits (`[storage.retention]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RetentionConfig {
     pub transcripts_mode: TranscriptsMode,
     pub transcripts_max_mb: u64,
@@ -193,7 +201,7 @@ impl Default for RetentionConfig {
 ///
 /// Note: `scout` presets are hardcoded and cannot be expanded via configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PresetsConfig {
     pub editor: Vec<String>,
     pub verifier: Vec<String>,
@@ -205,7 +213,7 @@ pub struct PresetsConfig {
 /// starts with. `--default-profile`, `--max-profile`, `--scope-to-cwd`, and `--keep-worktree` (and
 /// their `WORKBEE_*` environment variables) override the matching key for one registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AcpConfig {
     /// Profile a session starts with when the client names none.
     pub default_profile: PolicyProfile,
@@ -215,6 +223,9 @@ pub struct AcpConfig {
     pub scope_to_cwd: bool,
     /// Keep an `editor` worktree after the turn so the caller can review and merge it.
     pub keep_worktree: bool,
+    /// Earlier turns of the same ACP session replayed (prompt + result) into a new turn, so a
+    /// follow-up question has context. `0` makes every turn independent.
+    pub carry_turns: usize,
 }
 
 impl Default for AcpConfig {
@@ -224,6 +235,7 @@ impl Default for AcpConfig {
             max_profile: PolicyProfile::Editor,
             scope_to_cwd: false,
             keep_worktree: false,
+            carry_turns: 3,
         }
     }
 }
@@ -234,6 +246,10 @@ pub struct EnvOverrides {
     pub workbee_data_dir: Option<PathBuf>,
     pub workbee_config: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
+    /// `WORKBEE_LLM_BASE_URL`, folded over `[llm] base_url`.
+    pub llm_base_url: Option<String>,
+    /// `WORKBEE_LLM_MODEL`, folded over `[llm] model`.
+    pub llm_model: Option<String>,
 }
 
 impl EnvOverrides {
@@ -244,12 +260,13 @@ impl EnvOverrides {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
         };
         Self {
-            workbee_data_dir: non_empty(ENV_WORKBEE_DATA_DIR),
-            workbee_config: non_empty(ENV_WORKBEE_CONFIG),
+            workbee_data_dir: non_empty(ENV_WORKBEE_DATA_DIR).map(PathBuf::from),
+            workbee_config: non_empty(ENV_WORKBEE_CONFIG).map(PathBuf::from),
             home_dir: dirs::home_dir(),
+            llm_base_url: non_empty(ENV_WORKBEE_LLM_BASE_URL),
+            llm_model: non_empty(ENV_WORKBEE_LLM_MODEL),
         }
     }
 }
@@ -260,6 +277,24 @@ pub struct LoadedConfig {
     pub config: WorkbeeConfig,
     pub config_path: Option<PathBuf>,
     pub raw_data_dir: PathBuf,
+    /// Environment variables that replaced a value from the file, in a stable order.
+    pub env_overrides: Vec<&'static str>,
+}
+
+impl LoadedConfig {
+    /// Stable hash of everything that changes broker behaviour: the effective configuration
+    /// (after environment overrides) and the resolved data directory.
+    ///
+    /// Clients compare it with `broker_info.configFingerprint` to detect a daemon that was
+    /// started with different settings than their own.
+    pub fn fingerprint(&self) -> String {
+        let value = serde_json::json!({
+            "config": serde_json::to_value(&self.config).unwrap_or_default(),
+            "dataDir": self.raw_data_dir,
+        });
+        let canonical = crate::canonicalize_json(&value).unwrap_or_else(|_| value.to_string());
+        crate::format_blake3_hash(canonical.as_bytes())
+    }
 }
 
 impl WorkbeeConfig {
@@ -288,15 +323,47 @@ impl WorkbeeConfig {
             }
             _ => WorkbeeConfig::default(),
         };
-        config.budgets.validate()?;
-        config.mcp.validate()?;
+        let mut config = config;
+        let mut env_overrides = Vec::new();
+        if let Some(url) = &env.llm_base_url {
+            config.llm.base_url = Some(url.clone());
+            env_overrides.push(ENV_WORKBEE_LLM_BASE_URL);
+        }
+        if let Some(model) = &env.llm_model {
+            config.llm.model = model.clone();
+            env_overrides.push(ENV_WORKBEE_LLM_MODEL);
+        }
+        config.validate()?;
 
         let raw_data_dir = resolve_raw_data_dir(&config, env)?;
+        if env.workbee_data_dir.is_some() {
+            env_overrides.push(ENV_WORKBEE_DATA_DIR);
+        }
         Ok(LoadedConfig {
             config,
             config_path,
             raw_data_dir,
+            env_overrides,
         })
+    }
+
+    /// Checks cross-field rules that the TOML schema cannot express.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.budgets.validate()?;
+        self.mcp.validate()?;
+        self.llm.validate()?;
+        if self.broker.log_level.trim().is_empty() {
+            return Err(CoreError::Config(
+                "[broker].log_level must not be empty".to_string(),
+            ));
+        }
+        if self.limits.daily_token_budget == Some(0) {
+            return Err(CoreError::Config(
+                "[limits].daily_token_budget must be greater than 0 (omit it for no limit)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -371,6 +438,7 @@ mod tests {
                 max_profile: PolicyProfile::Editor,
                 scope_to_cwd: true,
                 keep_worktree: true,
+                ..Default::default()
             }
         );
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
@@ -443,6 +511,7 @@ on_missing_data_dir = "fallback_tmp"
             workbee_data_dir: Some(PathBuf::from("/custom/from-env")),
             workbee_config: Some(custom_cfg.clone()),
             home_dir: Some(home.clone()),
+            ..EnvOverrides::default()
         };
         let loaded1 = WorkbeeConfig::load_with_env(&env1).expect("load1");
         assert_eq!(loaded1.raw_data_dir, PathBuf::from("/custom/from-env"));
@@ -456,6 +525,7 @@ on_missing_data_dir = "fallback_tmp"
             workbee_data_dir: None,
             workbee_config: Some(custom_cfg),
             home_dir: Some(home.clone()),
+            ..EnvOverrides::default()
         };
         let loaded2 = WorkbeeConfig::load_with_env(&env2).expect("load2");
         assert_eq!(
@@ -468,6 +538,7 @@ on_missing_data_dir = "fallback_tmp"
             workbee_data_dir: None,
             workbee_config: None,
             home_dir: Some(home.clone()),
+            ..EnvOverrides::default()
         };
         let loaded3 = WorkbeeConfig::load_with_env(&env3).expect("load3");
         assert_eq!(
@@ -481,6 +552,7 @@ on_missing_data_dir = "fallback_tmp"
             workbee_data_dir: None,
             workbee_config: None,
             home_dir: Some(empty_home.clone()),
+            ..EnvOverrides::default()
         };
         let loaded4 = WorkbeeConfig::load_with_env(&env4).expect("load4");
         assert_eq!(loaded4.raw_data_dir, empty_home.join(".workbee"));
@@ -585,6 +657,7 @@ max_steps = 0
             workbee_data_dir: None,
             workbee_config: Some(config_path),
             home_dir: Some(home),
+            ..EnvOverrides::default()
         };
         let err = WorkbeeConfig::load_with_env(&env).expect_err("zero override must fail");
         assert!(

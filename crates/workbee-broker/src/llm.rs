@@ -5,26 +5,25 @@
 //! environment for each request and is never stored, logged, or included in an error message.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+use workbee_core::{ApiKeySource, ResolvedLlmEndpoint};
 
-/// Environment variable holding the optional LLM API key.
-pub const WORKBEE_LLM_API_KEY_ENV: &str = "WORKBEE_LLM_API_KEY";
-/// Environment variable overriding the OpenAI-compatible base URL.
-pub const WORKBEE_LLM_BASE_URL_ENV: &str = "WORKBEE_LLM_BASE_URL";
-/// Environment variable overriding the default model name.
-pub const WORKBEE_LLM_MODEL_ENV: &str = "WORKBEE_LLM_MODEL";
-/// Base URL used when no override is configured (a local OpenAI-compatible endpoint).
+pub use workbee_core::{DEFAULT_LLM_MODEL, ENV_WORKBEE_LLM_API_KEY as WORKBEE_LLM_API_KEY_ENV};
+
+/// Base URL used by [`LlmClientConfig::default`] (a local OpenAI-compatible endpoint).
 pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
-/// Model used when no override is configured.
-pub const DEFAULT_LLM_MODEL: &str = "workbee-local";
+
+/// Longest `Retry-After` honoured before the next attempt.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Fail-closed client configuration. The key itself is never part of this struct.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,30 +32,36 @@ pub struct LlmClientConfig {
     pub base_url: String,
     /// Model name sent in every request.
     pub model: String,
-    /// Name of the environment variable from which the API key is read.
-    pub api_key_env: String,
+    /// Where the API key is read from on each request.
+    pub api_key: ApiKeySource,
     /// Optional `max_tokens` ceiling sent to the endpoint.
     pub max_tokens: Option<u32>,
     /// Whether a missing API key is a hard error (never silently unauthenticated).
     pub require_api_key: bool,
+    /// TCP/TLS connect timeout.
+    pub connect_timeout: Duration,
+    /// Longest silence tolerated before the response headers or between two chunks.
+    pub stream_idle_timeout: Duration,
+    /// Retries of a request that failed before any byte was streamed.
+    pub max_retries: u32,
+    /// Base delay of the exponential backoff.
+    pub retry_backoff: Duration,
 }
 
 impl Default for LlmClientConfig {
     fn default() -> Self {
         Self {
-            base_url: env::var(WORKBEE_LLM_BASE_URL_ENV)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| DEFAULT_LLM_BASE_URL.to_string()),
-            model: env::var(WORKBEE_LLM_MODEL_ENV)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
-            api_key_env: WORKBEE_LLM_API_KEY_ENV.to_string(),
+            base_url: DEFAULT_LLM_BASE_URL.to_string(),
+            model: DEFAULT_LLM_MODEL.to_string(),
+            api_key: ApiKeySource::Env {
+                name: WORKBEE_LLM_API_KEY_ENV.to_string(),
+            },
             max_tokens: None,
             require_api_key: false,
+            connect_timeout: Duration::from_secs(10),
+            stream_idle_timeout: Duration::from_secs(120),
+            max_retries: 2,
+            retry_backoff: Duration::from_millis(500),
         }
     }
 }
@@ -71,9 +76,24 @@ impl LlmClientConfig {
         }
     }
 
+    /// Builds the client configuration for one endpoint resolved from `[llm]`.
+    pub fn from_resolved(endpoint: &ResolvedLlmEndpoint) -> Self {
+        Self {
+            base_url: endpoint.base_url.clone(),
+            model: endpoint.model.clone(),
+            api_key: endpoint.api_key.clone(),
+            max_tokens: endpoint.max_tokens,
+            require_api_key: endpoint.require_api_key,
+            connect_timeout: Duration::from_secs(endpoint.connect_timeout_secs.max(1)),
+            stream_idle_timeout: Duration::from_secs(endpoint.stream_idle_timeout_secs.max(1)),
+            max_retries: endpoint.max_retries,
+            retry_backoff: Duration::from_millis(endpoint.retry_backoff_ms),
+        }
+    }
+
     /// Overrides the environment variable name used for the API key.
     pub fn with_api_key_env(mut self, name: impl Into<String>) -> Self {
-        self.api_key_env = name.into();
+        self.api_key = ApiKeySource::Env { name: name.into() };
         self
     }
 
@@ -83,55 +103,144 @@ impl LlmClientConfig {
         self
     }
 
-    /// Requires an API key, failing closed when the environment variable is unset.
+    /// Requires an API key, failing closed when none can be read.
     pub fn requiring_api_key(mut self) -> Self {
         self.require_api_key = true;
         self
     }
 
-    fn endpoint(&self) -> Result<String, LlmError> {
+    /// Overrides the retry policy.
+    pub fn with_retries(mut self, max_retries: u32, backoff: Duration) -> Self {
+        self.max_retries = max_retries;
+        self.retry_backoff = backoff;
+        self
+    }
+
+    /// Overrides the stream idle timeout.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    fn base(&self) -> Result<&str, LlmError> {
         let base = self.base_url.trim().trim_end_matches('/');
         if !base.starts_with("http://") && !base.starts_with("https://") {
             return Err(LlmError::InvalidConfig(
                 "baseUrl must start with http:// or https://".to_string(),
             ));
         }
-        Ok(format!("{base}/chat/completions"))
+        Ok(base)
+    }
+
+    fn endpoint(&self) -> Result<String, LlmError> {
+        Ok(format!("{}/chat/completions", self.base()?))
+    }
+
+    fn models_endpoint(&self) -> Result<String, LlmError> {
+        Ok(format!("{}/models", self.base()?))
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        self.retry_backoff
+            .saturating_mul(1u32 << attempt.min(6))
+            .min(MAX_RETRY_AFTER)
     }
 }
 
 /// Supplies the bearer token for one request.
 ///
-/// Production code uses [`EnvApiKeyProvider`], which reads the key from the environment for every
-/// request and never stores it. Tests inject a fixed provider so endpoints can assert the header
-/// without mutating process-wide state.
+/// Production code uses [`SourceApiKeyProvider`], which reads the key from its configured source
+/// for every request and never stores it beyond a short command cache. Tests inject a fixed
+/// provider so endpoints can assert the header without mutating process-wide state.
 pub trait ApiKeyProvider: std::fmt::Debug + Send + Sync {
     /// Returns the API key, or `None` for endpoints that do not authenticate.
     fn api_key(&self) -> Option<String>;
 }
 
-/// Default [`ApiKeyProvider`] reading `<env_var>` on each call.
-#[derive(Debug, Clone)]
-pub struct EnvApiKeyProvider {
-    env_var: String,
+/// How long a key produced by `api_key_command` is reused before the command runs again.
+const COMMAND_KEY_TTL: Duration = Duration::from_secs(300);
+
+/// Default [`ApiKeyProvider`]: reads an [`ApiKeySource`] on each call.
+#[derive(Debug)]
+pub struct SourceApiKeyProvider {
+    source: ApiKeySource,
+    command_cache: Mutex<Option<(Instant, String)>>,
 }
 
-impl EnvApiKeyProvider {
-    /// Reads the key from `env_var`.
-    pub fn new(env_var: impl Into<String>) -> Self {
+impl SourceApiKeyProvider {
+    /// Reads keys from `source`.
+    pub fn new(source: ApiKeySource) -> Self {
         Self {
-            env_var: env_var.into(),
+            source,
+            command_cache: Mutex::new(None),
+        }
+    }
+
+    /// Reads keys from the environment variable `name`.
+    pub fn env(name: impl Into<String>) -> Self {
+        Self::new(ApiKeySource::Env { name: name.into() })
+    }
+
+    fn read_file(path: &PathBuf) -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        first_line(&raw)
+    }
+
+    fn run_command(&self, argv: &[String]) -> Option<String> {
+        if let Ok(cache) = self.command_cache.lock()
+            && let Some((at, key)) = cache.as_ref()
+            && at.elapsed() < COMMAND_KEY_TTL
+        {
+            return Some(key.clone());
+        }
+        let (program, args) = argv.split_first()?;
+        let output = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let key = first_line(&String::from_utf8_lossy(&output.stdout))?;
+        if let Ok(mut cache) = self.command_cache.lock() {
+            *cache = Some((Instant::now(), key.clone()));
+        }
+        Some(key)
+    }
+}
+
+fn first_line(raw: &str) -> Option<String> {
+    raw.lines()
+        .next()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+}
+
+impl ApiKeyProvider for SourceApiKeyProvider {
+    fn api_key(&self) -> Option<String> {
+        match &self.source {
+            ApiKeySource::Env { name } => std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            ApiKeySource::File { path } => Self::read_file(path),
+            ApiKeySource::Command { argv } => self.run_command(argv),
         }
     }
 }
 
-impl ApiKeyProvider for EnvApiKeyProvider {
-    fn api_key(&self) -> Option<String> {
-        env::var(&self.env_var)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
+/// Result of [`LlmClient::probe`]: whether the endpoint answered and knows the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeReport {
+    /// Whether an API key was found for the configured source.
+    pub key_found: bool,
+    /// Model ids listed by `GET /models` (empty when the endpoint does not list models).
+    pub models: Vec<String>,
+    /// `Some(true/false)` when the list was available; `None` when it was not.
+    pub model_listed: Option<bool>,
 }
 
 /// Errors raised while talking to the LLM endpoint. Never contains request headers or API keys.
@@ -140,9 +249,12 @@ pub enum LlmError {
     /// Invalid client configuration.
     #[error("invalid LLM configuration: {0}")]
     InvalidConfig(String),
-    /// The configured environment variable did not contain an API key.
-    #[error("missing LLM API key in environment variable {0}")]
+    /// The configured key source did not produce an API key.
+    #[error("missing LLM API key ({0})")]
     MissingApiKey(String),
+    /// No byte arrived within the stream idle timeout.
+    #[error("LLM endpoint was silent for {0:?}")]
+    IdleTimeout(Duration),
     /// Transport error with a stable, secret-free message.
     #[error("LLM request failed: {0}")]
     Transport(String),
@@ -256,9 +368,9 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    /// Builds a client whose key comes from `config.api_key_env` at request time.
+    /// Builds a client whose key comes from `config.api_key` at request time.
     pub fn new(config: LlmClientConfig) -> Result<Self, LlmError> {
-        let keys = Arc::new(EnvApiKeyProvider::new(config.api_key_env.clone()));
+        let keys = Arc::new(SourceApiKeyProvider::new(config.api_key.clone()));
         Self::with_api_key_provider(config, keys)
     }
 
@@ -270,6 +382,7 @@ impl LlmClient {
         config.endpoint()?;
         let http = reqwest::Client::builder()
             .tls_backend_rustls()
+            .connect_timeout(config.connect_timeout)
             .build()
             .map_err(|err| LlmError::Transport(err.to_string()))?;
         Ok(Self { config, keys, http })
@@ -280,7 +393,58 @@ impl LlmClient {
         &self.config
     }
 
+    fn bearer(&self) -> Result<Option<String>, LlmError> {
+        match self.keys.api_key() {
+            Some(key) => Ok(Some(key)),
+            None if self.config.require_api_key => {
+                Err(LlmError::MissingApiKey(self.config.api_key.describe()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Checks the endpoint without spending tokens: reads the key and lists `GET /models`.
+    ///
+    /// A non-success status is an error; an endpoint that answers but does not return an
+    /// OpenAI-style list reports `model_listed: None`.
+    pub async fn probe(&self) -> Result<ProbeReport, LlmError> {
+        let key = self.keys.api_key();
+        if key.is_none() && self.config.require_api_key {
+            return Err(LlmError::MissingApiKey(self.config.api_key.describe()));
+        }
+        let mut request = self.http.get(self.config.models_endpoint()?);
+        if let Some(key) = &key {
+            request = request.header(AUTHORIZATION, header_value(&format!("Bearer {key}"))?);
+        }
+        let response = tokio::time::timeout(self.config.stream_idle_timeout, request.send())
+            .await
+            .map_err(|_| LlmError::IdleTimeout(self.config.stream_idle_timeout))?
+            .map_err(|err| LlmError::Transport(transport_message(err)))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(LlmError::HttpStatus(status.as_u16()));
+        }
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        let models: Option<Vec<String>> = body.get("data").and_then(Value::as_array).map(|data| {
+            data.iter()
+                .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        });
+        let model_listed = models
+            .as_ref()
+            .map(|list| list.iter().any(|id| id == &self.config.model));
+        Ok(ProbeReport {
+            key_found: key.is_some(),
+            models: models.unwrap_or_default(),
+            model_listed,
+        })
+    }
+
     /// Streams one completion. Cancellation drops the HTTP stream immediately.
+    ///
+    /// Transport errors, timeouts and HTTP 408/409/429/5xx are retried with exponential backoff
+    /// (honouring `Retry-After`) as long as no byte of the body was consumed, so a retry never
+    /// duplicates streamed output.
     pub async fn stream_chat(
         &self,
         messages: &[ChatMessage],
@@ -291,13 +455,7 @@ impl LlmClient {
             return Err(LlmError::Cancelled);
         }
         let endpoint = self.config.endpoint()?;
-        let api_key = match self.keys.api_key() {
-            Some(key) => key,
-            None if self.config.require_api_key => {
-                return Err(LlmError::MissingApiKey(self.config.api_key_env.clone()));
-            }
-            None => String::new(),
-        };
+        let api_key = self.bearer()?;
 
         let tools: Vec<Value> = tools
             .iter()
@@ -321,22 +479,48 @@ impl LlmClient {
             max_tokens: self.config.max_tokens,
         };
 
-        let mut request = self
-            .http
-            .post(endpoint)
-            .header(CONTENT_TYPE, "application/json");
-        if !api_key.is_empty() {
-            request = request.header(AUTHORIZATION, header_value(&format!("Bearer {api_key}"))?);
-        }
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| LlmError::Transport(err.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(LlmError::HttpStatus(status.as_u16()));
-        }
+        let mut attempt = 0u32;
+        let response = loop {
+            let mut request = self
+                .http
+                .post(&endpoint)
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(key) = &api_key {
+                request = request.header(AUTHORIZATION, header_value(&format!("Bearer {key}"))?);
+            }
+            let sent = tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                sent = tokio::time::timeout(self.config.stream_idle_timeout, request.json(&body).send()) => sent,
+            };
+            let (error, retry_after) = match sent {
+                Err(_) => (LlmError::IdleTimeout(self.config.stream_idle_timeout), None),
+                Ok(Err(err)) => (LlmError::Transport(transport_message(err)), None),
+                Ok(Ok(response)) if response.status().is_success() => break response,
+                Ok(Ok(response)) => {
+                    let status = response.status().as_u16();
+                    let retry_after = response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+                    if !is_retryable_status(status) {
+                        return Err(LlmError::HttpStatus(status));
+                    }
+                    (LlmError::HttpStatus(status), retry_after)
+                }
+            };
+            if attempt >= self.config.max_retries {
+                return Err(error);
+            }
+            let delay = retry_after.unwrap_or_else(|| self.config.backoff(attempt));
+            tracing::warn!(attempt = attempt + 1, ?delay, error = %error, "retrying LLM request");
+            attempt += 1;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                () = tokio::time::sleep(delay) => {}
+            }
+        };
 
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
@@ -345,12 +529,14 @@ impl LlmClient {
         loop {
             let item = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                item = stream.next() => item,
+                item = tokio::time::timeout(self.config.stream_idle_timeout, stream.next()) => {
+                    item.map_err(|_| LlmError::IdleTimeout(self.config.stream_idle_timeout))?
+                }
             };
             let Some(item) = item else {
                 break;
             };
-            let chunk = item.map_err(|err| LlmError::Transport(err.to_string()))?;
+            let chunk = item.map_err(|err| LlmError::Transport(transport_message(err)))?;
             buffer.extend_from_slice(&chunk);
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                 let raw: Vec<u8> = buffer.drain(..=position).collect();
@@ -373,6 +559,16 @@ impl LlmClient {
         }
         Ok(state.finish())
     }
+}
+
+/// HTTP statuses worth another attempt: timeouts, conflicts, rate limits and server errors.
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429) || (500..=599).contains(&status)
+}
+
+/// Transport error text without the request URL, which may carry credentials in userinfo.
+fn transport_message(err: reqwest::Error) -> String {
+    err.without_url().to_string()
 }
 
 fn header_value(raw: &str) -> Result<reqwest::header::HeaderValue, LlmError> {
@@ -669,6 +865,10 @@ mod tests {
         let config = LlmClientConfig::new("http://127.0.0.1:1234/v1/", "mock")
             .with_api_key_env("WORKBEE_TEST_LLM_KEY");
         assert_eq!(
+            config.models_endpoint().expect("models"),
+            "http://127.0.0.1:1234/v1/models"
+        );
+        assert_eq!(
             config.endpoint().expect("endpoint"),
             "http://127.0.0.1:1234/v1/chat/completions"
         );
@@ -733,5 +933,164 @@ mod tests {
         assert_eq!(details_completion.usage.cache_read, 50);
         assert_eq!(details_completion.usage.cache_write, 25);
         assert_eq!(details_completion.usage.output, 30);
+    }
+
+    /// Minimal HTTP/1.1 server answering each connection with the next canned response.
+    async fn scripted_server(
+        responses: Vec<String>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut seen = Vec::new();
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if seen.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                if response == "HANG" {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    fn sse_ok(text: &str) -> String {
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn status_only(code: u16, extra: &str) -> String {
+        format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n{extra}\r\n")
+    }
+
+    #[derive(Debug)]
+    struct NoKey;
+    impl ApiKeyProvider for NoKey {
+        fn api_key(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn client(base: &str, retries: u32) -> LlmClient {
+        let config = LlmClientConfig::new(base, "mock")
+            .with_retries(retries, Duration::from_millis(10))
+            .with_stream_idle_timeout(Duration::from_millis(300));
+        LlmClient::with_api_key_provider(config, Arc::new(NoKey)).expect("client")
+    }
+
+    fn user() -> Vec<ChatMessage> {
+        vec![ChatMessage::User {
+            content: "hi".to_string(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn rate_limits_and_server_errors_are_retried_until_success() {
+        let (base, hits) = scripted_server(vec![
+            status_only(429, "retry-after: 0\r\n"),
+            status_only(503, ""),
+            sse_ok("done"),
+        ])
+        .await;
+        let completion = client(&base, 2)
+            .stream_chat(&user(), &[], &CancellationToken::new())
+            .await
+            .expect("third attempt succeeds");
+        assert_eq!(completion.content, "done");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn client_errors_fail_fast_and_retries_are_bounded() {
+        let (base, hits) = scripted_server(vec![status_only(401, "")]).await;
+        let err = client(&base, 3)
+            .stream_chat(&user(), &[], &CancellationToken::new())
+            .await
+            .expect_err("401 is not retried");
+        assert!(matches!(err, LlmError::HttpStatus(401)), "{err:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (base, hits) = scripted_server(vec![status_only(500, ""), status_only(500, "")]).await;
+        let err = client(&base, 1)
+            .stream_chat(&user(), &[], &CancellationToken::new())
+            .await
+            .expect_err("retries exhausted");
+        assert!(matches!(err, LlmError::HttpStatus(500)), "{err:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_silent_endpoint_hits_the_idle_timeout() {
+        let (base, _hits) = scripted_server(vec!["HANG".to_string()]).await;
+        let started = Instant::now();
+        let err = client(&base, 0)
+            .stream_chat(&user(), &[], &CancellationToken::new())
+            .await
+            .expect_err("silent endpoint");
+        assert!(matches!(err, LlmError::IdleTimeout(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn key_sources_read_files_and_commands_without_storing_them_in_config() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let file = tmp.path().join("key");
+        std::fs::write(&file, "sk-file\nignored\n").expect("write");
+        let from_file = SourceApiKeyProvider::new(ApiKeySource::File { path: file });
+        assert_eq!(from_file.api_key().as_deref(), Some("sk-file"));
+
+        let from_command = SourceApiKeyProvider::new(ApiKeySource::Command {
+            argv: vec!["/bin/echo".to_string(), "sk-command".to_string()],
+        });
+        assert_eq!(from_command.api_key().as_deref(), Some("sk-command"));
+
+        let missing = SourceApiKeyProvider::new(ApiKeySource::File {
+            path: tmp.path().join("absent"),
+        });
+        assert_eq!(missing.api_key(), None);
+        assert_eq!(
+            ApiKeySource::Command {
+                argv: vec!["security".to_string(), "secret".to_string()]
+            }
+            .describe(),
+            "command:security"
+        );
     }
 }

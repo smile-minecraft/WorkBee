@@ -197,6 +197,9 @@ pub(crate) struct SessionRecord {
     pub(crate) cancel: CancellationToken,
     pub(crate) task: Option<JoinHandle<()>>,
     pub(crate) repo_root: std::path::PathBuf,
+    pub(crate) caller: Option<crate::protocol::CallerInfo>,
+    pub(crate) prompt_preview: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 impl SessionRecord {
@@ -234,6 +237,9 @@ impl SessionRecord {
             cancel,
             task: None,
             repo_root,
+            caller: None,
+            prompt_preview: None,
+            model: None,
         }
     }
 
@@ -281,6 +287,10 @@ impl SessionRecord {
             completed_commit: self.completed_commit.clone(),
             tags: self.tags.clone(),
             summary: self.summary.clone(),
+            caller: self.caller.clone(),
+            repo_root: Some(self.repo_root.clone()),
+            prompt_preview: self.prompt_preview.clone(),
+            model: self.model.clone(),
             telemetry_summary: self.is_finished().then(|| self.telemetry_summary()),
             cancel_requested: self.cancel_requested,
         }
@@ -306,6 +316,19 @@ impl SessionRecord {
             .as_deref()
             .and_then(|path| crate::worktree::completed_commit(path, self.base_commit.as_deref()));
     }
+}
+
+/// First non-empty line of a prompt, cut to `max_chars` characters, for operator views.
+pub fn prompt_preview(prompt: &str, max_chars: usize) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("<!--"))?;
+    let mut preview: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        preview.push('…');
+    }
+    Some(preview)
 }
 
 /// Clamps a [`SpawnTask`] into [`EffectiveLimits`] using the configured ceilings.
@@ -388,6 +411,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: Tags::new(),
+            caller: None,
         }
     }
 

@@ -53,6 +53,16 @@ impl RuntimeContext {
         self.loaded.config_path.as_deref()
     }
 
+    /// Environment variables that replaced a value from `config.toml`.
+    pub fn env_overrides(&self) -> &[&'static str] {
+        &self.loaded.env_overrides
+    }
+
+    /// Fingerprint of the effective configuration (see [`LoadedConfig::fingerprint`]).
+    pub fn fingerprint(&self) -> String {
+        self.loaded.fingerprint()
+    }
+
     /// Returns the validated storage layout.
     pub fn layout(&self) -> &StorageLayout {
         &self.layout
@@ -65,7 +75,9 @@ impl RuntimeContext {
 
     /// Builds a launcher whose spawner re-executes this executable as `workbee --broker`.
     pub fn launcher(&self) -> io::Result<BrokerLauncher> {
-        Ok(BrokerLauncher::new(self.runtime()).with_spawner(self_spawner()?))
+        Ok(BrokerLauncher::new(self.runtime())
+            .with_spawner(self_spawner()?)
+            .with_expected_fingerprint(self.fingerprint()))
     }
 }
 
@@ -133,6 +145,7 @@ mod tests {
             config: config.clone(),
             config_path: Some(tmp.path().join("config.toml")),
             raw_data_dir: layout.data_dir().to_path_buf(),
+            env_overrides: Vec::new(),
         };
         let context = RuntimeContext::from_parts(loaded, layout.clone());
         assert_eq!(context.config(), &config);

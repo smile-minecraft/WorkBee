@@ -69,7 +69,7 @@ pub struct BudgetLimits {
 /// Unset fields keep their built-in value. Set fields are clamped to the `[limits]` ceiling, and
 /// `0` is rejected while loading configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BudgetOverride {
     pub max_steps: Option<u32>,
     pub timeout_secs: Option<u64>,
@@ -93,7 +93,7 @@ impl BudgetOverride {
 
 /// Per-budget overrides (`[budgets]`). Defaults to all-empty.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BudgetsConfig {
     pub quick: BudgetOverride,
     pub standard: BudgetOverride,

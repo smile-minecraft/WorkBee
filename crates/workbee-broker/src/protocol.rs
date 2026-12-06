@@ -43,6 +43,10 @@ pub mod method {
     pub const SUBSCRIBE_EVENTS: &str = "subscribe_events";
     /// Read-only broker and host capacity snapshot.
     pub const BROKER_INFO: &str = "broker_info";
+    /// Every retained session, for operator views (`workbee status`, `workbee ps`).
+    pub const LIST_SESSIONS: &str = "list_sessions";
+    /// Stop the daemon. Refused while sessions are active unless `force` is set.
+    pub const SHUTDOWN: &str = "shutdown";
 }
 
 /// Stable protocol error codes reported to IPC peers.
@@ -61,6 +65,8 @@ pub mod error_code {
     pub const RUNNER_PANIC: &str = "runner_panic";
     pub const WORKTREE: &str = "worktree_error";
     pub const POLICY_DENIED: &str = "policy_denied";
+    pub const BUDGET_EXHAUSTED: &str = "budget_exhausted";
+    pub const SESSIONS_ACTIVE: &str = "sessions_active";
     pub const INTERNAL: &str = "internal_error";
 }
 
@@ -128,6 +134,10 @@ pub enum RequestBody {
     SubscribeEvents(SubscribeEventsParams),
     /// [`method::BROKER_INFO`]
     BrokerInfo(BrokerInfoParams),
+    /// [`method::LIST_SESSIONS`]
+    ListSessions(ListSessionsParams),
+    /// [`method::SHUTDOWN`]
+    Shutdown(ShutdownParams),
 }
 
 impl RequestBody {
@@ -139,6 +149,8 @@ impl RequestBody {
             Self::CancelSession(_) => method::CANCEL_SESSION,
             Self::SubscribeEvents(_) => method::SUBSCRIBE_EVENTS,
             Self::BrokerInfo(_) => method::BROKER_INFO,
+            Self::ListSessions(_) => method::LIST_SESSIONS,
+            Self::Shutdown(_) => method::SHUTDOWN,
         }
     }
 
@@ -150,6 +162,8 @@ impl RequestBody {
             Self::CancelSession(params) => serde_json::to_value(params)?,
             Self::SubscribeEvents(params) => serde_json::to_value(params)?,
             Self::BrokerInfo(params) => serde_json::to_value(params)?,
+            Self::ListSessions(params) => serde_json::to_value(params)?,
+            Self::Shutdown(params) => serde_json::to_value(params)?,
         };
         Ok(value)
     }
@@ -182,6 +196,14 @@ impl RequestBody {
                     BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
                 })?)
             }
+            method::LIST_SESSIONS => {
+                Self::ListSessions(serde_json::from_value(params).map_err(|err| {
+                    BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+                })?)
+            }
+            method::SHUTDOWN => Self::Shutdown(serde_json::from_value(params).map_err(|err| {
+                BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
+            })?),
             other => {
                 return Err(BrokerError::Protocol(format!("unknown method '{other}'")));
             }
@@ -429,6 +451,65 @@ pub struct SpawnTask {
     /// Opaque orchestration tags forwarded verbatim to telemetry and `bee_status`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
+    /// Who asked for this session. Filled by the ACP agent, the MCP server or the CLI, never by
+    /// the model, so operators can see which orchestrator a bee works for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerInfo>,
+}
+
+/// Protocol face a session was requested through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerKind {
+    /// ACP v1 agent (`workbee`), e.g. T3 Code.
+    Acp,
+    /// Orchestrator MCP server (`workbee mcp`), e.g. Claude Code or Codex.
+    Mcp,
+    /// Operator command line (`workbee run`).
+    Cli,
+}
+
+/// Identity of the client that spawned a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallerInfo {
+    /// Protocol face used.
+    pub kind: CallerKind,
+    /// Name the client announced in its protocol handshake (`clientInfo.name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    /// Version the client announced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    /// Process id of the `workbee` client process (ACP agent or MCP server).
+    pub pid: u32,
+    /// Process that launched that client (the orchestrator itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    /// Executable name of [`Self::parent_pid`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_name: Option<String>,
+    /// Optional free-form label the orchestrator chose (`caller` in `bee_spawn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl CallerInfo {
+    /// Human-readable name: label, else client name, else parent process, else the face.
+    pub fn display_name(&self) -> String {
+        self.label
+            .clone()
+            .or_else(|| self.client_name.clone())
+            .or_else(|| self.parent_name.clone())
+            .unwrap_or_else(|| {
+                match self.kind {
+                    CallerKind::Acp => "acp client",
+                    CallerKind::Mcp => "mcp client",
+                    CallerKind::Cli => "workbee run",
+                }
+                .to_string()
+            })
+    }
 }
 
 /// Result of [`method::SPAWN_SESSION`].
@@ -564,6 +645,18 @@ pub struct SessionStatus {
     /// Condensed final answer from the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Who spawned the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerInfo>,
+    /// Repository the session works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<PathBuf>,
+    /// First line of the task prompt, shortened, so operator views can say what a bee is doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
+    /// Model the session talks to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Condensed telemetry for the caller instead of raw logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_summary: Option<SessionTelemetrySummary>,
@@ -765,6 +858,90 @@ pub struct BrokerInfoResult {
     pub idle_timeout_secs: Option<u64>,
     /// Broker start timestamp.
     pub started_at: DateTime<Utc>,
+    /// `workbee` version of the daemon.
+    #[serde(default)]
+    pub version: String,
+    /// Fingerprint of the effective configuration the daemon loaded (see
+    /// `LoadedConfig::fingerprint`). Clients compare it with their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
+    /// Endpoint summary; `None` when no `[llm]` endpoint is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmInfo>,
+    /// Daemon log file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<PathBuf>,
+    /// Tokens spent today (UTC) and the configured daily budget.
+    #[serde(default)]
+    pub daily_tokens: DailyTokens,
+}
+
+/// Secret-free view of the configured endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmInfo {
+    /// Endpoint per profile; profiles without an endpoint are omitted.
+    pub endpoints: Vec<LlmEndpointInfo>,
+}
+
+/// One profile's endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmEndpointInfo {
+    pub profile: PolicyProfile,
+    pub base_url: String,
+    pub model: String,
+    /// Key source description (`env:NAME`, `file:/path`, `command:prog`), never the key.
+    pub api_key: String,
+}
+
+/// Daily token accounting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTokens {
+    /// Input + output tokens of sessions finished today (UTC).
+    pub used: u64,
+    /// `[limits] daily_token_budget`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u64>,
+}
+
+/// Parameters of [`method::LIST_SESSIONS`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsParams {
+    /// Also return finished sessions still retained in memory.
+    #[serde(default)]
+    pub include_finished: bool,
+}
+
+/// Result of [`method::LIST_SESSIONS`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsResult {
+    /// Sessions ordered by admission time.
+    pub sessions: Vec<SessionStatus>,
+    /// Live scheduler state.
+    pub queue: QueueStatus,
+}
+
+/// Parameters of [`method::SHUTDOWN`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownParams {
+    /// Cancel active sessions instead of refusing.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of [`method::SHUTDOWN`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownResult {
+    /// Daemon process id that is stopping.
+    pub pid: u32,
+    /// Sessions cancelled because `force` was set.
+    pub cancelled: Vec<String>,
 }
 
 /// Preset allowlist of one profile, as reported by [`method::BROKER_INFO`].
@@ -899,6 +1076,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: Tags::new(),
+            caller: None,
         }
     }
 
@@ -977,6 +1155,10 @@ mod tests {
             summary: None,
             telemetry_summary: None,
             cancel_requested: false,
+            caller: None,
+            repo_root: None,
+            prompt_preview: None,
+            model: None,
         };
         let frame = EventFrame::new(Event::SessionUpdate(Box::new(status)));
         let line = serde_json::to_string(&frame).expect("serialize event");

@@ -219,6 +219,16 @@ impl StorageLayout {
         self.transcripts_dir().join(format!("{session_id}.jsonl"))
     }
 
+    /// Returns `<data_dir>/logs`.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// Returns `<data_dir>/logs/broker.log`.
+    pub fn broker_log_path(&self) -> PathBuf {
+        self.logs_dir().join("broker.log")
+    }
+
     /// Returns `<data_dir>/telemetry.jsonl`.
     pub fn telemetry_path(&self) -> PathBuf {
         self.data_dir.join("telemetry.jsonl")
@@ -236,13 +246,15 @@ impl StorageLayout {
         PathBuf::from(format!("/tmp/workbee-{uid}"))
     }
 
-    /// Creates the standard subdirectories (`worktrees/`, `spills/`, `transcripts/`) under `data_dir`.
+    /// Creates the standard subdirectories (`worktrees/`, `spills/`, `transcripts/`, `logs/`)
+    /// under `data_dir`.
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         for dir in [
             self.data_dir.clone(),
             self.worktrees_dir(),
             self.spills_dir(),
             self.transcripts_dir(),
+            self.logs_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io { path: dir, source })?;
         }

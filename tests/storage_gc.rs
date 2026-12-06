@@ -53,6 +53,7 @@ on_missing_data_dir = "fail"
         workbee_data_dir: None,
         workbee_config: None,
         home_dir: Some(home.clone()),
+        ..EnvOverrides::default()
     })
     .expect("load config");
     assert_eq!(
@@ -93,6 +94,7 @@ on_missing_data_dir = "fail"
         workbee_data_dir: Some(env_dir.clone()),
         workbee_config: None,
         home_dir: Some(home),
+        ..EnvOverrides::default()
     })
     .expect("load env");
     assert_eq!(loaded_env.raw_data_dir, env_dir);

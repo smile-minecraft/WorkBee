@@ -88,27 +88,36 @@ impl OrchestratorMcpServer {
             .map_err(McpServerError::from)
     }
 
-    async fn handle_spawn(&self, input: BeeSpawnInput) -> Result<CallToolResult, McpServerError> {
+    async fn handle_spawn(
+        &self,
+        input: BeeSpawnInput,
+        client: Option<&rmcp::model::Implementation>,
+    ) -> Result<CallToolResult, McpServerError> {
         // Validate and clamp the entire batch before touching the broker so an invalid entry
         // never leaves partially spawned orphan sessions.
+        let label = crate::ceiling::validate_caller_label(input.caller)?;
+        let caller = workbee_broker::local_caller(
+            workbee_broker::protocol::CallerKind::Mcp,
+            client.map(|info| info.name.clone()),
+            client.map(|info| info.version.clone()),
+            label,
+        );
         let validated = validate_spawn_batch(input.tasks, &self.config)?;
 
-        let mut client = self.connect_broker().await?;
+        let mut broker = self.connect_broker().await?;
         let mut items: Vec<BeeSpawnItem> = Vec::with_capacity(validated.len());
         for entry in validated {
             let project_id = entry.spawn_task.project_id.clone();
             let tags = entry.spawn_task.tags.clone();
-            let admitted = client
-                .spawn_session(SpawnSessionParams {
-                    task: entry.spawn_task,
-                })
-                .await;
+            let mut task = entry.spawn_task;
+            task.caller = Some(caller.clone());
+            let admitted = broker.spawn_session(SpawnSessionParams { task }).await;
             let receipt = match admitted {
                 Ok(receipt) => receipt,
                 Err(err) => {
                     // The broker can still refuse an entry (worktree creation, full session
                     // table). Keep the batch all-or-nothing by tearing down what it admitted.
-                    rollback_spawned(&mut client, &items).await;
+                    rollback_spawned(&mut broker, &items).await;
                     return Err(err.into());
                 }
             };
@@ -181,7 +190,7 @@ impl ServerHandler for OrchestratorMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tool_name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
@@ -189,7 +198,9 @@ impl ServerHandler for OrchestratorMcpServer {
         let result = match tool_name {
             name if name == ORCHESTRATOR_TOOLS[0] => {
                 let input: BeeSpawnInput = parse_args(tool_name, args)?;
-                self.handle_spawn(input).await
+                let peer = context.peer.peer_info();
+                self.handle_spawn(input, peer.as_deref().map(|info| &info.client_info))
+                    .await
             }
             name if name == ORCHESTRATOR_TOOLS[1] => {
                 let input: BeeStatusInput = parse_args(tool_name, args)?;

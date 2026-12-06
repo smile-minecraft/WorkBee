@@ -13,13 +13,13 @@ mod context;
 mod doctor;
 mod gc;
 mod init;
+mod logging;
 mod serve;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use tracing_subscriber::EnvFilter;
 use workbee_acp::AcpOverrides;
 use workbee_core::PolicyProfile;
 
@@ -144,16 +144,13 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    // Logs must never share stdout with ACP or MCP JSON-RPC frames.
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
     if cli.broker {
+        // The daemon opens `<data_dir>/logs/broker.log` once it knows the data directory.
         return run_async(broker_daemon::run());
     }
+    // Logs must never share stdout with ACP or MCP JSON-RPC frames.
+    logging::init_stderr();
 
     match cli.command {
         None => run_async(serve::run_acp(cli.acp_overrides())),
@@ -227,6 +224,7 @@ mod tests {
             max_profile: PolicyProfile::Editor,
             scope_to_cwd: true,
             keep_worktree: true,
+            ..Default::default()
         };
         let from_config = resolve(&["workbee"], &config).expect("defaults");
         assert_eq!(from_config.default_profile(), PolicyProfile::Editor);
