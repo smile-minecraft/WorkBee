@@ -1311,5 +1311,4 @@ async fn edit_file_and_read_spill_enforce_profile_scope_and_traversal_rules() {
         .expect("in-scope editFile must succeed");
     assert_eq!(ok.host_calls, 1);
     assert_eq!(editor_host.call_count(), 1);
->>>>>>> 53ef46d (fix: harden core harness reliability, editing, compaction, spill reading, and search)
 }

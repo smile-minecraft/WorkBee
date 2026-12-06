@@ -1514,6 +1514,14 @@ struct BrokerHostTools {
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
 }
 
+/// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
+/// fallback walker) from "the query is not a valid regex" (retry once with `--fixed-strings`).
+enum RgSearchOutcome {
+    Hits(Vec<Value>),
+    NotFound,
+    RegexError,
+}
+
 impl BrokerHostTools {
     fn cache_key(
         &self,
@@ -1587,12 +1595,14 @@ impl BrokerHostTools {
         glob: Option<&str>,
         max_results: usize,
         fixed_strings: bool,
-    ) -> Result<Option<Vec<Value>>, CodeModeError> {
+    ) -> Result<RgSearchOutcome, CodeModeError> {
         let mut cmd = tokio::process::Command::new("rg");
         cmd.arg("--json")
             .arg("--ignore-case")
             .arg("--no-heading")
-            .arg("--color=never");
+            .arg("--color=never")
+            .arg("--max-filesize")
+            .arg("2M");
         if fixed_strings {
             cmd.arg("--fixed-strings");
         }
@@ -1609,7 +1619,9 @@ impl BrokerHostTools {
 
         let child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RgSearchOutcome::NotFound);
+            }
             Err(err) => {
                 return Err(CodeModeError::HostToolError {
                     tool: "tools.searchText".to_string(),
@@ -1639,9 +1651,24 @@ impl BrokerHostTools {
             },
         };
 
-        // Exit code 2 with regex syntax error -> signal caller to retry with `--fixed-strings`.
-        if output.status.code() == Some(2) && !fixed_strings {
-            return Ok(None);
+        // Exit code 2 with a regex syntax error -> signal caller to retry with `--fixed-strings`.
+        // Any other non-0/1 exit (e.g. an invalid glob on the fixed-strings retry) is a real
+        // failure, reported explicitly instead of silently looking like "no matches".
+        let exit = output.status.code();
+        if exit == Some(2) && !fixed_strings {
+            return Ok(RgSearchOutcome::RegexError);
+        }
+        if !matches!(exit, Some(0) | Some(1)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: if detail.is_empty() {
+                    format!("rg exited with status {}", output.status)
+                } else {
+                    format!("rg failed with status {}: {detail}", output.status)
+                },
+            });
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1687,7 +1714,7 @@ impl BrokerHostTools {
                 "text": text,
             }));
         }
-        Ok(Some(hits))
+        Ok(RgSearchOutcome::Hits(hits))
     }
 
     async fn write_file_atomic(&self, path: &Path, content: &str) -> Result<(), CodeModeError> {
@@ -1699,8 +1726,12 @@ impl BrokerHostTools {
                 })
             })?;
         }
+        // Unique temp suffix (pid + a process-wide sequence) so concurrent writes to the same
+        // target never share a `.workbee-tmp` path and stomp each other's staging file.
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
-        temp_name.push(".workbee-tmp");
+        temp_name.push(format!(".workbee-tmp-{}-{seq}", std::process::id()));
         let temp = path.with_file_name(temp_name);
         tokio::fs::write(&temp, content.as_bytes())
             .await
@@ -1710,12 +1741,14 @@ impl BrokerHostTools {
                     source,
                 })
             })?;
-        tokio::fs::rename(&temp, path).await.map_err(|source| {
-            CodeModeError::Core(workbee_core::CoreError::Io {
+        if let Err(source) = tokio::fs::rename(&temp, path).await {
+            // Best-effort cleanup so a failed rename never leaves staging files behind.
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(CodeModeError::Core(workbee_core::CoreError::Io {
                 path: path.to_path_buf(),
                 source,
-            })
-        })?;
+            }));
+        }
         self.invalidate_after_write();
         Ok(())
     }
@@ -1789,17 +1822,18 @@ impl HostTools for BrokerHostTools {
                 .search_text_with_rg(&root, &req.query, req.glob.as_deref(), max_results, false)
                 .await?
             {
-                Some(hits) => Some(hits),
-                None => {
-                    self.search_text_with_rg(
-                        &root,
-                        &req.query,
-                        req.glob.as_deref(),
-                        max_results,
-                        true,
-                    )
+                RgSearchOutcome::Hits(hits) => Some(hits),
+                // `rg` missing: skip the fixed-strings retry (it would spawn `rg` again only
+                // to fail identically) and go straight to the Rust fallback below.
+                RgSearchOutcome::NotFound => None,
+                RgSearchOutcome::RegexError => match self
+                    .search_text_with_rg(&root, &req.query, req.glob.as_deref(), max_results, true)
                     .await?
-                }
+                {
+                    RgSearchOutcome::Hits(hits) => Some(hits),
+                    // Unreachable in practice (same binary just ran); fall back defensively.
+                    RgSearchOutcome::NotFound | RgSearchOutcome::RegexError => None,
+                },
             };
 
             let hits = if let Some(hits) = rg_hits {
@@ -1975,17 +2009,18 @@ impl HostTools for BrokerHostTools {
                 });
             }
             let candidate = self.spills_dir.join(id);
-            let canonical_root = std::fs::canonicalize(&self.spills_dir).map_err(|_| {
+            let canonical_root = tokio::fs::canonicalize(&self.spills_dir)
+                .await
+                .map_err(|_| CodeModeError::HostToolError {
+                    tool: "tools.readSpill".to_string(),
+                    message: format!("spill '{id}' not found"),
+                })?;
+            let canonical_file = tokio::fs::canonicalize(&candidate).await.map_err(|_| {
                 CodeModeError::HostToolError {
                     tool: "tools.readSpill".to_string(),
                     message: format!("spill '{id}' not found"),
                 }
             })?;
-            let canonical_file =
-                std::fs::canonicalize(&candidate).map_err(|_| CodeModeError::HostToolError {
-                    tool: "tools.readSpill".to_string(),
-                    message: format!("spill '{id}' not found"),
-                })?;
             if !canonical_file.starts_with(&canonical_root) {
                 return Err(CodeModeError::PolicyDenied {
                     tool: "tools.readSpill".to_string(),
@@ -2008,9 +2043,18 @@ impl HostTools for BrokerHostTools {
                 .end_line
                 .unwrap_or_else(|| start.saturating_add(MAX_SPILL_READ_LINES - 1))
                 .max(start);
-            let end = requested_end
-                .min(start.saturating_add(MAX_SPILL_READ_LINES - 1))
-                .min(total_lines.max(1));
+            // Clamp to what actually exists: an empty spill reports `endLine: 0`, and a start
+            // past the last line reports `endLine: total_lines` with empty content, rather than
+            // claiming a line beyond the file.
+            let end = if total_lines == 0 {
+                0
+            } else if start > total_lines {
+                total_lines
+            } else {
+                requested_end
+                    .min(start.saturating_add(MAX_SPILL_READ_LINES - 1))
+                    .min(total_lines)
+            };
             let selected: Vec<&str> = lines
                 .iter()
                 .enumerate()
@@ -2850,10 +2894,9 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
 
         let match_pos = if expected_old.is_empty() {
             // Pure insertion hunk (e.g. new file or `@@ -0,0 +1,N @@` or headerless `+line`).
-            let desired = hunk
-                .old_start
-                .map(|s| s.saturating_sub(1))
-                .unwrap_or(cursor);
+            // For a zero-count hunk the unified-diff `old_start` is already the 0-indexed
+            // insertion point (0 = file head, 5 = after line 5), so no `saturating_sub(1)` here.
+            let desired = hunk.old_start.unwrap_or(cursor);
             desired.max(cursor).min(source_lines.len())
         } else {
             let hint = hunk
@@ -2958,7 +3001,7 @@ mod tests {
             Duration::from_secs(1),
             "a spent session still hands the sandbox a non-zero timeout"
         );
-
+    }
 
     fn test_host_tools(workspace: &Path, spills_dir: &Path) -> BrokerHostTools {
         let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
@@ -3010,6 +3053,10 @@ mod tests {
             home_dir: None,
             preset_timeout: Duration::from_secs(30),
             session_deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
+            has_worktree: false,
+            branch_name: None,
+            base_commit: None,
+            published_pr: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -3068,6 +3115,33 @@ mod tests {
         let headerless = " alpha\n-beta\n+gamma\n";
         let patched = apply_unified_patch(&created, headerless, false).expect("headerless patch");
         assert_eq!(patched, "alpha\ngamma\n");
+    }
+
+    #[test]
+    fn apply_unified_patch_pure_insertions_land_at_head_and_mid_file() {
+        let original = "one\ntwo\nthree\nfour\nfive\n";
+
+        // `@@ -0,0 +1,2 @@` inserts at the very head of a non-empty file.
+        let head_patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -0,0 +1,2 @@
++zero_a
++zero_b
+";
+        let updated = apply_unified_patch(original, head_patch, false).expect("head insertion");
+        assert_eq!(updated, "zero_a\nzero_b\none\ntwo\nthree\nfour\nfive\n");
+
+        // `@@ -3,0 +4,2 @@` inserts after line 3 (0-indexed position 3), not after line 2.
+        let mid_patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -3,0 +4,2 @@
++mid_a
++mid_b
+";
+        let updated = apply_unified_patch(original, mid_patch, false).expect("mid insertion");
+        assert_eq!(updated, "one\ntwo\nthree\nmid_a\nmid_b\nfour\nfive\n");
     }
 
     #[test]
