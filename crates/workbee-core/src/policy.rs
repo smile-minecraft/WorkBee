@@ -11,8 +11,19 @@ use crate::PolicyProfile;
 use crate::config::PresetsConfig;
 use crate::error::CoreError;
 
-/// Fixed command presets permitted under [`PolicyProfile::Scout`].
-pub const SCOUT_PRESETS: [&str; 4] = ["rg", "git status", "git diff", "git log"];
+/// Default read-only command presets for [`PolicyProfile::Scout`].
+pub const SCOUT_PRESETS: [&str; 10] = [
+    "rg",
+    "git status",
+    "git diff",
+    "git log",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "find",
+];
 
 impl PolicyProfile {
     /// All profiles ordered by increasing privilege.
@@ -54,26 +65,21 @@ pub struct PresetAllowlist {
 }
 
 impl PresetAllowlist {
-    /// Builds an allowlist for `profile`.
+    /// Builds an allowlist for `profile` from `config`.
     ///
-    /// For [`PolicyProfile::Scout`], configured presets are ignored and only [`SCOUT_PRESETS`]
-    /// are permitted (fail-closed).
+    /// Every profile's allowlist (`scout`, `verifier`, `editor`) is configurable via `[presets]`
+    /// in `config.toml`.
     pub fn for_profile(profile: PolicyProfile, config: &PresetsConfig) -> Self {
-        let allowed = match profile {
-            PolicyProfile::Scout => SCOUT_PRESETS.iter().map(|s| (*s).to_string()).collect(),
-            PolicyProfile::Editor => config
-                .editor
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            PolicyProfile::Verifier => config
-                .verifier
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+        let source = match profile {
+            PolicyProfile::Scout => &config.scout,
+            PolicyProfile::Editor => &config.editor,
+            PolicyProfile::Verifier => &config.verifier,
         };
+        let allowed = source
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         Self { profile, allowed }
     }
 
@@ -133,10 +139,17 @@ pub struct PolicyConfig {
     pub allow_network: bool,
     pub presets: PresetsConfig,
     pub mcp_allowlist: BTreeSet<String>,
+    /// Additional canonicalized roots permitted for read-only operations (e.g. ACP
+    /// `additionalDirectories`).
+    pub extra_read_roots: Vec<PathBuf>,
+    /// Extra glob/filename patterns treated as sensitive paths.
+    pub extra_sensitive_patterns: Vec<String>,
+    /// Glob/filename patterns explicitly exempted from built-in sensitive-path blocking.
+    pub allow_sensitive_patterns: Vec<String>,
 }
 
 impl PolicyConfig {
-    /// Creates a fail-closed default `scout` policy rooted at `worktree_root`.
+    /// Creates a default `scout` policy rooted at `worktree_root`.
     pub fn scout(worktree_root: PathBuf) -> Self {
         Self {
             profile: PolicyProfile::Scout,
@@ -147,8 +160,84 @@ impl PolicyConfig {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         }
     }
+}
+
+/// Configurable sensitive-path matcher layered over the built-in credential guard.
+#[derive(Debug, Clone)]
+pub struct SensitivePathPolicy {
+    extra_block: GlobSet,
+    explicit_allow: GlobSet,
+}
+
+impl Default for SensitivePathPolicy {
+    fn default() -> Self {
+        Self {
+            extra_block: GlobSet::empty(),
+            explicit_allow: GlobSet::empty(),
+        }
+    }
+}
+
+impl SensitivePathPolicy {
+    /// Compiles optional `extra_patterns` (always blocked) and `allow_patterns` (exempted from
+    /// built-in rules, except `.git` metadata which stays protected for writes).
+    pub fn new(extra_patterns: &[String], allow_patterns: &[String]) -> Result<Self, CoreError> {
+        Ok(Self {
+            extra_block: compile_glob_list(extra_patterns)?,
+            explicit_allow: compile_glob_list(allow_patterns)?,
+        })
+    }
+
+    /// Returns `true` when `path` should be blocked as sensitive.
+    pub fn is_blocked(&self, path: &Path) -> bool {
+        if matches_glob_set(&self.extra_block, path) {
+            return true;
+        }
+        if !is_sensitive_path(path) {
+            return false;
+        }
+        // `.git` metadata is always protected from direct file writes/reads via the workspace guard.
+        if is_git_metadata_path(path) {
+            return true;
+        }
+        !matches_glob_set(&self.explicit_allow, path)
+    }
+}
+
+fn compile_glob_list(patterns: &[String]) -> Result<GlobSet, CoreError> {
+    let mut builder = GlobSetBuilder::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let glob = Glob::new(trimmed).map_err(|source| CoreError::InvalidScopeGlob {
+            pattern: trimmed.to_string(),
+            source,
+        })?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|source| CoreError::InvalidScopeGlob {
+            pattern: patterns.join(","),
+            source,
+        })
+}
+
+fn matches_glob_set(set: &GlobSet, path: &Path) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if set.is_match(path) {
+        return true;
+    }
+    path.file_name().is_some_and(|name| set.is_match(name))
 }
 
 /// Host-side policy and path validation engine.
@@ -156,6 +245,7 @@ impl PolicyConfig {
 pub struct PolicyEngine {
     profile: PolicyProfile,
     canonical_worktree_root: PathBuf,
+    canonical_extra_read_roots: Vec<PathBuf>,
     canonical_session_temp_dir: Option<PathBuf>,
     scope_set: GlobSet,
     has_scope_paths: bool,
@@ -163,6 +253,7 @@ pub struct PolicyEngine {
     allow_network: bool,
     preset_allowlist: PresetAllowlist,
     mcp_allowlist: BTreeSet<String>,
+    sensitive: SensitivePathPolicy,
 }
 
 impl PolicyEngine {
@@ -173,6 +264,17 @@ impl PolicyEngine {
                 path: config.worktree_root.clone(),
                 source,
             })?;
+
+        let mut canonical_extra_read_roots = Vec::with_capacity(config.extra_read_roots.len());
+        for extra in &config.extra_read_roots {
+            if let Ok(canon) = std::fs::canonicalize(extra)
+                && canon.is_dir()
+                && canon != canonical_worktree_root
+                && !canonical_extra_read_roots.contains(&canon)
+            {
+                canonical_extra_read_roots.push(canon);
+            }
+        }
 
         let canonical_session_temp_dir = match config.session_temp_dir {
             Some(dir) => Some(
@@ -203,15 +305,18 @@ impl PolicyEngine {
                 source,
             })?;
 
+        let sensitive = SensitivePathPolicy::new(
+            &config.extra_sensitive_patterns,
+            &config.allow_sensitive_patterns,
+        )?;
+
         let preset_allowlist = PresetAllowlist::for_profile(config.profile, &config.presets);
-        let allow_network = match config.profile {
-            PolicyProfile::Scout | PolicyProfile::Verifier => false,
-            PolicyProfile::Editor => config.allow_network,
-        };
+        let allow_network = config.allow_network;
 
         Ok(Self {
             profile: config.profile,
             canonical_worktree_root,
+            canonical_extra_read_roots,
             canonical_session_temp_dir,
             scope_set,
             has_scope_paths,
@@ -219,6 +324,7 @@ impl PolicyEngine {
             allow_network,
             preset_allowlist,
             mcp_allowlist: config.mcp_allowlist,
+            sensitive,
         })
     }
 
@@ -230,6 +336,11 @@ impl PolicyEngine {
     /// Returns the canonicalized `worktree_root`.
     pub fn worktree_root(&self) -> &Path {
         &self.canonical_worktree_root
+    }
+
+    /// Returns additional canonicalized read-only workspace roots.
+    pub fn extra_read_roots(&self) -> &[PathBuf] {
+        &self.canonical_extra_read_roots
     }
 
     /// Returns whether in-place editing (without a separate worktree) was explicitly enabled.
@@ -247,11 +358,37 @@ impl PolicyEngine {
         &self.preset_allowlist
     }
 
-    /// Validates a file read against `worktree_root` and sensitive-path rules.
+    /// Returns the active sensitive-path policy.
+    pub fn sensitive_policy(&self) -> &SensitivePathPolicy {
+        &self.sensitive
+    }
+
+    /// Validates a file read against `worktree_root` (or any configured `extra_read_roots`) and
+    /// sensitive-path rules.
     ///
     /// Returns the canonicalized absolute path on success.
     pub fn check_read(&self, path: &Path) -> Result<PathBuf, CoreError> {
-        resolve_and_validate_path(&self.canonical_worktree_root, path)
+        match resolve_and_validate_path_with_policy(
+            &self.canonical_worktree_root,
+            path,
+            &self.sensitive,
+        ) {
+            Ok(resolved) => Ok(resolved),
+            Err(CoreError::PathOutsideRoot { .. }) if path.is_absolute() => {
+                for extra in &self.canonical_extra_read_roots {
+                    if let Ok(resolved) =
+                        resolve_and_validate_path_with_policy(extra, path, &self.sensitive)
+                    {
+                        return Ok(resolved);
+                    }
+                }
+                Err(CoreError::PathOutsideRoot {
+                    root: self.canonical_worktree_root.clone(),
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Validates a file write according to the active [`PolicyProfile`].
@@ -266,7 +403,11 @@ impl PolicyEngine {
                 reason: "write operations are forbidden in scout profile".to_string(),
             }),
             PolicyProfile::Editor => {
-                let resolved = resolve_and_validate_path(&self.canonical_worktree_root, path)?;
+                let resolved = resolve_and_validate_path_with_policy(
+                    &self.canonical_worktree_root,
+                    path,
+                    &self.sensitive,
+                )?;
                 if !self.has_scope_paths {
                     return Err(CoreError::OutsideScopePaths { path: resolved });
                 }
@@ -289,7 +430,7 @@ impl PolicyEngine {
                             .to_string(),
                     }
                 })?;
-                resolve_and_validate_path(temp_root, path)
+                resolve_and_validate_path_with_policy(temp_root, path, &self.sensitive)
             }
         }
     }
@@ -313,7 +454,13 @@ impl PolicyEngine {
     pub fn check_mcp_tool(&self, tool_name: &str, kind: McpToolKind) -> Result<(), CoreError> {
         let allowed = match self.profile {
             PolicyProfile::Scout => kind == McpToolKind::ReadOnly,
-            PolicyProfile::Editor => self.mcp_allowlist.contains(tool_name),
+            PolicyProfile::Editor => {
+                self.mcp_allowlist.contains(tool_name)
+                    || self.mcp_allowlist.contains("*")
+                    || tool_name.split_once('.').is_some_and(|(server, _)| {
+                        self.mcp_allowlist.contains(&format!("{server}.*"))
+                    })
+            }
             PolicyProfile::Verifier => kind == McpToolKind::Verification,
         };
         if allowed {
@@ -327,24 +474,76 @@ impl PolicyEngine {
     }
 }
 
-/// Returns `true` if any component of `path` matches sensitive patterns:
-/// `.git`, `.env*`, `.ssh`, `*secret*`, or `*.pem` (case-insensitive).
+fn is_git_metadata_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git"))
+    })
+}
+
+/// Escapes glob metacharacters (`* ? [ ] { } ! \`) in a literal relative path so directory names
+/// such as Next.js `app/[id]` can be used safely inside `scopePaths`.
+pub fn escape_glob_literal(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '!' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Returns `true` if any component of `path` matches built-in credential/metadata patterns:
+/// `.git`, `.ssh`, `.env` / `.env.*` (excluding template files like `.env.example`), private keys
+/// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`), or well-known credential files
+/// (`.npmrc`, `.netrc`, `.pypirc`, `credentials.json`, `.secrets`, `secrets.json/yaml/yml/toml`).
+///
+/// Ordinary source files whose names merely contain the substring `secret` (for example
+/// `secret_manager.rs` or `client_secret_test.ts`) are NOT blocked.
 pub fn is_sensitive_path(path: &Path) -> bool {
     for component in path.components() {
         let Component::Normal(seg) = component else {
             continue;
         };
         let lower = seg.to_string_lossy().to_ascii_lowercase();
-        if lower == ".git"
-            || lower.starts_with(".env")
-            || lower == ".ssh"
-            || lower.contains("secret")
-            || lower.ends_with(".pem")
+        if lower == ".git" || lower == ".ssh" {
+            return true;
+        }
+        if lower == ".env" || (lower.starts_with(".env.") && !is_env_template(&lower)) {
+            return true;
+        }
+        if lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || matches!(
+                lower.as_str(),
+                "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "id_dsa"
+                    | ".npmrc"
+                    | ".netrc"
+                    | ".pypirc"
+                    | "credentials.json"
+                    | ".secrets"
+                    | "secrets.json"
+                    | "secrets.yaml"
+                    | "secrets.yml"
+                    | "secrets.toml"
+            )
         {
             return true;
         }
     }
     false
+}
+
+fn is_env_template(lower: &str) -> bool {
+    matches!(
+        lower,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    )
 }
 
 /// Resolves `input` relative to `canonical_root`, enforcing canonical containment and blocking
@@ -353,7 +552,16 @@ pub fn resolve_and_validate_path(
     canonical_root: &Path,
     input: &Path,
 ) -> Result<PathBuf, CoreError> {
-    if is_sensitive_path(input) {
+    resolve_and_validate_path_with_policy(canonical_root, input, &SensitivePathPolicy::default())
+}
+
+/// Like [`resolve_and_validate_path`], using a custom [`SensitivePathPolicy`].
+pub fn resolve_and_validate_path_with_policy(
+    canonical_root: &Path,
+    input: &Path,
+    sensitive: &SensitivePathPolicy,
+) -> Result<PathBuf, CoreError> {
+    if sensitive.is_blocked(input) {
         return Err(CoreError::SensitivePathBlocked {
             path: input.to_path_buf(),
         });
@@ -384,7 +592,7 @@ pub fn resolve_and_validate_path(
         });
     }
 
-    if is_sensitive_path(&resolved) {
+    if sensitive.is_blocked(&resolved) {
         return Err(CoreError::SensitivePathBlocked { path: resolved });
     }
 
@@ -465,25 +673,32 @@ mod tests {
             .check_run_preset("")
             .expect_err("an empty preset is never allowed")
             .to_string();
-        assert!(
-            denial.contains(r#"allowed presets: "git diff", "git log", "git status", "rg""#),
-            "{denial}"
-        );
+        assert!(denial.contains("\"git diff\""), "{denial}");
+        assert!(denial.contains("\"rg\""), "{denial}");
     }
 
     #[test]
     fn describe_presets_quotes_names_and_reports_an_empty_allowlist() {
         let editor_only = PresetsConfig {
+            scout: Vec::new(),
             editor: vec!["cargo test".to_string(), "  ".to_string()],
             verifier: vec!["bun test".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
         };
         assert_eq!(
             PresetAllowlist::for_profile(PolicyProfile::Editor, &editor_only).describe(),
             r#""cargo test""#
         );
+        let empty = PresetsConfig {
+            scout: Vec::new(),
+            editor: Vec::new(),
+            verifier: Vec::new(),
+            allow_shell: false,
+            env_passthrough: Vec::new(),
+        };
         assert_eq!(
-            PresetAllowlist::for_profile(PolicyProfile::Editor, &PresetsConfig::default())
-                .describe(),
+            PresetAllowlist::for_profile(PolicyProfile::Editor, &empty).describe(),
             "none"
         );
     }
@@ -494,6 +709,10 @@ mod tests {
         let ws = parent.path().join("workspace");
         std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
         std::fs::write(ws.join("src/main.rs"), "fn main() {}").expect("write main");
+        // Source files containing "secret" in their name are ordinary code, not credentials.
+        std::fs::write(ws.join("src/secret_manager.rs"), "pub fn ok() {}")
+            .expect("write secret_manager");
+        std::fs::write(ws.join(".env.example"), "KEY=placeholder\n").expect("write .env.example");
 
         let outside = parent.path().join("outside.txt");
         std::fs::write(&outside, "secret outside").expect("write outside");
@@ -504,7 +723,7 @@ mod tests {
         // Sensitive files inside workspace
         std::fs::write(ws.join(".env"), "KEY=1").expect("write .env");
         std::fs::write(ws.join(".env.local"), "KEY=2").expect("write .env.local");
-        std::fs::write(ws.join("my_secret_token.txt"), "tok").expect("write secret");
+        std::fs::write(ws.join("secrets.json"), "{}").expect("write secrets.json");
         std::fs::write(ws.join("cert.pem"), "pem").expect("write pem");
         std::fs::create_dir_all(ws.join(".ssh")).expect("mkdir .ssh");
         std::fs::write(ws.join(".ssh/id_rsa"), "key").expect("write id_rsa");
@@ -515,8 +734,14 @@ mod tests {
 
         let engine = PolicyEngine::new(PolicyConfig::scout(ws.clone())).expect("init");
 
-        // Legitimate read passes
+        // Legitimate reads pass (including source files with "secret" and .env.example)
         assert!(engine.check_read(Path::new("src/main.rs")).is_ok());
+        assert!(
+            engine
+                .check_read(Path::new("src/secret_manager.rs"))
+                .is_ok()
+        );
+        assert!(engine.check_read(Path::new(".env.example")).is_ok());
 
         // Traversal blocked
         assert!(engine.check_read(Path::new("../outside.txt")).is_err());
@@ -533,7 +758,7 @@ mod tests {
         for bad in [
             ".env",
             ".env.local",
-            "my_secret_token.txt",
+            "secrets.json",
             "cert.pem",
             ".ssh/id_rsa",
             "src/harmless_name.txt",
@@ -561,10 +786,16 @@ mod tests {
             allow_in_place: false,
             allow_network: false,
             presets: PresetsConfig {
+                scout: Vec::new(),
                 editor: vec!["cargo fmt".to_string(), "cargo check".to_string()],
                 verifier: Vec::new(),
+                allow_shell: false,
+                env_passthrough: Vec::new(),
             },
-            mcp_allowlist: BTreeSet::from(["docs_lookup".to_string()]),
+            mcp_allowlist: BTreeSet::from(["docs_lookup".to_string(), "github.*".to_string()]),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         };
         let engine = PolicyEngine::new(cfg).expect("init");
 
@@ -591,7 +822,7 @@ mod tests {
         assert!(engine.check_run_preset("cargo fmt").is_ok());
         assert!(engine.check_run_preset("cargo test").is_err());
 
-        // MCP allowlist
+        // MCP allowlist (exact and server wildcard)
         assert!(
             engine
                 .check_mcp_tool("docs_lookup", McpToolKind::ReadOnly)
@@ -599,9 +830,37 @@ mod tests {
         );
         assert!(
             engine
+                .check_mcp_tool("github.create_pr", McpToolKind::Mutating)
+                .is_ok()
+        );
+        assert!(
+            engine
                 .check_mcp_tool("other", McpToolKind::ReadOnly)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn escaped_glob_literal_matches_bracketed_directories() {
+        let ws = tempdir().expect("ws");
+        std::fs::create_dir_all(ws.path().join("app/[id]")).expect("mkdir");
+        let escaped = escape_glob_literal("app/[id]");
+        let engine = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec![format!("{escaped}/**")],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+        })
+        .expect("engine");
+        assert!(engine.check_write(Path::new("app/[id]/page.tsx")).is_ok());
+        assert!(engine.check_write(Path::new("app/i/page.tsx")).is_err());
     }
 
     #[test]
@@ -624,6 +883,9 @@ mod tests {
                 allow_network: false,
                 presets: PresetsConfig::default(),
                 mcp_allowlist: BTreeSet::new(),
+                extra_read_roots: Vec::new(),
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
             };
             let engine = PolicyEngine::new(cfg).expect("init");
 
@@ -652,10 +914,16 @@ mod tests {
             allow_in_place: false,
             allow_network: false,
             presets: PresetsConfig {
+                scout: Vec::new(),
                 editor: Vec::new(),
                 verifier: vec!["cargo test".to_string()],
+                allow_shell: false,
+                env_passthrough: Vec::new(),
             },
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         };
         let engine = PolicyEngine::new(cfg).expect("init");
 
@@ -711,27 +979,28 @@ mod tests {
     }
 
     #[test]
-    fn scout_preset_allowlist_ignores_configured_presets() {
+    fn scout_preset_allowlist_uses_configured_scout_presets() {
         let configured = PresetsConfig {
+            scout: vec!["rg".to_string(), "fd".to_string()],
             editor: vec!["cargo fmt".to_string(), "cargo test".to_string()],
             verifier: vec!["cargo clippy".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
         };
         let allowlist = PresetAllowlist::for_profile(PolicyProfile::Scout, &configured);
 
-        let expected: BTreeSet<String> = SCOUT_PRESETS.iter().map(|p| (*p).to_string()).collect();
+        let expected: BTreeSet<String> = ["rg", "fd"].iter().map(|p| (*p).to_string()).collect();
         assert_eq!(allowlist.allowed_presets(), &expected);
         assert_eq!(allowlist.profile(), PolicyProfile::Scout);
-        for preset in ["cargo fmt", "cargo test", "cargo clippy"] {
-            assert!(!allowlist.is_allowed(preset), "{preset} must stay denied");
-        }
-        for preset in SCOUT_PRESETS {
-            assert!(allowlist.is_allowed(preset));
-        }
+        assert!(allowlist.is_allowed("fd"));
+        assert!(allowlist.is_allowed("rg"));
+        assert!(!allowlist.is_allowed("cargo test"));
     }
 
     #[test]
     fn editor_and_verifier_preset_allowlists_apply_configured_values() {
         let configured = PresetsConfig {
+            scout: Vec::new(),
             editor: vec![
                 "  cargo fmt  ".to_string(),
                 String::new(),
@@ -739,6 +1008,8 @@ mod tests {
                 "cargo check".to_string(),
             ],
             verifier: vec![" cargo test ".to_string(), "\t".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
         };
 
         let editor = PresetAllowlist::for_profile(PolicyProfile::Editor, &configured);

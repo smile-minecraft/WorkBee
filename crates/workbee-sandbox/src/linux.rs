@@ -55,6 +55,7 @@ pub struct LinuxCommandSpec<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub limits: &'a LinuxResourceLimits,
     pub require_network_isolation: bool,
+    pub allow_network: bool,
 }
 
 /// Builds a Linux sandboxed [`Command`] whose `pre_exec` hook applies optional cgroup v2 slice
@@ -63,7 +64,10 @@ pub fn build_sandboxed_command(
     spec: LinuxCommandSpec<'_>,
 ) -> Result<(Command, NetworkIsolationStatus), SandboxError> {
     let caps = probe_capabilities();
-    if spec.require_network_isolation && !caps.network_isolation.is_enforced() {
+    if !spec.allow_network
+        && spec.require_network_isolation
+        && !caps.network_isolation.is_enforced()
+    {
         let reason = match &caps.network_isolation {
             NetworkIsolationStatus::Unavailable { reason } => reason.clone(),
             NetworkIsolationStatus::Enforced => unreachable!(),
@@ -92,12 +96,13 @@ pub fn build_sandboxed_command(
         None => None,
     };
 
+    let enforce_net = !spec.allow_network && caps.network_isolation.is_enforced();
     let mut ruleset = Some(prepare_landlock_ruleset(
         spec.profile,
         spec.canonical_workspace,
         spec.canonical_tmp,
         spec.canonical_build_cache,
-        caps.network_isolation.is_enforced(),
+        enforce_net,
     )?);
 
     let mut cmd = Command::new(spec.program);
@@ -118,7 +123,14 @@ pub fn build_sandboxed_command(
         ruleset.take(),
     );
 
-    Ok((cmd, caps.network_isolation))
+    let net_status = if spec.allow_network {
+        NetworkIsolationStatus::Unavailable {
+            reason: "network access explicitly enabled by [permissions].allow_network".to_string(),
+        }
+    } else {
+        caps.network_isolation
+    };
+    Ok((cmd, net_status))
 }
 
 fn prepare_landlock_ruleset(

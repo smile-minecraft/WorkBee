@@ -245,11 +245,11 @@ async fn connect_mock_mcp(
 
 #[test]
 fn codemode_hard_limits_and_fixed_two_tool_schema_match_spec() {
-    assert_eq!(SANDBOX_MEMORY_LIMIT_BYTES, 16 * 1024 * 1024);
-    assert_eq!(MAX_SCRIPT_BYTES, 16 * 1024);
-    assert_eq!(MAX_HOST_CALLS, 12);
-    assert_eq!(SANDBOX_TIMEOUT_SECS, 10);
-    assert_eq!(MAX_SEARCH_RESULTS, 8);
+    assert_eq!(SANDBOX_MEMORY_LIMIT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(MAX_SCRIPT_BYTES, 64 * 1024);
+    assert_eq!(MAX_HOST_CALLS, 64);
+    assert_eq!(SANDBOX_TIMEOUT_SECS, 60);
+    assert_eq!(MAX_SEARCH_RESULTS, 16);
 
     // Fixed 2-tool schema must match workbee-core verbatim.
     let schema = CodeModeEngine::fixed_tool_schemas_json();
@@ -671,7 +671,15 @@ async fn sandbox_enforces_max_host_calls_12_and_aborts_on_13th_even_inside_try_c
     std::fs::write(ws.path().join("a.txt"), "hello").expect("write a.txt");
     let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
     let host = Arc::new(MockHostTools::default());
-    let engine = CodeModeEngine::new(policy, host.clone(), Arc::new(McpBridge::empty()));
+    let engine = CodeModeEngine::with_config(
+        policy,
+        host.clone(),
+        Arc::new(McpBridge::empty()),
+        workbee_codemode::SandboxConfig {
+            max_host_calls: 12,
+            ..workbee_codemode::SandboxConfig::default()
+        },
+    );
 
     // Exactly 12 calls succeed.
     let ok = engine
@@ -719,12 +727,7 @@ async fn sandbox_enforces_max_host_calls_12_and_aborts_on_13th_even_inside_try_c
         .expect_err("13th host call must abort");
 
     assert!(
-        matches!(
-            err,
-            CodeModeError::HostCallLimitExceeded {
-                max_calls: MAX_HOST_CALLS
-            }
-        ),
+        matches!(err, CodeModeError::HostCallLimitExceeded { max_calls: 12 }),
         "expected HostCallLimitExceeded, got {err:?}"
     );
     // Only 12 additional calls actually reached HostTools (total 24).
@@ -749,8 +752,12 @@ async fn host_layer_policy_engine_blocks_sensitive_paths_and_out_of_scope_writes
         presets: PresetsConfig {
             editor: vec!["cargo check".to_string()],
             verifier: Vec::new(),
+            ..PresetsConfig::default()
         },
         mcp_allowlist: BTreeSet::new(),
+        extra_read_roots: Vec::new(),
+        extra_sensitive_patterns: Vec::new(),
+        allow_sensitive_patterns: Vec::new(),
     };
     let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
     let host = Arc::new(MockHostTools::default());
@@ -931,6 +938,9 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::from(["mock.write_ticket".to_string()]),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         };
         let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
         let engine = CodeModeEngine::new(
@@ -995,6 +1005,9 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         };
         let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
         let engine = CodeModeEngine::new(
@@ -1068,6 +1081,9 @@ async fn editor_allowlist_matches_only_the_exact_server_and_tool_name() {
                 "other.read_note".to_string(),
                 "other.allowed".to_string(),
             ]),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("policy"),
     );
@@ -1143,6 +1159,9 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
                 allow_network: false,
                 presets: PresetsConfig::default(),
                 mcp_allowlist: BTreeSet::new(),
+                extra_read_roots: Vec::new(),
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
             })
             .expect("policy"),
         );
@@ -1183,6 +1202,9 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("policy"),
     );
@@ -1274,6 +1296,9 @@ async fn edit_file_and_read_spill_enforce_profile_scope_and_traversal_rules() {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .unwrap(),
     );

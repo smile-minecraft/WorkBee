@@ -385,6 +385,7 @@ fn frozen_prefix_consistency_and_policy_guard_end_to_end() {
         skills,
         objective: "Inspect repo".to_string(),
         acceptance: Vec::new(),
+        extra_instructions: None,
     };
     assert!(tail.render().contains("Use edition 2024."));
     assert!(!p_a.rules_and_repo_block.contains("Use edition 2024."));

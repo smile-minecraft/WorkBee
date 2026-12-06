@@ -77,7 +77,7 @@ pub fn validate_and_resolve_preset(
         return Err(SandboxError::InvalidPreset(preset.to_string()));
     };
 
-    if is_forbidden_shell(program) {
+    if !presets_config.allow_shell && is_forbidden_shell(program) {
         return Err(SandboxError::InvalidPreset(trimmed.to_string()));
     }
 
@@ -191,15 +191,16 @@ fn validate_value_if_path_like(
 
     let path = Path::new(value);
 
-    // Block tilde expansion attempts or Windows-style backslash traversal explicitly.
-    if value == "~" || value.starts_with("~/") || value.contains('\\') {
+    // Block tilde expansion attempts or explicit Windows-style backslash traversal (`..\`).
+    // Plain regex escapes such as `\bfoo\b` or `\.rs` are allowed.
+    if value == "~" || value.starts_with("~/") || value.contains("..\\") || value.contains("\\..") {
         return Err(SandboxError::InvalidArgument {
             arg: original_arg.to_string(),
-            reason: "home-directory or backslash path forms are disallowed".to_string(),
+            reason: "home-directory or backslash path traversal forms are disallowed".to_string(),
         });
     }
 
-    // Always block sensitive names even when passed as bare filenames (e.g. `.env`, `secret.txt`).
+    // Always block sensitive names even when passed as bare filenames (e.g. `.env`, `secrets.json`).
     if is_sensitive_path(path) {
         return Err(SandboxError::InvalidArgument {
             arg: original_arg.to_string(),
@@ -207,12 +208,15 @@ fn validate_value_if_path_like(
         });
     }
 
-    let looks_like_path = value.contains('/')
-        || value == ".."
-        || value.contains("..")
-        || value.starts_with('.')
-        || path.is_absolute()
-        || std::fs::symlink_metadata(canonical_workspace.join(value)).is_ok();
+    // Treat regex-looking tokens starting with `\.` (e.g. `\.rs$`) as patterns, not paths.
+    let is_regex_escape = value.starts_with('\\');
+    let looks_like_path = !is_regex_escape
+        && (value.contains('/')
+            || value == ".."
+            || value.contains("..")
+            || value.starts_with('.')
+            || path.is_absolute()
+            || std::fs::symlink_metadata(canonical_workspace.join(value)).is_ok());
 
     if looks_like_path {
         resolve_and_validate_path(canonical_workspace, path).map_err(|err| {
@@ -237,8 +241,11 @@ mod tests {
         let ws = tempdir().expect("ws");
         let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
         let cfg = PresetsConfig {
+            scout: vec!["rg".to_string(), "git diff".to_string()],
             editor: vec!["sh -c".to_string(), "cargo test".to_string()],
             verifier: vec!["bash".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
         };
 
         assert!(
@@ -286,17 +293,17 @@ mod tests {
         let canonical = std::fs::canonicalize(&ws).expect("canonical");
         let cfg = PresetsConfig::default();
 
-        // Legitimate arguments pass.
+        // Legitimate arguments pass, including regexes with backslash escapes.
         let resolved = validate_and_resolve_preset(
             PolicyProfile::Scout,
             &cfg,
             &canonical,
             "rg",
-            &["fn ok".to_string(), "src/lib.rs".to_string()],
+            &[r"\bfn\s+ok\b".to_string(), "src/lib.rs".to_string()],
         )
-        .expect("valid rg");
+        .expect("valid rg with regex");
         assert_eq!(resolved.program, "rg");
-        assert_eq!(resolved.args, vec!["fn ok", "src/lib.rs"]);
+        assert_eq!(resolved.args, vec![r"\bfn\s+ok\b", "src/lib.rs"]);
 
         // Traversal blocked.
         assert!(

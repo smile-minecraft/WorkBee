@@ -17,10 +17,10 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
-    ApplyPatchRequest, CodeModeEngine, CodeModeError, EditFileRequest, ExecuteCodeRequest,
-    HostFuture, HostTools, ListFilesRequest, McpBridge, McpServerStdioConfig, PublishPrRequest,
-    ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
-    SearchToolsRequest,
+    ApplyPatchRequest, CodeModeEngine, CodeModeError, DeleteFileRequest, EditFileRequest,
+    ExecuteCodeRequest, HostFuture, HostTools, ListFilesRequest, McpBridge, McpServerStdioConfig,
+    MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest,
+    RunPresetRequest, SearchTextRequest, SearchToolsRequest, WriteFileRequest,
 };
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
@@ -28,7 +28,7 @@ use workbee_core::{
     PrefixCheckResult, PrefixHashGuard, PresetAllowlist, RulesSource, RunTelemetry,
     SessionSpillGuard, StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole,
     TranscriptWriter, WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash,
-    generate_run_id, load_explicit_skills, load_project_rules, resolve_and_validate_path,
+    generate_run_id, load_explicit_skills, load_project_rules,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
@@ -43,7 +43,7 @@ use crate::llm::{
 use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
 use crate::scheduler::Scheduler;
 use crate::session::{SessionMeter, SessionRunner, SessionTask};
-use crate::worktree::{completed_commit, external_linked_worktree, head_sha};
+use crate::worktree::{GitCheckoutState, completed_commit, head_sha, inspect_git_checkout};
 
 /// Configuration shared by every session created by one [`AgentLoopRunner`].
 #[derive(Debug, Clone)]
@@ -372,7 +372,11 @@ impl AgentLoopRunner {
             head_sha(&repo_root)?.unwrap_or_else(|| "unknown".to_string()),
             env!("CARGO_PKG_VERSION")
         );
-        let prefix = FrozenPrefix::assemble_default(&rules, &repo_summary);
+        let prefix = FrozenPrefix::assemble_with_append(
+            &rules,
+            &repo_summary,
+            self.config.workbee.rules.system_prompt_append.as_deref(),
+        );
         let prefix_guard = PrefixHashGuard::new(&prefix);
         let dynamic = DynamicTaskPrompt {
             session_id: task.session_id.clone(),
@@ -392,6 +396,7 @@ impl AgentLoopRunner {
                 .clone()
                 .unwrap_or_else(|| task.working_dir.clone()),
             skills,
+            extra_instructions: task.system_prompt_append.clone(),
             objective: task.prompt.clone(),
             acceptance: task.acceptance.clone(),
         };
@@ -402,13 +407,26 @@ impl AgentLoopRunner {
             scope_paths: task.scope_paths.clone(),
             session_temp_dir: Some(temp_dir.clone()),
             allow_in_place: true,
-            allow_network: false,
+            allow_network: self.config.workbee.permissions.allow_network,
             presets: self.config.workbee.presets.clone(),
             mcp_allowlist: if task.limits.profile == PolicyProfile::Editor {
                 self.config.workbee.mcp.editor_allowlist()
             } else {
                 std::collections::BTreeSet::new()
             },
+            extra_read_roots: task.additional_directories.clone(),
+            extra_sensitive_patterns: self
+                .config
+                .workbee
+                .permissions
+                .extra_sensitive_patterns
+                .clone(),
+            allow_sensitive_patterns: self
+                .config
+                .workbee
+                .permissions
+                .allow_sensitive_patterns
+                .clone(),
         })?);
         let build_cache_dir = if task.limits.profile == PolicyProfile::Editor
             && self.config.workbee.storage.share_build_caches
@@ -436,6 +454,7 @@ impl AgentLoopRunner {
                 build_cache_dir,
                 presets: self.config.workbee.presets.clone(),
                 require_network_isolation: false,
+                allow_network: self.config.workbee.permissions.allow_network,
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
             })
             .map_err(|err| AgentError::Sandbox(err.to_string()))?,
@@ -443,12 +462,14 @@ impl AgentLoopRunner {
 
         let published_pr = Arc::new(std::sync::Mutex::new(None));
         let session_spills_dir = self.config.storage.spills_dir().join(&task.session_id);
-        // Defense in depth: the broker refuses an in-place editor session outside an external
-        // linked worktree, and the runner re-checks before granting `tools.publishPr`.
-        let can_publish_pr = task.worktree_path.is_some()
-            || (task.limits.profile == PolicyProfile::Editor
-                && !task.limits.use_worktree
-                && external_linked_worktree(&workspace)?.is_some());
+        // `tools.publishPr` is permitted for any `editor` session running inside a git repository
+        // (isolated worktree, reused linked worktree, or feature-branch checkout).
+        let can_publish_pr = task.limits.profile == PolicyProfile::Editor
+            && (task.worktree_path.is_some()
+                || matches!(
+                    inspect_git_checkout(&workspace)?,
+                    GitCheckoutState::GitRepo { .. }
+                ));
         let host = Arc::new(BrokerHostTools {
             workspace: workspace.clone(),
             spills_dir: session_spills_dir,
@@ -470,6 +491,7 @@ impl AgentLoopRunner {
             branch_name: task.branch_name.clone(),
             base_commit: task.base_commit.clone(),
             published_pr: Arc::clone(&published_pr),
+            spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
         });
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
         let llm_config = self
@@ -494,7 +516,14 @@ impl AgentLoopRunner {
         )
         .await;
         let mcp_bridge = Arc::new(mcp_bridge);
-        let engine = Arc::new(CodeModeEngine::new(policy, host, Arc::clone(&mcp_bridge)));
+        let code_mode_cfg =
+            workbee_codemode::SandboxConfig::from_code_mode_config(&self.config.workbee.code_mode);
+        let engine = Arc::new(CodeModeEngine::with_config(
+            policy,
+            host,
+            Arc::clone(&mcp_bridge),
+            code_mode_cfg,
+        ));
         let registry_fingerprint = registry_fingerprint(task.limits.profile, &engine);
 
         let system_message = prefix.render_system_message();
@@ -547,18 +576,36 @@ impl AgentLoopRunner {
             repo_root,
             messages,
             transcript,
-            spill_guard: SessionSpillGuard::new(
-                &self.config.storage.spills_dir(),
-                &task.session_id,
+            spill_guard: SessionSpillGuard::with_limits(
+                self.config.storage.spills_dir().join(&task.session_id),
+                self.config.workbee.code_mode.spill_threshold_bytes.max(1),
+                self.config.workbee.code_mode.spill_preview_lines.max(1),
             ),
             events: self.events.clone(),
             cancel,
             tokens: LlmUsage::default(),
-            noop: NoOpGuard::default(),
-            breaker: workbee_core::LoopBreaker::default(),
+            noop: NoOpGuard::new(self.config.workbee.guardrails.noop_threshold),
+            breaker: workbee_core::LoopBreaker::new(
+                self.config.workbee.guardrails.loop_breaker_threshold,
+            ),
             policy_denies: 0,
+            consecutive_policy_denies: 0,
+            max_consecutive_policy_denies: self
+                .config
+                .workbee
+                .permissions
+                .max_consecutive_policy_denies
+                .max(1),
             consecutive_preset_denies: 0,
+            max_consecutive_preset_denies: self
+                .config
+                .workbee
+                .guardrails
+                .max_consecutive_preset_denies
+                .max(1),
             compaction_count: 0,
+            max_compactions: self.config.workbee.guardrails.max_compactions,
+            search_tools_consumes_step: self.config.workbee.permissions.search_tools_consumes_step,
             max_steps_requested: false,
             published_pr,
         })
@@ -614,9 +661,14 @@ struct AgentSession {
     noop: NoOpGuard,
     breaker: workbee_core::LoopBreaker,
     policy_denies: u32,
-    /// Preset denials since the last successful tool call; see [`MAX_CONSECUTIVE_PRESET_DENIES`].
+    consecutive_policy_denies: u32,
+    max_consecutive_policy_denies: u32,
+    /// Preset denials since the last successful tool call.
     consecutive_preset_denies: u32,
+    max_consecutive_preset_denies: u32,
     compaction_count: u32,
+    max_compactions: u32,
+    search_tools_consumes_step: bool,
     max_steps_requested: bool,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -720,6 +772,7 @@ impl AgentSession {
                         }
                         self.breaker.record_success();
                         self.consecutive_preset_denies = 0;
+                        self.consecutive_policy_denies = 0;
                         self.push_tool_result(&call, &output);
                         self.emit(
                             steps,
@@ -730,22 +783,37 @@ impl AgentSession {
                     }
                     Err(ToolError::Policy(message)) => {
                         self.policy_denies = self.policy_denies.saturating_add(1);
-                        self.push_tool_result(&call, &message);
-                        return Ok(LoopDecision {
-                            stop_reason: StopReason::PolicyDenied,
-                            summary: message,
-                        });
+                        self.consecutive_policy_denies =
+                            self.consecutive_policy_denies.saturating_add(1);
+                        self.push_tool_result(
+                            &call,
+                            &format!(
+                                "policy denied ({}/{}): {message}. Adjust your target path or tool call to stay within allowed boundaries.",
+                                self.consecutive_policy_denies, self.max_consecutive_policy_denies
+                            ),
+                        );
+                        if self.consecutive_policy_denies >= self.max_consecutive_policy_denies {
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::PolicyDenied,
+                                summary: format!(
+                                    "{} policy denials in a row; last: {message}",
+                                    self.max_consecutive_policy_denies
+                                ),
+                            });
+                        }
+                        self.emit(steps, "policy_deny", "tool call denied by policy", None);
                     }
                     Err(ToolError::PresetNotAllowed(message)) => {
                         self.policy_denies = self.policy_denies.saturating_add(1);
                         self.consecutive_preset_denies =
                             self.consecutive_preset_denies.saturating_add(1);
                         self.push_tool_result(&call, &message);
-                        if self.consecutive_preset_denies >= MAX_CONSECUTIVE_PRESET_DENIES {
+                        if self.consecutive_preset_denies >= self.max_consecutive_preset_denies {
                             return Ok(LoopDecision {
                                 stop_reason: StopReason::PolicyDenied,
                                 summary: format!(
-                                    "{MAX_CONSECUTIVE_PRESET_DENIES} presets outside the allowlist in a row; last: {message}"
+                                    "{} presets outside the allowlist in a row; last: {message}",
+                                    self.max_consecutive_preset_denies
                                 ),
                             });
                         }
@@ -819,8 +887,7 @@ impl AgentSession {
     }
 
     fn maybe_compact(&mut self) -> Result<(), AgentError> {
-        const MAX_COMPACTIONS: u32 = 8;
-        if self.compaction_count >= MAX_COMPACTIONS || self.messages.len() <= 3 {
+        if self.compaction_count >= self.max_compactions || self.messages.len() <= 3 {
             return Ok(());
         }
         let threshold = self
@@ -972,7 +1039,10 @@ impl AgentSession {
                 .map_err(|err| ToolError::Failed(err.to_string()))?;
                 if let Some(entry) = self.cache.get(&cache_key) {
                     self.meter.record_cache_hit();
-                    return Ok((String::from_utf8_lossy(&entry.payload).into_owned(), true));
+                    return Ok((
+                        String::from_utf8_lossy(&entry.payload).into_owned(),
+                        self.search_tools_consumes_step,
+                    ));
                 }
                 self.meter.record_cache_miss();
                 let response = self.engine.search_tools(&request);
@@ -982,7 +1052,7 @@ impl AgentSession {
                 Ok((
                     serde_json::to_string(&response)
                         .map_err(|err| ToolError::Failed(err.to_string()))?,
-                    true,
+                    self.search_tools_consumes_step,
                 ))
             }
             "execute_code" => {
@@ -1190,11 +1260,6 @@ enum AgentError {
         source: std::io::Error,
     },
 }
-
-/// Presets outside the allowlist tolerated in a row before the session stops with
-/// [`StopReason::PolicyDenied`]. A wrong name is a recoverable mistake (the error lists the
-/// allowed presets), but a model that keeps guessing is not converging.
-const MAX_CONSECUTIVE_PRESET_DENIES: u32 = 3;
 
 /// Timeout for one `tools.runPreset`: the configured ceiling, cut to what is left of the session.
 fn preset_timeout(ceiling: Duration, session_deadline: tokio::time::Instant) -> Duration {
@@ -1520,6 +1585,7 @@ struct BrokerHostTools {
     branch_name: Option<String>,
     base_commit: Option<String>,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
+    spill_read_max_lines: usize,
 }
 
 /// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
@@ -1775,7 +1841,7 @@ impl HostTools for BrokerHostTools {
             if let Some(value) = self.cached(&key) {
                 return Ok(value);
             }
-            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            let path = self.policy.check_read(Path::new(&req.path))?;
             let text = tokio::fs::read_to_string(&path).await.map_err(|source| {
                 CodeModeError::Core(workbee_core::CoreError::Io {
                     path: path.clone(),
@@ -1818,7 +1884,7 @@ impl HostTools for BrokerHostTools {
             let root = req
                 .path
                 .as_deref()
-                .map(|path| resolve_and_validate_path(&self.workspace, Path::new(path)))
+                .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
             let max_results = req.max_results.unwrap_or(50).min(200);
@@ -1926,11 +1992,37 @@ impl HostTools for BrokerHostTools {
             let root = req
                 .path
                 .as_deref()
-                .map(|path| resolve_and_validate_path(&self.workspace, Path::new(path)))
+                .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
             let max_results = req.max_results.unwrap_or(200).min(1000);
-            let files = self.walk_files(&root, max_results).map_err(|message| {
+            let glob_matcher = req
+                .glob
+                .as_deref()
+                .map(|pat| {
+                    let trimmed = pat.trim();
+                    let normalized = if trimmed.contains('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("**/{trimmed}")
+                    };
+                    globset::Glob::new(&normalized)
+                        .or_else(|_| globset::Glob::new(trimmed))
+                        .map(|g| g.compile_matcher())
+                })
+                .transpose()
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: "tools.listFiles".to_string(),
+                    message: format!("invalid glob pattern: {err}"),
+                })?;
+            // Walk more files when a glob filter is active so matching entries deeper in the tree
+            // are not hidden by the unfiltered walk cap.
+            let walk_cap = if glob_matcher.is_some() {
+                (max_results.saturating_mul(20)).min(20_000)
+            } else {
+                max_results
+            };
+            let files = self.walk_files(&root, walk_cap).map_err(|message| {
                 CodeModeError::HostToolError {
                     tool: "tools.listFiles".to_string(),
                     message,
@@ -1938,18 +2030,17 @@ impl HostTools for BrokerHostTools {
             })?;
             let names: Vec<String> = files
                 .iter()
-                .map(|path| {
-                    path.strip_prefix(&self.workspace)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .into_owned()
+                .filter_map(|path| {
+                    let rel = path.strip_prefix(&self.workspace).unwrap_or(path);
+                    if let Some(matcher) = &glob_matcher
+                        && !matcher.is_match(rel)
+                        && !path.file_name().is_some_and(|name| matcher.is_match(name))
+                    {
+                        return None;
+                    }
+                    Some(rel.to_string_lossy().into_owned())
                 })
-                .filter(|name| {
-                    req.glob
-                        .as_deref()
-                        .map(|glob| name.ends_with(glob.trim_start_matches('*')))
-                        .unwrap_or(true)
-                })
+                .take(max_results)
                 .collect();
             let value = json!({ "files": names, "total": names.len() });
             self.remember(key, &value);
@@ -2043,13 +2134,13 @@ impl HostTools for BrokerHostTools {
                         source,
                     })
                 })?;
-            const MAX_SPILL_READ_LINES: usize = 200;
+            let max_spill_read_lines = self.spill_read_max_lines.max(1);
             let lines: Vec<&str> = text.lines().collect();
             let total_lines = lines.len();
             let start = req.start_line.unwrap_or(1).max(1);
             let requested_end = req
                 .end_line
-                .unwrap_or_else(|| start.saturating_add(MAX_SPILL_READ_LINES - 1))
+                .unwrap_or_else(|| start.saturating_add(max_spill_read_lines - 1))
                 .max(start);
             // Clamp to what actually exists: an empty spill reports `endLine: 0`, and a start
             // past the last line reports `endLine: total_lines` with empty content, rather than
@@ -2060,7 +2151,7 @@ impl HostTools for BrokerHostTools {
                 total_lines
             } else {
                 requested_end
-                    .min(start.saturating_add(MAX_SPILL_READ_LINES - 1))
+                    .min(start.saturating_add(max_spill_read_lines - 1))
                     .min(total_lines)
             };
             let selected: Vec<&str> = lines
@@ -2081,7 +2172,7 @@ impl HostTools for BrokerHostTools {
 
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
-            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            let path = self.policy.check_read(Path::new(&req.path))?;
             self.policy.check_write(Path::new(&req.path))?;
             let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
                 Ok(text) => (text, false),
@@ -2109,7 +2200,7 @@ impl HostTools for BrokerHostTools {
 
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
-            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            let path = self.policy.check_read(Path::new(&req.path))?;
             self.policy.check_write(Path::new(&req.path))?;
             let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
                 Ok(text) => (text, false),
@@ -2166,6 +2257,61 @@ impl HostTools for BrokerHostTools {
                 "replacements": replacements,
                 "created": is_new_file,
             }))
+        })
+    }
+
+    fn write_file(&self, req: WriteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            let existed = tokio::fs::metadata(&path).await.is_ok();
+            self.write_file_atomic(&path, &req.content).await?;
+            Ok(json!({
+                "path": req.path,
+                "bytes": req.content.len(),
+                "created": !existed,
+            }))
+        })
+    }
+
+    fn delete_file(&self, req: DeleteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {
+                    self.invalidate_after_write();
+                    Ok(json!({ "path": req.path, "deleted": true }))
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(json!({ "path": req.path, "deleted": false }))
+                }
+                Err(source) => Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path,
+                    source,
+                })),
+            }
+        })
+    }
+
+    fn move_file(&self, req: MoveFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let from = self.policy.check_write(Path::new(&req.from))?;
+            let to = self.policy.check_write(Path::new(&req.to))?;
+            if let Some(parent) = to.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })
+                })?;
+            }
+            tokio::fs::rename(&from, &to).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: from.clone(),
+                    source,
+                })
+            })?;
+            self.invalidate_after_write();
+            Ok(json!({ "from": req.from, "to": req.to, "moved": true }))
         })
     }
 
@@ -2399,7 +2545,16 @@ fn committed_paths_since(
             cmd.args(["diff", "--name-only", "-z", &format!("{base}..HEAD")]);
         }
         None => {
-            cmd.args(["show", "--pretty=format:", "--name-only", "-z", "HEAD"]);
+            // Works for root commits on newly initialized/orphan repositories as well.
+            cmd.args([
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                "--root",
+                "HEAD",
+            ]);
         }
     }
     let output = cmd.output().map_err(|err| CodeModeError::HostToolError {
@@ -2686,6 +2841,9 @@ mod publish_pr_tests {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("policy");
 
@@ -2729,6 +2887,9 @@ mod publish_pr_tests {
             allow_network: false,
             presets: PresetsConfig::default(),
             mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("policy")
     }
@@ -3074,6 +3235,9 @@ mod tests {
                 allow_network: false,
                 presets: workbee_core::PresetsConfig::default(),
                 mcp_allowlist: std::collections::BTreeSet::new(),
+                extra_read_roots: Vec::new(),
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
             })
             .expect("policy"),
         );
@@ -3085,6 +3249,7 @@ mod tests {
                 build_cache_dir: None,
                 presets: workbee_core::PresetsConfig::default(),
                 require_network_isolation: false,
+                allow_network: false,
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
             })
             .expect("sandbox"),
@@ -3115,6 +3280,7 @@ mod tests {
             branch_name: None,
             base_commit: None,
             published_pr: Arc::new(std::sync::Mutex::new(None)),
+            spill_read_max_lines: 200,
         }
     }
 

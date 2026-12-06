@@ -545,7 +545,7 @@ async fn batch_spawn_returns_immediately_and_status_waits_for_all() {
             "bee_spawn",
             json!({
                 "tasks": [
-                    { "cwd": path_str(&workspace), "prompt": "scan", "workId": "W-scout" },
+                    { "cwd": path_str(&workspace), "prompt": "scan", "profile": "scout", "workId": "W-scout" },
                     { "cwd": path_str(&workspace), "prompt": "verify", "profile": "verifier" },
                     {
                         "cwd": path_str(&repo),
@@ -728,6 +728,7 @@ async fn spawn_parameters_are_clamped_to_config_ceilings_end_to_end() {
                     {
                         "cwd": path_str(&workspace),
                         "prompt": "unbounded scout",
+                        "profile": "scout",
                         "maxSteps": 10_000,
                         "timeoutSecs": 86_400,
                         "maxContextTokens": 10_000_000,
@@ -751,7 +752,7 @@ async fn spawn_parameters_are_clamped_to_config_ceilings_end_to_end() {
     let scout = &items[0];
     assert_eq!(
         scout["effectiveLimits"]["profile"], "scout",
-        "omitted profile is fail-closed"
+        "explicit scout profile is respected"
     );
     assert_eq!(scout["effectiveLimits"]["maxSteps"], 4);
     assert_eq!(scout["effectiveLimits"]["timeoutSecs"], 30);
@@ -773,10 +774,14 @@ async fn spawn_parameters_are_clamped_to_config_ceilings_end_to_end() {
     let editor = &items[1];
     assert_eq!(editor["effectiveLimits"]["maxSteps"], 6);
     assert_eq!(editor["effectiveLimits"]["useWorktree"], true);
-    assert_eq!(editor["effectiveLimits"]["keepWorktree"], false);
+    assert_eq!(editor["effectiveLimits"]["keepWorktree"], true);
     assert_eq!(editor["clamped"], json!(["maxSteps"]));
 
     let narrow = &items[2];
+    assert_eq!(
+        narrow["effectiveLimits"]["profile"], "editor",
+        "omitted profile defaults to editor"
+    );
     assert_eq!(narrow["effectiveLimits"]["maxSteps"], 2);
     assert_eq!(narrow["effectiveLimits"]["timeoutSecs"], 5);
     assert!(
@@ -815,7 +820,7 @@ async fn ceiling_violations_reject_the_whole_batch_without_orphan_sessions() {
         ),
         (
             json!({ "cwd": repo, "prompt": "x", "profile": "editor", "useWorktree": false }),
-            "in-place execution is forbidden",
+            "isolated git worktree",
         ),
         (
             json!({ "cwd": repo, "prompt": "x", "profile": "editor", "allowInPlace": true }),
@@ -851,7 +856,7 @@ async fn ceiling_violations_reject_the_whole_batch_without_orphan_sessions() {
         let message = harness
             .call_err(
                 "bee_spawn",
-                json!({ "tasks": [valid.clone(), bad.clone()] }),
+                json!({ "tasks": [valid.clone(), bad.clone()], "atomic": true }),
             )
             .await;
         assert!(message.contains(expected), "{bad}: {message}");
@@ -908,24 +913,29 @@ async fn ceiling_violations_reject_the_whole_batch_without_orphan_sessions() {
 #[tokio::test]
 async fn broker_refusal_mid_batch_rolls_back_admitted_sessions() {
     let harness = Harness::start().await;
-    let workspace = path_str(&harness.workspace());
-    // Passes MCP validation (existing absolute directory) but is not a git repository, so the
-    // broker refuses to create the editor worktree after admitting the first entry.
-    let not_a_repo = harness.tmp.path().join("plain");
-    std::fs::create_dir_all(&not_a_repo).expect("plain dir");
+    let repo = harness.repo();
 
+    // Two tasks in the same atomic batch requesting the same explicit branch name: the first
+    // succeeds and creates the worktree/branch, and the second is refused by the broker, rolling
+    // back the admitted first session.
     let message = harness
         .call_err(
             "bee_spawn",
             json!({
+                "atomic": true,
                 "tasks": [
-                    { "cwd": workspace, "prompt": "hold" },
-                    { "cwd": path_str(&not_a_repo), "prompt": "edit", "profile": "editor" }
+                    { "cwd": path_str(&repo), "prompt": "hold", "profile": "editor", "branchName": "feat/dup-atomic" },
+                    { "cwd": path_str(&repo), "prompt": "edit", "profile": "editor", "branchName": "feat/dup-atomic" }
                 ]
             }),
         )
         .await;
-    assert!(message.contains("worktree"), "{message}");
+    assert!(
+        message.contains("worktree")
+            || message.contains("branch")
+            || message.contains("already exists"),
+        "{message}"
+    );
 
     let info = harness.broker_info().await;
     assert_eq!(

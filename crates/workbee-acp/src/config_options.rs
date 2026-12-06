@@ -125,8 +125,8 @@ fn budget_label(budget: Budget) -> &'static str {
 
 fn budget_description(budget: Budget) -> &'static str {
     match budget {
-        Budget::Quick => "About a quarter of the configured step, time and context ceilings.",
-        Budget::Standard => "About half of the configured step, time and context ceilings.",
+        Budget::Quick => "About a third of the configured step, time and context ceilings.",
+        Budget::Standard => "About two thirds of the configured step, time and context ceilings.",
         Budget::Deep => "The full configured step, time and context ceilings.",
     }
 }

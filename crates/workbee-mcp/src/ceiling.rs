@@ -7,7 +7,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use workbee_broker::protocol::{CancelSessionParams, GetStatusParams, SpawnTask};
-use workbee_core::{PolicyProfile, WorkbeeConfig, promote_tracking_ids, validate_tags};
+use workbee_broker::{GitCheckoutState, inspect_git_checkout};
+use workbee_core::{
+    PolicyProfile, WorkbeeConfig, is_protected_branch, promote_tracking_ids, validate_branch_name,
+    validate_tags,
+};
 
 use crate::error::McpServerError;
 use crate::schema::{BeeCancelInput, BeeSpawnTaskInput, BeeStatusInput};
@@ -33,12 +37,14 @@ pub fn validate_and_clamp_spawn_task(
     }
 
     let cwd = validate_cwd(&input.cwd)?;
-    let profile: PolicyProfile = input.profile.map(Into::into).unwrap_or_default();
+    let profile: PolicyProfile = input.profile.unwrap_or_default().into();
 
     validate_skills(&input.skills, config.rules.max_explicit_skills)?;
     validate_scope_paths(&input.scope_paths)?;
     if let Some(branch) = &input.branch_name {
-        validate_branch_name(branch)?;
+        validate_branch_name(branch).map_err(|err| {
+            McpServerError::InvalidInput(format!("invalid git branchName '{branch}': {err}"))
+        })?;
     }
     validate_tags(&input.tags).map_err(|err| McpServerError::InvalidInput(err.to_string()))?;
 
@@ -95,15 +101,69 @@ pub fn validate_and_clamp_spawn_task(
         None => context_ceiling,
     };
 
+    let mut branch_name = normalize_optional_string(input.branch_name);
     let (use_worktree, keep_worktree) = match profile {
         PolicyProfile::Editor => {
-            if input.use_worktree == Some(false) {
-                return Err(McpServerError::CeilingViolation(
-                    "editor profile requires an isolated git worktree; in-place execution is forbidden over MCP"
-                        .to_string(),
-                ));
+            let checkout = inspect_git_checkout(&cwd).map_err(|err| {
+                McpServerError::InvalidInput(format!(
+                    "failed to inspect git status for '{}': {err}",
+                    cwd.display()
+                ))
+            })?;
+            match checkout {
+                GitCheckoutState::NotAGitRepo => {
+                    if !config.permissions.allow_non_git_editor {
+                        return Err(McpServerError::CeilingViolation(
+                            "editor profile outside a git repository is disabled by \
+                             [permissions].allow_non_git_editor = false"
+                                .to_string(),
+                        ));
+                    }
+                    if input.use_worktree == Some(true) {
+                        clamped.push("useWorktree".to_string());
+                    }
+                    if input.keep_worktree == Some(true) {
+                        clamped.push("keepWorktree".to_string());
+                    }
+                    (false, false)
+                }
+                GitCheckoutState::GitRepo {
+                    is_linked_worktree,
+                    branch,
+                    ..
+                } => {
+                    let on_feature_branch =
+                        branch.as_deref().is_some_and(|b| !is_protected_branch(b));
+                    if is_linked_worktree
+                        && on_feature_branch
+                        && config.permissions.reuse_linked_worktree
+                        && input.use_worktree != Some(true)
+                    {
+                        if branch_name.is_none() {
+                            branch_name = branch;
+                        }
+                        (false, false)
+                    } else if input.use_worktree == Some(false) {
+                        if config.permissions.allow_in_place_editor
+                            && (on_feature_branch
+                                || config.permissions.allow_protected_branch_in_place)
+                        {
+                            if branch_name.is_none() {
+                                branch_name = branch;
+                            }
+                            (false, false)
+                        } else {
+                            return Err(McpServerError::CeilingViolation(
+                                "editor profile requires an isolated git worktree on protected \
+                                 branches unless [permissions].allow_protected_branch_in_place = true"
+                                    .to_string(),
+                            ));
+                        }
+                    } else {
+                        (true, input.keep_worktree.unwrap_or(true))
+                    }
+                }
             }
-            (true, input.keep_worktree.unwrap_or(false))
         }
         PolicyProfile::Scout | PolicyProfile::Verifier => {
             if input.use_worktree == Some(true) {
@@ -131,9 +191,11 @@ pub fn validate_and_clamp_spawn_task(
         max_steps: Some(max_steps),
         timeout_secs: Some(timeout_secs),
         max_context_tokens: Some(max_context_tokens),
-        branch_name: normalize_optional_string(input.branch_name),
+        branch_name,
         tags: input.tags,
         caller: None,
+        system_prompt_append: None,
+        additional_directories: Vec::new(),
     };
 
     Ok(ValidatedSpawnTask {
@@ -142,28 +204,32 @@ pub fn validate_and_clamp_spawn_task(
     })
 }
 
-/// Validates and clamps a whole `bee_spawn` batch before any session is created.
-///
-/// The batch is all-or-nothing: one invalid entry rejects every entry, so the broker never sees a
-/// partial batch. The batch size is capped at `limits.max_io_concurrency`, the number of sessions
-/// the host can run at once.
-pub fn validate_spawn_batch(
-    tasks: Vec<BeeSpawnTaskInput>,
-    config: &WorkbeeConfig,
-) -> Result<Vec<ValidatedSpawnTask>, McpServerError> {
-    if tasks.is_empty() {
+/// Checks batch-level bounds (`non-empty`, `<= limits.max_io_concurrency`).
+pub fn validate_batch_bounds(len: usize, config: &WorkbeeConfig) -> Result<(), McpServerError> {
+    if len == 0 {
         return Err(McpServerError::InvalidInput(
             "tasks must contain at least one task".to_string(),
         ));
     }
     let max_batch = config.limits.max_io_concurrency.max(1);
-    if tasks.len() > max_batch {
+    if len > max_batch {
         return Err(McpServerError::CeilingViolation(format!(
-            "requested {} tasks in one batch, exceeding config ceiling of {max_batch} \
-             (limits.max_io_concurrency)",
-            tasks.len()
+            "requested {len} tasks in one batch, exceeding config ceiling of {max_batch} \
+             (limits.max_io_concurrency)"
         )));
     }
+    Ok(())
+}
+
+/// Validates and clamps a whole `bee_spawn` batch before any session is created (atomic mode).
+///
+/// One invalid entry rejects every entry, so the broker never sees a partial batch. The batch
+/// size is capped at `limits.max_io_concurrency`, the number of sessions the host can run at once.
+pub fn validate_spawn_batch(
+    tasks: Vec<BeeSpawnTaskInput>,
+    config: &WorkbeeConfig,
+) -> Result<Vec<ValidatedSpawnTask>, McpServerError> {
+    validate_batch_bounds(tasks.len(), config)?;
 
     tasks
         .into_iter()
@@ -302,35 +368,6 @@ fn validate_scope_paths(scope_paths: &[String]) -> Result<(), McpServerError> {
                 "scopePaths entry '{pattern}' must not contain parent-directory traversal ('..')"
             )));
         }
-    }
-    Ok(())
-}
-
-/// Longest accepted explicit branch name.
-const MAX_BRANCH_NAME_LEN: usize = 200;
-
-/// Accepts only a conservative subset of `git check-ref-format` branch names.
-///
-/// The name is passed to `git worktree add -b`, so anything that could read as an option or
-/// a revision expression is rejected instead of escaped.
-fn validate_branch_name(branch: &str) -> Result<(), McpServerError> {
-    let invalid = || McpServerError::InvalidInput(format!("invalid git branchName '{branch}'"));
-    if branch.is_empty()
-        || branch.len() > MAX_BRANCH_NAME_LEN
-        || !branch
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'))
-        || branch.ends_with('/')
-        || branch.ends_with(".lock")
-        || branch.contains("..")
-    {
-        return Err(invalid());
-    }
-    let components_ok = branch.split('/').all(|component| {
-        !component.is_empty() && !component.starts_with('-') && !component.starts_with('.')
-    });
-    if !components_ok || branch.ends_with('.') {
-        return Err(invalid());
     }
     Ok(())
 }

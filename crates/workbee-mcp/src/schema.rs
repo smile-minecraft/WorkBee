@@ -21,10 +21,11 @@ use crate::ORCHESTRATOR_TOOLS;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileArg {
-    /// Fail-closed default: read-only workspace access and read-only presets only.
-    #[default]
+    /// Read-only workspace access and read-only presets only.
     Scout,
-    /// Isolated git worktree writes constrained to `scopePaths` allowlist.
+    /// Primary mode: edit files in an isolated git worktree (or in place in non-git directories
+    /// and allowed feature branches) and publish PRs via `tools.publishPr`.
+    #[default]
     Editor,
     /// Read-only workspace access plus allowlisted verification presets.
     Verifier,
@@ -80,6 +81,11 @@ pub struct BeeSpawnInput {
     /// orchestrator's thread name). Operators see it in `workbee status`; it grants nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+    /// When `true`, reject or roll back the entire batch if any single task fails validation or
+    /// broker admission. Defaults to `false` so valid tasks still spawn while failed tasks report
+    /// per-entry errors.
+    #[serde(default)]
+    pub atomic: bool,
 }
 
 /// Single subagent task entry inside `bee_spawn.tasks`.
@@ -94,10 +100,10 @@ pub struct BeeSpawnTaskInput {
     pub work_id: Option<String>,
     /// Absolute path to the target repository or workspace directory.
     pub cwd: String,
-    /// Requested permission profile. Defaults fail-closed to `"scout"` when omitted.
+    /// Requested permission profile. Defaults to `"editor"` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileArg>,
-    /// Glob allowlist restricting `editor` writes inside the isolated worktree.
+    /// Glob allowlist restricting `editor` writes inside the workspace or worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_paths: Vec<String>,
     /// Task objective handed to the subagent.
@@ -111,7 +117,8 @@ pub struct BeeSpawnTaskInput {
     /// Optional acceptance criteria injected into the dynamic task prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance: Vec<String>,
-    /// Whether an `editor` session uses an isolated git worktree (`false` is forbidden over MCP).
+    /// Whether an `editor` session uses an isolated git worktree (defaults to isolated worktree on
+    /// primary git checkouts, reusing linked feature worktrees, and in-place in non-git dirs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_worktree: Option<bool>,
     /// Whether an `editor` worktree is retained after completion for verification.
@@ -165,6 +172,32 @@ pub struct BeeSpawnItem {
     /// Names of any fields clamped down to `config.toml` ceilings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clamped: Vec<String>,
+}
+
+/// Per-task failure entry returned in non-atomic `bee_spawn` batches when an individual task
+/// failed validation or broker admission while sibling tasks succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeeSpawnFailure {
+    /// Zero-based index of the failed task in `bee_spawn.tasks`.
+    pub index: usize,
+    /// Echoed external work identifier, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Echoed external project identifier, when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Human-readable reason the task was not spawned.
+    pub error: String,
+}
+
+/// Single slot in a `bee_spawn` response array: either an admitted session receipt or a per-task
+/// error (in non-atomic mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BeeSpawnResultItem {
+    Admitted(Box<BeeSpawnItem>),
+    Failed(BeeSpawnFailure),
 }
 
 /// Input arguments for `bee_status`.

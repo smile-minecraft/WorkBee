@@ -23,12 +23,71 @@ pub enum WorktreeChanges {
     Unavailable(String),
 }
 
-/// Collects the changes in `worktree` relative to `base_commit` (or `HEAD` when unknown).
+/// Collects the changes in `worktree` relative to `base_commit` (or handles newly initialized
+/// repositories with unborn `HEAD` / first root commits cleanly).
 ///
 /// Blocking: it runs `git`. Call it off the async runtime.
 pub fn collect_changes(worktree: &Path, base_commit: Option<&str>) -> WorktreeChanges {
-    let base = base_commit.unwrap_or("HEAD");
-    let tracked = match git_lines(worktree, &["diff", "--name-status", "--no-renames", base]) {
+    let has_head = git_lines(worktree, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    if let Some(base) = base_commit {
+        let tracked = match git_lines(worktree, &["diff", "--name-status", "--no-renames", base]) {
+            Ok(lines) => lines,
+            Err(reason) => return WorktreeChanges::Unavailable(reason),
+        };
+        let untracked = match git_lines(worktree, &["ls-files", "--others", "--exclude-standard"]) {
+            Ok(lines) => lines,
+            Err(reason) => return WorktreeChanges::Unavailable(reason),
+        };
+        let mut lines: Vec<String> = tracked
+            .into_iter()
+            .map(|line| match line.split_once('\t') {
+                Some((code, path)) => format!("{code} {path}"),
+                None => line,
+            })
+            .collect();
+        lines.extend(untracked.into_iter().map(|path| format!("? {path}")));
+        return WorktreeChanges::Listed(lines);
+    }
+
+    if !has_head {
+        // Unborn HEAD (newly `git init`ed repo or orphan worktree before any commit): inspect
+        // staged and untracked changes via `git status --porcelain=v1`.
+        let status_lines = match git_lines(worktree, &["status", "--porcelain=v1", "-uall"]) {
+            Ok(lines) => lines,
+            Err(reason) => return WorktreeChanges::Unavailable(reason),
+        };
+        let lines = status_lines
+            .into_iter()
+            .filter_map(|line| {
+                if line.len() < 4 {
+                    return None;
+                }
+                let code = line[..2].trim();
+                let path = line[3..].trim();
+                let tag = if code == "??" { "?" } else { code };
+                Some(format!("{tag} {path}"))
+            })
+            .collect();
+        return WorktreeChanges::Listed(lines);
+    }
+
+    // Orphan worktree that created a root commit (`base_commit` was None, `HEAD` now exists).
+    let committed = match git_lines(
+        worktree,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "--no-renames",
+            "-r",
+            "--root",
+            "HEAD",
+        ],
+    ) {
+        Ok(lines) => lines,
+        Err(reason) => return WorktreeChanges::Unavailable(reason),
+    };
+    let dirty = match git_lines(worktree, &["diff", "--name-status", "--no-renames", "HEAD"]) {
         Ok(lines) => lines,
         Err(reason) => return WorktreeChanges::Unavailable(reason),
     };
@@ -36,14 +95,23 @@ pub fn collect_changes(worktree: &Path, base_commit: Option<&str>) -> WorktreeCh
         Ok(lines) => lines,
         Err(reason) => return WorktreeChanges::Unavailable(reason),
     };
-    let mut lines: Vec<String> = tracked
-        .into_iter()
-        .map(|line| match line.split_once('\t') {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut lines = Vec::new();
+    for raw in committed.into_iter().chain(dirty) {
+        let formatted = match raw.split_once('\t') {
             Some((code, path)) => format!("{code} {path}"),
-            None => line,
-        })
-        .collect();
-    lines.extend(untracked.into_iter().map(|path| format!("? {path}")));
+            None => raw,
+        };
+        if seen.insert(formatted.clone()) {
+            lines.push(formatted);
+        }
+    }
+    for path in untracked {
+        let formatted = format!("? {path}");
+        if seen.insert(formatted.clone()) {
+            lines.push(formatted);
+        }
+    }
     WorktreeChanges::Listed(lines)
 }
 
@@ -295,5 +363,30 @@ mod tests {
             collect_changes(&missing, None),
             WorktreeChanges::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn changes_handle_unborn_head_and_root_commits_without_base_commit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path();
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join("hello.txt"), "hi\n").expect("write");
+        let WorktreeChanges::Listed(lines) = collect_changes(dir, None) else {
+            panic!("unborn HEAD must report untracked files");
+        };
+        assert_eq!(lines, ["? hello.txt"]);
+
+        git(dir, &["add", "hello.txt"]);
+        git(dir, &["commit", "--quiet", "-m", "root commit"]);
+        std::fs::write(dir.join("extra.txt"), "more\n").expect("write");
+        let WorktreeChanges::Listed(mut lines) = collect_changes(dir, None) else {
+            panic!("orphan root commit must report committed and untracked files");
+        };
+        lines.sort();
+        assert_eq!(lines, ["? extra.txt", "A hello.txt"]);
     }
 }

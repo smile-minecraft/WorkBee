@@ -455,6 +455,13 @@ pub struct SpawnTask {
     /// the model, so operators can see which orchestrator a bee works for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerInfo>,
+    /// Optional per-session instructions supplied by an ACP client (`systemPrompt`), injected
+    /// into the dynamic task tail so the shared frozen prefix stays stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append: Option<String>,
+    /// Additional workspace roots permitted for read-only access (e.g. ACP `additionalDirectories`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<PathBuf>,
 }
 
 /// Protocol face a session was requested through.
@@ -1071,6 +1078,8 @@ mod tests {
             branch_name: None,
             tags: Tags::new(),
             caller: None,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 

@@ -115,11 +115,10 @@ impl CodeModeEngine {
     }
 
     /// Executes the `search_tools` meta-tool against the profile-filtered tool index.
-    ///
-    /// Always returns at most 8 concise TypeScript signatures.
     pub fn search_tools(&self, req: &SearchToolsRequest) -> SearchToolsResponse {
         self.metrics.record_search_call();
-        self.registry.search(req)
+        self.registry
+            .search_with_limit(req, self.config.max_search_results)
     }
 
     /// Executes the `execute_code` meta-tool:
@@ -244,8 +243,12 @@ mod tests {
             presets: PresetsConfig {
                 editor: vec!["cargo test".to_string(), "cargo check".to_string()],
                 verifier: vec!["verifier-only".to_string()],
+                ..PresetsConfig::default()
             },
             mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("policy");
         CodeModeEngine::with_config(

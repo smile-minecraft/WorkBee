@@ -54,6 +54,9 @@ pub struct WorkbeeConfig {
     pub rules: RulesConfig,
     pub storage: StorageConfig,
     pub presets: PresetsConfig,
+    pub permissions: PermissionsConfig,
+    pub code_mode: CodeModeConfig,
+    pub guardrails: GuardrailsConfig,
     pub acp: AcpConfig,
     pub mcp: McpConfig,
     pub llm: LlmConfig,
@@ -84,14 +87,14 @@ pub struct LimitsConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            max_io_concurrency: 20,
-            max_exec_concurrency: 3,
+            max_io_concurrency: 32,
+            max_exec_concurrency: 8,
             min_free_ram_ratio: 0.20,
-            default_max_steps: 16,
-            scout_max_steps: 10,
-            default_timeout_secs: 180,
+            default_max_steps: 48,
+            scout_max_steps: 24,
+            default_timeout_secs: 600,
             preset_timeout_secs: 300,
-            max_context_tokens: 32_000,
+            max_context_tokens: 128_000,
             daily_token_budget: None,
         }
     }
@@ -141,6 +144,8 @@ pub struct RulesConfig {
     pub fallback_agents_md: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub max_explicit_skills: usize,
+    /// Optional additional instructions appended to the frozen system prompt for every session.
+    pub system_prompt_append: Option<String>,
 }
 
 impl Default for RulesConfig {
@@ -153,7 +158,8 @@ impl Default for RulesConfig {
                 PathBuf::from("~/.claude/skills"),
                 PathBuf::from(".claude/skills"),
             ],
-            max_explicit_skills: 2,
+            max_explicit_skills: 8,
+            system_prompt_append: None,
         }
     }
 }
@@ -204,14 +210,186 @@ impl Default for RetentionConfig {
     }
 }
 
-/// Optional command preset allowlists for `editor` and `verifier` profiles (`[presets]`).
+/// Command preset allowlists and sandbox execution options (`[presets]`).
 ///
-/// Note: `scout` presets are hardcoded and cannot be expanded via configuration.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Every profile's allowlist is configurable in `config.toml`; defaults provide practical
+/// read-only and development verification commands out of the box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PresetsConfig {
+    pub scout: Vec<String>,
     pub editor: Vec<String>,
     pub verifier: Vec<String>,
+    /// Allow shell entrypoints (`sh`, `bash`, `zsh`, etc.) when explicitly listed in a preset.
+    pub allow_shell: bool,
+    /// Additional host environment variable names forwarded to sandboxed preset commands.
+    pub env_passthrough: Vec<String>,
+}
+
+impl Default for PresetsConfig {
+    fn default() -> Self {
+        Self {
+            scout: vec![
+                "rg".to_string(),
+                "git status".to_string(),
+                "git diff".to_string(),
+                "git log".to_string(),
+                "ls".to_string(),
+                "cat".to_string(),
+                "head".to_string(),
+                "tail".to_string(),
+                "wc".to_string(),
+                "find".to_string(),
+            ],
+            editor: vec![
+                "rg".to_string(),
+                "git status".to_string(),
+                "git diff".to_string(),
+                "git log".to_string(),
+                "git add".to_string(),
+                "git commit".to_string(),
+                "cargo check".to_string(),
+                "cargo test".to_string(),
+                "cargo clippy".to_string(),
+                "cargo fmt".to_string(),
+                "bun test".to_string(),
+                "bun run".to_string(),
+                "npm test".to_string(),
+                "npm run".to_string(),
+                "pnpm test".to_string(),
+                "pnpm run".to_string(),
+                "pytest".to_string(),
+                "go test".to_string(),
+                "make".to_string(),
+            ],
+            verifier: vec![
+                "rg".to_string(),
+                "git status".to_string(),
+                "git diff".to_string(),
+                "git log".to_string(),
+                "cargo check".to_string(),
+                "cargo test".to_string(),
+                "cargo clippy".to_string(),
+                "bun test".to_string(),
+                "npm test".to_string(),
+                "pnpm test".to_string(),
+                "pytest".to_string(),
+                "go test".to_string(),
+            ],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
+        }
+    }
+}
+
+/// Configurable permission boundaries (`[permissions]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionsConfig {
+    /// Allow `editor` sessions to edit files in place when `cwd` is not a git repository.
+    pub allow_non_git_editor: bool,
+    /// Allow `editor` sessions to write in place inside a non-protected git feature branch or
+    /// non-git directory when worktree isolation is not requested.
+    pub allow_in_place_editor: bool,
+    /// Allow in-place writes even when the current checkout is on `main`/`master`. Off by default
+    /// so protected branches still receive an isolated worktree.
+    pub allow_protected_branch_in_place: bool,
+    /// Reuse an externally created linked git worktree on a feature branch (applies to both ACP
+    /// and MCP).
+    pub reuse_linked_worktree: bool,
+    /// When an `editor` session omits `scopePaths`, default the write allowlist to the session
+    /// `cwd` subtree (`**` at repo/non-git root, `<escaped-rel>/**` in a subdirectory).
+    pub default_editor_scope_to_cwd: bool,
+    /// Allow sandboxed preset commands to access the network (disabled by default).
+    pub allow_network: bool,
+    /// Additional filename/glob patterns blocked as sensitive paths.
+    pub extra_sensitive_patterns: Vec<String>,
+    /// Patterns explicitly exempted from the built-in sensitive-path guard.
+    pub allow_sensitive_patterns: Vec<String>,
+    /// Consecutive policy denials tolerated before aborting the session with `policy_denied`.
+    pub max_consecutive_policy_denies: u32,
+    /// Whether `search_tools` consumes a step from `max_steps` (off by default).
+    pub search_tools_consumes_step: bool,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            allow_non_git_editor: true,
+            allow_in_place_editor: true,
+            allow_protected_branch_in_place: false,
+            reuse_linked_worktree: true,
+            default_editor_scope_to_cwd: true,
+            allow_network: false,
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            max_consecutive_policy_denies: 5,
+            search_tools_consumes_step: false,
+        }
+    }
+}
+
+/// Configurable Code Mode QuickJS sandbox and output spill limits (`[code_mode]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeModeConfig {
+    /// QuickJS memory limit per `execute_code` invocation in MiB.
+    pub memory_limit_mb: usize,
+    /// Maximum JavaScript snippet size in bytes.
+    pub max_script_bytes: usize,
+    /// Maximum host tool / MCP calls per `execute_code` invocation.
+    pub max_host_calls: usize,
+    /// Wall-clock timeout for JS execution per `execute_code` invocation in seconds (paused while
+    /// waiting on `runPreset`, `publishPr`, and downstream MCP calls).
+    pub timeout_secs: u64,
+    /// Maximum tool signatures returned by `search_tools`.
+    pub max_search_results: usize,
+    /// Byte threshold above which `execute_code` output spills to disk.
+    pub spill_threshold_bytes: usize,
+    /// Number of head/tail preview lines returned inline when an output spills.
+    pub spill_preview_lines: usize,
+    /// Maximum lines returned by a single `tools.readSpill` call.
+    pub spill_read_max_lines: usize,
+}
+
+impl Default for CodeModeConfig {
+    fn default() -> Self {
+        Self {
+            memory_limit_mb: 64,
+            max_script_bytes: 65_536,
+            max_host_calls: 64,
+            timeout_secs: 60,
+            max_search_results: 16,
+            spill_threshold_bytes: 24_576,
+            spill_preview_lines: 60,
+            spill_read_max_lines: 400,
+        }
+    }
+}
+
+/// Configurable runtime guardrails (`[guardrails]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardrailsConfig {
+    /// Consecutive identical error fingerprints before `LoopBreaker` trips.
+    pub loop_breaker_threshold: u32,
+    /// Consecutive identical tool calls before `NoOpGuard` blocks repeats.
+    pub noop_threshold: u32,
+    /// Maximum context compactions allowed per session.
+    pub max_compactions: u32,
+    /// Consecutive unknown/disallowed preset calls before stopping with `policy_denied`.
+    pub max_consecutive_preset_denies: u32,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            loop_breaker_threshold: 4,
+            noop_threshold: 3,
+            max_compactions: 16,
+            max_consecutive_preset_denies: 5,
+        }
+    }
 }
 
 /// Launch defaults for ACP mode (`[acp]`).
@@ -232,25 +410,27 @@ pub struct AcpConfig {
     /// Keep an `editor` worktree after the turn so the caller can review and merge it.
     pub keep_worktree: bool,
     /// Reuse an externally created linked git worktree instead of nesting another one inside it.
-    ///
-    /// Only applies to `editor` sessions whose `cwd` is a linked worktree (`.git` is a file) on an
-    /// attached, non-protected branch. Off by default: the session then always gets its own
-    /// worktree under `<data_dir>/worktrees/`.
     pub reuse_linked_worktree: bool,
     /// Earlier turns of the same ACP session replayed (prompt + result) into a new turn, so a
     /// follow-up question has context. `0` makes every turn independent.
     pub carry_turns: usize,
+    /// Maximum characters replayed per carried turn request.
+    pub carry_prompt_chars: usize,
+    /// Maximum characters replayed per carried turn result.
+    pub carry_result_chars: usize,
 }
 
 impl Default for AcpConfig {
     fn default() -> Self {
         Self {
-            default_profile: PolicyProfile::Scout,
+            default_profile: PolicyProfile::Editor,
             max_profile: PolicyProfile::Editor,
-            scope_to_cwd: false,
-            keep_worktree: false,
-            reuse_linked_worktree: false,
+            scope_to_cwd: true,
+            keep_worktree: true,
+            reuse_linked_worktree: true,
             carry_turns: 3,
+            carry_prompt_chars: 2_000,
+            carry_result_chars: 4_000,
         }
     }
 }
@@ -388,6 +568,66 @@ impl WorkbeeConfig {
                     .to_string(),
             ));
         }
+        if self.permissions.max_consecutive_policy_denies == 0 {
+            return Err(CoreError::Config(
+                "[permissions].max_consecutive_policy_denies must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.memory_limit_mb == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].memory_limit_mb must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.max_script_bytes == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].max_script_bytes must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.max_host_calls == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].max_host_calls must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.timeout_secs == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.max_search_results == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].max_search_results must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.spill_threshold_bytes == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].spill_threshold_bytes must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.spill_preview_lines == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].spill_preview_lines must be greater than 0".to_string(),
+            ));
+        }
+        if self.code_mode.spill_read_max_lines == 0 {
+            return Err(CoreError::Config(
+                "[code_mode].spill_read_max_lines must be greater than 0".to_string(),
+            ));
+        }
+        if self.guardrails.loop_breaker_threshold == 0 {
+            return Err(CoreError::Config(
+                "[guardrails].loop_breaker_threshold must be greater than 0".to_string(),
+            ));
+        }
+        if self.guardrails.noop_threshold < 2 {
+            return Err(CoreError::Config(
+                "[guardrails].noop_threshold must be at least 2".to_string(),
+            ));
+        }
+        if self.guardrails.max_consecutive_preset_denies == 0 {
+            return Err(CoreError::Config(
+                "[guardrails].max_consecutive_preset_denies must be greater than 0".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -470,47 +710,72 @@ mod tests {
     }
 
     #[test]
-    fn acp_section_defaults_to_fail_closed_scout_and_parses_overrides() {
+    fn acp_section_defaults_to_editor_and_parses_overrides() {
         assert_eq!(WorkbeeConfig::default().acp, AcpConfig::default());
-        assert_eq!(AcpConfig::default().default_profile, PolicyProfile::Scout);
+        assert_eq!(AcpConfig::default().default_profile, PolicyProfile::Editor);
         assert_eq!(AcpConfig::default().max_profile, PolicyProfile::Editor);
+        assert!(AcpConfig::default().scope_to_cwd);
+        assert!(AcpConfig::default().keep_worktree);
+        assert!(AcpConfig::default().reuse_linked_worktree);
 
         let parsed: WorkbeeConfig = toml::from_str(
-            "[acp]\ndefault_profile = \"editor\"\nscope_to_cwd = true\nkeep_worktree = true\n\
-             reuse_linked_worktree = true\n",
+            "[acp]\ndefault_profile = \"scout\"\nscope_to_cwd = false\nkeep_worktree = false\n\
+             reuse_linked_worktree = false\n",
         )
         .expect("parse");
         assert_eq!(
             parsed.acp,
             AcpConfig {
-                default_profile: PolicyProfile::Editor,
+                default_profile: PolicyProfile::Scout,
                 max_profile: PolicyProfile::Editor,
-                scope_to_cwd: true,
-                keep_worktree: true,
-                reuse_linked_worktree: true,
+                scope_to_cwd: false,
+                keep_worktree: false,
+                reuse_linked_worktree: false,
                 ..Default::default()
             }
         );
-        assert!(!AcpConfig::default().reuse_linked_worktree);
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
     }
 
     #[test]
-    fn defaults_match_spec_section_8_1() {
+    fn defaults_are_practical_and_configurable() {
         let cfg = WorkbeeConfig::default();
-        assert_eq!(cfg.limits.max_io_concurrency, 20);
-        assert_eq!(cfg.limits.max_exec_concurrency, 3);
+        assert_eq!(cfg.limits.max_io_concurrency, 32);
+        assert_eq!(cfg.limits.max_exec_concurrency, 8);
         assert!((cfg.limits.min_free_ram_ratio - 0.20).abs() < f64::EPSILON);
-        assert_eq!(cfg.limits.default_max_steps, 16);
-        assert_eq!(cfg.limits.scout_max_steps, 10);
-        assert_eq!(cfg.limits.default_timeout_secs, 180);
+        assert_eq!(cfg.limits.default_max_steps, 48);
+        assert_eq!(cfg.limits.scout_max_steps, 24);
+        assert_eq!(cfg.limits.default_timeout_secs, 600);
         assert_eq!(cfg.limits.preset_timeout_secs, 300);
-        assert_eq!(cfg.limits.max_context_tokens, 32_000);
+        assert_eq!(cfg.limits.max_context_tokens, 128_000);
 
         assert_eq!(cfg.rules.rules_file, PathBuf::from(".workbee/RULES.md"));
         assert_eq!(cfg.rules.rules_max_tokens, 1_500);
         assert!(!cfg.rules.fallback_agents_md);
-        assert_eq!(cfg.rules.max_explicit_skills, 2);
+        assert_eq!(cfg.rules.max_explicit_skills, 8);
+
+        assert!(cfg.permissions.allow_non_git_editor);
+        assert!(cfg.permissions.allow_in_place_editor);
+        assert!(!cfg.permissions.allow_protected_branch_in_place);
+        assert!(cfg.permissions.reuse_linked_worktree);
+        assert!(cfg.permissions.default_editor_scope_to_cwd);
+        assert!(!cfg.permissions.allow_network);
+        assert!(!cfg.permissions.search_tools_consumes_step);
+        assert_eq!(cfg.permissions.max_consecutive_policy_denies, 5);
+
+        assert_eq!(cfg.code_mode.memory_limit_mb, 64);
+        assert_eq!(cfg.code_mode.max_script_bytes, 65_536);
+        assert_eq!(cfg.code_mode.max_host_calls, 64);
+        assert_eq!(cfg.code_mode.timeout_secs, 60);
+        assert_eq!(cfg.code_mode.max_search_results, 16);
+        assert_eq!(cfg.code_mode.spill_threshold_bytes, 24_576);
+        assert_eq!(cfg.code_mode.spill_preview_lines, 60);
+        assert_eq!(cfg.code_mode.spill_read_max_lines, 400);
+
+        assert_eq!(cfg.guardrails.loop_breaker_threshold, 4);
+        assert_eq!(cfg.guardrails.noop_threshold, 3);
+        assert_eq!(cfg.guardrails.max_compactions, 16);
+        assert_eq!(cfg.guardrails.max_consecutive_preset_denies, 5);
 
         assert_eq!(cfg.storage.on_missing_data_dir, MissingDataDirPolicy::Fail);
         assert!(cfg.storage.share_build_caches);
@@ -614,24 +879,24 @@ on_missing_data_dir = "fallback_tmp"
     #[test]
     fn limits_clamp_respects_profile_ceiling() {
         let limits = LimitsConfig::default();
-        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(50)), 10);
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(50)), 24);
         assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(4)), 4);
-        assert_eq!(limits.clamp_max_steps(PolicyProfile::Editor, Some(50)), 16);
-        assert_eq!(limits.clamp_timeout_secs(Some(999)), 180);
-        assert_eq!(limits.clamp_context_tokens(Some(64_000)), 32_000);
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Editor, Some(100)), 48);
+        assert_eq!(limits.clamp_timeout_secs(Some(999)), 600);
+        assert_eq!(limits.clamp_context_tokens(Some(256_000)), 128_000);
     }
 
     #[test]
     fn config_without_budgets_section_keeps_builtin_budgets() {
         let raw = r#"
 [limits]
-default_max_steps = 8
+default_max_steps = 9
 [presets]
 editor = ["cargo fmt"]
 "#;
         let cfg: WorkbeeConfig = toml::from_str(raw).expect("parse legacy config");
 
-        assert_eq!(cfg.limits.default_max_steps, 8);
+        assert_eq!(cfg.limits.default_max_steps, 9);
         assert_eq!(
             cfg.limits.preset_timeout_secs, 300,
             "configs written before preset_timeout_secs existed keep loading"
@@ -640,9 +905,9 @@ editor = ["cargo fmt"]
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard),
             BudgetLimits {
-                max_steps: 4,
-                timeout_secs: 90,
-                max_context_tokens: 16_000,
+                max_steps: 6,
+                timeout_secs: 400,
+                max_context_tokens: 85_334,
             }
         );
     }
@@ -659,7 +924,7 @@ timeout_secs = 20
 [budgets.deep]
 max_steps = 64
 timeout_secs = 9_000
-max_context_tokens = 128_000
+max_context_tokens = 256_000
 "#;
         let cfg: WorkbeeConfig = toml::from_str(raw).expect("parse budgets config");
 
@@ -673,7 +938,7 @@ max_context_tokens = 128_000
             BudgetLimits {
                 max_steps: 2,
                 timeout_secs: 20,
-                max_context_tokens: 8_000,
+                max_context_tokens: 42_667,
             }
         );
         // Overrides never exceed the profile ceiling.
@@ -681,16 +946,16 @@ max_context_tokens = 128_000
             cfg.budget_limits(PolicyProfile::Scout, Budget::Deep),
             BudgetLimits {
                 max_steps: 4,
-                timeout_secs: 180,
-                max_context_tokens: 32_000,
+                timeout_secs: 600,
+                max_context_tokens: 128_000,
             }
         );
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Deep),
             BudgetLimits {
                 max_steps: 8,
-                timeout_secs: 180,
-                max_context_tokens: 32_000,
+                timeout_secs: 600,
+                max_context_tokens: 128_000,
             }
         );
     }

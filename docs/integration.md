@@ -43,11 +43,13 @@ These settings apply **only in ACP mode** (running `workbee` with no subcommand)
 
 | `[acp]` key | Flag | Environment variable | Default | Behaviour |
 | :--- | :--- | :--- | :--- | :--- |
-| `default_profile` | `--default-profile <PROFILE>` | `WORKBEE_DEFAULT_PROFILE` | `scout` | Starting profile (`scout`, `verifier`, or `editor`) when `session/new` specifies neither `session/set_config_option` nor `_meta.workbee.profile`. |
+| `default_profile` | `--default-profile <PROFILE>` | `WORKBEE_DEFAULT_PROFILE` | `editor` | Starting profile (`scout`, `verifier`, or `editor`) when `session/new` specifies neither `session/set_config_option` nor `_meta.workbee.profile`. |
 | `max_profile` | `--max-profile <PROFILE>` | `WORKBEE_MAX_PROFILE` | `editor` | Highest profile any session on this process may reach. Bounds the default profile, `_meta.workbee.profile`, and `session/set_config_option`. |
-| `scope_to_cwd` | `--scope-to-cwd[=BOOL]` | `WORKBEE_SCOPE_TO_CWD` | `false` | Locks `editor` writes inside the isolated worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
-| `keep_worktree` | `--keep-worktree[=BOOL]` | `WORKBEE_KEEP_WORKTREE` | `false` | Keeps the `editor` worktree after each turn so the caller can review and merge the changes. `_meta.workbee.keepWorktree`, when sent, still wins for that session. |
-| `reuse_linked_worktree` | `--reuse-linked-worktree[=BOOL]` | `WORKBEE_REUSE_LINKED_WORKTREE` | `false` | Reuses an already linked Git worktree (`.git` is a file) on a feature branch instead of nesting a second worktree inside it. Only applies to `editor` sessions whose `cwd` qualifies; the main checkout, a detached `HEAD`, and `main`/`master` never do. |
+| `scope_to_cwd` | `--scope-to-cwd[=BOOL]` | `WORKBEE_SCOPE_TO_CWD` | `true` | Locks `editor` writes inside the workspace or worktree to the session `cwd` subtree whenever `_meta.workbee.scopePaths` is omitted. |
+| `keep_worktree` | `--keep-worktree[=BOOL]` | `WORKBEE_KEEP_WORKTREE` | `true` | Keeps the `editor` worktree after each turn so the caller can review and merge the changes. `_meta.workbee.keepWorktree`, when sent, still wins for that session. |
+| `reuse_linked_worktree` | `--reuse-linked-worktree[=BOOL]` | `WORKBEE_REUSE_LINKED_WORKTREE` | `true` | Reuses an already linked Git worktree (`.git` is a file) on a feature branch instead of nesting a second worktree inside it. Only applies to `editor` sessions whose `cwd` qualifies; the main checkout, a detached `HEAD`, and `main`/`master` never do. |
+| `carry_turns` | — | — | `3` | Earlier turns of the same ACP session replayed into follow-up prompts (`0` disables). |
+| `carry_prompt_chars` / `carry_result_chars` | — | — | `2000` / `4000` | Character caps for carried request/result snippets in follow-up turns. |
 
 A bare boolean flag means `true`; `--scope-to-cwd=false`, `--keep-worktree=false`, or `--reuse-linked-worktree=false` turns a setting from `config.toml` off for one registration. Boolean environment variables accept `true`/`1`/`yes` and `false`/`0`/`no`; any other value refuses to start.
 
@@ -57,22 +59,24 @@ A complete `config.toml` for a machine whose generic ACP client should be able t
 
 ```toml
 [limits]
-max_io_concurrency = 20
-max_exec_concurrency = 3
+max_io_concurrency = 32
+max_exec_concurrency = 8
 min_free_ram_ratio = 0.2
-default_max_steps = 16
-scout_max_steps = 10
-default_timeout_secs = 180
+default_max_steps = 48
+scout_max_steps = 24
+default_timeout_secs = 600
 # Ceiling for one tools.runPreset command (cargo check, cargo test, ...); also cut to the time left in the session.
 preset_timeout_secs = 300
-max_context_tokens = 32000
+max_context_tokens = 128000
 
 [rules]
 rules_file = ".workbee/RULES.md"
 rules_max_tokens = 1500
 fallback_agents_md = false
 skill_dirs = ["~/.claude/skills", ".claude/skills"]
-max_explicit_skills = 2
+max_explicit_skills = 8
+# Optional instructions appended to the frozen system prefix across all sessions.
+# system_prompt_append = "Prefer concise diffs."
 
 [storage]
 data_dir = "/Volumes/YourExternalDrive/WorkBeeData"
@@ -89,20 +93,50 @@ telemetry_max_backups = 1
 stale_worktree_ttl_mins = 240
 
 [presets]
-# Commands editor and verifier sessions may run. Empty lists mean "edit only, run nothing".
-editor = ["git status", "git diff", "cargo test", "bun test"]
-verifier = ["git status", "git diff", "cargo test", "bun test"]
+# All three profiles are configurable; practical defaults are pre-populated out of the box.
+scout = ["rg", "git status", "git diff", "git log"]
+editor = ["rg", "git status", "git diff", "git log", "git add", "git commit", "cargo check", "cargo test", "cargo clippy", "cargo fmt", "bun test", "bun run", "npm test", "npm run", "pnpm test", "pnpm run", "pytest", "go test", "make"]
+verifier = ["rg", "git status", "git diff", "git log", "cargo check", "cargo test", "cargo clippy", "bun test", "npm test", "pnpm test", "pytest", "go test"]
+allow_shell = false
+env_passthrough = []
+
+[permissions]
+allow_non_git_editor = true
+allow_in_place_editor = true
+allow_protected_branch_in_place = false
+reuse_linked_worktree = true
+default_editor_scope_to_cwd = true
+allow_network = false
+extra_sensitive_patterns = []
+allow_sensitive_patterns = []
+max_consecutive_policy_denies = 5
+search_tools_consumes_step = false
+
+[code_mode]
+memory_limit_mb = 64
+max_script_bytes = 65536
+max_host_calls = 64
+timeout_secs = 60
+max_search_results = 16
+spill_threshold_bytes = 24576
+spill_preview_lines = 60
+spill_read_max_lines = 400
+
+[guardrails]
+loop_breaker_threshold = 4
+noop_threshold = 3
+max_compactions = 16
+max_consecutive_preset_denies = 5
 
 [acp]
-# Sessions still start read-only; the client switches to editor with session/set_config_option.
-default_profile = "scout"
+default_profile = "editor"
 max_profile = "editor"
-# Editor writes are allowed under the session cwd and survive the turn.
 scope_to_cwd = true
 keep_worktree = true
-# Reuse a linked worktree the orchestrator already created (for example T3 Code's
-# `isolation: "worktree"`) instead of nesting a second one inside it.
-reuse_linked_worktree = false
+reuse_linked_worktree = true
+carry_turns = 3
+carry_prompt_chars = 2000
+carry_result_chars = 4000
 ```
 
 With this file, a registration needs no flags or environment variables at all. Flags are only needed to make one registration differ from `config.toml`, as in the role-based example below.
@@ -211,7 +245,7 @@ If you prefer a single registration and want to switch roles and execution budge
 }
 ```
 
-Each session still starts fail-closed in `scout`, and the client can switch `profile` up to the max profile (or adjust `budget`) before starting a turn. Without `scope_to_cwd` or `_meta.workbee.scopePaths`, `editor` starts with an empty write allowlist and denies all writes fail-closed. Without `keep_worktree` (or `_meta.workbee.keepWorktree`), the editor's changes are discarded when the turn ends.
+Each session starts in `editor` by default (`[acp].default_profile = "editor"`, `scope_to_cwd = true`, `keep_worktree = true`, `reuse_linked_worktree = true`), and the client can switch `profile` (`scout`, `verifier`, `editor` up to `max_profile`) or `budget` before starting a turn. To register a strictly read-only agent, pass `--default-profile scout --max-profile scout`. If both `scope_to_cwd` and `[permissions].default_editor_scope_to_cwd` are disabled and no `scopePaths` are given, `editor` starts with an empty write allowlist and denies writes fail-closed.
 
 ### Profile Precedence and `--scope-to-cwd` Semantics
 
@@ -220,18 +254,16 @@ Effective profile resolution follows strict precedence:
 1. `session/set_config_option` (`profile`)
 2. `_meta.workbee.profile`
 3. `--default-profile` / `WORKBEE_DEFAULT_PROFILE` / `[acp] default_profile`
-4. `scout` (fail-closed fallback)
+4. `editor` (default)
 
 Any source requesting a profile higher than `--max-profile` is rejected with an error.
 
-When `--scope-to-cwd` is enabled:
+When `--scope-to-cwd` (and `[permissions].default_editor_scope_to_cwd`) is enabled:
 
-- **Applies to `editor` without explicit `scopePaths`**: Both `cwd` and the repository root (`git rev-parse --show-toplevel`) are canonicalized. If `cwd` is the repository root, `scopePaths` is set to `["**"]`; if `cwd` is a subdirectory `<rel>`, `scopePaths` is set to `["<rel>/**"]`. `PolicyEngine` also canonicalizes write targets, blocking `..` traversal and symlinks pointing outside `cwd`.
-- **Requires a Git repository for `editor`**: Entering `editor` with `--scope-to-cwd` when `cwd` is not inside a Git work tree (or when the relative `cwd` contains glob metacharacters `* ? [ ] { } !` or non-UTF-8 characters) fails with an explicit error.
+- **Applies to `editor` without explicit `scopePaths`**: In a Git repository, both `cwd` and the repository root (`git rev-parse --show-toplevel`) are canonicalized; `cwd` at repo root yields `["**"]`, and a subdirectory `<rel>` yields `["<escaped-rel>/**"]` (glob metacharacters like Next.js `app/[id]` are escaped automatically so valid directories are never rejected). Outside a Git repository, `cwd` yields `["**"]` so the bee can edit files in place when `[permissions].allow_non_git_editor = true` (default). `PolicyEngine` canonicalizes write targets, blocking `..` traversal and symlinks pointing outside the workspace root.
+- **Protected branches stay isolated by default**: On `main`/`master` or the primary Git checkout, `editor` runs in an isolated Git worktree (`<data_dir>/worktrees/sess_...`) unless `[permissions].allow_protected_branch_in_place = true`. Linked worktrees on feature branches are reused in place by default (`reuse_linked_worktree = true`), and non-git directories edit in place by default (`allow_non_git_editor = true`).
 - **Explicit `scopePaths` wins**: If `_meta.workbee.scopePaths` is supplied, `--scope-to-cwd` does not overwrite it.
-- **`scout` and `verifier` are unaffected**: The cwd lock applies only to `editor`; `scout` and `verifier` keep whatever `scopePaths` the client sent (they never write inside the workspace) and do not require `cwd` to be inside a Git repository.
-
-Over ACP, `editor` runs inside an isolated Git worktree (`useWorktree: false` is rejected), unless `--reuse-linked-worktree` reuses an existing linked worktree on a feature branch. `scout` and `verifier` never use worktrees; passing `useWorktree: true` or `keepWorktree: true` on `scout` or `verifier` is clamped to `false` and recorded in `_meta.telemetry.clampedFields`.
+- **`scout` and `verifier` are unaffected**: The cwd lock applies only to `editor`; `scout` and `verifier` never write inside the workspace and clamp `useWorktree`/`keepWorktree` to `false`.
 
 ---
 
@@ -252,15 +284,15 @@ Each budget preset derives `max_steps`, `timeout_secs`, and `max_context_tokens`
 
 | `[limits]` ceiling | Built-in default | Applies to |
 | :--- | :--- | :--- |
-| `scout_max_steps` | `10` | `scout` |
-| `default_max_steps` | `16` | `verifier`, `editor` |
-| `default_timeout_secs` | `180` | all profiles |
-| `max_context_tokens` | `32000` | all profiles |
+| `scout_max_steps` | `24` | `scout` |
+| `default_max_steps` | `48` | `verifier`, `editor` |
+| `default_timeout_secs` | `600` | all profiles |
+| `max_context_tokens` | `128000` | all profiles |
 
 Built-in budget scaling rounds up (`div_ceil`) and never drops below `1`:
 
-- **`quick`**: `1/4` of each `[limits]` ceiling.
-- **`standard`**: `1/2` of each `[limits]` ceiling.
+- **`quick`**: `1/3` of each `[limits]` ceiling (with a floor of `8` steps whenever the step ceiling is at least `8`).
+- **`standard`**: `2/3` of each `[limits]` ceiling.
 - **`deep`** (default): `1x` (the full `[limits]` ceiling).
 
 You can override individual fields per preset in `~/.config/workbee/config.toml` (or `$WORKBEE_CONFIG`) under `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]`:
@@ -420,16 +452,16 @@ Which tools a session sees depends on its profile:
 | --- | --- |
 | `scout` | Tools classified `read_only` |
 | `verifier` | Tools classified `verification` |
-| `editor` | Only tools named in that server's `editor_allow` |
+| `editor` | Tools named in `editor_allow` (supports `"*"` wildcard) or all tools when `editor_allow_all = true` |
 
-A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `editor_allow` entries must match the tool name the server reports exactly; they never match another server's tools or a different tool that maps to the same JavaScript name. Tool names that are not valid JavaScript identifiers are exposed with every other character replaced by `_` (`read-note` becomes `mcp.docs.read_note`), and when two tools on one server map to the same name, neither is exposed. `search_tools` lists only the tools the session may call, and a call to anything else fails. Every MCP call counts toward the 12 host calls allowed per `execute_code`, and each call is bounded by the 10-second sandbox timeout.
+A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `editor_allow` entries match the tool name the server reports (or `"*"` to allow every tool on that server; `editor_allow_all = true` has the same effect). Tool names that are not valid JavaScript identifiers are exposed with every other character replaced by `_` (`read-note` becomes `mcp.docs.read_note`), and when two tools on one server map to the same name, neither is exposed. There is **no hard cap on the number of configured MCP servers**: `search_tools` discovers tools on demand inside Code Mode so MCP schemas do not bloat the model context window. Every MCP call counts toward `[code_mode].max_host_calls` (default `64`) per `execute_code`; time spent waiting on downstream MCP I/O does not consume the JavaScript execution clock.
 
 Lifecycle and process environment:
 
 - Each session starts its own server processes when it begins and shuts them down when it ends. The processes are killed if the session is cancelled or times out.
 - A server runs with the session's workspace as its working directory. Its environment starts empty and receives only `PATH`, `HOME`, `TMPDIR`, the `env_passthrough` variables, and `env`. The broker's LLM API key is not passed. Server stderr is discarded.
 - If a server cannot start, finish the MCP handshake, or list its tools within `connect_timeout_secs` (or before the session deadline), the session runs without it and emits an `agentProgress` event with `phase: "mcp"` naming the skipped server.
-- WorkBee validates the `[mcp]` table at startup and refuses to start on invalid server names, empty commands, unknown fields or tool classes, an empty `profiles` list, `editor_allow` on a server whose `profiles` excludes `editor`, or more than 8 servers.
+- WorkBee validates the `[mcp]` table at startup and refuses to start on invalid server names, empty commands, unknown fields or tool classes, an empty `profiles` list, or `editor_allow` / `editor_allow_all` on a server whose `profiles` excludes `editor`.
 
 Trust boundary: downstream servers run as ordinary host processes, outside the OS sandbox that confines `tools.runPreset`. WorkBee only decides which tools a worker may call, not what those tools do. Declare only servers you trust as much as the broker itself, and keep `mutating` tools out of `editor_allow` unless you intend workers to use them.
 
@@ -437,36 +469,41 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 
 ## Code Mode Host Tools
 
-`execute_code` exposes nine built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call.
+`execute_code` exposes twelve built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call (up to `[code_mode].max_search_results`, default `16`) and does not consume a step by default (`[permissions].search_tools_consumes_step = false`).
 
 | Tool | Profiles | Purpose |
 | :--- | :--- | :--- |
-| `tools.readFile` | all | Read UTF-8 file content within the workspace, with an optional line range. |
+| `tools.readFile` | all | Read UTF-8 file content within the workspace (or `additional_directories`), with an optional line range. |
 | `tools.searchText` | all | Search with `rg --json`, a fixed-string retry, and a Rust globset fallback; 2 MB per file, 20,000-file fallback cap. |
-| `tools.listFiles` | all | List workspace files, optionally filtered by path or glob. |
+| `tools.listFiles` | all | List workspace files, optionally filtered by path or real glob pattern (for example `src/**/*.rs`). |
 | `tools.readSkill` | all | Read an explicitly requested skill document. |
-| `tools.readSpill` | all | Read up to 200 lines from the current session's spilled output. |
-| `tools.runPreset` | all (profile allowlist) | Run an allowlisted command in the OS sandbox; `scout` has fixed read-only presets. |
+| `tools.readSpill` | all | Read up to `[code_mode].spill_read_max_lines` (default `400`) lines from the current session's spilled output. |
+| `tools.runPreset` | all (profile allowlist) | Run an allowlisted command in the OS sandbox (`[presets].scout` / `editor` / `verifier`). |
 | `tools.applyPatch` | `editor` | Apply a unified diff inside `scopePaths`, including new files. |
 | `tools.editFile` | `editor` | Replace exact text or create a file inside `scopePaths`. |
+| `tools.writeFile` | `editor` | Create or overwrite a file (creating parent directories) inside `scopePaths`. |
+| `tools.deleteFile` | `editor` | Delete a file inside `scopePaths`. |
+| `tools.moveFile` | `editor` | Move or rename a file between two paths inside `scopePaths`. |
 | `tools.publishPr` | `editor` | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). |
 
-Every call counts toward the 12-host-call and 10-second `execute_code` limits, except that a `tools.runPreset` or `tools.publishPr` wait is bounded by its own timeout and does not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.
+Every call counts toward `[code_mode].max_host_calls` (default `64`) and `[code_mode].timeout_secs` (default `60s`), except that waits on `tools.runPreset`, `tools.publishPr`, and downstream MCP calls do not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.
 
 ## Command Presets (`tools.runPreset`)
 
-A bee runs commands only through `tools.runPreset({ preset, args? })`, and `preset` must be one of the names its profile allows: the fixed read-only set for `scout` (`rg`, `git status`, `git diff`, `git log`), and `[presets].editor` or `[presets].verifier` from `config.toml` for the other two profiles. A bee never sees another profile's presets.
+A bee runs commands only through `tools.runPreset({ preset, args? })`, and `preset` must be one of the names its profile allows: `[presets].scout`, `[presets].editor`, or `[presets].verifier` from `config.toml` (all pre-populated with practical defaults). A bee never sees another profile's presets.
 
 - **The bee is told the list up front.** The task message carries an `allowed_presets:` line, and the `tools.runPreset` signature returned by `search_tools` types `preset` as the union of the allowed names (`never` when the profile may run nothing).
-- **A wrong name is recoverable.** A preset outside the allowlist fails that `execute_code` call with `tools.runPreset: preset '<name>' is not allowed for the <profile> profile; allowed presets: ...`, and the model gets another turn. The denial counts toward `guardrails.policyDenies`. After three such denials in a row with no successful tool call in between, the session stops with `stopReason: "policy_denied"`. Every other policy denial (a path outside the worktree, a write outside `scopePaths`, a sensitive file) still stops the session immediately.
-- **Timeouts.** One preset may run for `[limits].preset_timeout_secs` (default `300`), or until the session's own timeout, whichever comes first. Time spent waiting for a preset does not count against the 10-second `execute_code` budget, which still bounds the JavaScript around it. A preset that runs out of time is killed and reported with `timedOut: true`.
+- **Policy and preset denials are recoverable.** A preset outside the allowlist or a single policy denial (such as a path outside `scopePaths` or a sensitive file) is fed back to the model as a tool error so it can adjust and continue. Repeating denials without a successful call in between stops the session with `stopReason: "policy_denied"` once `[guardrails].max_consecutive_preset_denies` or `[permissions].max_consecutive_policy_denies` (default `5`) is reached.
+- **Timeouts, shell, network, and environment.** One preset may run for `[limits].preset_timeout_secs` (default `300`), or until the session's own timeout, whichever comes first. Set `[presets].allow_shell = true` to permit shell binaries in allowlists, `[presets].env_passthrough` to forward selected host variables (dangerous loader hooks remain blocked), and `[permissions].allow_network = true` to allow network access inside the OS sandbox.
 
 ---
 
 ## Security Boundaries
 
-- **Fail-closed default**: ACP sessions without `--default-profile`, `_meta.workbee.profile`, or `session/set_config_option` always start in read-only `scout`.
+- **Configurable, operator-owned policy**: Every permission, profile default, preset allowlist, sandbox toggle, Code Mode ceiling, and guardrail threshold lives in `config.toml`, which neither ACP clients nor `workbee mcp` callers can mutate.
+- **Protected-branch guard**: On `main`/`master`, `editor` runs in an isolated Git worktree unless `[permissions].allow_protected_branch_in_place = true`, and `tools.publishPr` never pushes to `main`, `master`, or `HEAD`.
+- **Non-atomic MCP batching by default**: `bee_spawn` spawns valid tasks and returns per-entry errors for failed tasks unless `atomic: true` is passed for all-or-nothing rollback.
 - **Client `mcpServers` are never proxied**: Any `mcpServers` entries passed in ACP `session/new` are counted in `_meta.telemetry.mcpServers` for observability only. The model still sees only `search_tools` and `execute_code`, and the only downstream MCP servers a worker can reach are those the operator declared under `[mcp.servers]`.
 - **Non-escalating prompts**: `<!-- workbee: {...} -->` directives can only attach tracking metadata, request bounded explicit `skills`, or narrow an already non-empty `scopePaths`.
-- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is `editor`-only, requires a broker-managed or reused linked worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
+- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is `editor`-only, requires a Git repository checkout or worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
 - **No extra disk state**: Telemetry and transcripts stay inside `<data_dir>` under existing retention limits.

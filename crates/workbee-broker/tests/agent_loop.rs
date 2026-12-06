@@ -363,6 +363,8 @@ impl Harness {
                 keep_worktree: false,
             },
             acceptance: vec!["answer returns 42".to_string()],
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
             env: BTreeMap::new(),
             worktree_path: None,
             branch_name: None,
@@ -601,13 +603,17 @@ async fn context_above_seventy_five_percent_compacts_exactly_once() {
     let runner = harness.runner(&server, events);
     let mut task = harness.task("sess_compact", CancellationToken::new());
     task.limits.max_steps = 2;
+    task.limits.max_context_tokens = 32_000;
 
     let outcome = runner
         .run(task, Arc::new(SessionMeter::new()))
         .await
         .expect("session");
     assert_eq!(outcome.stop_reason, StopReason::Completed);
-    assert_eq!(outcome.steps, 1);
+    assert_eq!(
+        outcome.steps, 0,
+        "search_tools does not consume steps by default"
+    );
 
     let records = harness.telemetry_records();
     assert_eq!(records[0].guardrails.compaction_count, 1);
@@ -848,7 +854,7 @@ async fn run_preset_outside_the_allowlist_is_recoverable() {
 
     let outputs = tool_outputs(&harness, "sess_preset_recover");
     assert!(
-        outputs[0].contains("allowed presets: \"env\""),
+        outputs[0].contains("allowed presets:") && outputs[0].contains("\"env\""),
         "{}",
         outputs[0]
     );
@@ -862,7 +868,7 @@ async fn repeated_preset_denials_stop_with_policy_denied() {
     let mut harness = Harness::new(TranscriptsMode::All);
     harness.workbee.presets.editor.push("env".to_string());
     let server = MockLlmServer::start(
-        ["", "__list__", "nope"]
+        ["", "__list__", "nope", "bad4", "bad5"]
             .into_iter()
             .map(|preset| {
                 let code = json!({
@@ -881,14 +887,14 @@ async fn repeated_preset_denials_stop_with_policy_denied() {
     let (reason, _, record) = run_once(
         &harness,
         &server,
-        "sess_preset_denied_thrice",
+        "sess_preset_denied_five_times",
         CancellationToken::new(),
         |task| task.limits.max_steps = 8,
     )
     .await;
     assert_eq!(reason, StopReason::PolicyDenied);
-    assert_eq!(record.guardrails.policy_denies, 3);
-    assert_eq!(server.requests().len(), 3, "no turn after the third denial");
+    assert_eq!(record.guardrails.policy_denies, 5);
+    assert_eq!(server.requests().len(), 5, "no turn after the fifth denial");
 
     server.stop().await;
 }
@@ -973,7 +979,7 @@ async fn max_steps_stops_tool_calls_and_requires_a_summary() {
 async fn identical_tool_errors_trip_the_loop_breaker() {
     let harness = Harness::new(TranscriptsMode::All);
     // Different scripts defeat the No-op Guard while the underlying read failure stays identical.
-    let scripts: Vec<MockResponse> = (1..=3)
+    let scripts: Vec<MockResponse> = (1..=4)
         .map(|n| {
             let code = json!({
                 "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
@@ -1005,6 +1011,7 @@ async fn duplicate_identical_calls_are_blocked_without_consuming_extra_steps() {
     let server = MockLlmServer::start(vec![
         MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
         MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
         MockResponse::Chunks(text_chunks("duplicate blocked", usage(10, 0, 0, 1))),
     ])
     .await;
@@ -1018,11 +1025,11 @@ async fn duplicate_identical_calls_are_blocked_without_consuming_extra_steps() {
     )
     .await;
     assert_eq!(reason, StopReason::Completed);
-    assert_eq!(steps, 1, "the duplicate call must not consume a step");
+    assert_eq!(steps, 2, "the 3rd duplicate call must not consume a step");
 
     let requests = server.requests();
     assert!(
-        requests[2]["messages"]
+        requests[3]["messages"]
             .to_string()
             .contains("Duplicate call to 'execute_code'")
     );
@@ -1076,9 +1083,10 @@ async fn readonly_tool_results_are_served_from_the_broker_cache() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inner_read_cache_serves_repeated_reads_and_spills_are_cleaned_up() {
-    let harness = Harness::new(TranscriptsMode::All);
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 6_144;
     // Reading the same 8 KB file twice in one script yields one miss plus one hit; the 8 KB output
-    // exceeds the 6 KB spill threshold.
+    // exceeds the configured 6 KB spill threshold.
     let code = json!({
         "code": "await tools.readFile({ path: 'src/large.txt' }); return await tools.readFile({ path: 'src/large.txt' });"
     });
@@ -1187,33 +1195,65 @@ async fn cancelled_mid_stream_stops_with_cancelled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn policy_denied_git_write_stops_with_policy_denied() {
     let harness = Harness::new(TranscriptsMode::All);
-    let code = json!({"code": "await tools.applyPatch({ path: '.git/config', patch: '+x' });"});
-    let server = MockLlmServer::start(vec![MockResponse::Chunks(tool_chunks(
-        "execute_code",
-        &code,
-        "",
-        usage(10, 0, 0, 1),
-    ))])
-    .await;
+    let scripts: Vec<MockResponse> = (1..=5)
+        .map(|n| {
+            let code = json!({
+                "code": format!("await tools.applyPatch({{ path: '.git/config', patch: '+x' }}); // {n}")
+            });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1)))
+        })
+        .collect();
+    let server = MockLlmServer::start(scripts).await;
 
     let (reason, _, record) = run_once(
         &harness,
         &server,
         "sess_policy",
         CancellationToken::new(),
-        |_task| {},
+        |task| task.limits.max_steps = 8,
     )
     .await;
     assert_eq!(reason, StopReason::PolicyDenied);
     assert_eq!(record.stop_reason, StopReason::PolicyDenied);
-    assert_eq!(record.guardrails.policy_denies, 1);
+    assert_eq!(record.guardrails.policy_denies, 5);
     assert_eq!(
         record.code_mode.preflight_rejects, 0,
         "policy enforcement happens at the host-call layer, not pre-flight"
     );
     assert_eq!(
-        record.code_mode.exec_calls, 1,
-        "the script entered the sandbox before the host call was denied"
+        record.code_mode.exec_calls, 5,
+        "each script entered the sandbox before the host call was denied"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_policy_denial_is_recoverable_and_model_can_adjust() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let bad = json!({"code": "await tools.writeFile({ path: '.git/config', content: 'nope' });"});
+    let good = json!({"code": "await tools.writeFile({ path: 'src/created.rs', content: 'pub const OK: bool = true;\\n' }); return 'written';"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &bad, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &good, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("recovered and wrote file", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_policy_recover",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1);
+    assert_eq!(record.guardrails.policy_denies, 1);
+    assert_eq!(
+        std::fs::read_to_string(harness.root.join("src/created.rs")).expect("created file"),
+        "pub const OK: bool = true;\n"
     );
 
     server.stop().await;
@@ -1415,7 +1455,7 @@ async fn every_stop_reason_is_reachable_and_recorded() {
     server.stop().await;
 
     // loop_breaker
-    let scripts: Vec<MockResponse> = (1..=3)
+    let scripts: Vec<MockResponse> = (1..=4)
         .map(|n| {
             let code = json!({
                 "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
@@ -1449,21 +1489,22 @@ async fn every_stop_reason_is_reachable_and_recorded() {
     server.stop().await;
 
     // policy_denied
-    let code = json!({"code": "await tools.applyPatch({ path: '.git/config', patch: '+x' });"});
-    let server = MockLlmServer::start(vec![MockResponse::Chunks(tool_chunks(
-        "execute_code",
-        &code,
-        "",
-        usage(1, 0, 0, 1),
-    ))])
-    .await;
+    let policy_scripts: Vec<MockResponse> = (1..=5)
+        .map(|n| {
+            let code = json!({
+                "code": format!("await tools.applyPatch({{ path: '.git/config', patch: '+x' }}); // {n}")
+            });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(1, 0, 0, 1)))
+        })
+        .collect();
+    let server = MockLlmServer::start(policy_scripts).await;
     reasons.push(
         run_once(
             &harness,
             &server,
             "s_policy",
             CancellationToken::new(),
-            |_task| {},
+            |task| task.limits.max_steps = 8,
         )
         .await
         .0,
@@ -1541,10 +1582,10 @@ async fn session_that_cannot_prepare_still_writes_telemetry() {
 }
 
 #[test]
-fn limits_default_to_32k_context_with_a_24k_compaction_threshold() {
+fn limits_default_to_128k_context_with_a_96k_compaction_threshold() {
     let limits = LimitsConfig::default();
-    assert_eq!(limits.max_context_tokens, 32_000);
-    assert_eq!(limits.max_context_tokens * 3 / 4, 24_000);
+    assert_eq!(limits.max_context_tokens, 128_000);
+    assert_eq!(limits.max_context_tokens * 3 / 4, 96_000);
 }
 
 /// `[mcp.servers.probe]` pointing at the shell fixture that speaks MCP over stdio.
@@ -1561,6 +1602,7 @@ fn probe_server(editor_allow: &[&str]) -> McpServerConfig {
             .iter()
             .map(|tool| (*tool).to_string())
             .collect(),
+        editor_allow_all: false,
         connect_timeout_secs: 10,
     }
 }
@@ -1691,6 +1733,7 @@ async fn each_profile_sees_only_the_mcp_tools_it_may_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_calls_count_toward_the_host_call_limit() {
     let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.max_host_calls = 12;
     harness
         .workbee
         .mcp
@@ -1773,6 +1816,75 @@ async fn unavailable_mcp_servers_are_skipped_and_reported() {
             .any(|content| content.contains("\"pid\"")),
         "healthy servers stay usable when another one fails"
     );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_move_delete_and_glob_list_files_work_end_to_end() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": r#"
+            await tools.writeFile({ path: 'src/nested/new_mod.rs', content: 'pub fn hi() -> u32 { 1 }\n' });
+            const listed = await tools.listFiles({ glob: 'src/**/*.rs' });
+            await tools.moveFile({ from: 'src/nested/new_mod.rs', to: 'src/nested/moved_mod.rs' });
+            const readMoved = await tools.readFile({ path: 'src/nested/moved_mod.rs' });
+            await tools.deleteFile({ path: 'src/nested/moved_mod.rs' });
+            return JSON.stringify({ listed: listed.files, moved: readMoved.content.trim() });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, _) = run_once(
+        &harness,
+        &server,
+        "sess_file_ops",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1);
+
+    let outputs = tool_outputs(&harness, "sess_file_ops").join("\n");
+    assert!(outputs.contains("src/nested/new_mod.rs"), "{outputs}");
+    assert!(outputs.contains("src/lib.rs"), "{outputs}");
+    assert!(
+        !outputs.contains("src/large.txt"),
+        "glob *.rs must exclude .txt: {outputs}"
+    );
+    assert!(outputs.contains("pub fn hi() -> u32 { 1 }"), "{outputs}");
+    assert!(!harness.root.join("src/nested/new_mod.rs").exists());
+    assert!(!harness.root.join("src/nested/moved_mod.rs").exists());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn search_tools_step_consumption_is_configurable() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.permissions.search_tools_consumes_step = true;
+    let query = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("search_tools", &query, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, _) = run_once(
+        &harness,
+        &server,
+        "sess_search_step",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1, "search_tools consumes a step when enabled");
 
     server.stop().await;
 }

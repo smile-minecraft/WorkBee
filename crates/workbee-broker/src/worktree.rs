@@ -132,17 +132,34 @@ impl WorktreeManager {
             )));
         }
 
-        run_git(
-            &repo,
-            [
-                "worktree",
-                "add",
-                "-b",
-                branch,
-                path.to_string_lossy().as_ref(),
-                "HEAD",
-            ],
-        )?;
+        // Newly `git init`ed repositories have an unborn `HEAD` with no commit yet; use
+        // `git worktree add --orphan` so editor sessions work without requiring a dummy commit.
+        let base_commit = head_sha(&repo)?;
+        if base_commit.is_some() {
+            run_git(
+                &repo,
+                [
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    path.to_string_lossy().as_ref(),
+                    "HEAD",
+                ],
+            )?;
+        } else {
+            run_git(
+                &repo,
+                [
+                    "worktree",
+                    "add",
+                    "--orphan",
+                    "-b",
+                    branch,
+                    path.to_string_lossy().as_ref(),
+                ],
+            )?;
+        }
 
         let env = self.build_cache_env();
         for key in ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"] {
@@ -150,10 +167,6 @@ impl WorktreeManager {
                 std::fs::create_dir_all(dir).map_err(|source| BrokerError::io(dir, source))?;
             }
         }
-
-        // `worktree add ... HEAD` starts the worktree at the repository's current commit, so that
-        // commit is the base every later `completedCommit` comparison is made against.
-        let base_commit = head_sha(&repo)?;
 
         Ok(ManagedWorktree {
             session_id: session_id.to_string(),
@@ -353,6 +366,50 @@ fn git_output(command: &mut Command) -> Result<Option<String>, BrokerError> {
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!text.is_empty()).then_some(text))
+}
+
+/// Git repository state inspected for a session's `cwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitCheckoutState {
+    /// `cwd` is not inside any git work tree.
+    NotAGitRepo,
+    /// `cwd` lies inside a git work tree (either primary checkout or linked worktree).
+    GitRepo {
+        /// Owning primary repository root.
+        repo_root: PathBuf,
+        /// Top-level directory of this work tree.
+        toplevel: PathBuf,
+        /// `true` when `.git` is a file pointing at `<repo>/.git/worktrees/<name>`.
+        is_linked_worktree: bool,
+        /// Attached branch name, or `None` on detached `HEAD`.
+        branch: Option<String>,
+        /// Whether the repository has at least one commit (`HEAD` resolves).
+        has_commits: bool,
+    },
+}
+
+/// Inspects `cwd` to determine whether it is a plain directory, a primary git checkout, or a
+/// linked git worktree, along with its attached branch (if any).
+pub fn inspect_git_checkout(cwd: &Path) -> Result<GitCheckoutState, BrokerError> {
+    let Some(toplevel) = git_toplevel(cwd)? else {
+        return Ok(GitCheckoutState::NotAGitRepo);
+    };
+    let is_linked_worktree =
+        std::fs::symlink_metadata(toplevel.join(".git")).is_ok_and(|metadata| metadata.is_file());
+    let repo_root = if is_linked_worktree {
+        linked_repo_root(&toplevel).unwrap_or_else(|| toplevel.clone())
+    } else {
+        toplevel.clone()
+    };
+    let branch = attached_branch(&toplevel)?;
+    let has_commits = head_sha(&toplevel)?.is_some();
+    Ok(GitCheckoutState::GitRepo {
+        repo_root,
+        toplevel,
+        is_linked_worktree,
+        branch,
+        has_commits,
+    })
 }
 
 /// An externally created linked git worktree a session may reuse in place.
@@ -721,6 +778,31 @@ mod tests {
             .create(&plain, "sess_01JPLAIN", "workbee/plain")
             .expect_err("non-repo must fail");
         assert!(matches!(err, BrokerError::Worktree(_)));
+    }
+
+    #[test]
+    fn create_handles_newly_initialized_repo_with_unborn_head() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("empty-repo");
+        std::fs::create_dir_all(&repo).expect("mkdir empty-repo");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet", "-b", "main"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let (manager, _layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JUNBORN", "feat/first")
+            .expect("unborn HEAD repo must still create an orphan worktree");
+        assert!(worktree.path.is_dir());
+        assert_eq!(worktree.base_commit, None);
+        assert_eq!(worktree.branch, "feat/first");
+
+        manager.remove(&worktree).expect("remove orphan worktree");
+        assert!(!worktree.path.exists());
     }
 
     #[test]

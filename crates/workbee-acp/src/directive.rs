@@ -670,6 +670,9 @@ mod tests {
                 allow_network: false,
                 presets: PresetsConfig::default(),
                 mcp_allowlist: BTreeSet::new(),
+                extra_read_roots: Vec::new(),
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
             })
             .expect("engine")
         };

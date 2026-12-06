@@ -111,12 +111,15 @@ pub struct SandboxConfig {
     /// When `true`, fail closed with [`SandboxError::NetworkIsolationUnavailable`] if the host
     /// kernel cannot enforce OS network isolation.
     pub require_network_isolation: bool,
+    /// When `true`, permit outbound/inbound network access inside the OS sandbox (configured via
+    /// `[permissions].allow_network`).
+    pub allow_network: bool,
     /// Linux `pre_exec` resource limits and optional cgroup v2 slice.
     pub linux_limits: LinuxResourceLimits,
 }
 
 impl SandboxConfig {
-    /// Creates a fail-closed `Scout` sandbox configuration rooted at `workspace_root`.
+    /// Creates a default `Scout` sandbox configuration rooted at `workspace_root`.
     pub fn scout(workspace_root: PathBuf) -> Self {
         Self {
             profile: PolicyProfile::Scout,
@@ -125,6 +128,7 @@ impl SandboxConfig {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
         }
     }
@@ -246,6 +250,7 @@ pub struct SandboxRunner {
     canonical_build_cache: Option<PathBuf>,
     presets: PresetsConfig,
     require_network_isolation: bool,
+    allow_network: bool,
     linux_limits: LinuxResourceLimits,
     capabilities: SandboxCapabilities,
 }
@@ -346,6 +351,7 @@ impl SandboxRunner {
             canonical_build_cache,
             presets: config.presets,
             require_network_isolation: config.require_network_isolation,
+            allow_network: config.allow_network,
             linux_limits: config.linux_limits,
             capabilities,
         })
@@ -494,7 +500,7 @@ impl SandboxRunner {
         max_output_bytes: usize,
         cancel: CancellationToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let env = env::build_child_env(env)?;
+        let env = env::build_child_env_with_passthrough(env, &self.presets.env_passthrough)?;
         let (cmd, network_isolation) = self.build_platform_command(program, args, &env)?;
         let res =
             process::spawn_and_supervise(cmd, program, timeout, max_output_bytes, cancel).await?;
@@ -518,6 +524,7 @@ impl SandboxRunner {
                 program,
                 args,
                 env,
+                self.allow_network,
             )
         }
         #[cfg(target_os = "linux")]
@@ -532,6 +539,7 @@ impl SandboxRunner {
                 env,
                 limits: &self.linux_limits,
                 require_network_isolation: self.require_network_isolation,
+                allow_network: self.allow_network,
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -612,8 +620,10 @@ mod tests {
             presets: PresetsConfig {
                 editor: vec!["env".to_string()],
                 verifier: Vec::new(),
+                ..PresetsConfig::default()
             },
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
@@ -677,6 +687,7 @@ mod tests {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
@@ -742,6 +753,7 @@ mod tests {
             build_cache_dir: Some(cache.clone()),
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");

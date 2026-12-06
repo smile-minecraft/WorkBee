@@ -8,11 +8,13 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, IdleStateUpdate,
-    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, RunningStateUpdate, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
-    SubagentUpdate, TextContent,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
+    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
+    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
+    SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StateUpdate, SubagentUpdate, SystemPrompt, SystemPromptMode,
+    TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -131,9 +133,18 @@ impl AcpAgent {
                     } else {
                         supported[supported.len() - 1]
                     };
+                    let capabilities = AgentCapabilities::new()
+                        .prompt_capabilities(PromptCapabilities::new().embedded_context(true))
+                        .session_capabilities(
+                            SessionCapabilities::new()
+                                .system_prompt(SessionSystemPromptCapabilities::new())
+                                .additional_directories(
+                                    SessionAdditionalDirectoriesCapabilities::new(),
+                                ),
+                        );
                     responder.respond(
                         InitializeResponse::new(version)
-                            .agent_capabilities(AgentCapabilities::new())
+                            .agent_capabilities(capabilities)
                             .agent_info(Implementation::new(AGENT_NAME, AGENT_VERSION)),
                     )
                 },
@@ -248,24 +259,56 @@ fn open_session(
     state: &ConnectionState,
     request: &NewSessionRequest,
 ) -> Result<(String, ResolvedSession), AcpError> {
-    // The agent advertises no `sessionCapabilities`, so a request that needs one would otherwise
-    // be silently downgraded while the client believes it applied.
-    if !request.additional_directories.is_empty() {
-        return Err(AcpError::Options(
-            "additional workspace roots are not supported by this agent".to_string(),
-        ));
+    let mut additional_directories = Vec::new();
+    for dir in &request.additional_directories {
+        if dir.is_absolute() && dir.is_dir() {
+            match std::fs::canonicalize(dir) {
+                Ok(canon) => additional_directories.push(canon),
+                Err(err) => tracing::warn!(
+                    path = %dir.display(),
+                    error = %err,
+                    "ignoring inaccessible additionalDirectory in session/new"
+                ),
+            }
+        } else {
+            tracing::warn!(
+                path = %dir.display(),
+                "ignoring non-absolute or missing additionalDirectory in session/new"
+            );
+        }
     }
-    if request.system_prompt.is_some() {
-        return Err(AcpError::Options(
-            "system prompts are not supported by this agent".to_string(),
-        ));
-    }
+    let system_prompt_append = request
+        .system_prompt
+        .as_ref()
+        .and_then(extract_system_prompt);
     let options = SessionOptions::from_meta(request.meta.as_ref())?;
     state.open_session(SessionRequest {
         cwd: request.cwd.clone(),
         options,
         mcp_servers: request.mcp_servers.len(),
+        system_prompt_append,
+        additional_directories,
     })
+}
+
+/// Extracts text instructions from an ACP `systemPrompt`, degrading gracefully instead of rejecting
+/// sessions when a client attaches extra instructions.
+fn extract_system_prompt(prompt: &SystemPrompt) -> Option<String> {
+    if prompt.mode != SystemPromptMode::Append {
+        tracing::warn!(
+            mode = ?prompt.mode,
+            "systemPrompt mode is not `append`; appending client instructions to the session task tail"
+        );
+    }
+    let mut parts = Vec::new();
+    for block in &prompt.content {
+        if let Some(text) = extract_content_block(block, false) {
+            parts.push(text);
+        }
+    }
+    let joined = parts.join("\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Applies a `session/set_config_option` change and returns every option's current value.
@@ -625,29 +668,80 @@ fn send_update(
 }
 
 /// Flattens a prompt into the objective handed to the broker.
+///
+/// Extracts text, resource links, and embedded text resources directly; non-text blocks (images,
+/// audio, binary blobs) are noted with a concise placeholder and logged rather than aborting the
+/// entire prompt turn.
 fn prompt_text(blocks: &[ContentBlock]) -> Result<String, AcpError> {
     let mut parts = Vec::with_capacity(blocks.len());
     for block in blocks {
-        match block {
-            ContentBlock::Text(text) => parts.push(text.text.clone()),
-            ContentBlock::ResourceLink(link) => parts.push(format!("{}: {}", link.name, link.uri)),
-            other => {
-                return Err(AcpError::Options(format!(
-                    "unsupported prompt content block '{}': this agent accepts text and \
-                     resource_link blocks",
-                    block_kind(other)
-                )));
-            }
+        if let Some(text) = extract_content_block(block, true) {
+            parts.push(text);
         }
     }
     let prompt = parts.join("\n");
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return Err(AcpError::Options(
-            "prompt must contain at least one non-empty text block".to_string(),
+            "prompt must contain at least one non-empty text or resource block".to_string(),
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn extract_content_block(block: &ContentBlock, include_placeholders: bool) -> Option<String> {
+    match block {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        ContentBlock::ResourceLink(link) => Some(format!("{}: {}", link.name, link.uri)),
+        ContentBlock::Resource(embedded) => match &embedded.resource {
+            EmbeddedResourceResource::TextResourceContents(text_res) => {
+                Some(format!("[resource: {}]\n{}", text_res.uri, text_res.text))
+            }
+            EmbeddedResourceResource::BlobResourceContents(blob_res) => {
+                tracing::warn!(
+                    uri = %blob_res.uri,
+                    mime_type = ?blob_res.mime_type,
+                    "omitting binary embedded resource block in text-only worker"
+                );
+                include_placeholders.then(|| {
+                    let mime = blob_res
+                        .mime_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream");
+                    format!("[omitted binary resource: {} ({mime})]", blob_res.uri)
+                })
+            }
+            _ => {
+                tracing::warn!("omitting unknown embedded resource variant");
+                include_placeholders.then(|| "[omitted unsupported resource block]".to_string())
+            }
+        },
+        ContentBlock::Image(image) => {
+            tracing::warn!(
+                mime_type = %image.mime_type,
+                uri = ?image.uri,
+                "omitting image block in text-only worker"
+            );
+            include_placeholders.then(|| match image.uri.as_deref() {
+                Some(uri) => format!("[omitted image: {uri} ({})]", image.mime_type),
+                None => format!("[omitted image ({})]", image.mime_type),
+            })
+        }
+        ContentBlock::Audio(audio) => {
+            tracing::warn!(
+                mime_type = %audio.mime_type,
+                "omitting audio block in text-only worker"
+            );
+            include_placeholders.then(|| format!("[omitted audio ({})]", audio.mime_type))
+        }
+        other => {
+            tracing::warn!(
+                kind = block_kind(other),
+                "omitting unsupported content block"
+            );
+            include_placeholders.then(|| format!("[omitted {} block]", block_kind(other)))
+        }
+    }
 }
 
 fn block_kind(block: &ContentBlock) -> &'static str {
@@ -698,15 +792,46 @@ mod tests {
     }
 
     #[test]
-    fn prompt_text_rejects_empty_and_unsupported_blocks() {
+    fn prompt_text_extracts_embedded_resources_and_degrades_non_text_blocks() {
+        use agent_client_protocol::v1::schema::{
+            BlobResourceContents, EmbeddedResource, EmbeddedResourceResource, ImageContent,
+            TextResourceContents,
+        };
+
         assert!(prompt_text(&[]).is_err());
         assert!(prompt_text(&[ContentBlock::Text(TextContent::new("   "))]).is_err());
-        let image = ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
-            "aGk=",
-            "image/png",
+
+        let text_resource = ContentBlock::Resource(EmbeddedResource::new(
+            EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+                "fn main() {}",
+                "file:///src/main.rs",
+            )),
         ));
-        let err = prompt_text(&[image]).expect_err("images are not supported");
-        assert!(err.to_string().contains("image"));
+        let image = ContentBlock::Image(ImageContent::new("aGk=", "image/png"));
+        let blob = ContentBlock::Resource(EmbeddedResource::new(
+            EmbeddedResourceResource::BlobResourceContents(
+                BlobResourceContents::new("YWJj", "file:///bin.dat")
+                    .mime_type("application/octet-stream"),
+            ),
+        ));
+        let rendered = prompt_text(&[
+            ContentBlock::Text(TextContent::new("Review this")),
+            text_resource,
+            image,
+            blob,
+        ])
+        .expect("mixed prompt degrades cleanly");
+        assert!(rendered.contains("Review this"), "{rendered}");
+        assert!(rendered.contains("file:///src/main.rs"), "{rendered}");
+        assert!(rendered.contains("fn main() {}"), "{rendered}");
+        assert!(
+            rendered.contains("[omitted image (image/png)]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[omitted binary resource: file:///bin.dat"),
+            "{rendered}"
+        );
     }
 
     #[test]

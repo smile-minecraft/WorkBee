@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use workbee_core::{
-    LimitsConfig, PolicyProfile, PresetsConfig, RetentionConfig, RulesConfig, StopReason,
-    StorageLayout,
+    LimitsConfig, PermissionsConfig, PolicyProfile, PresetsConfig, RetentionConfig, RulesConfig,
+    StopReason, StorageLayout, escape_glob_literal, is_protected_branch,
 };
 
 use crate::cache::ReadCache;
@@ -32,7 +32,7 @@ use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Schedul
 use crate::session::{
     DynSessionRunner, SessionMeter, SessionRecord, SessionTask, resolve_limits, wait_until,
 };
-use crate::worktree::{WorktreeManager, external_linked_worktree, head_sha};
+use crate::worktree::{GitCheckoutState, WorktreeManager, head_sha, inspect_git_checkout};
 
 /// Default number of finished sessions retained for `get_status` lookups.
 pub const DEFAULT_SESSION_RETENTION: usize = 512;
@@ -59,6 +59,8 @@ pub struct BrokerConfig {
     pub rules: RulesConfig,
     /// Preset allowlists per profile.
     pub presets: PresetsConfig,
+    /// Configurable permission boundaries (`[permissions]`).
+    pub permissions: PermissionsConfig,
     /// Whether worktrees share one build cache.
     pub share_build_caches: bool,
     /// Idle timeout after which the daemon exits; `None` keeps it alive forever.
@@ -90,6 +92,7 @@ impl BrokerConfig {
             limits: LimitsConfig::default(),
             rules: RulesConfig::default(),
             presets: PresetsConfig::default(),
+            permissions: PermissionsConfig::default(),
             share_build_caches: true,
             idle_timeout: Some(Duration::from_secs(300)),
             ram_check_interval: DEFAULT_RAM_CHECK_INTERVAL,
@@ -108,6 +111,7 @@ impl BrokerConfig {
         self.limits = config.limits.clone();
         self.rules = config.rules.clone();
         self.presets = config.presets.clone();
+        self.permissions = config.permissions.clone();
         self.share_build_caches = config.storage.share_build_caches;
         self.idle_timeout = match config.broker.idle_timeout_secs {
             0 => None,
@@ -702,7 +706,7 @@ impl Broker {
                 BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))
             })?;
         }
-        let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
+        let mut effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         if let Some(budget) = self.config.limits.daily_token_budget {
             let running = self
                 .sessions()
@@ -721,29 +725,80 @@ impl Broker {
         }
         let session_id = workbee_core::generate_session_id();
 
-        // An editor session without an isolated worktree may only write in place when `cwd`
-        // already is an external linked worktree on a feature branch: the ACP layer reuses the
-        // caller's worktree instead of nesting a second one inside it. Anything else (a primary
-        // checkout, a detached HEAD, `main`/`master`) is refused here as well, so a raw IPC
-        // client cannot reach in-place writes.
-        let external = if effective.profile == PolicyProfile::Editor && !effective.use_worktree {
-            match external_linked_worktree(&task.cwd)? {
-                Some(linked) => Some(linked),
-                None => {
-                    return Err(BrokerError::InvalidRequest(format!(
-                        "editor session without an isolated worktree requires cwd '{}' to be an \
-                         external linked git worktree on a non-protected branch",
-                        task.cwd.display()
-                    )));
+        let mut scope_paths = task.scope_paths.clone();
+        let mut external_branch: Option<String> = None;
+        let mut external_base: Option<String> = None;
+
+        if effective.profile == PolicyProfile::Editor {
+            let canonical_cwd = task.cwd.canonicalize().unwrap_or_else(|_| task.cwd.clone());
+            match inspect_git_checkout(&canonical_cwd)? {
+                GitCheckoutState::NotAGitRepo => {
+                    if !self.config.permissions.allow_non_git_editor {
+                        return Err(BrokerError::InvalidRequest(format!(
+                            "editor session requires a git repository (cwd '{}' is not in a git \
+                             work tree; set [permissions].allow_non_git_editor = true to edit \
+                             non-git directories)",
+                            task.cwd.display()
+                        )));
+                    }
+                    effective.use_worktree = false;
+                    effective.keep_worktree = false;
+                    if scope_paths.is_empty() && self.config.permissions.default_editor_scope_to_cwd
+                    {
+                        scope_paths.push("**".to_string());
+                    }
+                }
+                GitCheckoutState::GitRepo {
+                    toplevel,
+                    is_linked_worktree,
+                    branch,
+                    ..
+                } => {
+                    let on_feature_branch =
+                        branch.as_deref().is_some_and(|b| !is_protected_branch(b));
+                    let reusable_linked = is_linked_worktree && on_feature_branch;
+
+                    if !effective.use_worktree {
+                        let in_place_permitted = reusable_linked
+                            || (self.config.permissions.allow_in_place_editor
+                                && (on_feature_branch
+                                    || self.config.permissions.allow_protected_branch_in_place));
+                        if in_place_permitted {
+                            external_branch = branch.clone();
+                            external_base = head_sha(&toplevel)?;
+                        } else {
+                            return Err(BrokerError::InvalidRequest(format!(
+                                "editor session without an isolated worktree requires cwd '{}' to \
+                                 be on a non-protected branch or inside an external linked \
+                                 worktree (or set [permissions].allow_protected_branch_in_place = true)",
+                                task.cwd.display()
+                            )));
+                        }
+                    } else if reusable_linked
+                        && self.config.permissions.reuse_linked_worktree
+                        && task.use_worktree != Some(true)
+                    {
+                        effective.use_worktree = false;
+                        effective.keep_worktree = false;
+                        external_branch = branch.clone();
+                        external_base = head_sha(&toplevel)?;
+                    }
+
+                    if scope_paths.is_empty() && self.config.permissions.default_editor_scope_to_cwd
+                    {
+                        let default_scope = match canonical_cwd.strip_prefix(&toplevel) {
+                            Ok(rel) if rel.as_os_str().is_empty() => "**".to_string(),
+                            Ok(rel) => match rel.to_str() {
+                                Some(s) => format!("{}/**", escape_glob_literal(s)),
+                                None => "**".to_string(),
+                            },
+                            Err(_) => "**".to_string(),
+                        };
+                        scope_paths.push(default_scope);
+                    }
                 }
             }
-        } else {
-            None
-        };
-        let external_base = match &external {
-            Some(linked) => head_sha(&linked.path)?,
-            None => None,
-        };
+        }
 
         let managed_branch = task
             .branch_name
@@ -798,7 +853,7 @@ impl Broker {
         let bound_branch = task
             .branch_name
             .clone()
-            .or_else(|| external.as_ref().map(|linked| linked.branch.clone()))
+            .or(external_branch)
             .or_else(|| worktree.as_ref().map(|worktree| worktree.branch.clone()));
         record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
         record.branch_name = bound_branch.clone();
@@ -817,7 +872,7 @@ impl Broker {
             project_id: task.project_id.clone(),
             work_id: task.work_id.clone(),
             tags: task.tags.clone(),
-            scope_paths: task.scope_paths.clone(),
+            scope_paths,
             limits: effective.clone(),
             acceptance: task.acceptance.clone(),
             env,
@@ -827,6 +882,8 @@ impl Broker {
                 .as_ref()
                 .and_then(|worktree| worktree.base_commit.clone())
                 .or(external_base),
+            system_prompt_append: task.system_prompt_append.clone(),
+            additional_directories: task.additional_directories.clone(),
             cancel: cancel.clone(),
         };
 
@@ -1533,6 +1590,8 @@ mod tests {
             branch_name: None,
             tags: workbee_core::Tags::new(),
             caller: None,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -2091,5 +2150,40 @@ mod tests {
                 reserved: 333
             }
         );
+    }
+
+    #[tokio::test]
+    async fn non_git_editor_runs_in_place_by_default_and_respects_permission_toggle() {
+        let dir = tempdir_in("/tmp").expect("plain dir");
+
+        let mut harness = TestBroker::start().await;
+        let mut task = spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor));
+        task.use_worktree = Some(true);
+        let spawned = harness
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("non-git editor succeeds in place by default");
+        assert!(spawned.worktree_path.is_none());
+        assert!(spawned.branch_name.is_none());
+        harness.stop().await;
+
+        let mut strict = TestBroker::start_with(|mut config| {
+            config.permissions.allow_non_git_editor = false;
+            config
+        })
+        .await;
+        let err = strict
+            .client
+            .spawn_session(SpawnSessionParams {
+                task: spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor)),
+            })
+            .await
+            .expect_err("non-git editor refused when disabled");
+        assert!(
+            err.to_string().contains("allow_non_git_editor"),
+            "unexpected error: {err}"
+        );
+        strict.stop().await;
     }
 }
