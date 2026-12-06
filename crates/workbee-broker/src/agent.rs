@@ -17,9 +17,10 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
-    ApplyPatchRequest, CodeModeEngine, CodeModeError, ExecuteCodeRequest, HostFuture, HostTools,
-    ListFilesRequest, McpBridge, McpServerStdioConfig, PublishPrRequest, ReadFileRequest,
-    ReadSkillRequest, RunPresetRequest, SearchTextRequest, SearchToolsRequest,
+    ApplyPatchRequest, CodeModeEngine, CodeModeError, EditFileRequest, ExecuteCodeRequest,
+    HostFuture, HostTools, ListFilesRequest, McpBridge, McpServerStdioConfig, PublishPrRequest,
+    ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+    SearchToolsRequest,
 };
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
@@ -441,8 +442,10 @@ impl AgentLoopRunner {
         );
 
         let published_pr = Arc::new(std::sync::Mutex::new(None));
+        let session_spills_dir = self.config.storage.spills_dir().join(&task.session_id);
         let host = Arc::new(BrokerHostTools {
             workspace: workspace.clone(),
+            spills_dir: session_spills_dir,
             policy: Arc::clone(&policy),
             cache: Arc::clone(&self.cache),
             snapshot: snapshot_stamp(&repo_root)?,
@@ -488,10 +491,11 @@ impl AgentLoopRunner {
         let engine = Arc::new(CodeModeEngine::new(policy, host, Arc::clone(&mcp_bridge)));
         let registry_fingerprint = registry_fingerprint(task.limits.profile, &engine);
 
+        let system_message = prefix.render_system_message();
         let user_message = dynamic.render();
         let messages = vec![
             ChatMessage::System {
-                content: prefix.system_prompt.clone(),
+                content: system_message.clone(),
             },
             ChatMessage::User {
                 content: user_message.clone(),
@@ -505,7 +509,7 @@ impl AgentLoopRunner {
                 0,
                 TranscriptRole::System,
                 None,
-                prefix.system_prompt.clone(),
+                system_message,
             ),
             transcript_entry(
                 &task.session_id,
@@ -549,7 +553,6 @@ impl AgentLoopRunner {
             policy_denies: 0,
             consecutive_preset_denies: 0,
             compaction_count: 0,
-            compacted: false,
             max_steps_requested: false,
             published_pr,
         })
@@ -608,7 +611,6 @@ struct AgentSession {
     /// Preset denials since the last successful tool call; see [`MAX_CONSECUTIVE_PRESET_DENIES`].
     consecutive_preset_denies: u32,
     compaction_count: u32,
-    compacted: bool,
     max_steps_requested: bool,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -811,7 +813,8 @@ impl AgentSession {
     }
 
     fn maybe_compact(&mut self) -> Result<(), AgentError> {
-        if self.compacted {
+        const MAX_COMPACTIONS: u32 = 8;
+        if self.compaction_count >= MAX_COMPACTIONS || self.messages.len() <= 3 {
             return Ok(());
         }
         let threshold = self
@@ -820,52 +823,75 @@ impl AgentSession {
             .max_context_tokens
             .saturating_mul(3)
             .div_euclid(4);
-        let used: usize = self
-            .messages
-            .iter()
-            .map(|message| match message {
-                ChatMessage::System { content } | ChatMessage::User { content } => {
-                    estimate_tokens(content)
-                }
-                ChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    estimate_tokens(content.as_deref().unwrap_or(""))
-                        + tool_calls
-                            .iter()
-                            .map(|call| estimate_tokens(&call.function.arguments))
-                            .sum::<usize>()
-                }
-                ChatMessage::Tool { content, .. } => estimate_tokens(content),
-            })
-            .sum();
+        let used: usize = self.messages.iter().map(estimate_message_tokens).sum();
         if used <= threshold {
             return Ok(());
         }
 
-        let digest = format_blake3_hash(serde_json::to_string(&self.messages[1..])?.as_bytes());
-        let summary = format!(
-            "[DETERMINISTIC_COMPACTION] prior_turns={} digest={digest}",
-            self.messages.len().saturating_sub(1)
-        );
         let Some(system) = self.messages.first().cloned() else {
             return Err(AgentError::Internal(
                 "chat message list is empty".to_string(),
             ));
         };
-        // The original task tail stays verbatim so compaction never hides `workId`, scope, or the
-        // objective; only the intermediate turns collapse into one deterministic marker.
+        let task_tail = self.messages.get(1).cloned();
+
+        // Group messages[2..] into atomic turn units so an Assistant message with tool_calls is
+        // never separated from its matching Tool responses.
+        let groups = group_conversation_turns(&self.messages[2..]);
+        if groups.is_empty() {
+            return Ok(());
+        }
+
+        // Keep up to the 2 most recent complete turn groups that fit within 35% of the context
+        // ceiling so the model retains active working memory instead of losing all state.
+        let tail_budget = self
+            .task
+            .limits
+            .max_context_tokens
+            .saturating_mul(35)
+            .div_euclid(100);
+        let mut keep_groups = 0usize;
+        let mut tail_tokens = 0usize;
+        for group in groups.iter().rev().take(2) {
+            let group_tokens: usize = group.iter().copied().map(estimate_message_tokens).sum();
+            if keep_groups < groups.len().saturating_sub(1)
+                && tail_tokens.saturating_add(group_tokens) <= tail_budget
+            {
+                tail_tokens = tail_tokens.saturating_add(group_tokens);
+                keep_groups += 1;
+            } else {
+                break;
+            }
+        }
+
+        let split_at = groups.len().saturating_sub(keep_groups);
+        let dropped_messages: Vec<&ChatMessage> = groups[..split_at]
+            .iter()
+            .flat_map(|g| g.iter())
+            .copied()
+            .collect();
+        if dropped_messages.is_empty() {
+            return Ok(());
+        }
+
+        let digest = format_blake3_hash(serde_json::to_string(&dropped_messages)?.as_bytes());
+        let summary = build_compaction_summary(&dropped_messages, &digest);
+
         let mut compacted = vec![system];
-        if let Some(task_tail) = self.messages.get(1).cloned() {
+        if let Some(task_tail) = task_tail {
             compacted.push(task_tail);
         }
         compacted.push(ChatMessage::User {
             content: summary.clone(),
         });
+        for group in &groups[split_at..] {
+            for msg in group {
+                compacted.push((*msg).clone());
+            }
+        }
+
         self.messages = compacted;
-        self.compacted = true;
-        self.compaction_count = 1;
+        self.compaction_count = self.compaction_count.saturating_add(1);
         self.transcript.push(transcript_entry(
             &self.task.session_id,
             &self.run_id,
@@ -878,7 +904,7 @@ impl AgentSession {
         self.emit(
             self.meter.steps(),
             "compaction",
-            "context compacted once",
+            &format!("context compacted ({})", self.compaction_count),
             None,
         );
         Ok(())
@@ -967,8 +993,9 @@ impl AgentSession {
                         let output = match response.output {
                             workbee_codemode::ExecuteCodeOutput::Inline(text) => text,
                             workbee_codemode::ExecuteCodeOutput::Spilled(preview) => {
+                                let spill_id = preview.spill_id();
                                 format!(
-                                    "output spilled ({} bytes, {} preview lines): {}",
+                                    "output spilled (id={spill_id}, {} bytes, {} preview lines; call tools.readSpill({{ id: \"{spill_id}\", startLine, endLine }}) to read more):\n{}",
                                     preview.total_bytes, preview.preview_lines, preview.preview
                                 )
                             }
@@ -1315,10 +1342,158 @@ impl Drop for DirectoryGuard {
     }
 }
 
+/// Estimates tokens for a single chat message.
+fn estimate_message_tokens(message: &ChatMessage) -> usize {
+    match message {
+        ChatMessage::System { content } | ChatMessage::User { content } => estimate_tokens(content),
+        ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } => {
+            estimate_tokens(content.as_deref().unwrap_or(""))
+                + tool_calls
+                    .iter()
+                    .map(|call| estimate_tokens(&call.function.arguments))
+                    .sum::<usize>()
+        }
+        ChatMessage::Tool { content, .. } => estimate_tokens(content),
+    }
+}
+
+/// Groups conversation messages after the initial system+task pair into atomic turn units so an
+/// `Assistant` message with `tool_calls` is never separated from its subsequent `Tool` responses.
+fn group_conversation_turns(messages: &[ChatMessage]) -> Vec<Vec<&ChatMessage>> {
+    let mut groups: Vec<Vec<&ChatMessage>> = Vec::new();
+    let mut idx = 0usize;
+    while idx < messages.len() {
+        let mut group = vec![&messages[idx]];
+        if matches!(
+            messages[idx],
+            ChatMessage::Assistant { ref tool_calls, .. } if !tool_calls.is_empty()
+        ) {
+            idx += 1;
+            while idx < messages.len() && matches!(messages[idx], ChatMessage::Tool { .. }) {
+                group.push(&messages[idx]);
+                idx += 1;
+            }
+        } else {
+            idx += 1;
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// Builds a deterministic, structured summary of compacted turns so the model retains awareness
+/// of prior tool actions, modified files, recent errors, and assistant observations.
+fn build_compaction_summary(dropped: &[&ChatMessage], digest: &str) -> String {
+    let mut actions: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    for msg in dropped {
+        match msg {
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                if let Some(text) = content.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let snippet = truncate_chars(text.lines().next().unwrap_or(text), 140);
+                    notes.push(snippet);
+                }
+                for call in tool_calls {
+                    let arg_preview =
+                        truncate_chars(call.function.arguments.lines().next().unwrap_or(""), 100);
+                    actions.push(format!("{}({})", call.function.name, arg_preview));
+                }
+            }
+            ChatMessage::Tool { content, .. } => {
+                if let Ok(val) = serde_json::from_str::<Value>(content)
+                    && let Some(path) = val.get("path").and_then(Value::as_str)
+                    && (val.get("bytes").is_some() || val.get("replacements").is_some())
+                    && !touched_files.iter().any(|p| p == path)
+                {
+                    touched_files.push(path.to_string());
+                }
+                let trimmed = content.trim();
+                if trimmed.starts_with("tool failed")
+                    || trimmed.contains("error:")
+                    || trimmed.contains("Error:")
+                    || trimmed.contains("mismatch")
+                {
+                    errors.push(truncate_chars(
+                        trimmed.lines().next().unwrap_or(trimmed),
+                        160,
+                    ));
+                }
+            }
+            ChatMessage::User { content } if content.starts_with("[DETERMINISTIC_COMPACTION]") => {
+                if let Some(first) = content.lines().next() {
+                    notes.push(truncate_chars(first, 140));
+                }
+            }
+            ChatMessage::System { .. } | ChatMessage::User { .. } => {}
+        }
+    }
+
+    let mut out = format!(
+        "[DETERMINISTIC_COMPACTION] prior_turns={} digest={digest}",
+        dropped.len()
+    );
+    if !touched_files.is_empty() {
+        out.push_str(&format!("\nmodified_files: {}", touched_files.join(", ")));
+    }
+    if !actions.is_empty() {
+        let recent: Vec<&str> = actions
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("\nrecent_tool_calls: {}", recent.join("; ")));
+    }
+    if !errors.is_empty() {
+        let recent: Vec<&str> = errors
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        out.push_str("\nrecent_errors:\n- ");
+        out.push_str(&recent.join("\n- "));
+    }
+    if !notes.is_empty() {
+        let recent: Vec<&str> = notes
+            .iter()
+            .rev()
+            .take(2)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        out.push_str("\nprior_notes:\n- ");
+        out.push_str(&recent.join("\n- "));
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
 /// Broker-backed implementation of the Code Mode host callbacks.
 #[derive(Debug)]
 struct BrokerHostTools {
     workspace: PathBuf,
+    spills_dir: PathBuf,
     policy: Arc<PolicyEngine>,
     cache: Arc<ReadCache>,
     snapshot: SnapshotStamp,
@@ -1404,6 +1579,146 @@ impl BrokerHostTools {
         files.sort();
         Ok(files)
     }
+
+    async fn search_text_with_rg(
+        &self,
+        root: &Path,
+        query: &str,
+        glob: Option<&str>,
+        max_results: usize,
+        fixed_strings: bool,
+    ) -> Result<Option<Vec<Value>>, CodeModeError> {
+        let mut cmd = tokio::process::Command::new("rg");
+        cmd.arg("--json")
+            .arg("--ignore-case")
+            .arg("--no-heading")
+            .arg("--color=never");
+        if fixed_strings {
+            cmd.arg("--fixed-strings");
+        }
+        if let Some(glob_pat) = glob {
+            cmd.arg("--glob").arg(glob_pat);
+        }
+        cmd.arg("--")
+            .arg(query)
+            .arg(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.searchText".to_string(),
+                    message: format!("failed to launch rg: {err}"),
+                });
+            }
+        };
+
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message: format!("rg execution failed: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message: "rg timed out".to_string(),
+                    });
+                }
+            },
+        };
+
+        // Exit code 2 with regex syntax error -> signal caller to retry with `--fixed-strings`.
+        if output.status.code() == Some(2) && !fixed_strings {
+            return Ok(None);
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut hits = Vec::new();
+        for line in stdout.lines() {
+            if hits.len() >= max_results {
+                break;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event.get("type").and_then(Value::as_str) != Some("match") {
+                continue;
+            }
+            let Some(data) = event.get("data") else {
+                continue;
+            };
+            let Some(raw_path) = data
+                .get("path")
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let path = Path::new(raw_path);
+            if workbee_core::is_sensitive_path(path) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&self.workspace)
+                .unwrap_or(path)
+                .to_string_lossy();
+            let line_number = data.get("line_number").and_then(Value::as_u64).unwrap_or(0);
+            let text = data
+                .get("lines")
+                .and_then(|l| l.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_end_matches(['\r', '\n']);
+            hits.push(json!({
+                "path": rel,
+                "line": line_number,
+                "text": text,
+            }));
+        }
+        Ok(Some(hits))
+    }
+
+    async fn write_file_atomic(&self, path: &Path, content: &str) -> Result<(), CodeModeError> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })
+            })?;
+        }
+        let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
+        temp_name.push(".workbee-tmp");
+        let temp = path.with_file_name(temp_name);
+        tokio::fs::write(&temp, content.as_bytes())
+            .await
+            .map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: temp.clone(),
+                    source,
+                })
+            })?;
+        tokio::fs::rename(&temp, path).await.map_err(|source| {
+            CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })?;
+        self.invalidate_after_write();
+        Ok(())
+    }
 }
 
 impl HostTools for BrokerHostTools {
@@ -1439,6 +1754,7 @@ impl HostTools for BrokerHostTools {
                 "path": req.path,
                 "startLine": start,
                 "endLine": end,
+                "totalLines": lines.len(),
                 "content": selected.join("\n"),
             });
             self.remember(key, &value);
@@ -1465,41 +1781,88 @@ impl HostTools for BrokerHostTools {
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
             let max_results = req.max_results.unwrap_or(50).min(200);
-            let files = self
-                .walk_files(&root, max_results.saturating_mul(4))
-                .map_err(|message| CodeModeError::HostToolError {
-                    tool: "tools.searchText".to_string(),
-                    message,
-                })?;
-            let needle = req.query.to_ascii_lowercase();
-            let mut hits = Vec::new();
-            for file in files {
-                if hits.len() >= max_results {
-                    break;
+
+            // Prefer ripgrep (`rg --json`) for speed, regex support, and `.gitignore` respect.
+            // Retry with `--fixed-strings` when the query is not a valid regex, and fall back to
+            // a full-repo Rust walker if `rg` is unavailable.
+            let rg_hits = match self
+                .search_text_with_rg(&root, &req.query, req.glob.as_deref(), max_results, false)
+                .await?
+            {
+                Some(hits) => Some(hits),
+                None => {
+                    self.search_text_with_rg(
+                        &root,
+                        &req.query,
+                        req.glob.as_deref(),
+                        max_results,
+                        true,
+                    )
+                    .await?
                 }
-                if let Some(glob) = req.glob.as_deref()
-                    && !file
-                        .to_string_lossy()
-                        .ends_with(glob.trim_start_matches('*'))
-                {
-                    continue;
-                }
-                let Ok(text) = tokio::fs::read_to_string(&file).await else {
-                    continue;
-                };
-                for (index, line) in text.lines().enumerate() {
-                    if line.to_ascii_lowercase().contains(&needle) {
-                        hits.push(json!({
-                            "path": file.strip_prefix(&self.workspace).unwrap_or(&file).to_string_lossy(),
-                            "line": index + 1,
-                            "text": line,
-                        }));
-                        if hits.len() >= max_results {
-                            break;
+            };
+
+            let hits = if let Some(hits) = rg_hits {
+                hits
+            } else {
+                const FALLBACK_MAX_FILES: usize = 20_000;
+                let glob_matcher = req
+                    .glob
+                    .as_deref()
+                    .map(|pat| {
+                        let normalized = if pat.contains('/') {
+                            pat.to_string()
+                        } else {
+                            format!("**/{pat}")
+                        };
+                        globset::Glob::new(&normalized)
+                            .or_else(|_| globset::Glob::new(pat))
+                            .map(|g| g.compile_matcher())
+                    })
+                    .transpose()
+                    .map_err(|err| CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message: format!("invalid glob pattern: {err}"),
+                    })?;
+
+                let files = self
+                    .walk_files(&root, FALLBACK_MAX_FILES)
+                    .map_err(|message| CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message,
+                    })?;
+                let needle = req.query.to_ascii_lowercase();
+                let mut hits = Vec::new();
+                for file in files {
+                    if hits.len() >= max_results {
+                        break;
+                    }
+                    let rel = file.strip_prefix(&self.workspace).unwrap_or(&file);
+                    if let Some(matcher) = &glob_matcher
+                        && !matcher.is_match(rel)
+                        && !file.file_name().is_some_and(|name| matcher.is_match(name))
+                    {
+                        continue;
+                    }
+                    let Ok(text) = tokio::fs::read_to_string(&file).await else {
+                        continue;
+                    };
+                    for (index, line) in text.lines().enumerate() {
+                        if line.to_ascii_lowercase().contains(&needle) {
+                            hits.push(json!({
+                                "path": rel.to_string_lossy(),
+                                "line": index + 1,
+                                "text": line,
+                            }));
+                            if hits.len() >= max_results {
+                                break;
+                            }
                         }
                     }
                 }
-            }
+                hits
+            };
+
             let value = json!({ "hits": hits, "total": hits.len() });
             self.remember(key, &value);
             Ok(value)
@@ -1597,6 +1960,73 @@ impl HostTools for BrokerHostTools {
         })
     }
 
+    fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let id = req.id.trim();
+            if id.is_empty()
+                || id.contains('/')
+                || id.contains('\\')
+                || id.contains("..")
+                || id.contains('\0')
+            {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSpill".to_string(),
+                    reason: format!("invalid spill id '{}'", req.id),
+                });
+            }
+            let candidate = self.spills_dir.join(id);
+            let canonical_root = std::fs::canonicalize(&self.spills_dir).map_err(|_| {
+                CodeModeError::HostToolError {
+                    tool: "tools.readSpill".to_string(),
+                    message: format!("spill '{id}' not found"),
+                }
+            })?;
+            let canonical_file =
+                std::fs::canonicalize(&candidate).map_err(|_| CodeModeError::HostToolError {
+                    tool: "tools.readSpill".to_string(),
+                    message: format!("spill '{id}' not found"),
+                })?;
+            if !canonical_file.starts_with(&canonical_root) {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSpill".to_string(),
+                    reason: "spill path escaped session spill directory".to_string(),
+                });
+            }
+            let text = tokio::fs::read_to_string(&canonical_file)
+                .await
+                .map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: canonical_file.clone(),
+                        source,
+                    })
+                })?;
+            const MAX_SPILL_READ_LINES: usize = 200;
+            let lines: Vec<&str> = text.lines().collect();
+            let total_lines = lines.len();
+            let start = req.start_line.unwrap_or(1).max(1);
+            let requested_end = req
+                .end_line
+                .unwrap_or_else(|| start.saturating_add(MAX_SPILL_READ_LINES - 1))
+                .max(start);
+            let end = requested_end
+                .min(start.saturating_add(MAX_SPILL_READ_LINES - 1))
+                .min(total_lines.max(1));
+            let selected: Vec<&str> = lines
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index + 1 >= start && *index < end)
+                .map(|(_, line)| *line)
+                .collect();
+            Ok(json!({
+                "id": id,
+                "startLine": start,
+                "endLine": end,
+                "totalLines": total_lines,
+                "content": selected.join("\n"),
+            }))
+        })
+    }
+
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
@@ -1613,102 +2043,77 @@ impl HostTools for BrokerHostTools {
                     }));
                 }
             };
-            let source_lines: Vec<&str> = original.lines().collect();
-            let patch_lines: Vec<&str> = req.patch.lines().collect();
-            let mut output = Vec::new();
-            let mut cursor = 0usize;
-            let mut idx = 0usize;
-            let mut seen_hunk_body = false;
-            while idx < patch_lines.len() {
-                let line = patch_lines[idx];
-                if line.starts_with("@@") || line.trim().is_empty() {
-                    if line.starts_with("@@") {
-                        seen_hunk_body = true;
+            let updated =
+                apply_unified_patch(&original, &req.patch, is_new_file).map_err(|message| {
+                    CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message,
                     }
-                    idx += 1;
-                    continue;
-                }
-                // Skip leading unified diff file headers (`--- ...` / `+++ ...` and optional
-                // `diff --git` / `index` lines) before any hunk body is processed.
-                if !seen_hunk_body {
-                    if line.starts_with("diff --git ")
-                        || line.starts_with("new file mode ")
-                        || line.starts_with("deleted file mode ")
-                        || line.starts_with("index ")
-                    {
-                        idx += 1;
-                        continue;
-                    }
-                    if line.starts_with("--- ")
-                        && patch_lines
-                            .get(idx + 1)
-                            .is_some_and(|next| next.starts_with("+++ "))
-                    {
-                        idx += 2;
-                        continue;
-                    }
-                }
-                seen_hunk_body = true;
-                if let Some(text) = line.strip_prefix('+') {
-                    output.push(text.to_string());
-                } else if let Some(text) = line.strip_prefix('-') {
-                    if source_lines.get(cursor).copied() != Some(text) {
-                        return Err(CodeModeError::HostToolError {
-                            tool: "tools.applyPatch".to_string(),
-                            message: format!("patch context mismatch at line {}", cursor + 1),
-                        });
-                    }
-                    cursor += 1;
-                } else {
-                    let text = line.strip_prefix(' ').unwrap_or(line);
-                    if source_lines.get(cursor).copied() != Some(text) {
-                        return Err(CodeModeError::HostToolError {
-                            tool: "tools.applyPatch".to_string(),
-                            message: format!("patch context mismatch at line {}", cursor + 1),
-                        });
-                    }
-                    output.push(text.to_string());
-                    cursor += 1;
-                }
-                idx += 1;
-            }
-            output.extend(
-                source_lines[cursor..]
-                    .iter()
-                    .map(|line| (*line).to_string()),
-            );
-            let updated = if is_new_file && output.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", output.join("\n"))
-            };
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|source| {
-                    CodeModeError::Core(workbee_core::CoreError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    })
                 })?;
-            }
-            let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
-            temp_name.push(".workbee-tmp");
-            let temp = path.with_file_name(temp_name);
-            tokio::fs::write(&temp, updated.as_bytes())
-                .await
-                .map_err(|source| {
-                    CodeModeError::Core(workbee_core::CoreError::Io {
-                        path: temp.clone(),
-                        source,
-                    })
-                })?;
-            tokio::fs::rename(&temp, &path).await.map_err(|source| {
-                CodeModeError::Core(workbee_core::CoreError::Io {
-                    path: path.clone(),
-                    source,
-                })
-            })?;
-            self.invalidate_after_write();
+            self.write_file_atomic(&path, &updated).await?;
             Ok(json!({ "path": req.path, "bytes": updated.len(), "created": is_new_file }))
+        })
+    }
+
+    fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let path = resolve_and_validate_path(&self.workspace, Path::new(&req.path))?;
+            self.policy.check_write(Path::new(&req.path))?;
+            let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => (text, false),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    (String::new(), true)
+                }
+                Err(source) => {
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }));
+                }
+            };
+
+            let (updated, replacements) = if req.old_text.is_empty() {
+                if !is_new_file && !original.is_empty() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.editFile".to_string(),
+                        message: format!(
+                            "oldText is empty but '{}' already exists and is non-empty; provide oldText to replace",
+                            req.path
+                        ),
+                    });
+                }
+                (req.new_text.clone(), 1usize)
+            } else {
+                let count = original.matches(&req.old_text).count();
+                if count == 0 {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.editFile".to_string(),
+                        message: format!("oldText not found in '{}'", req.path),
+                    });
+                }
+                if count > 1 && !req.replace_all {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.editFile".to_string(),
+                        message: format!(
+                            "oldText matched {count} times in '{}'; include more surrounding context or pass replaceAll: true",
+                            req.path
+                        ),
+                    });
+                }
+                if req.replace_all {
+                    (original.replace(&req.old_text, &req.new_text), count)
+                } else {
+                    (original.replacen(&req.old_text, &req.new_text, 1), 1)
+                }
+            };
+
+            self.write_file_atomic(&path, &updated).await?;
+            Ok(json!({
+                "path": req.path,
+                "bytes": updated.len(),
+                "replacements": replacements,
+                "created": is_new_file,
+            }))
         })
     }
 
@@ -2335,9 +2740,205 @@ mod publish_pr_tests {
     }
 }
 
+#[derive(Debug)]
+struct PatchHunk<'a> {
+    /// 1-indexed starting line in the original file when parsed from `@@ -N,... @@`, or `None`
+    /// for headerless patches.
+    old_start: Option<usize>,
+    lines: Vec<HunkLine<'a>>,
+}
+
+#[derive(Debug)]
+enum HunkLine<'a> {
+    Context(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+/// Parses the 1-indexed `old_start` from a unified diff hunk header (`@@ -50,6 +50,7 @@`).
+fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@")?.trim_start();
+    let minus = rest.strip_prefix('-')?;
+    let digits: String = minus.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+/// Applies a unified diff (single- or multi-hunk) or headerless patch to `original`.
+///
+/// Honors `@@ -old_start,old_count +new_start,new_count @@` hunk positions (with nearby fuzzy
+/// matching when a model's line numbers drift slightly) and preserves blank context lines.
+fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result<String, String> {
+    let source_lines: Vec<&str> = original.lines().collect();
+    let patch_lines: Vec<&str> = patch.lines().collect();
+
+    let mut hunks: Vec<PatchHunk<'_>> = Vec::new();
+    let mut current: Option<PatchHunk<'_>> = None;
+    let mut idx = 0usize;
+
+    while idx < patch_lines.len() {
+        let line = patch_lines[idx];
+        if line.starts_with("@@") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            current = Some(PatchHunk {
+                old_start: parse_hunk_old_start(line),
+                lines: Vec::new(),
+            });
+            idx += 1;
+            continue;
+        }
+
+        if current.is_none() {
+            if line.trim().is_empty()
+                || line.starts_with("diff --git ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("index ")
+            {
+                idx += 1;
+                continue;
+            }
+            if line.starts_with("--- ")
+                && patch_lines
+                    .get(idx + 1)
+                    .is_some_and(|next| next.starts_with("+++ "))
+            {
+                idx += 2;
+                continue;
+            }
+            current = Some(PatchHunk {
+                old_start: None,
+                lines: Vec::new(),
+            });
+        }
+
+        if line.starts_with("\\ No newline at end of file") {
+            idx += 1;
+            continue;
+        }
+
+        let hunk = current.as_mut().expect("current hunk initialized");
+        if let Some(text) = line.strip_prefix('+') {
+            hunk.lines.push(HunkLine::Add(text));
+        } else if let Some(text) = line.strip_prefix('-') {
+            hunk.lines.push(HunkLine::Remove(text));
+        } else if let Some(text) = line.strip_prefix(' ') {
+            hunk.lines.push(HunkLine::Context(text));
+        } else {
+            // Preserve unprefixed blank lines inside hunks as blank context lines.
+            hunk.lines.push(HunkLine::Context(line));
+        }
+        idx += 1;
+    }
+    if let Some(hunk) = current {
+        hunks.push(hunk);
+    }
+
+    let mut output: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+
+    for (hunk_idx, hunk) in hunks.iter().enumerate() {
+        let expected_old: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                HunkLine::Context(s) | HunkLine::Remove(s) => Some(*s),
+                HunkLine::Add(_) => None,
+            })
+            .collect();
+
+        let match_pos = if expected_old.is_empty() {
+            // Pure insertion hunk (e.g. new file or `@@ -0,0 +1,N @@` or headerless `+line`).
+            let desired = hunk
+                .old_start
+                .map(|s| s.saturating_sub(1))
+                .unwrap_or(cursor);
+            desired.max(cursor).min(source_lines.len())
+        } else {
+            let hint = hunk
+                .old_start
+                .map(|s| s.saturating_sub(1))
+                .unwrap_or(cursor)
+                .max(cursor);
+            find_hunk_position(&source_lines, cursor, hint, &expected_old).ok_or_else(|| {
+                format!(
+                    "patch context mismatch in hunk {} near line {}",
+                    hunk_idx + 1,
+                    hint + 1
+                )
+            })?
+        };
+
+        output.extend(
+            source_lines[cursor..match_pos]
+                .iter()
+                .map(|line| (*line).to_string()),
+        );
+        for line in &hunk.lines {
+            match line {
+                HunkLine::Context(text) | HunkLine::Add(text) => output.push((*text).to_string()),
+                HunkLine::Remove(_) => {}
+            }
+        }
+        cursor = match_pos + expected_old.len();
+    }
+
+    output.extend(
+        source_lines[cursor..]
+            .iter()
+            .map(|line| (*line).to_string()),
+    );
+
+    if is_new_file && output.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", output.join("\n")))
+    }
+}
+
+fn find_hunk_position(
+    source_lines: &[&str],
+    min_pos: usize,
+    hint: usize,
+    expected: &[&str],
+) -> Option<usize> {
+    let matches_at = |pos: usize| -> bool {
+        pos >= min_pos
+            && pos + expected.len() <= source_lines.len()
+            && source_lines[pos..pos + expected.len()] == *expected
+    };
+
+    if matches_at(hint) {
+        return Some(hint);
+    }
+
+    // Search outward from `hint` so minor line-number drift in model-generated diffs still applies
+    // cleanly at the nearest exact context match.
+    let max_pos = source_lines.len().saturating_sub(expected.len());
+    let max_delta = hint
+        .saturating_sub(min_pos)
+        .max(max_pos.saturating_sub(hint));
+    for delta in 1..=max_delta {
+        if let Some(before) = hint.checked_sub(delta)
+            && before >= min_pos
+            && matches_at(before)
+        {
+            return Some(before);
+        }
+        let after = hint.saturating_add(delta);
+        if after <= max_pos && matches_at(after) {
+            return Some(after);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ToolFunction;
+    use tempfile::tempdir;
 
     #[test]
     fn preset_timeout_is_the_ceiling_cut_to_the_session_remainder() {
@@ -2357,5 +2958,291 @@ mod tests {
             Duration::from_secs(1),
             "a spent session still hands the sandbox a non-zero timeout"
         );
+
+
+    fn test_host_tools(workspace: &Path, spills_dir: &Path) -> BrokerHostTools {
+        let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
+        let spills_dir = std::fs::canonicalize(spills_dir).expect("canonical spills");
+        let policy = Arc::new(
+            PolicyEngine::new(PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: workspace.clone(),
+                scope_paths: vec!["**".to_string()],
+                session_temp_dir: Some(spills_dir.clone()),
+                allow_in_place: true,
+                allow_network: false,
+                presets: workbee_core::PresetsConfig::default(),
+                mcp_allowlist: std::collections::BTreeSet::new(),
+            })
+            .expect("policy"),
+        );
+        let sandbox = Arc::new(
+            SandboxRunner::new(SandboxRunnerConfig {
+                profile: PolicyProfile::Editor,
+                workspace_root: workspace.clone(),
+                session_tmp_dir: Some(spills_dir.clone()),
+                build_cache_dir: None,
+                presets: workbee_core::PresetsConfig::default(),
+                require_network_isolation: false,
+                linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+            })
+            .expect("sandbox"),
+        );
+        BrokerHostTools {
+            workspace: workspace.clone(),
+            spills_dir,
+            policy,
+            cache: Arc::new(ReadCache::new(1024 * 1024)),
+            snapshot: snapshot_stamp(&workspace).expect("snapshot"),
+            scheduler: Arc::new(Scheduler::new(
+                4,
+                2,
+                Arc::new(crate::scheduler::RamGate::new(
+                    Arc::new(crate::scheduler::FixedMemoryProbe::new(0.9)),
+                    0.2,
+                )),
+            )),
+            sandbox,
+            meter: Arc::new(SessionMeter::default()),
+            cancel: CancellationToken::new(),
+            env: BTreeMap::new(),
+            skill_dirs: Vec::new(),
+            home_dir: None,
+            preset_timeout: Duration::from_secs(30),
+            session_deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
+        }
+    }
+
+    #[test]
+    fn apply_unified_patch_handles_mid_file_multi_hunk_blank_lines_and_fuzzy_drift() {
+        let mut lines = Vec::new();
+        for i in 1..=60 {
+            if i == 25 {
+                lines.push(String::new());
+            } else {
+                lines.push(format!("line_{i:02}"));
+            }
+        }
+        let original = format!("{}\n", lines.join("\n"));
+
+        // Two hunks: first around line 24-26 (including a blank context line) and second
+        // intentionally drifted (claims line 47 when target is actually at line 50).
+        let patch = "\
+--- a/sample.txt
++++ b/sample.txt
+@@ -24,3 +24,3 @@
+ line_24
+
+-line_26
++line_26_updated
+@@ -47,3 +47,3 @@
+ line_50
+-line_51
++line_51_updated
+ line_52
+";
+
+        let updated = apply_unified_patch(&original, patch, false).expect("patch should apply");
+        let out_lines: Vec<&str> = updated.lines().collect();
+        assert_eq!(out_lines.len(), 60);
+        assert_eq!(out_lines[23], "line_24");
+        assert_eq!(out_lines[24], "");
+        assert_eq!(out_lines[25], "line_26_updated");
+        assert_eq!(out_lines[49], "line_50");
+        assert_eq!(out_lines[50], "line_51_updated");
+        assert_eq!(out_lines[51], "line_52");
+    }
+
+    #[test]
+    fn apply_unified_patch_handles_new_file_and_headerless_patch() {
+        let new_file_patch = "\
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++alpha
++beta
+";
+        let created = apply_unified_patch("", new_file_patch, true).expect("new file patch");
+        assert_eq!(created, "alpha\nbeta\n");
+
+        let headerless = " alpha\n-beta\n+gamma\n";
+        let patched = apply_unified_patch(&created, headerless, false).expect("headerless patch");
+        assert_eq!(patched, "alpha\ngamma\n");
+    }
+
+    #[test]
+    fn compaction_groups_preserve_tool_pairs_and_extract_structured_summary() {
+        let msgs = vec![
+            ChatMessage::Assistant {
+                content: Some("Inspecting src/lib.rs first.".to_string()),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    kind: "function".to_string(),
+                    function: ToolFunction {
+                        name: "execute_code".to_string(),
+                        arguments: r#"{"code":"await tools.editFile(...)"}"#.to_string(),
+                    },
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".to_string(),
+                content: r#"{"path":"src/lib.rs","bytes":128,"replacements":1}"#.to_string(),
+            },
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "c2".to_string(),
+                    kind: "function".to_string(),
+                    function: ToolFunction {
+                        name: "execute_code".to_string(),
+                        arguments: r#"{"code":"await tools.runPreset(...)"}"#.to_string(),
+                    },
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c2".to_string(),
+                content: "tool failed (fp): error: expected `;`".to_string(),
+            },
+        ];
+
+        let groups = group_conversation_turns(&msgs);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[1].len(), 2);
+
+        let all: Vec<&ChatMessage> = msgs.iter().collect();
+        let summary = build_compaction_summary(&all, "blake3:deadbeef");
+        assert!(
+            summary.contains("[DETERMINISTIC_COMPACTION] prior_turns=4 digest=blake3:deadbeef")
+        );
+        assert!(summary.contains("modified_files: src/lib.rs"));
+        assert!(summary.contains("recent_tool_calls:"));
+        assert!(summary.contains("recent_errors:"));
+        assert!(summary.contains("prior_notes:"));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_edit_file_and_read_spill_work_with_guards() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/lib.rs"), "foo\nbar\nfoo\n").expect("write lib.rs");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Ambiguous match rejected when replace_all is false.
+        let err = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: "foo".to_string(),
+                new_text: "baz".to_string(),
+                replace_all: false,
+            })
+            .await
+            .expect_err("ambiguous edit must fail");
+        assert!(err.to_string().contains("matched 2 times"));
+
+        // replace_all: true succeeds and replaces both occurrences.
+        let res = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: "foo".to_string(),
+                new_text: "baz".to_string(),
+                replace_all: true,
+            })
+            .await
+            .expect("replace_all should succeed");
+        assert_eq!(res["replacements"], 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/lib.rs")).expect("read"),
+            "baz\nbar\nbaz\n"
+        );
+
+        // Creating a brand-new file with empty old_text succeeds.
+        let created = host
+            .edit_file(EditFileRequest {
+                path: "src/new_mod.rs".to_string(),
+                old_text: String::new(),
+                new_text: "pub const X: u32 = 1;\n".to_string(),
+                replace_all: false,
+            })
+            .await
+            .expect("new file via edit_file");
+        assert_eq!(created["created"], true);
+
+        // read_spill paginates cleanly and blocks path traversal.
+        let mut spill_content = String::new();
+        for i in 1..=250 {
+            spill_content.push_str(&format!("spill-line-{i:03}\n"));
+        }
+        std::fs::write(spills.path().join("0001-exec.txt"), &spill_content).expect("write spill");
+
+        let page = host
+            .read_spill(ReadSpillRequest {
+                id: "0001-exec.txt".to_string(),
+                start_line: Some(10),
+                end_line: Some(250),
+            })
+            .await
+            .expect("read spill page");
+        assert_eq!(page["startLine"], 10);
+        // Capped at 200 lines per call (10..=209).
+        assert_eq!(page["endLine"], 209);
+        assert_eq!(page["totalLines"], 250);
+        assert!(page["content"].as_str().unwrap().contains("spill-line-010"));
+        assert!(page["content"].as_str().unwrap().contains("spill-line-209"));
+
+        let err = host
+            .read_spill(ReadSpillRequest {
+                id: "../escape.txt".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect_err("traversal must be denied");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_search_text_handles_regex_fixed_strings_and_sensitive_exclusion() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn target_fn() { foo(bar); }\n",
+        )
+        .expect("write main.rs");
+        std::fs::write(ws.path().join(".env"), "SECRET=target_fn\n").expect("write .env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Normal search finds src/main.rs and excludes sensitive .env.
+        let res = host
+            .search_text(SearchTextRequest {
+                query: "target_fn".to_string(),
+                path: None,
+                glob: None,
+                max_results: Some(20),
+            })
+            .await
+            .expect("search_text");
+        let hits = res["hits"].as_array().expect("hits array");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], "src/main.rs");
+
+        // Unbalanced regex (`foo(bar`) automatically retries as fixed-strings and still matches.
+        let fixed = host
+            .search_text(SearchTextRequest {
+                query: "foo(bar".to_string(),
+                path: None,
+                glob: Some("*.rs".to_string()),
+                max_results: Some(20),
+            })
+            .await
+            .expect("fixed-string fallback search_text");
+        let fixed_hits = fixed["hits"].as_array().expect("fixed hits");
+        assert_eq!(fixed_hits.len(), 1);
+        assert_eq!(fixed_hits[0]["path"], "src/main.rs");
     }
 }

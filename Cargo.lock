@@ -3641,6 +3641,7 @@ dependencies = [
  "chrono",
  "fs2",
  "futures",
+ "globset",
  "lru 0.19.2",
  "reqwest",
  "rustix",

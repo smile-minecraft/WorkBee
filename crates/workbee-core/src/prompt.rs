@@ -403,6 +403,17 @@ impl FrozenPrefix {
         &self.prefix_hash
     }
 
+    /// Renders the complete deterministic system message (Block 1 + Block 3) sent as
+    /// `ChatMessage::System` so `.workbee/RULES.md` and the shared repo summary reach the model
+    /// while preserving cross-swarm KV-cache prefix stability.
+    pub fn render_system_message(&self) -> String {
+        format!(
+            "{}\n\n{}",
+            self.system_prompt.trim_end(),
+            self.rules_and_repo_block
+        )
+    }
+
     fn serialize_blocks(block1: &str, block2: &str, block3: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(block1.len() + block2.len() + block3.len() + 64);
         out.extend_from_slice(b"---BLOCK1:SYSTEM---\n");
@@ -662,5 +673,28 @@ mod tests {
             PrefixCheckResult::Drifted { drift_count: 1, .. }
         ));
         assert_eq!(guard.drift_count(), 1);
+    }
+
+    #[test]
+    fn render_system_message_includes_rules_and_repo_summary_deterministically() {
+        let repo = tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join(".workbee")).expect("mkdir .workbee");
+        std::fs::write(
+            repo.path().join(".workbee/RULES.md"),
+            "Never call unwrap() in production code.",
+        )
+        .expect("write rules");
+
+        let rules = load_project_rules(repo.path(), &RulesConfig::default()).expect("load rules");
+        let p1 = FrozenPrefix::assemble_default(&rules, "head_sha=abc123\nworkbee_version=0.1.4");
+        let p2 = FrozenPrefix::assemble_default(&rules, "head_sha=abc123\nworkbee_version=0.1.4");
+
+        let rendered1 = p1.render_system_message();
+        let rendered2 = p2.render_system_message();
+        assert_eq!(rendered1, rendered2);
+        assert!(rendered1.starts_with(DEFAULT_SYSTEM_PROMPT));
+        assert!(rendered1.contains("[RULES hash="));
+        assert!(rendered1.contains("Never call unwrap() in production code."));
+        assert!(rendered1.contains("[REPO_SUMMARY]\nhead_sha=abc123"));
     }
 }
