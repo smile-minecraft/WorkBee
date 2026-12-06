@@ -35,25 +35,34 @@ WorkBee `v0.1.3` is published on [GitHub Releases](https://github.com/smile-mine
 ### First Run
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData
+workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
+  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
 workbee doctor
+workbee run "Summarise this repository"
 ```
 
-`workbee init` writes `~/.config/workbee/config.toml` (or the path in `WORKBEE_CONFIG`) and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`). Pinning `--data-dir` to an external drive is recommended; on macOS, any `/Volumes/...` path is verified as a real mountpoint before anything is written so an unmounted drive fails closed instead of writing to the system disk.
+`workbee init` writes `~/.config/workbee/config.toml` (or the path in `WORKBEE_CONFIG`), including the `[llm]` endpoint bees talk to, and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`). On a terminal it asks for the endpoint when the `--llm-*` flags are omitted; `-y` never prompts. The API key itself is never written: `[llm]` names the environment variable, a `0600` file (`api_key_file`) or a command (`api_key_command`) that holds it. Pinning `--data-dir` to an external drive is recommended; on macOS, any `/Volumes/...` path is verified as a real mountpoint before anything is written, so an unmounted drive fails closed instead of writing to the system disk.
 
-`workbee doctor` probes the host sandbox backend, `git`, `rg`, the `workbee` executable, `config.toml`, and `data_dir`. It exits non-zero when a blocking check fails, making it safe to use as a pre-flight check in scripts.
+`workbee doctor` probes the sandbox backend, `git`, `rg`, the executable, `config.toml`, `data_dir`, the LLM endpoint (key found, reachable, model listed; `--offline` skips the network) and the running broker (version and whether it loaded the same configuration). It exits non-zero on blocking failures, and `--json` makes it script-friendly.
 
 ### Operator Commands
 
 | Command | What it does |
 | :--- | :--- |
-| `workbee` | Serves ACP v1 over stdio (default mode when no subcommand is given). |
-| `workbee mcp` | Runs the thin Orchestrator MCP server over stdio. |
-| `workbee --broker` | Runs as the local Unix Domain Socket resource broker daemon (clients start this automatically unless pre-warmed or supervised). |
-| `workbee init [--data-dir <DATA_DIR>] [--force]` | Validates the data directory and writes `config.toml`. Existing configs are preserved unless `--force` is given. |
-| `workbee doctor` | Runs live diagnostics on the sandbox backend, `git`, `rg`, executable, `config.toml`, and data directory. |
-| `workbee gc` | Reclaims stale worktrees, leaked spills, and expired transcripts, and reports telemetry rotation state without requiring a broker. |
-| `workbee help [COMMAND]` | Prints CLI help (`-h` / `--help`); `-V` / `--version` prints the binary version. |
+| `workbee status` | Interactive TUI tree of **broker → caller → work item → bee**: which orchestrator (client name from the ACP/MCP handshake, pid, and the process that launched it) summoned each bee, the `workId`/`projectId` it works on, its profile, state, steps, tokens and prompt. `c` cancels the selected bee, `m` opens the Mermaid page, `a` toggles finished bees. `--text`, `--mermaid`, `--html [PATH] [--open]` and `--json` print the same tree without a terminal. Never starts a broker. |
+| `workbee ps [-a] [--json]` | The same bees as a table. |
+| `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | Runs one bee from the terminal, streams its steps to stderr and prints its result (`-` reads the task from stdin). Ctrl-C cancels it. |
+| `workbee cancel <session>... [--cleanup]` | Cancels running bees. |
+| `workbee logs [-n 100] [-f]` | Prints the daemon log, `<data_dir>/logs/broker.log` (rotated at `[broker] log_max_mb`). |
+| `workbee broker status\|start\|stop\|restart [--force]` | Inspects or controls the shared daemon. `stop` refuses while bees run unless `--force` cancels them; `restart` applies `config.toml` changes. |
+| `workbee config show\|path\|validate` | Prints the effective configuration with its source, environment overrides and fingerprint; validation rejects unknown keys. |
+| `workbee worktrees list\|diff <session>\|drop <session>` | Reviews and removes worktrees kept by `editor` bees (`diff` includes uncommitted and new files; `drop` refuses while the bee runs). |
+| `workbee transcripts list\|show <session> [--full]` | Reads persisted session transcripts. |
+| `workbee usage [--days 7] [--json]` | Tokens per day and model from `telemetry.jsonl`, with cost estimates when `[llm.pricing]` is set. |
+| `workbee init` / `workbee doctor [--json] [--offline]` | Setup and diagnostics (above). |
+| `workbee gc [--dry-run] [--json]` | Reclaims stale worktrees, leaked spills and expired transcripts. Sessions a running broker still owns are left alone. |
+| `workbee completions <bash\|zsh\|fish\|…>` | Prints a shell completion script. |
+| `workbee` / `workbee mcp` / `workbee --broker` | ACP v1 over stdio (default), the Orchestrator MCP server, and the broker daemon (normally started on demand). |
 
 ## Mounting WorkBee
 
@@ -108,12 +117,41 @@ WorkBee runs standalone with zero external dependencies and never reads or write
 
 ## Configuration
 
-- `WORKBEE_CONFIG` overrides the default config path (`~/.config/workbee/config.toml`).
-- `WORKBEE_DATA_DIR` overrides `storage.data_dir` in `config.toml` (falling back to `~/.workbee` when neither is set).
-- `WORKBEE_RUNTIME_DIR` overrides `/tmp/workbee-<uid>` for `broker.sock` and `broker.lock`.
-- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, and `WORKBEE_KEEP_WORKTREE` override the `[acp]` launch defaults in `config.toml` (same as `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`).
-- `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]` in `config.toml` override built-in `budget` scaling (`1/4`, `1/2`, `1x`), always clamped to `[limits]`.
-- `[mcp.servers.<name>]` in `config.toml` lets workers call that stdio MCP server's tools from Code Mode as `mcp.<name>.<tool>()`, filtered by profile. Only the operator can declare servers; see [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers).
+Everything lives in `config.toml` (`~/.config/workbee/config.toml`, or `WORKBEE_CONFIG`). Unknown keys are rejected, so a typo fails loudly instead of being ignored. Environment variables remain available as per-process overrides, and `workbee config show` lists which ones are active.
+
+```toml
+[llm]
+base_url = "http://127.0.0.1:4000/v1"   # OpenAI-compatible; without it bees report runner_unavailable
+model = "fast-coder"
+api_key_env = "MY_LLM_KEY"              # or api_key_file = "~/.config/workbee/llm.key"
+                                        # or api_key_command = ["security", "find-generic-password", "-s", "llm", "-w"]
+max_retries = 2                         # transport errors, 408/409/429 and 5xx, honouring Retry-After
+stream_idle_timeout_secs = 120
+
+[llm.profiles.editor]                   # optional per-profile routing (scout / verifier / editor)
+model = "strong-coder"
+
+[llm.pricing]                           # optional, USD per million tokens, for `workbee usage`
+input_per_mtok = 0.5
+output_per_mtok = 1.5
+
+[limits]
+daily_token_budget = 5_000_000          # optional: refuse new bees once today's tokens are spent
+
+[broker]
+idle_timeout_secs = 300                 # 0 keeps the daemon alive
+log_level = "info"
+log_max_mb = 5
+
+[acp]
+carry_turns = 3                         # earlier ACP turns replayed into a follow-up (0 = independent turns)
+```
+
+- **One daemon, one configuration.** Every client shares one broker, and the broker uses the configuration it loaded at start. It reports a fingerprint of that configuration; a client whose own differs logs a warning, and `workbee status`, `workbee broker status` and `workbee doctor` show it. Run `workbee broker restart` after editing `config.toml`.
+- `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` override `[llm] base_url` / `model`; `WORKBEE_DATA_DIR` overrides `storage.data_dir` (falling back to `~/.workbee`); `WORKBEE_RUNTIME_DIR` overrides `/tmp/workbee-<uid>` for `broker.sock` and `broker.lock`.
+- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, and `WORKBEE_KEEP_WORKTREE` override the `[acp]` launch defaults (same as `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`).
+- `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]` override built-in `budget` scaling (`1/4`, `1/2`, `1x`), always clamped to `[limits]`.
+- `[mcp.servers.<name>]` lets workers call that stdio MCP server's tools from Code Mode as `mcp.<name>.<tool>()`, filtered by profile. Only the operator can declare servers; see [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers).
 - `.workbee/RULES.md` at a repository root provides concise, hash-versioned worker rules (capped at 1,500 tokens). `AGENTS.md` and `skills/` directories are not auto-loaded into the shared prefix by default.
 
 ## Workspace Layout
@@ -124,7 +162,7 @@ WorkBee runs standalone with zero external dependencies and never reads or write
 - `crates/workbee-broker`: Local Unix Domain Socket broker, dual semaphores, RAM pressure gate, RAM-only read cache, and Git worktree/GC manager.
 - `crates/workbee-acp`: Stable ACP v1 agent implementation, thin stdio shim, `subagent_update` streaming, and optional `unstable_protocol_v2` router hook.
 - `crates/workbee-mcp`: Thin Orchestrator MCP server (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
-- `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee init`, `workbee doctor`, `workbee gc`). The package is named `workbee` so `cargo-dist` publishes an executable called `workbee`, while the directory retains the `-cli` suffix.
+- `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`). The package is named `workbee` so `cargo-dist` publishes an executable called `workbee`, while the directory retains the `-cli` suffix.
 
 ## Development
 
