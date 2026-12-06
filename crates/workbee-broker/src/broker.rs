@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use workbee_core::{
-    LimitsConfig, PolicyProfile, PresetsConfig, RetentionConfig, RulesConfig, StopReason,
-    StorageLayout,
+    LimitsConfig, PermissionsConfig, PolicyProfile, PresetsConfig, RetentionConfig, RulesConfig,
+    StopReason, StorageLayout, escape_glob_literal, is_protected_branch,
 };
 
 use crate::cache::ReadCache;
@@ -32,7 +32,7 @@ use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Schedul
 use crate::session::{
     DynSessionRunner, SessionMeter, SessionRecord, SessionTask, resolve_limits, wait_until,
 };
-use crate::worktree::{WorktreeManager, external_linked_worktree, head_sha};
+use crate::worktree::{GitCheckoutState, WorktreeManager, head_sha, inspect_git_checkout};
 
 /// Default number of finished sessions retained for `get_status` lookups.
 pub const DEFAULT_SESSION_RETENTION: usize = 512;
@@ -59,6 +59,8 @@ pub struct BrokerConfig {
     pub rules: RulesConfig,
     /// Preset allowlists per profile.
     pub presets: PresetsConfig,
+    /// Configurable permission boundaries (`[permissions]`).
+    pub permissions: PermissionsConfig,
     /// Whether worktrees share one build cache.
     pub share_build_caches: bool,
     /// Idle timeout after which the daemon exits; `None` keeps it alive forever.
@@ -90,6 +92,7 @@ impl BrokerConfig {
             limits: LimitsConfig::default(),
             rules: RulesConfig::default(),
             presets: PresetsConfig::default(),
+            permissions: PermissionsConfig::default(),
             share_build_caches: true,
             idle_timeout: Some(Duration::from_secs(300)),
             ram_check_interval: DEFAULT_RAM_CHECK_INTERVAL,
@@ -108,6 +111,7 @@ impl BrokerConfig {
         self.limits = config.limits.clone();
         self.rules = config.rules.clone();
         self.presets = config.presets.clone();
+        self.permissions = config.permissions.clone();
         self.share_build_caches = config.storage.share_build_caches;
         self.idle_timeout = match config.broker.idle_timeout_secs {
             0 => None,
@@ -702,7 +706,7 @@ impl Broker {
                 BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))
             })?;
         }
-        let effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
+        let mut effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
         if let Some(budget) = self.config.limits.daily_token_budget {
             let running = self
                 .sessions()
@@ -721,29 +725,87 @@ impl Broker {
         }
         let session_id = workbee_core::generate_session_id();
 
-        // An editor session without an isolated worktree may only write in place when `cwd`
-        // already is an external linked worktree on a feature branch: the ACP layer reuses the
-        // caller's worktree instead of nesting a second one inside it. Anything else (a primary
-        // checkout, a detached HEAD, `main`/`master`) is refused here as well, so a raw IPC
-        // client cannot reach in-place writes.
-        let external = if effective.profile == PolicyProfile::Editor && !effective.use_worktree {
-            match external_linked_worktree(&task.cwd)? {
-                Some(linked) => Some(linked),
-                None => {
-                    return Err(BrokerError::InvalidRequest(format!(
-                        "editor session without an isolated worktree requires cwd '{}' to be an \
-                         external linked git worktree on a non-protected branch",
-                        task.cwd.display()
-                    )));
+        let mut scope_paths = task.scope_paths.clone();
+        let mut external_branch: Option<String> = None;
+        let mut external_base: Option<String> = None;
+        // In-place git sessions run from the checkout root: scope globs are repo-root relative,
+        // exactly as they are inside an isolated worktree.
+        let mut in_place_root: Option<PathBuf> = None;
+
+        if effective.profile == PolicyProfile::Editor {
+            let canonical_cwd = task.cwd.canonicalize().unwrap_or_else(|_| task.cwd.clone());
+            match inspect_git_checkout(&canonical_cwd)? {
+                GitCheckoutState::NotAGitRepo => {
+                    if !self.config.permissions.allow_non_git_editor {
+                        return Err(BrokerError::InvalidRequest(format!(
+                            "editor session requires a git repository (cwd '{}' is not in a git \
+                             work tree; set [permissions].allow_non_git_editor = true to edit \
+                             non-git directories)",
+                            task.cwd.display()
+                        )));
+                    }
+                    effective.use_worktree = false;
+                    effective.keep_worktree = false;
+                    if scope_paths.is_empty() && self.config.permissions.default_editor_scope_to_cwd
+                    {
+                        scope_paths.push("**".to_string());
+                    }
+                }
+                GitCheckoutState::GitRepo {
+                    toplevel,
+                    is_linked_worktree,
+                    branch,
+                    ..
+                } => {
+                    let on_feature_branch =
+                        branch.as_deref().is_some_and(|b| !is_protected_branch(b));
+                    let reusable_linked = is_linked_worktree && on_feature_branch;
+
+                    if !effective.use_worktree {
+                        let in_place_permitted = reusable_linked
+                            || (self.config.permissions.allow_in_place_editor
+                                && (on_feature_branch
+                                    || self.config.permissions.allow_protected_branch_in_place));
+                        if in_place_permitted {
+                            external_branch = branch.clone();
+                            external_base = head_sha(&toplevel)?;
+                        } else {
+                            return Err(BrokerError::InvalidRequest(format!(
+                                "editor session without an isolated worktree requires cwd '{}' to \
+                                 be on a non-protected branch or inside an external linked \
+                                 worktree (or set [permissions].allow_protected_branch_in_place = true)",
+                                task.cwd.display()
+                            )));
+                        }
+                    } else if reusable_linked
+                        && self.config.permissions.reuse_linked_worktree
+                        && task.use_worktree != Some(true)
+                    {
+                        effective.use_worktree = false;
+                        effective.keep_worktree = false;
+                        external_branch = branch.clone();
+                        external_base = head_sha(&toplevel)?;
+                    }
+
+                    if !effective.use_worktree {
+                        in_place_root = Some(toplevel.clone());
+                    }
+
+                    if scope_paths.is_empty() && self.config.permissions.default_editor_scope_to_cwd
+                    {
+                        let default_scope = match canonical_cwd.strip_prefix(&toplevel) {
+                            Ok(rel) if rel.as_os_str().is_empty() => "**".to_string(),
+                            Ok(rel) => match rel.to_str() {
+                                Some(s) => format!("{}/**", escape_glob_literal(s)),
+                                None => "**".to_string(),
+                            },
+                            Err(_) => "**".to_string(),
+                        };
+                        scope_paths.push(default_scope);
+                    }
                 }
             }
-        } else {
-            None
-        };
-        let external_base = match &external {
-            Some(linked) => head_sha(&linked.path)?,
-            None => None,
-        };
+        }
 
         let managed_branch = task
             .branch_name
@@ -755,10 +817,17 @@ impl Broker {
             let repo_root = task.cwd.clone();
             let session = session_id.clone();
             let branch = managed_branch;
+            let keep = effective.keep_worktree;
             Some(
-                tokio::task::spawn_blocking(move || manager.create(&repo_root, &session, &branch))
-                    .await
-                    .map_err(|err| BrokerError::TaskJoin(err.to_string()))??,
+                tokio::task::spawn_blocking(move || {
+                    let worktree = manager.create(&repo_root, &session, &branch)?;
+                    if keep {
+                        manager.mark_kept(&worktree.path)?;
+                    }
+                    Ok::<_, BrokerError>(worktree)
+                })
+                .await
+                .map_err(|err| BrokerError::TaskJoin(err.to_string()))??,
             )
         } else {
             None
@@ -767,6 +836,7 @@ impl Broker {
         let working_dir = worktree
             .as_ref()
             .map(|worktree| worktree.path.clone())
+            .or(in_place_root)
             .unwrap_or_else(|| task.cwd.clone());
         let env = worktree
             .as_ref()
@@ -798,7 +868,7 @@ impl Broker {
         let bound_branch = task
             .branch_name
             .clone()
-            .or_else(|| external.as_ref().map(|linked| linked.branch.clone()))
+            .or(external_branch)
             .or_else(|| worktree.as_ref().map(|worktree| worktree.branch.clone()));
         record.worktree_path = worktree.as_ref().map(|worktree| worktree.path.clone());
         record.branch_name = bound_branch.clone();
@@ -817,7 +887,7 @@ impl Broker {
             project_id: task.project_id.clone(),
             work_id: task.work_id.clone(),
             tags: task.tags.clone(),
-            scope_paths: task.scope_paths.clone(),
+            scope_paths,
             limits: effective.clone(),
             acceptance: task.acceptance.clone(),
             env,
@@ -827,6 +897,8 @@ impl Broker {
                 .as_ref()
                 .and_then(|worktree| worktree.base_commit.clone())
                 .or(external_base),
+            system_prompt_append: task.system_prompt_append.clone(),
+            additional_directories: task.additional_directories.clone(),
             cancel: cancel.clone(),
         };
 
@@ -903,26 +975,67 @@ impl Broker {
     }
 
     async fn finalize_session(&self, session_id: &str, outcome: SessionOutcome) {
+        // A kept worktree the session never changed holds nothing to review, so it is removed
+        // like a discarded one; decide before publishing the final status so `worktreePath`
+        // never points at a directory about to disappear.
+        let kept_worktree = {
+            let sessions = self.sessions();
+            let Some(entry) = sessions.get(session_id) else {
+                return;
+            };
+            if entry.record.is_finished() {
+                return;
+            }
+            entry
+                .keep_worktree
+                .then(|| entry.record.worktree_path.clone())
+                .flatten()
+                .map(|path| {
+                    (
+                        path,
+                        entry.record.repo_root.clone(),
+                        entry.record.base_commit.clone(),
+                    )
+                })
+        };
+        // The runner has returned, so nothing writes to the worktree any more; removing it here,
+        // before the final status is published, means no observer sees a finished session whose
+        // worktree is still on disk.
+        let pristine_removed = match kept_worktree {
+            Some((path, repo_root, base)) => {
+                let manager = self.worktrees.clone();
+                tokio::task::spawn_blocking(move || {
+                    WorktreeManager::is_pristine(&path, base.as_deref())
+                        && manager.remove_path(&repo_root, &path).is_ok()
+                })
+                .await
+                .unwrap_or(false)
+            }
+            None => false,
+        };
+
         let worktree = {
             let mut sessions = self.sessions();
             let Some(entry) = sessions.get_mut(session_id) else {
                 return;
             };
+            if pristine_removed {
+                entry.record.worktree_path = None;
+            }
             if entry.record.is_finished() {
                 return;
             }
             entry.record.finish(outcome);
             let tokens = entry.record.tokens;
             self.daily_usage().record(tokens.input + tokens.output);
-            let remove = !entry.keep_worktree;
-            let worktree = if remove {
+            let worktree = if entry.keep_worktree {
+                None
+            } else {
                 entry
                     .record
                     .worktree_path
                     .clone()
                     .zip(Some(entry.record.repo_root.clone()))
-            } else {
-                None
             };
             self.broadcast_session(&entry.record);
             worktree
@@ -1057,11 +1170,12 @@ impl Broker {
     }
 
     async fn cancel_one(&self, session_id: &str, cleanup_worktrees: bool) -> CancellationOutcome {
-        let (handle, cancel, was_live) = {
+        let (handle, cancel, was_live, initial_worktree) = {
             let mut sessions = self.sessions();
             match sessions.get_mut(session_id) {
                 Some(entry) => {
                     let was_live = !entry.record.is_finished();
+                    let initial_worktree = entry.record.worktree_path.clone();
                     entry.record.cancel_requested = true;
                     entry.record.cancel.cancel();
                     let handle = if was_live {
@@ -1069,7 +1183,12 @@ impl Broker {
                     } else {
                         None
                     };
-                    (handle, entry.record.cancel.clone(), was_live)
+                    (
+                        handle,
+                        entry.record.cancel.clone(),
+                        was_live,
+                        initial_worktree,
+                    )
                 }
                 None => {
                     return CancellationOutcome {
@@ -1127,6 +1246,9 @@ impl Broker {
                         .map_err(|err| BrokerError::TaskJoin(err.to_string()))
                         .and_then(|result| result);
                 worktree_removed = Some(result.is_ok());
+            } else if initial_worktree.is_some_and(|path| !path.exists()) {
+                // Finalizing an untouched kept worktree already removed it.
+                worktree_removed = Some(true);
             }
         }
 
@@ -1444,6 +1566,28 @@ mod tests {
             if task.prompt == "commit" {
                 commit_all(&task.working_dir);
             }
+            if task.prompt == "probe-scope" {
+                // Mirrors the agent: the policy root is the session worktree or working dir.
+                let root = task
+                    .worktree_path
+                    .clone()
+                    .unwrap_or_else(|| task.working_dir.clone());
+                let policy = workbee_core::PolicyEngine::new(workbee_core::PolicyConfig {
+                    profile: PolicyProfile::Editor,
+                    scope_paths: task.scope_paths.clone(),
+                    ..workbee_core::PolicyConfig::scout(root)
+                })
+                .expect("policy");
+                let cwd = task.repo_root.canonicalize().expect("canonical cwd");
+                let inside = policy.check_write(&cwd.join("index.ts")).is_ok();
+                let outside = policy
+                    .check_write(&cwd.parent().expect("parent").join("README.md"))
+                    .is_ok();
+                return Ok(SessionOutcome::completed(
+                    2,
+                    format!("inside={inside} outside={outside}"),
+                ));
+            }
             Ok(SessionOutcome::completed(2, "completed by test"))
         }
     }
@@ -1533,6 +1677,8 @@ mod tests {
             branch_name: None,
             tags: workbee_core::Tags::new(),
             caller: None,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -1759,6 +1905,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_place_editor_in_a_repo_subdirectory_can_write_its_default_scope() {
+        let root = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let linked = root.path().join("linked");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/subdir",
+                linked.to_str().expect("utf8"),
+            ])
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git worktree add failed");
+        let sub = linked.join("packages/web");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let mut test = TestBroker::start().await;
+        let mut task = spawn_task("probe-scope", &sub, Some(PolicyProfile::Editor));
+        task.use_worktree = Some(false);
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn in-place subdirectory session");
+        let settled = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("status")
+            .sessions
+            .remove(0);
+        assert_eq!(
+            settled.summary.as_deref(),
+            Some("inside=true outside=false"),
+            "writes inside the cwd scope are allowed and writes outside it are denied"
+        );
+        test.stop().await;
+    }
+
+    #[tokio::test]
     async fn reused_linked_worktree_runs_in_place_and_survives_cleanup() {
         let root = tempdir_in("/tmp").expect("short /tmp test dir");
         let repo = root.path().join("repo");
@@ -1899,6 +2097,13 @@ mod tests {
             .collect();
 
         let untouched = by_id.get(&ids[0]).expect("untouched session");
+        let untouched_path = unchanged_session.worktree_path.clone().expect("worktree");
+        assert_eq!(
+            untouched.worktree_path, None,
+            "a kept worktree the session never changed is not reported"
+        );
+        assert!(!untouched_path.exists(), "and it is removed at once");
+        assert!(!workbee_core::worktree_keep_marker(&untouched_path).exists());
         let base = untouched.base_commit.clone().expect("base commit");
         assert_eq!(base.len(), 40, "base commit is a full SHA: {base}");
         assert_eq!(untouched.completed_commit, None, "HEAD never moved");
@@ -1912,6 +2117,9 @@ mod tests {
         assert!(untouched.telemetry_summary.is_some());
 
         let finished = by_id.get(&ids[1]).expect("committed session");
+        let kept_path = finished.worktree_path.clone().expect("kept worktree");
+        assert!(kept_path.is_dir(), "a worktree with session work is kept");
+        assert!(workbee_core::worktree_keep_marker(&kept_path).is_file());
         assert_ne!(finished.base_commit, finished.completed_commit);
         let completed = finished.completed_commit.clone().expect("completed commit");
         assert_eq!(completed.len(), 40, "completed commit is a full SHA");
@@ -2091,5 +2299,40 @@ mod tests {
                 reserved: 333
             }
         );
+    }
+
+    #[tokio::test]
+    async fn non_git_editor_runs_in_place_by_default_and_respects_permission_toggle() {
+        let dir = tempdir_in("/tmp").expect("plain dir");
+
+        let mut harness = TestBroker::start().await;
+        let mut task = spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor));
+        task.use_worktree = Some(true);
+        let spawned = harness
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("non-git editor succeeds in place by default");
+        assert!(spawned.worktree_path.is_none());
+        assert!(spawned.branch_name.is_none());
+        harness.stop().await;
+
+        let mut strict = TestBroker::start_with(|mut config| {
+            config.permissions.allow_non_git_editor = false;
+            config
+        })
+        .await;
+        let err = strict
+            .client
+            .spawn_session(SpawnSessionParams {
+                task: spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor)),
+            })
+            .await
+            .expect_err("non-git editor refused when disabled");
+        assert!(
+            err.to_string().contains("allow_non_git_editor"),
+            "unexpected error: {err}"
+        );
+        strict.stop().await;
     }
 }

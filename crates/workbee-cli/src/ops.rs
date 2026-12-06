@@ -404,7 +404,7 @@ pub fn run(options: RunOptions) -> ExitCode {
         model: options.model.clone(),
         skills: Vec::new(),
         acceptance: Vec::new(),
-        use_worktree: editor.then_some(true),
+        use_worktree: None,
         keep_worktree: editor.then_some(options.keep_worktree),
         max_steps: options.max_steps,
         timeout_secs: options.timeout_secs,
@@ -417,6 +417,8 @@ pub fn run(options: RunOptions) -> ExitCode {
             Some(env!("CARGO_PKG_VERSION").to_string()),
             options.caller.clone(),
         )),
+        system_prompt_append: None,
+        additional_directories: Vec::new(),
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

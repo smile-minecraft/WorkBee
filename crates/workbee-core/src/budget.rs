@@ -1,7 +1,8 @@
 //! Execution budget presets (`quick` / `standard` / `deep`) and their resolved limits.
 //!
-//! Each budget scales a [`PolicyProfile`] ceiling down to `1/4` (`quick`), `1/2` (`standard`), or
-//! the full ceiling (`deep`). `config.toml` `[budgets.<name>]` entries may replace individual
+//! Each budget scales a [`PolicyProfile`] ceiling to `1/3` (`quick`, with a minimum step floor of
+//! 8 when the ceiling allows so quick runs do not immediately hit `max_steps`), `2/3` (`standard`),
+//! or the full ceiling (`deep`). `config.toml` `[budgets.<name>]` entries may replace individual
 //! values with absolute numbers, but every resolved value is still clamped to the `[limits]`
 //! ceiling for the active profile.
 
@@ -17,9 +18,9 @@ use crate::error::CoreError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Budget {
-    /// One quarter of the profile ceiling.
+    /// Roughly one third of the profile ceiling (with a practical step floor).
     Quick,
-    /// Half of the profile ceiling.
+    /// Roughly two thirds of the profile ceiling.
     Standard,
     /// The full profile ceiling, matching pre-budget behaviour.
     #[default]
@@ -124,14 +125,17 @@ impl BudgetsConfig {
     }
 }
 
+/// Minimum step floor for `quick` when the configured ceiling is at least this large.
+const QUICK_MIN_STEPS_FLOOR: u32 = 8;
+
 impl WorkbeeConfig {
     /// Resolves the effective [`BudgetLimits`] for `profile` at `budget`.
     ///
     /// The ceiling comes from `[limits]`: `max_steps_for(profile)`, `default_timeout_secs`, and
-    /// `max_context_tokens`. Built-in values scale that ceiling to `1/4` (`quick`), `1/2`
-    /// (`standard`), or the full ceiling (`deep`), rounding up and never dropping below `1`. A
-    /// matching `[budgets.<name>]` override replaces the built-in value for that field and is
-    /// clamped to the ceiling.
+    /// `max_context_tokens`. Built-in values scale that ceiling to `1/3` (`quick`, with a floor
+    /// of 8 steps when the ceiling is at least 8), `2/3` (`standard`), or the full ceiling
+    /// (`deep`), rounding up and never dropping below `1`. A matching `[budgets.<name>]` override
+    /// replaces the built-in value for that field and is clamped to the ceiling.
     pub fn budget_limits(&self, profile: PolicyProfile, budget: Budget) -> BudgetLimits {
         let ceiling = BudgetLimits {
             max_steps: self.limits.max_steps_for(profile),
@@ -139,8 +143,9 @@ impl WorkbeeConfig {
             max_context_tokens: self.limits.max_context_tokens,
         };
         let overrides = self.budgets.for_budget(budget);
+        let max_steps = resolve_steps(ceiling.max_steps, budget, overrides.max_steps);
         BudgetLimits {
-            max_steps: resolve(ceiling.max_steps, budget, overrides.max_steps),
+            max_steps,
             timeout_secs: resolve(ceiling.timeout_secs, budget, overrides.timeout_secs),
             max_context_tokens: resolve(
                 ceiling.max_context_tokens,
@@ -155,44 +160,61 @@ impl WorkbeeConfig {
 trait BudgetScalar: Copy + Ord {
     const ONE: Self;
 
-    fn quarter(self) -> Self;
-    fn half(self) -> Self;
+    fn third(self) -> Self;
+    fn two_thirds(self) -> Self;
 }
 
 impl BudgetScalar for u32 {
     const ONE: Self = 1;
 
-    fn quarter(self) -> Self {
-        self.div_ceil(4)
+    fn third(self) -> Self {
+        self.div_ceil(3)
     }
 
-    fn half(self) -> Self {
-        self.div_ceil(2)
+    fn two_thirds(self) -> Self {
+        self.saturating_mul(2).div_ceil(3)
     }
 }
 
 impl BudgetScalar for u64 {
     const ONE: Self = 1;
 
-    fn quarter(self) -> Self {
-        self.div_ceil(4)
+    fn third(self) -> Self {
+        self.div_ceil(3)
     }
 
-    fn half(self) -> Self {
-        self.div_ceil(2)
+    fn two_thirds(self) -> Self {
+        self.saturating_mul(2).div_ceil(3)
     }
 }
 
 impl BudgetScalar for usize {
     const ONE: Self = 1;
 
-    fn quarter(self) -> Self {
-        self.div_ceil(4)
+    fn third(self) -> Self {
+        self.div_ceil(3)
     }
 
-    fn half(self) -> Self {
-        self.div_ceil(2)
+    fn two_thirds(self) -> Self {
+        self.saturating_mul(2).div_ceil(3)
     }
+}
+
+fn resolve_steps(ceiling: u32, budget: Budget, requested: Option<u32>) -> u32 {
+    let builtin = match budget {
+        Budget::Quick => {
+            let scaled = ceiling.third();
+            if ceiling >= QUICK_MIN_STEPS_FLOOR {
+                scaled.max(QUICK_MIN_STEPS_FLOOR)
+            } else {
+                scaled
+            }
+        }
+        Budget::Standard => ceiling.two_thirds(),
+        Budget::Deep => ceiling,
+    };
+    let cap = ceiling.max(1);
+    requested.unwrap_or(builtin).max(1).min(cap)
 }
 
 /// Returns the built-in value for `budget` scaled from `ceiling`, or the requested override,
@@ -200,8 +222,8 @@ impl BudgetScalar for usize {
 /// overrides; a directly constructed `Some(0)` is defensively treated as `1`.
 fn resolve<T: BudgetScalar>(ceiling: T, budget: Budget, requested: Option<T>) -> T {
     let builtin = match budget {
-        Budget::Quick => ceiling.quarter(),
-        Budget::Standard => ceiling.half(),
+        Budget::Quick => ceiling.third(),
+        Budget::Standard => ceiling.two_thirds(),
         Budget::Deep => ceiling,
     };
     let cap = ceiling.max(T::ONE);
@@ -285,36 +307,41 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(scout, Budget::Quick),
             BudgetLimits {
-                max_steps: 3,
-                timeout_secs: 45,
-                max_context_tokens: 8_000,
+                max_steps: 8,
+                timeout_secs: 200,
+                max_context_tokens: 42_667,
             }
         );
         assert_eq!(
             cfg.budget_limits(scout, Budget::Standard),
             BudgetLimits {
-                max_steps: 5,
-                timeout_secs: 90,
-                max_context_tokens: 16_000,
+                max_steps: 16,
+                timeout_secs: 400,
+                max_context_tokens: 85_334,
             }
         );
         assert_eq!(
             cfg.budget_limits(scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 10,
-                timeout_secs: 180,
-                max_context_tokens: 32_000,
+                max_steps: 24,
+                timeout_secs: 600,
+                max_context_tokens: 128_000,
             }
         );
 
         let editor = PolicyProfile::Editor;
-        assert_eq!(cfg.budget_limits(editor, Budget::Quick).max_steps, 4);
-        assert_eq!(cfg.budget_limits(editor, Budget::Standard).max_steps, 8);
-        assert_eq!(cfg.budget_limits(editor, Budget::Deep).max_steps, 16);
+        assert_eq!(cfg.budget_limits(editor, Budget::Quick).max_steps, 16);
+        assert_eq!(cfg.budget_limits(editor, Budget::Standard).max_steps, 32);
+        assert_eq!(cfg.budget_limits(editor, Budget::Deep).max_steps, 48);
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Verifier, Budget::Standard),
             cfg.budget_limits(editor, Budget::Standard)
         );
+
+        // Quick preserves a practical floor of 8 steps when ceiling >= 8.
+        let modest = limits_config(16, 10, 180, 32_000);
+        assert_eq!(modest.budget_limits(scout, Budget::Quick).max_steps, 8);
+        assert_eq!(modest.budget_limits(editor, Budget::Quick).max_steps, 8);
     }
 
     #[test]
@@ -354,9 +381,9 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard),
             BudgetLimits {
-                max_steps: 8,
-                timeout_secs: 90,
-                max_context_tokens: 16_000,
+                max_steps: 32,
+                timeout_secs: 400,
+                max_context_tokens: 85_334,
             }
         );
 
@@ -366,17 +393,17 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 10,
-                timeout_secs: 180,
-                max_context_tokens: 32_000,
+                max_steps: 24,
+                timeout_secs: 600,
+                max_context_tokens: 128_000,
             }
         );
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Deep),
             BudgetLimits {
-                max_steps: 16,
-                timeout_secs: 180,
-                max_context_tokens: 32_000,
+                max_steps: 48,
+                timeout_secs: 600,
+                max_context_tokens: 128_000,
             }
         );
     }

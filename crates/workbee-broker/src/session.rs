@@ -55,6 +55,10 @@ pub struct SessionTask {
     pub branch_name: Option<String>,
     /// `HEAD` recorded when the worktree was created; `None` outside a worktree.
     pub base_commit: Option<String>,
+    /// Optional per-session instructions appended to the dynamic task prompt.
+    pub system_prompt_append: Option<String>,
+    /// Additional read-only workspace roots granted to this session.
+    pub additional_directories: Vec<std::path::PathBuf>,
     /// Cooperative cancellation signal.
     pub cancel: CancellationToken,
 }
@@ -418,6 +422,8 @@ mod tests {
             branch_name: None,
             tags: Tags::new(),
             caller: None,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -428,9 +434,9 @@ mod tests {
 
         let resolved = resolve_limits(&task(None), &limits, &rules).expect("limits");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert_eq!(resolved.max_steps, 10, "scout ceiling applies");
-        assert_eq!(resolved.timeout_secs, 180);
-        assert_eq!(resolved.max_context_tokens, 32_000);
+        assert_eq!(resolved.max_steps, 24, "scout ceiling applies");
+        assert_eq!(resolved.timeout_secs, 600);
+        assert_eq!(resolved.max_context_tokens, 128_000);
         assert!(!resolved.use_worktree, "scout never gets a worktree");
         assert!(!resolved.keep_worktree);
 
@@ -439,9 +445,9 @@ mod tests {
         requested.timeout_secs = Some(9_999);
         requested.max_context_tokens = Some(999_999);
         let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
-        assert_eq!(resolved.max_steps, 16);
-        assert_eq!(resolved.timeout_secs, 180);
-        assert_eq!(resolved.max_context_tokens, 32_000);
+        assert_eq!(resolved.max_steps, 48);
+        assert_eq!(resolved.timeout_secs, 600);
+        assert_eq!(resolved.max_context_tokens, 128_000);
         assert!(resolved.use_worktree, "editor defaults to a worktree");
         assert!(!resolved.keep_worktree);
     }
@@ -473,13 +479,13 @@ mod tests {
         let limits = LimitsConfig::default();
         let rules = RulesConfig::default();
         let mut requested = task(Some(PolicyProfile::Scout));
-        requested.skills = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        requested.skills = (0..9).map(|i| format!("skill-{i}")).collect();
         let err = resolve_limits(&requested, &limits, &rules).expect_err("too many skills");
         assert!(matches!(
             err,
             BrokerError::TooManySkills {
-                requested: 3,
-                max: 2
+                requested: 9,
+                max: 8
             }
         ));
 

@@ -10,13 +10,14 @@ pub mod schema;
 pub mod server;
 
 pub use ceiling::{
-    ValidatedSpawnTask, validate_and_clamp_spawn_task, validate_and_clamp_status, validate_cancel,
-    validate_spawn_batch,
+    ValidatedSpawnTask, validate_and_clamp_spawn_task, validate_and_clamp_status,
+    validate_batch_bounds, validate_cancel, validate_spawn_batch,
 };
 pub use error::McpServerError;
 pub use schema::{
-    BeeBrokerInfoInput, BeeCancelInput, BeeSpawnInput, BeeSpawnItem, BeeSpawnTaskInput,
-    BeeStatusInput, ProfileArg, WaitModeArg, orchestrator_tools,
+    BeeBrokerInfoInput, BeeCancelInput, BeeSpawnFailure, BeeSpawnInput, BeeSpawnItem,
+    BeeSpawnResultItem, BeeSpawnTaskInput, BeeStatusInput, ProfileArg, WaitModeArg,
+    orchestrator_tools,
 };
 pub use server::OrchestratorMcpServer;
 
@@ -78,11 +79,24 @@ mod tests {
     }
 
     #[test]
-    fn spawn_defaults_to_scout_and_clamps_over_ceiling_values() {
+    fn spawn_defaults_to_editor_and_clamps_over_ceiling_values() {
         let dir = tempdir().expect("tempdir");
         let config = WorkbeeConfig::default();
 
+        // Default profile is Editor; in a non-git directory it edits in place.
+        let default_task = base_task(dir.path());
+        let validated = validate_and_clamp_spawn_task(default_task, &config).expect("validated");
+        assert_eq!(validated.spawn_task.profile, Some(PolicyProfile::Editor));
+        assert_eq!(
+            validated.spawn_task.max_steps,
+            Some(config.limits.default_max_steps)
+        );
+        assert_eq!(validated.spawn_task.use_worktree, Some(false));
+        assert_eq!(validated.spawn_task.keep_worktree, Some(false));
+
+        // Explicit Scout clamps over-ceiling limits and worktree flags.
         let mut task = base_task(dir.path());
+        task.profile = Some(ProfileArg::Scout);
         task.max_steps = Some(999);
         task.timeout_secs = Some(9_999);
         task.max_context_tokens = Some(1_000_000);
@@ -118,21 +132,83 @@ mod tests {
     }
 
     #[test]
-    fn spawn_rejects_excess_skills_in_place_editor_and_missing_cwd() {
+    fn spawn_rejects_excess_skills_protected_in_place_editor_and_missing_cwd() {
         let dir = tempdir().expect("tempdir");
         let config = WorkbeeConfig::default();
 
         let mut too_many_skills = base_task(dir.path());
-        too_many_skills.skills = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        too_many_skills.skills = (0..=config.rules.max_explicit_skills)
+            .map(|i| format!("skill-{i}"))
+            .collect();
         let err = validate_and_clamp_spawn_task(too_many_skills, &config).expect_err("skills cap");
         assert!(matches!(err, McpServerError::CeilingViolation(_)));
 
-        let mut in_place_editor = base_task(dir.path());
-        in_place_editor.profile = Some(ProfileArg::Editor);
-        in_place_editor.use_worktree = Some(false);
-        let err =
-            validate_and_clamp_spawn_task(in_place_editor, &config).expect_err("in-place editor");
+        // Non-git editor is allowed by default, and rejected when allow_non_git_editor = false.
+        let mut strict = config.clone();
+        strict.permissions.allow_non_git_editor = false;
+        let non_git_editor = base_task(dir.path());
+        let err = validate_and_clamp_spawn_task(non_git_editor, &strict)
+            .expect_err("non-git editor rejected when disabled");
         assert!(matches!(err, McpServerError::CeilingViolation(_)));
+
+        // On a git repository's protected branch, useWorktree=false is still rejected by default.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        for args in [
+            vec!["init", "--quiet", "-b", "main"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "user.name", "test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .expect("git");
+            assert!(status.success());
+        }
+        std::fs::write(repo.join("README.md"), "hi\n").expect("write");
+        for args in [vec!["add", "."], vec!["commit", "--quiet", "-m", "init"]] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .expect("git");
+            assert!(status.success());
+        }
+
+        let mut in_place_main = base_task(&repo);
+        in_place_main.profile = Some(ProfileArg::Editor);
+        in_place_main.use_worktree = Some(false);
+        let err = validate_and_clamp_spawn_task(in_place_main, &config)
+            .expect_err("in-place on main must be rejected");
+        assert!(matches!(err, McpServerError::CeilingViolation(_)));
+
+        // A linked worktree on a feature branch is reused in place by default.
+        let linked = dir.path().join("linked");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/mcp-reuse",
+                linked.to_str().expect("utf8"),
+            ])
+            .status()
+            .expect("git worktree add");
+        assert!(status.success());
+        let linked_task = base_task(&linked);
+        let validated =
+            validate_and_clamp_spawn_task(linked_task, &config).expect("linked worktree reused");
+        assert_eq!(validated.spawn_task.use_worktree, Some(false));
+        assert_eq!(
+            validated.spawn_task.branch_name.as_deref(),
+            Some("feat/mcp-reuse")
+        );
 
         let mut missing_cwd = base_task(dir.path());
         missing_cwd.cwd = dir.path().join("does-not-exist").display().to_string();

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
-use workbee_core::{PolicyProfile, PresetsConfig};
+use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
 use workbee_sandbox::{
     LinuxResourceLimits, NetworkIsolationStatus, PresetRequest, SandboxConfig, SandboxError,
     SandboxRunner, process_exists,
@@ -93,8 +93,10 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
         presets: PresetsConfig::default(),
+        allow_network: false,
         require_network_isolation: false,
         linux_limits: LinuxResourceLimits::default(),
+        sensitive: SensitivePathPolicy::default(),
     };
     let runner = SandboxRunner::new(cfg).expect("create scout runner");
 
@@ -151,8 +153,10 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
         presets: PresetsConfig::default(),
+        allow_network: false,
         require_network_isolation: false,
         linux_limits: LinuxResourceLimits::default(),
+        sensitive: SensitivePathPolicy::default(),
     };
     let runner = SandboxRunner::new(cfg).expect("create verifier runner");
 

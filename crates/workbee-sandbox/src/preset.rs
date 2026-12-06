@@ -8,7 +8,8 @@
 use std::path::Path;
 
 use workbee_core::{
-    PolicyProfile, PresetAllowlist, PresetsConfig, is_sensitive_path, resolve_and_validate_path,
+    PolicyProfile, PresetAllowlist, PresetsConfig, SensitivePathPolicy,
+    resolve_and_validate_path_with_policy,
 };
 
 use crate::error::SandboxError;
@@ -51,10 +52,12 @@ pub struct ResolvedPreset {
 /// 1. `preset` is present in [`PresetAllowlist::for_profile`].
 /// 2. `preset` contains no shell metacharacters and never invokes a shell executable.
 /// 3. `extra_args` contain no NUL bytes, no blocked code-execution flags for known tools, and no
-///    path-like arguments escaping `canonical_workspace` or targeting sensitive files.
+///    path-like arguments escaping `canonical_workspace` or targeting files `sensitive` blocks
+///    (the same policy `readFile` enforces).
 pub fn validate_and_resolve_preset(
     profile: PolicyProfile,
     presets_config: &PresetsConfig,
+    sensitive: &SensitivePathPolicy,
     canonical_workspace: &Path,
     preset: &str,
     extra_args: &[String],
@@ -77,13 +80,13 @@ pub fn validate_and_resolve_preset(
         return Err(SandboxError::InvalidPreset(preset.to_string()));
     };
 
-    if is_forbidden_shell(program) {
+    if !presets_config.allow_shell && is_forbidden_shell(program) {
         return Err(SandboxError::InvalidPreset(trimmed.to_string()));
     }
 
     let mut args: Vec<String> = tokens.map(ToOwned::to_owned).collect();
 
-    validate_extra_args(program, canonical_workspace, extra_args)?;
+    validate_extra_args(program, sensitive, canonical_workspace, extra_args)?;
     args.extend(extra_args.iter().cloned());
 
     Ok(ResolvedPreset {
@@ -104,6 +107,7 @@ fn is_forbidden_shell(program: &str) -> bool {
 
 fn validate_extra_args(
     program: &str,
+    sensitive: &SensitivePathPolicy,
     canonical_workspace: &Path,
     extra_args: &[String],
 ) -> Result<(), SandboxError> {
@@ -123,6 +127,11 @@ fn validate_extra_args(
             });
         }
 
+        // `find` primaries follow its operands, so `--` does not end its expression.
+        if base_prog == "find" && arg.starts_with('-') {
+            check_dangerous_flag(&base_prog, arg)?;
+        }
+
         if arg == "--" {
             after_double_dash = true;
             continue;
@@ -131,12 +140,12 @@ fn validate_extra_args(
         if !after_double_dash && arg.starts_with('-') {
             check_dangerous_flag(&base_prog, arg)?;
             if let Some((_, val)) = arg.split_once('=') {
-                validate_value_if_path_like(canonical_workspace, val, arg)?;
+                validate_value_if_path_like(sensitive, canonical_workspace, val, arg)?;
             }
             continue;
         }
 
-        validate_value_if_path_like(canonical_workspace, arg, arg)?;
+        validate_value_if_path_like(sensitive, canonical_workspace, arg, arg)?;
     }
 
     Ok(())
@@ -164,6 +173,18 @@ fn check_dangerous_flag(program: &str, flag: &str) -> Result<(), SandboxError> {
                 || flag.starts_with("-C") && flag.len() > 2
         }
         "rg" | "ripgrep" => matches!(flag_name, "--pre" | "--pre-glob"),
+        "find" => matches!(
+            flag_name,
+            "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-delete"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+        ),
         "cargo" => matches!(flag_name, "--config" | "--manifest-path" | "--target-dir"),
         _ => false,
     };
@@ -179,8 +200,10 @@ fn check_dangerous_flag(program: &str, flag: &str) -> Result<(), SandboxError> {
 }
 
 /// Checks whether `value` looks like a filesystem path (or matches an existing entry or sensitive
-/// pattern inside `canonical_workspace`) and validates it through `resolve_and_validate_path`.
+/// pattern inside `canonical_workspace`) and validates it through
+/// `resolve_and_validate_path_with_policy`.
 fn validate_value_if_path_like(
+    sensitive: &SensitivePathPolicy,
     canonical_workspace: &Path,
     value: &str,
     original_arg: &str,
@@ -191,36 +214,40 @@ fn validate_value_if_path_like(
 
     let path = Path::new(value);
 
-    // Block tilde expansion attempts or Windows-style backslash traversal explicitly.
-    if value == "~" || value.starts_with("~/") || value.contains('\\') {
+    // Block tilde expansion attempts or explicit Windows-style backslash traversal (`..\`).
+    // Plain regex escapes such as `\bfoo\b` or `\.rs` are allowed.
+    if value == "~" || value.starts_with("~/") || value.contains("..\\") || value.contains("\\..") {
         return Err(SandboxError::InvalidArgument {
             arg: original_arg.to_string(),
-            reason: "home-directory or backslash path forms are disallowed".to_string(),
+            reason: "home-directory or backslash path traversal forms are disallowed".to_string(),
         });
     }
 
-    // Always block sensitive names even when passed as bare filenames (e.g. `.env`, `secret.txt`).
-    if is_sensitive_path(path) {
+    // Always block sensitive names even when passed as bare filenames (e.g. `.env`, `secrets.json`).
+    if sensitive.is_blocked_in_root(canonical_workspace, path) {
         return Err(SandboxError::InvalidArgument {
             arg: original_arg.to_string(),
             reason: "sensitive path pattern is blocked".to_string(),
         });
     }
 
-    let looks_like_path = value.contains('/')
-        || value == ".."
-        || value.contains("..")
-        || value.starts_with('.')
-        || path.is_absolute()
-        || std::fs::symlink_metadata(canonical_workspace.join(value)).is_ok();
+    // Treat regex-looking tokens starting with `\.` (e.g. `\.rs$`) as patterns, not paths.
+    let is_regex_escape = value.starts_with('\\');
+    let looks_like_path = !is_regex_escape
+        && (value.contains('/')
+            || value == ".."
+            || value.contains("..")
+            || value.starts_with('.')
+            || path.is_absolute()
+            || std::fs::symlink_metadata(canonical_workspace.join(value)).is_ok());
 
     if looks_like_path {
-        resolve_and_validate_path(canonical_workspace, path).map_err(|err| {
-            SandboxError::InvalidArgument {
+        resolve_and_validate_path_with_policy(canonical_workspace, path, sensitive).map_err(
+            |err| SandboxError::InvalidArgument {
                 arg: original_arg.to_string(),
                 reason: err.to_string(),
-            }
-        })?;
+            },
+        )?;
     }
 
     Ok(())
@@ -233,37 +260,158 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn find_is_not_a_default_preset_and_its_exec_flags_are_blocked() {
+        let defaults = PresetsConfig::default();
+        assert!(!defaults.scout.iter().any(|p| p == "find"));
+        assert!(!workbee_core::SCOUT_PRESETS.contains(&"find"));
+
+        let ws = tempdir().expect("ws");
+        let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
+        let cfg = PresetsConfig {
+            scout: vec!["find".to_string()],
+            ..PresetsConfig::default()
+        };
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "find",
+                &args,
+            )
+        };
+        assert!(run(&[".", "-name", "*.rs"]).is_ok());
+        assert!(matches!(
+            run(&["--", ".", "-exec", "touch", "{}", ";"]),
+            Err(SandboxError::InvalidArgument { .. })
+        ));
+        for flag in [
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ] {
+            assert!(
+                matches!(
+                    run(&[".", flag, "touch", "{}", ";"]),
+                    Err(SandboxError::InvalidArgument { .. })
+                ),
+                "find {flag} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_path_arguments_follow_the_configured_sensitive_policy() {
+        let ws = tempdir().expect("ws");
+        let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
+        std::fs::create_dir_all(canonical.join("config")).expect("mkdir");
+        std::fs::write(canonical.join("config/secret.json"), "{}").expect("secret");
+        std::fs::write(canonical.join("config/.env"), "K=V").expect("env");
+        let cfg = PresetsConfig::default();
+        let policy = SensitivePathPolicy::new(
+            &["config/secret.json".to_string()],
+            &["config/.env".to_string()],
+        )
+        .expect("policy");
+        let cat = |arg: &str| {
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &policy,
+                &canonical,
+                "cat",
+                &[arg.to_string()],
+            )
+        };
+
+        for blocked in ["config/secret.json", "./config/secret.json"] {
+            assert!(
+                matches!(cat(blocked), Err(SandboxError::InvalidArgument { .. })),
+                "extra sensitive pattern must block {blocked}"
+            );
+        }
+        for allowed in ["config/.env", "./config/.env"] {
+            assert!(cat(allowed).is_ok(), "explicit allow must permit {allowed}");
+        }
+        assert!(matches!(
+            cat(".env"),
+            Err(SandboxError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
     fn scout_rejects_non_allowlisted_and_shell_presets() {
         let ws = tempdir().expect("ws");
         let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
         let cfg = PresetsConfig {
+            scout: vec!["rg".to_string(), "git diff".to_string()],
             editor: vec!["sh -c".to_string(), "cargo test".to_string()],
             verifier: vec!["bash".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
         };
 
         assert!(
-            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "rg", &[]).is_ok()
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "rg",
+                &[]
+            )
+            .is_ok()
         );
         assert!(
-            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "git diff", &[])
-                .is_ok()
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "git diff",
+                &[]
+            )
+            .is_ok()
         );
         assert!(matches!(
-            validate_and_resolve_preset(PolicyProfile::Scout, &cfg, &canonical, "cargo test", &[]),
+            validate_and_resolve_preset(
+                PolicyProfile::Scout,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "cargo test",
+                &[]
+            ),
             Err(SandboxError::PresetDenied { .. })
         ));
         assert!(matches!(
-            validate_and_resolve_preset(PolicyProfile::Editor, &cfg, &canonical, "sh -c", &[]),
+            validate_and_resolve_preset(
+                PolicyProfile::Editor,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "sh -c",
+                &[]
+            ),
             Err(SandboxError::InvalidPreset(_))
         ));
         assert!(matches!(
-            validate_and_resolve_preset(PolicyProfile::Verifier, &cfg, &canonical, "bash", &[]),
+            validate_and_resolve_preset(
+                PolicyProfile::Verifier,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "bash",
+                &[]
+            ),
             Err(SandboxError::InvalidPreset(_))
         ));
         assert!(matches!(
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "rg; rm -rf /",
                 &[]
@@ -286,23 +434,25 @@ mod tests {
         let canonical = std::fs::canonicalize(&ws).expect("canonical");
         let cfg = PresetsConfig::default();
 
-        // Legitimate arguments pass.
+        // Legitimate arguments pass, including regexes with backslash escapes.
         let resolved = validate_and_resolve_preset(
             PolicyProfile::Scout,
             &cfg,
+            &SensitivePathPolicy::default(),
             &canonical,
             "rg",
-            &["fn ok".to_string(), "src/lib.rs".to_string()],
+            &[r"\bfn\s+ok\b".to_string(), "src/lib.rs".to_string()],
         )
-        .expect("valid rg");
+        .expect("valid rg with regex");
         assert_eq!(resolved.program, "rg");
-        assert_eq!(resolved.args, vec!["fn ok", "src/lib.rs"]);
+        assert_eq!(resolved.args, vec![r"\bfn\s+ok\b", "src/lib.rs"]);
 
         // Traversal blocked.
         assert!(
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "rg",
                 &["../outside.txt".to_string()],
@@ -315,6 +465,7 @@ mod tests {
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "rg",
                 &["escape_link".to_string()],
@@ -327,6 +478,7 @@ mod tests {
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "rg",
                 &[".env".to_string()],
@@ -339,6 +491,7 @@ mod tests {
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "git diff",
                 &["-c".to_string(), "core.pager=sh".to_string()],
@@ -349,6 +502,7 @@ mod tests {
             validate_and_resolve_preset(
                 PolicyProfile::Scout,
                 &cfg,
+                &SensitivePathPolicy::default(),
                 &canonical,
                 "rg",
                 &["--pre=sh".to_string(), "foo".to_string()],

@@ -11,10 +11,10 @@ use agent_client_protocol::v1::schema::Meta;
 use serde_json::{Map, Value};
 
 use workbee_broker::protocol::SpawnTask;
-use workbee_broker::worktree::{external_linked_worktree, git_toplevel};
+use workbee_broker::worktree::{GitCheckoutState, git_toplevel, inspect_git_checkout};
 use workbee_core::{
-    AcpConfig, Budget, PolicyProfile, Tags, WorkbeeConfig, promote_tracking_ids,
-    validate_branch_name, validate_tags,
+    AcpConfig, Budget, PolicyProfile, Tags, WorkbeeConfig, escape_glob_literal,
+    is_protected_branch, promote_tracking_ids, validate_branch_name, validate_tags,
 };
 
 use crate::error::AcpError;
@@ -96,6 +96,8 @@ impl AcpDefaults {
                 .reuse_linked_worktree
                 .unwrap_or(config.reuse_linked_worktree),
             carry_turns: config.carry_turns,
+            carry_prompt_chars: config.carry_prompt_chars,
+            carry_result_chars: config.carry_result_chars,
         })
     }
 
@@ -188,6 +190,10 @@ pub struct ResolvedSession {
     /// Accepted and reported for observability only: the v1 agent's tool surface is the broker's
     /// preset allowlist, so client-supplied MCP servers are not proxied into the run.
     pub mcp_servers: usize,
+    /// Optional per-session system instructions supplied by the client (`systemPrompt`).
+    pub system_prompt_append: Option<String>,
+    /// Additional read-only workspace roots supplied by the client (`additionalDirectories`).
+    pub additional_directories: Vec<PathBuf>,
 }
 
 impl ResolvedSession {
@@ -211,6 +217,8 @@ impl ResolvedSession {
             max_context_tokens: Some(self.max_context_tokens),
             branch_name: self.branch_name.clone(),
             caller: None,
+            system_prompt_append: self.system_prompt_append.clone(),
+            additional_directories: self.additional_directories.clone(),
         }
     }
 }
@@ -367,39 +375,52 @@ pub fn resolve_session(
         })?;
     }
 
-    // Opt-in reuse of an already linked worktree (for example one T3 Code created for
-    // `isolation: "worktree"`): the session writes there instead of nesting a second worktree.
-    // The main checkout, a detached HEAD, and `main`/`master` never qualify.
-    let linked = if profile == PolicyProfile::Editor
-        && defaults.reuse_linked_worktree()
-        && options.use_worktree != Some(true)
-    {
-        external_linked_worktree(&cwd)?
-    } else {
-        None
-    };
-
     let (use_worktree, keep_worktree) = match profile {
-        PolicyProfile::Editor => match linked {
-            Some(linked) => {
-                if branch_name.is_none() {
-                    branch_name = Some(linked.branch);
-                }
+        PolicyProfile::Editor => match inspect_git_checkout(&cwd)? {
+            GitCheckoutState::NotAGitRepo => {
+                // Non-git directories edit in place when allowed; when `allow_non_git_editor` is
+                // false we still allow `session/new` so the client can switch profiles via
+                // `session/set_config_option` and enforce the check when an editor prompt runs.
                 (false, false)
             }
-            None => {
-                if options.use_worktree == Some(false) {
-                    return Err(AcpError::Options(
-                        "editor profile requires an isolated git worktree; in-place writes are \
-                         not reachable over ACP unless --reuse-linked-worktree reuses an existing \
-                         linked worktree on a feature branch"
-                            .to_string(),
-                    ));
+            GitCheckoutState::GitRepo {
+                is_linked_worktree,
+                branch,
+                ..
+            } => {
+                let on_feature_branch = branch.as_deref().is_some_and(|b| !is_protected_branch(b));
+                let reuse_linked =
+                    defaults.reuse_linked_worktree() && config.permissions.reuse_linked_worktree;
+                if is_linked_worktree
+                    && on_feature_branch
+                    && reuse_linked
+                    && options.use_worktree != Some(true)
+                {
+                    if branch_name.is_none() {
+                        branch_name = branch;
+                    }
+                    (false, false)
+                } else if options.use_worktree == Some(false) {
+                    if config.permissions.allow_in_place_editor
+                        && (on_feature_branch || config.permissions.allow_protected_branch_in_place)
+                    {
+                        if branch_name.is_none() {
+                            branch_name = branch;
+                        }
+                        (false, false)
+                    } else {
+                        return Err(AcpError::Options(
+                            "editor profile requires an isolated git worktree on protected \
+                             branches unless [permissions].allow_protected_branch_in_place = true"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    (
+                        true,
+                        options.keep_worktree.unwrap_or(defaults.keep_worktree()),
+                    )
                 }
-                (
-                    true,
-                    options.keep_worktree.unwrap_or(defaults.keep_worktree()),
-                )
             }
         },
         PolicyProfile::Scout | PolicyProfile::Verifier => {
@@ -415,6 +436,7 @@ pub fn resolve_session(
 
     let scope_paths = if profile == PolicyProfile::Editor
         && defaults.scope_to_cwd()
+        && config.permissions.default_editor_scope_to_cwd
         && options.scope_paths.is_empty()
     {
         cwd_scope(&cwd)?
@@ -443,30 +465,20 @@ pub fn resolve_session(
         clamped,
         ignored_directives: Vec::new(),
         mcp_servers,
+        system_prompt_append: None,
+        additional_directories: Vec::new(),
     })
 }
 
-/// Glob metacharacters that would turn a directory name into a pattern.
-const GLOB_META: [char; 7] = ['*', '?', '[', ']', '{', '}', '!'];
-
-/// Write scope that locks `editor` to the canonical `cwd` inside its git repository.
+/// Write scope that locks `editor` to the canonical `cwd` (inside its git repository, or `**` for
+/// a non-git directory).
 ///
-/// The worktree is created from the repository root, and `scopePaths` are matched against paths
-/// relative to that root, so the lock is `<cwd relative to root>/**` (or `**` at the root). Both
-/// paths are canonical, so a symlinked `cwd` resolves to where its files really live; the policy
-/// engine canonicalizes every write target too, so a symlink inside `cwd` that points elsewhere
-/// is still refused.
+/// Glob metacharacters in relative directory names (such as Next.js `app/[id]`) are escaped into
+/// literal glob segments so valid directories are never rejected.
 pub fn cwd_scope(cwd: &Path) -> Result<Vec<String>, AcpError> {
-    let not_a_repo = || {
-        AcpError::Options(format!(
-            "--scope-to-cwd needs a git repository for the editor profile, but cwd '{}' is not \
-             inside a git work tree",
-            cwd.display()
-        ))
+    let Some(root) = git_toplevel(cwd).ok().flatten() else {
+        return Ok(vec!["**".to_string()]);
     };
-    let root = git_toplevel(cwd)
-        .map_err(|_| not_a_repo())?
-        .ok_or_else(not_a_repo)?;
     let relative = cwd.strip_prefix(&root).map_err(|_| {
         AcpError::Options(format!(
             "cwd '{}' resolves outside its repository root '{}'",
@@ -493,13 +505,7 @@ pub fn cwd_scope(cwd: &Path) -> Result<Vec<String>, AcpError> {
             cwd.display()
         )));
     };
-    if relative.contains(GLOB_META) {
-        return Err(AcpError::Options(format!(
-            "cwd '{}' contains glob metacharacters and cannot be used as a write scope",
-            cwd.display()
-        )));
-    }
-    Ok(vec![format!("{relative}/**")])
+    Ok(vec![format!("{}/**", escape_glob_literal(relative))])
 }
 
 /// Clamps an explicit request to `ceiling`; without one the budget value applies (itself never
@@ -731,13 +737,14 @@ mod tests {
     }
 
     #[test]
-    fn absent_meta_defaults_to_scout_with_ceiling_values() {
+    fn absent_meta_defaults_to_editor_with_ceiling_values() {
         let cwd = std::env::temp_dir();
         let resolved = resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
-        assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert!(!resolved.use_worktree);
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert!(!resolved.use_worktree, "non-git temp dir runs in place");
         assert!(!resolved.keep_worktree);
-        assert_eq!(resolved.max_steps, 4);
+        assert_eq!(resolved.scope_paths, ["**".to_string()]);
+        assert_eq!(resolved.max_steps, 6);
         assert_eq!(resolved.timeout_secs, 30);
         assert_eq!(resolved.max_context_tokens, 2_000);
         assert!(resolved.clamped.is_empty());
@@ -747,6 +754,7 @@ mod tests {
     fn over_ceiling_values_are_clamped_down_and_reported() {
         let cwd = std::env::temp_dir();
         let options = options(json!({
+            "profile": "scout",
             "maxSteps": 999,
             "timeoutSecs": 99_999,
             "maxContextTokens": 9_999_999,
@@ -770,19 +778,31 @@ mod tests {
     }
 
     #[test]
-    fn editor_requires_a_worktree_and_keeps_it_when_asked() {
-        let cwd = std::env::temp_dir();
-        let options = options(json!({ "profile": "editor", "keepWorktree": true }));
-        let resolved = resolve(&cwd, &options, 2).expect("ok");
+    fn editor_uses_worktree_in_git_repo_and_in_place_in_non_git_dir() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        let opts = options(json!({ "profile": "editor", "keepWorktree": true }));
+        let resolved = resolve(&repo, &opts, 2).expect("ok");
         assert_eq!(resolved.profile, PolicyProfile::Editor);
         assert!(resolved.use_worktree);
         assert!(resolved.keep_worktree);
         assert_eq!(resolved.max_steps, 6);
         assert_eq!(resolved.mcp_servers, 2);
 
-        let rejected = resolve(&cwd, &options_with_use_worktree(false), 0)
-            .expect_err("in-place editor must be rejected");
+        let rejected = resolve(&repo, &options_with_use_worktree(false), 0)
+            .expect_err("in-place editor on protected branch must be rejected by default");
         assert!(rejected.to_string().contains("isolated git worktree"));
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir plain");
+        let resolved = resolve(&plain, &opts, 1).expect("non-git editor runs in place");
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert!(!resolved.use_worktree);
+        assert!(!resolved.keep_worktree);
+        assert_eq!(resolved.scope_paths, ["**".to_string()]);
     }
 
     fn options_with_use_worktree(use_worktree: bool) -> SessionOptions {
@@ -895,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn no_flags_and_no_meta_stay_fail_closed_scout() {
+    fn no_flags_and_no_meta_default_to_editor_and_allow_scout_override() {
         let resolved = resolve_with(
             &std::env::temp_dir(),
             &SessionOptions::default(),
@@ -903,10 +923,21 @@ mod tests {
             &AcpDefaults::default(),
         )
         .expect("ok");
-        assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert!(resolved.scope_paths.is_empty());
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert_eq!(resolved.scope_paths, ["**".to_string()]);
         assert!(resolved.tags.is_empty());
         assert!(resolved.work_id.is_none() && resolved.project_id.is_none());
+
+        let scout = defaults(Some(PolicyProfile::Scout), PolicyProfile::Editor, true);
+        let resolved = resolve_with(
+            &std::env::temp_dir(),
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &scout,
+        )
+        .expect("scout override");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert!(resolved.scope_paths.is_empty());
     }
 
     #[test]
@@ -994,11 +1025,11 @@ mod tests {
             &AcpDefaults::default(),
         )
         .expect("ok");
-        // strict_config: scout ceiling 4 steps, 30 s, 2 000 tokens; quick is a quarter.
+        // strict_config: editor ceiling 6 steps, 30 s, 2 000 tokens; quick is 1/3 rounded up.
         assert_eq!(resolved.budget, Budget::Quick);
-        assert_eq!(resolved.max_steps, 1);
-        assert_eq!(resolved.timeout_secs, 8);
-        assert_eq!(resolved.max_context_tokens, 500);
+        assert_eq!(resolved.max_steps, 2);
+        assert_eq!(resolved.timeout_secs, 10);
+        assert_eq!(resolved.max_context_tokens, 667);
 
         let explicit = options(json!({ "maxSteps": 3, "timeoutSecs": 999 }));
         let resolved = resolve_with(&cwd, &explicit, quick, &AcpDefaults::default()).expect("ok");
@@ -1082,6 +1113,9 @@ mod tests {
             allow_network: false,
             presets: workbee_core::PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
         })
         .expect("engine");
         assert!(engine.check_write(Path::new("pkg/src/new.rs")).is_ok());
@@ -1228,22 +1262,52 @@ mod tests {
     }
 
     #[test]
-    fn scope_to_cwd_outside_a_git_repository_fails_for_editor_only() {
+    fn scope_to_cwd_outside_git_uses_wildcard_and_escapes_glob_metacharacters() {
         let tmp = tempfile::tempdir().expect("tmp");
         let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
-        let err = resolve_with(
+        let resolved = resolve_with(
             tmp.path(),
             &SessionOptions::default(),
             SessionSettings::default(),
             &editor,
         )
-        .expect_err("editor outside git must fail");
-        assert!(
-            err.to_string().contains("not inside a git work tree"),
-            "{err}"
-        );
+        .expect("non-git editor succeeds in place");
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert!(!resolved.use_worktree);
+        assert_eq!(resolved.scope_paths, ["**".to_string()]);
 
-        let scout = defaults(None, PolicyProfile::Editor, true);
+        // Next.js dynamic route directories like `app/[id]` must be escaped as literal globs.
+        let repo = tmp.path().join("next-app");
+        let dynamic = repo.join("app").join("[id]");
+        std::fs::create_dir_all(&dynamic).expect("mkdir dynamic");
+        init_repo(&repo);
+        let resolved = resolve_with(
+            &dynamic,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &editor,
+        )
+        .expect("glob metacharacter path must succeed");
+        assert_eq!(resolved.scope_paths, ["app/\\[id\\]/**".to_string()]);
+
+        let engine = workbee_core::PolicyEngine::new(workbee_core::PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: repo.canonicalize().expect("canon"),
+            scope_paths: resolved.scope_paths,
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: workbee_core::PresetsConfig::default(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+        })
+        .expect("engine");
+        assert!(engine.check_write(Path::new("app/[id]/page.tsx")).is_ok());
+        assert!(engine.check_write(Path::new("app/other/page.tsx")).is_err());
+
+        let scout = defaults(Some(PolicyProfile::Scout), PolicyProfile::Editor, true);
         let resolved = resolve_with(
             tmp.path(),
             &SessionOptions::default(),
@@ -1251,6 +1315,7 @@ mod tests {
             &scout,
         )
         .expect("scout does not need a repository");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
         assert!(resolved.scope_paths.is_empty());
     }
 }

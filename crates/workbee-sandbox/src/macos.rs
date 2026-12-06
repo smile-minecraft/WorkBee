@@ -75,16 +75,33 @@ pub fn probe_capabilities() -> SandboxCapabilities {
     }
 }
 
+/// Parameters for building a macOS sandboxed [`Command`].
+#[derive(Debug)]
+pub struct MacosCommandSpec<'a> {
+    pub profile: PolicyProfile,
+    pub canonical_workspace: &'a Path,
+    pub canonical_tmp: Option<&'a Path>,
+    pub canonical_build_cache: Option<&'a Path>,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
+    pub allow_network: bool,
+}
+
 /// Builds a macOS sandboxed [`Command`] wrapped in `taskpolicy -b` and `sandbox-exec -p`.
 pub fn build_sandboxed_command(
-    profile: PolicyProfile,
-    canonical_workspace: &Path,
-    canonical_tmp: Option<&Path>,
-    canonical_build_cache: Option<&Path>,
-    program: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
+    spec: MacosCommandSpec<'_>,
 ) -> Result<(Command, NetworkIsolationStatus), SandboxError> {
+    let MacosCommandSpec {
+        profile,
+        canonical_workspace,
+        canonical_tmp,
+        canonical_build_cache,
+        program,
+        args,
+        env,
+        allow_network,
+    } = spec;
     if !Path::new(SANDBOX_EXEC_PATH).exists() {
         return Err(SandboxError::PlatformSandbox(format!(
             "{SANDBOX_EXEC_PATH} not found"
@@ -131,11 +148,17 @@ pub fn build_sandboxed_command(
         }
     };
 
+    let rendered_profile = if allow_network {
+        seatbelt_profile.replace("(deny network*)", "(allow network*)")
+    } else {
+        seatbelt_profile.to_string()
+    };
+
     let mut cmd = Command::new(TASKPOLICY_PATH);
     cmd.arg("-b")
         .arg(SANDBOX_EXEC_PATH)
         .arg("-p")
-        .arg(seatbelt_profile)
+        .arg(&rendered_profile)
         .arg("-D")
         .arg(format!("WORKSPACE={workspace_param}"))
         .arg("-D")
@@ -151,7 +174,14 @@ pub fn build_sandboxed_command(
     cmd.envs(env);
     cmd.env("TMPDIR", &tmp_param);
 
-    Ok((cmd, NetworkIsolationStatus::Enforced))
+    let net_status = if allow_network {
+        NetworkIsolationStatus::Unavailable {
+            reason: "network access explicitly enabled by [permissions].allow_network".to_string(),
+        }
+    } else {
+        NetworkIsolationStatus::Enforced
+    };
+    Ok((cmd, net_status))
 }
 
 #[cfg(test)]

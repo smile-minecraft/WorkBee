@@ -38,14 +38,15 @@ pub use scheduler::{
 };
 pub use session::{DynSessionRunner, SessionMeter, SessionRunner, SessionTask, resolve_limits};
 pub use worktree::{
-    LinkedWorktree, ManagedWorktree, WorktreeManager, external_linked_worktree, linked_repo_root,
+    GitCheckoutState, LinkedWorktree, ManagedWorktree, WorktreeManager, external_linked_worktree,
+    inspect_git_checkout, linked_repo_root,
 };
 
 /// Default maximum concurrent LLM/MCP I/O operations across the swarm.
-pub const DEFAULT_MAX_IO_CONCURRENCY: usize = 20;
+pub const DEFAULT_MAX_IO_CONCURRENCY: usize = 32;
 
 /// Default maximum concurrent local heavy execution commands (`run_preset`).
-pub const DEFAULT_MAX_EXEC_CONCURRENCY: usize = 3;
+pub const DEFAULT_MAX_EXEC_CONCURRENCY: usize = 8;
 
 /// Default minimum free RAM ratio before throttling heavy execution permits.
 pub const DEFAULT_MIN_FREE_RAM_RATIO: f64 = 0.20;

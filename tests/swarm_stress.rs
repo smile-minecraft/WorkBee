@@ -52,8 +52,8 @@ const SWARM_WIDTH: usize = 20;
 
 #[test]
 fn workbee_cli_binary_reports_version_and_help() {
-    assert_eq!(workbee_broker::DEFAULT_MAX_IO_CONCURRENCY, 20);
-    assert_eq!(workbee_broker::DEFAULT_MAX_EXEC_CONCURRENCY, 3);
+    assert_eq!(workbee_broker::DEFAULT_MAX_IO_CONCURRENCY, 32);
+    assert_eq!(workbee_broker::DEFAULT_MAX_EXEC_CONCURRENCY, 8);
 
     let bin = built_binary();
 
@@ -785,6 +785,8 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         branch_name: None,
         tags: workbee_core::Tags::new(),
         caller: None,
+        system_prompt_append: None,
+        additional_directories: Vec::new(),
     }
 }
 

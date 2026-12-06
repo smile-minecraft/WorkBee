@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use workbee_core::{PolicyProfile, PresetsConfig};
+use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
 
 pub mod env;
 pub mod error;
@@ -111,12 +111,17 @@ pub struct SandboxConfig {
     /// When `true`, fail closed with [`SandboxError::NetworkIsolationUnavailable`] if the host
     /// kernel cannot enforce OS network isolation.
     pub require_network_isolation: bool,
+    /// When `true`, permit outbound/inbound network access inside the OS sandbox (configured via
+    /// `[permissions].allow_network`).
+    pub allow_network: bool,
     /// Linux `pre_exec` resource limits and optional cgroup v2 slice.
     pub linux_limits: LinuxResourceLimits,
+    /// Sensitive-path policy applied to path-like preset arguments (shared with host file tools).
+    pub sensitive: SensitivePathPolicy,
 }
 
 impl SandboxConfig {
-    /// Creates a fail-closed `Scout` sandbox configuration rooted at `workspace_root`.
+    /// Creates a default `Scout` sandbox configuration rooted at `workspace_root`.
     pub fn scout(workspace_root: PathBuf) -> Self {
         Self {
             profile: PolicyProfile::Scout,
@@ -125,7 +130,9 @@ impl SandboxConfig {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         }
     }
 }
@@ -245,7 +252,9 @@ pub struct SandboxRunner {
     canonical_tmp: Option<PathBuf>,
     canonical_build_cache: Option<PathBuf>,
     presets: PresetsConfig,
+    sensitive: SensitivePathPolicy,
     require_network_isolation: bool,
+    allow_network: bool,
     linux_limits: LinuxResourceLimits,
     capabilities: SandboxCapabilities,
 }
@@ -345,7 +354,9 @@ impl SandboxRunner {
             canonical_tmp,
             canonical_build_cache,
             presets: config.presets,
+            sensitive: config.sensitive,
             require_network_isolation: config.require_network_isolation,
+            allow_network: config.allow_network,
             linux_limits: config.linux_limits,
             capabilities,
         })
@@ -381,6 +392,7 @@ impl SandboxRunner {
         let resolved = validate_and_resolve_preset(
             self.profile,
             &self.presets,
+            &self.sensitive,
             &self.canonical_workspace,
             &request.preset,
             &request.args,
@@ -494,7 +506,7 @@ impl SandboxRunner {
         max_output_bytes: usize,
         cancel: CancellationToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let env = env::build_child_env(env)?;
+        let env = env::build_child_env_with_passthrough(env, &self.presets.env_passthrough)?;
         let (cmd, network_isolation) = self.build_platform_command(program, args, &env)?;
         let res =
             process::spawn_and_supervise(cmd, program, timeout, max_output_bytes, cancel).await?;
@@ -510,15 +522,16 @@ impl SandboxRunner {
         #[cfg(target_os = "macos")]
         {
             let _ = (&self.linux_limits, self.require_network_isolation);
-            macos::build_sandboxed_command(
-                self.profile,
-                &self.canonical_workspace,
-                self.canonical_tmp.as_deref(),
-                self.canonical_build_cache.as_deref(),
+            macos::build_sandboxed_command(macos::MacosCommandSpec {
+                profile: self.profile,
+                canonical_workspace: &self.canonical_workspace,
+                canonical_tmp: self.canonical_tmp.as_deref(),
+                canonical_build_cache: self.canonical_build_cache.as_deref(),
                 program,
                 args,
                 env,
-            )
+                allow_network: self.allow_network,
+            })
         }
         #[cfg(target_os = "linux")]
         {
@@ -532,6 +545,7 @@ impl SandboxRunner {
                 env,
                 limits: &self.linux_limits,
                 require_network_isolation: self.require_network_isolation,
+                allow_network: self.allow_network,
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -612,9 +626,12 @@ mod tests {
             presets: PresetsConfig {
                 editor: vec!["env".to_string()],
                 verifier: Vec::new(),
+                ..PresetsConfig::default()
             },
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 
@@ -677,7 +694,9 @@ mod tests {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 
@@ -742,7 +761,9 @@ mod tests {
             build_cache_dir: Some(cache.clone()),
             presets: PresetsConfig::default(),
             require_network_isolation: false,
+            allow_network: false,
             linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
         };
         let runner = SandboxRunner::new(cfg).expect("editor runner");
 

@@ -546,6 +546,7 @@ async fn initialize_enables_subagent_updates_and_scout_meta_is_clamped() {
     );
 
     let meta = workbee_meta(json!({
+        "profile": "scout",
         "maxSteps": 999,
         "timeoutSecs": 99_999,
         "maxContextTokens": 999_999,
@@ -723,7 +724,8 @@ async fn editor_session_runs_in_a_worktree_and_reports_it() {
                 .await?;
             let pending = cx.send_request(PromptRequest::new(
                 session.session_id,
-                vec![ContentBlock::Text(TextContent::new("update the readme"))],
+                // The turn changes files: an untouched kept worktree is removed when it ends.
+                vec![ContentBlock::Text(TextContent::new(EDIT_FILES))],
             ));
             script_runner.wait_started().await;
             let response = pending.block_task().await?;
@@ -1050,14 +1052,14 @@ async fn client_disconnect_cancels_the_running_broker_session() {
 #[tokio::test]
 async fn session_new_rejects_invalid_options_and_unknown_sessions_are_not_found() {
     let harness = Harness::start().await;
-    let workspace = harness.workspace();
-    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let repo = harness.repo();
+    let canonical_repo = std::fs::canonicalize(&repo).expect("canonical repo");
     let agent = harness.agent();
     let (agent_end, client_end) = Channel::duplex();
     let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
     let client = Client.v1();
 
-    let cwd = canonical_cwd;
+    let cwd = canonical_repo;
     let (unknown_field, in_place_editor, extra_root, system_prompt, missing_session) = timeout(
         STEP,
         client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
@@ -1080,14 +1082,14 @@ async fn session_new_rejects_invalid_options_and_unknown_sessions_are_not_found(
                 )
                 .block_task()
                 .await
-                .expect_err("an in-place editor session must be rejected");
+                .expect_err("an in-place editor session on a protected branch must be rejected");
             let extra_root = cx
                 .send_request(
                     NewSessionRequest::new(cwd.clone()).additional_directories(vec![cwd.clone()]),
                 )
                 .block_task()
                 .await
-                .expect_err("additional roots are not advertised");
+                .expect("additional workspace roots are accepted");
             let system_prompt = cx
                 .send_request(NewSessionRequest::new(cwd).system_prompt(
                     acp::v1::schema::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
@@ -1096,7 +1098,7 @@ async fn session_new_rejects_invalid_options_and_unknown_sessions_are_not_found(
                 ))
                 .block_task()
                 .await
-                .expect_err("system prompts are not advertised");
+                .expect("system prompts are accepted");
             let missing_session = cx
                 .send_request(prompt_for(
                     &acp::v1::schema::SessionId::new("acp-does-not-exist"),
@@ -1136,18 +1138,8 @@ async fn session_new_rejects_invalid_options_and_unknown_sessions_are_not_found(
             .expect("serialize error data")
             .contains("isolated git worktree")
     );
-    assert_eq!(extra_root.code, ErrorCode::INVALID_PARAMS);
-    assert!(
-        serde_json::to_string(&extra_root.data)
-            .expect("serialize error data")
-            .contains("additional workspace roots")
-    );
-    assert_eq!(system_prompt.code, ErrorCode::INVALID_PARAMS);
-    assert!(
-        serde_json::to_string(&system_prompt.data)
-            .expect("serialize error data")
-            .contains("system prompts")
-    );
+    assert!(!extra_root.session_id.0.is_empty());
+    assert!(!system_prompt.session_id.0.is_empty());
     assert_eq!(missing_session.code, ErrorCode::RESOURCE_NOT_FOUND);
 
     harness.stop().await;
@@ -1485,7 +1477,7 @@ fn new_session_options(session: &NewSessionResponse) -> Vec<SessionConfigOption>
 }
 
 #[tokio::test]
-async fn a_generic_client_without_flags_or_meta_fails_closed_to_scout() {
+async fn a_generic_client_without_flags_or_meta_defaults_to_editor() {
     let harness = Harness::start().await;
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
@@ -1506,7 +1498,7 @@ async fn a_generic_client_without_flags_or_meta_fails_closed_to_scout() {
     assert_eq!(
         select_option(&options, "profile"),
         (
-            "scout".to_string(),
+            "editor".to_string(),
             vec!["scout".into(), "verifier".into(), "editor".into()]
         )
     );
@@ -1519,13 +1511,16 @@ async fn a_generic_client_without_flags_or_meta_fails_closed_to_scout() {
     );
 
     let observed = runner.observed_run();
-    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
-    assert!(!observed.limits.use_worktree);
-    assert!(observed.scope_paths.is_empty());
+    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
+    assert!(
+        !observed.limits.use_worktree,
+        "non-git workspace runs in place"
+    );
+    assert_eq!(observed.scope_paths, ["**".to_string()]);
 
     // Without any external tracker the summary carries no tracking placeholders.
     let telemetry = telemetry(&response);
-    assert_eq!(telemetry["profile"], json!("scout"));
+    assert_eq!(telemetry["profile"], json!("editor"));
     for absent in [
         "workId",
         "projectId",
@@ -1559,7 +1554,7 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
     })
     .expect("defaults");
 
-    let (response, outside_git) = with_client!(harness.agent_with(defaults), |cx| {
+    let (response, plain_response) = with_client!(harness.agent_with(defaults), |cx| {
         let session = cx
             .send_request(NewSessionRequest::new(repo.join("pkg")))
             .block_task()
@@ -1568,23 +1563,28 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
             .send_request(text_prompt(&session.session_id, "edit the package"))
             .block_task()
             .await?;
-        let outside_git = cx
+        let plain_session = cx
             .send_request(NewSessionRequest::new(plain))
             .block_task()
-            .await
-            .expect_err("editor outside a git repository must be refused");
-        Ok::<_, acp::Error>((response, outside_git))
+            .await?;
+        let plain_response = cx
+            .send_request(text_prompt(&plain_session.session_id, "edit non-git dir"))
+            .block_task()
+            .await?;
+        Ok::<_, acp::Error>((response, plain_response))
     });
 
-    let observed = runner.observed_run();
-    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
-    assert!(observed.limits.use_worktree);
-    assert_eq!(observed.scope_paths, ["pkg/**".to_string()]);
+    let runs = runner.observed_runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].limits.profile, PolicyProfile::Editor);
+    assert!(runs[0].limits.use_worktree);
+    assert_eq!(runs[0].scope_paths, ["pkg/**".to_string()]);
     assert_eq!(telemetry(&response)["profile"], json!("editor"));
-    assert!(
-        format!("{outside_git:?}").contains("not inside a git work tree"),
-        "unexpected error: {outside_git:?}"
-    );
+
+    assert_eq!(runs[1].limits.profile, PolicyProfile::Editor);
+    assert!(!runs[1].limits.use_worktree, "non-git dir edits in place");
+    assert_eq!(runs[1].scope_paths, ["**".to_string()]);
+    assert_eq!(telemetry(&plain_response)["profile"], json!("editor"));
 
     harness.stop().await;
 }
@@ -1707,6 +1707,7 @@ async fn set_config_option_switches_profile_and_budget_under_max_profile() {
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
     let defaults = AcpDefaults::new(AcpConfig {
+        default_profile: PolicyProfile::Scout,
         max_profile: PolicyProfile::Verifier,
         ..AcpConfig::default()
     })
@@ -1781,10 +1782,10 @@ async fn set_config_option_switches_profile_and_budget_under_max_profile() {
 
     let observed = runner.observed_run();
     assert_eq!(observed.limits.profile, PolicyProfile::Verifier);
-    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is a quarter.
+    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is 1/3 rounded up.
     assert_eq!(observed.limits.max_steps, 2);
-    assert_eq!(observed.limits.timeout_secs, 8);
-    assert_eq!(observed.limits.max_context_tokens, 500);
+    assert_eq!(observed.limits.timeout_secs, 10);
+    assert_eq!(observed.limits.max_context_tokens, 667);
     let telemetry = telemetry(&response);
     assert_eq!(telemetry["budget"], json!("quick"));
     assert_eq!(telemetry["profile"], json!("verifier"));
@@ -1895,7 +1896,7 @@ async fn prompt_directives_cannot_escalate_profile_or_widen_scope() {
     let harness = Harness::start().await;
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
-    let meta = workbee_meta(json!({ "scopePaths": ["docs/**"] }));
+    let meta = workbee_meta(json!({ "profile": "scout", "scopePaths": ["docs/**"] }));
 
     let response = with_client!(harness.agent(), |cx| {
         let session = cx

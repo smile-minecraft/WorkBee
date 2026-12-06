@@ -16,6 +16,9 @@ pub enum BranchNameError {
     ParentTraversal,
     /// The name contains whitespace or control characters (including NUL).
     WhitespaceOrControl,
+    /// The name violates safe git ref-format rules (disallowed characters, `.lock`, empty
+    /// segment, trailing slash/dot, or excessive length).
+    InvalidRefFormat,
     /// The name is `main`, `master`, or `HEAD` (including `refs/heads/...` spellings).
     Protected,
 }
@@ -28,6 +31,12 @@ impl std::fmt::Display for BranchNameError {
             Self::ParentTraversal => write!(f, "must not contain '..'"),
             Self::WhitespaceOrControl => {
                 write!(f, "must not contain whitespace or control characters")
+            }
+            Self::InvalidRefFormat => {
+                write!(
+                    f,
+                    "must be a safe git branch ref (alphanumeric, '-', '_', '.', '/')"
+                )
             }
             Self::Protected => write!(f, "must not be a protected branch (main, master, HEAD)"),
         }
@@ -50,6 +59,9 @@ pub fn is_protected_branch(branch: &str) -> bool {
     short.eq_ignore_ascii_case("HEAD") || PROTECTED_SHORT_NAMES.contains(&short)
 }
 
+/// Longest accepted explicit branch name.
+pub const MAX_BRANCH_NAME_LEN: usize = 200;
+
 /// Validates only the shape of a branch name, never the protected names.
 ///
 /// Used where a protected name is legitimate, such as `tools.publishPr.baseBranch`.
@@ -68,6 +80,19 @@ pub fn validate_branch_syntax(branch: &str) -> Result<(), BranchNameError> {
         .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(BranchNameError::WhitespaceOrControl);
+    }
+    if branch.len() > MAX_BRANCH_NAME_LEN
+        || !branch
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'))
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with(".lock")
+        || !branch.split('/').all(|component| {
+            !component.is_empty() && !component.starts_with('-') && !component.starts_with('.')
+        })
+    {
+        return Err(BranchNameError::InvalidRefFormat);
     }
     Ok(())
 }
