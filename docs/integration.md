@@ -161,7 +161,7 @@ WorkBee editor result (changes are kept in a git worktree):
 - changed files vs base (2; M modified, A added, D deleted, ? untracked):
   M src/auth.rs
   ? src/auth_tests.rs
-Review, commit, or merge from that worktree; WorkBee reclaims it after 240 minutes.
+Review, commit, or merge from that worktree; WorkBee reclaims it after 1440 minutes.
 ```
 
 The changed-file list covers commits the worker made, uncommitted edits, deletions, and untracked files (up to 50 lines). The same location is in `_meta.telemetry` (`worktreePath`, `branchName`, `baseCommit`, `completedCommit`). When the worktree is **not** kept, the message says so instead: the worktree was removed with the turn and its changes were discarded, with a pointer to `--keep-worktree` / `[acp] keep_worktree`.
@@ -194,7 +194,7 @@ const pr = await tools.publishPr({
 // { commitSha, branchName, baseBranch, prUrl, created }
 ```
 
-- **Availability.** Only `editor` sessions, and only with a broker-managed worktree or a reused linked worktree; a session started with `useWorktree: false` cannot publish.
+- **Availability.** Only `editor` sessions inside a Git repository: a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout.
 - **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.
 - **Guards.** Branch names must not be `main`, `master`, or `HEAD`, and must be non-empty, non-flag-like, and free of `..`, whitespace, and control characters. The commit message, title, and body reject AI-tool trailers and work IDs. Paths such as `.env*`, keys, and local-only state are never pushed.
 - **Requirements.** `git` and an authenticated `gh` must exist on the broker host, and the worktree must have a remote. The call runs on the host, **outside the OS sandbox**, and uses the network for `git push` and `gh`; presets remain sandboxed. A worker can therefore publish only a feature branch within its scope, never a protected branch.
@@ -306,9 +306,9 @@ You can override individual fields per preset in `~/.config/workbee/config.toml`
 
 ```toml
 [limits]
-scout_max_steps = 10
-default_max_steps = 16
-default_timeout_secs = 180
+scout_max_steps = 24
+default_max_steps = 48
+default_timeout_secs = 600
 max_context_tokens = 32000
 
 [budgets.quick]
@@ -359,8 +359,8 @@ Investigate token refresh edge cases under src/auth and add unit tests.
 ### Persistence Across Turns
 
 - **`tags`, `workId`, and `projectId` persist across turns**: Tracking fields set or updated by a directive remain active on subsequent turns of the same ACP session (`tags` are merged into the session's tag map and re-validated as a whole; an invalid `tags` update is ignored while preserving previously stored tags).
-- **Earlier turns are replayed as context**: With `[acp] carry_turns = N` (default `3`), each prompt carries the request and result of up to `N` earlier turns of the same session after the current request (requests clipped to 1,000 and results to 2,000 characters). Every turn is still a fresh broker session with the same frozen prefix, so the history never disturbs the shared KV-cache prefix. Set `0` to make turns independent.
-- **`skills`, `scopePaths`, and `branchName` apply to the current turn only**: Subsequent turns without those fields revert to the session's base `skills`, `scopePaths`, and `branchName`. Directive `skills` are appended (deduplicated) to the session's `skills` and checked against `rules.max_explicit_skills` in `config.toml` (default `2`); exceeding the limit causes the directive's `skills` to be ignored.
+- **Earlier turns are replayed as context**: With `[acp] carry_turns = N` (default `3`), each prompt carries the request and result of up to `N` earlier turns of the same session after the current request (requests clipped to `[acp] carry_prompt_chars`, default 2,000, and results to `carry_result_chars`, default 4,000 characters). Every turn is still a fresh broker session with the same frozen prefix, so the history never disturbs the shared KV-cache prefix. Set `0` to make turns independent.
+- **`skills`, `scopePaths`, and `branchName` apply to the current turn only**: Subsequent turns without those fields revert to the session's base `skills`, `scopePaths`, and `branchName`. Directive `skills` are appended (deduplicated) to the session's `skills` and checked against `rules.max_explicit_skills` in `config.toml` (default `8`); exceeding the limit causes the directive's `skills` to be ignored.
 
 ### `scopePaths` Narrowing Rules
 
@@ -388,7 +388,7 @@ When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 1
 | `projectId` | `string` | Optional external project identifier echoed to telemetry. |
 | `workId` | `string` | Optional external work item identifier echoed to telemetry. |
 | `tags` | `Record<string, string>` | Opaque tracking tags forwarded verbatim to telemetry. |
-| `skills` | `string[]` | Explicit skill names (capped by `rules.max_explicit_skills`, default `2`). |
+| `skills` | `string[]` | Explicit skill names (capped by `rules.max_explicit_skills`, default `8`). |
 | `useWorktree` | `boolean` | `false` is rejected for `editor` over ACP unless `--reuse-linked-worktree` reuses an existing linked worktree; `true` is clamped to `false` for `scout`/`verifier`. |
 | `keepWorktree` | `boolean` | Whether to retain an `editor` worktree after the turn; clamped to `false` for `scout`/`verifier`. |
 | `branchName` | `string` | Branch the worktree is created on, or the `tools.publishPr` push target; must not be `main`, `master`, or `HEAD`. Defaults to the reused linked worktree's branch, else `workbee/<sessionId>`. |

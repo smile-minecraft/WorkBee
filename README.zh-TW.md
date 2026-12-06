@@ -12,18 +12,18 @@ WorkBee 是以 Rust 寫成的單一執行檔 ACP 代理與 Orchestrator MCP 伺�
 
 - **單一執行檔，雙重協定入口**：只需一個 `workbee` 執行檔，即可同時提供 ACP v1 stdio 代理（`workbee`）、Orchestrator MCP 伺服器（`workbee mcp`），並在需要時自我重執行啟動共用的本機 Unix Domain Socket broker（`workbee --broker`），免去多程式版本不同步的困擾。
 - **預設失敗關閉的 OS 沙箱**：在 macOS 使用 Seatbelt（`.sb`）、在 Linux 使用 Landlock 與 `rlimit` 隔離，搭配 `process_group(0)` 行程樹清理、正規化路徑與 `scopePaths` 邊界檢查，並內建三種權限設定檔（`scout`、`editor`、`verifier`）。
-- **內嵌 Code Mode 沙箱**：只對模型暴露兩個固定工具（`search_tools` 與 `execute_code`），底層由 `rquickjs`（QuickJS-NG）執行，具備執行前預檢、16 MiB 記憶體／10 秒逾時／最多 12 次宿主呼叫上限，以及 6 KB 輸出溢寫機制。
-- **自主發佈 editor 成果**：`editor` 工蜂在獨立或重用的 linked Git worktree 中工作，可用 `tools.editFile` 精確替換文字、用 `tools.readSpill` 讀取溢寫輸出，並以 `tools.publishPr` 一次完成 commit、推送功能分支與開 PR；全程受寫入範圍、受保護分支、敏感路徑與 commit 訊息檢查約束。
+- **內嵌 Code Mode 沙箱**：只對模型暴露兩個固定工具（`search_tools` 與 `execute_code`），底層由 `rquickjs`（QuickJS-NG）執行，具備執行前預檢、64 MiB 記憶體／60 秒逾時／最多 64 次宿主呼叫上限，以及 24 KB 輸出溢寫機制。
+- **自主發佈 editor 成果**：`editor` 工蜂在獨立、重用的 linked Git worktree 或就地工作區中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.moveFile` 與 `tools.deleteFile` 處理檔案、用 `tools.readSpill` 讀取溢寫輸出，並以 `tools.publishPr` 一次完成 commit、推送功能分支與開 PR；全程受寫入範圍、受保護分支、敏感路徑與 commit 訊息檢查約束。
 - **KV-Cache 上下文治理**：讓整批蜂群共用位元組完全一致的提示前綴（`.workbee/RULES.md` 上限 1,500 tokens），以 `blake3` Prefix Hash Guard 偵測快取漂移、用 Loop Breaker 攔截重複錯誤，並在 broker 記憶體中快取唯讀呼叫。
-- **主機保護與有界儲存**：將 I/O（`max_io_concurrency = 20`）與本機重執行（`max_exec_concurrency = 3`）併發池分開管控，記憶體吃緊時暫停核發執行許可（`min_free_ram_ratio = 0.20`），寫入前驗證 macOS `/Volumes/` 掛載點，並透過 `workbee gc` 回收過期資料。
+- **主機保護與有界儲存**：將 I/O（`max_io_concurrency = 32`）與本機重執行（`max_exec_concurrency = 8`）併發池分開管控，記憶體吃緊時暫停核發執行許可（`min_free_ram_ratio = 0.20`），寫入前驗證 macOS `/Volumes/` 掛載點，並透過 `workbee gc` 回收過期資料。
 
 ## 快速開始
 
 ### 安裝方式
 
-WorkBee `v0.1.5` 已於 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.5) 正式發布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）與 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）預編譯檔，以及 `workbee-installer.sh`、`workbee.rb` 與 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 亦已上線。
+WorkBee `v0.1.6` 已於 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.6) 正式發布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）與 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）預編譯檔，以及 `workbee-installer.sh`、`workbee.rb` 與 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 亦已上線。
 
-> **實測狀態說明**：目前僅在 macOS arm64 實機驗證過 Homebrew 安裝（`brew install smile-minecraft/tap/workbee`）與 `brew test`。Shell 安裝腳本、Intel macOS（`x86_64-apple-darwin`）與 Linux 預編譯檔皆已隨 `v0.1.5` 發布，但尚未於目標實機完成驗證。
+> **實測狀態說明**：目前僅在 macOS arm64 實機驗證過 Homebrew 安裝（`brew install smile-minecraft/tap/workbee`）與 `brew test`。Shell 安裝腳本、Intel macOS（`x86_64-apple-darwin`）與 Linux 預編譯檔皆已隨 `v0.1.6` 發布，但尚未於目標實機完成驗證。
 
 | 安裝途徑 | 指令 | 適用情境 |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ T3 Code 透過 stdio 以 ACP v1 溝通。在自訂代理設定中指向不帶任
 }
 ```
 
-代理端會回報 `agentInfo { name: "workbee", version }`，每個工作階段預設採失敗關閉的 `scout` 設定檔，逐步透過 `session/update` 串流進度，並即時回應 `session/cancel`。通用 ACP 用戶端的啟動預設值寫在 `config.toml` 的 `[acp]` 區段（`default_profile`、`max_profile`、`scope_to_cwd`、`keep_worktree`、`reuse_linked_worktree`），也可以用 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`（或環境變數 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE`）針對單一註冊覆蓋，藉此註冊多個角色分身、透過 `session/set_config_option` 切換 `profile` 與 `budget`（`quick`、`standard`、`deep`），或在提示詞中獨立一行放上不具提權能力的 `<!-- workbee: {...} -->` 標記傳遞追蹤資訊與縮窄寫入範圍（即使編排器在前面加了自己的指示也有效）。每次 `editor` 回合結束時，代理也會用純文字回報改動放在哪裡：保留的 worktree、分支、commit 與異動檔案；工蜂也可以呼叫 `tools.publishPr` 明確 commit、推送分支並開 PR。`_meta.workbee` 支援 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens` 與 `timeoutSecs`；所有上限都會依 `config.toml` 夾限，被縮減的欄位會回報在 `_meta.telemetry.clampedFields` 中。
+代理端會回報 `agentInfo { name: "workbee", version }`，每個工作階段預設採 `editor` 設定檔（`scope_to_cwd = true`、`keep_worktree = true`、`reuse_linked_worktree = true`），寫入受 `scopePaths`（預設為 `cwd`）與 OS 沙箱限制，逐步透過 `session/update` 串流進度，並即時回應 `session/cancel`（若要註冊嚴格唯讀的代理，請傳入 `--default-profile scout --max-profile scout`）。通用 ACP 用戶端的啟動預設值寫在 `config.toml` 的 `[acp]` 區段（`default_profile`、`max_profile`、`scope_to_cwd`、`keep_worktree`、`reuse_linked_worktree`），也可以用 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`（或環境變數 `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE`）針對單一註冊覆蓋，藉此註冊多個角色分身、透過 `session/set_config_option` 切換 `profile` 與 `budget`（`quick`、`standard`、`deep`），或在提示詞中獨立一行放上不具提權能力的 `<!-- workbee: {...} -->` 標記傳遞追蹤資訊與縮窄寫入範圍（即使編排器在前面加了自己的指示也有效）。每次 `editor` 回合結束時，代理也會用純文字回報改動放在哪裡：保留的 worktree、分支、commit 與異動檔案；工蜂也可以呼叫 `tools.publishPr` 明確 commit、推送分支並開 PR。`_meta.workbee` 支援 `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens` 與 `timeoutSecs`；所有上限都會依 `config.toml` 夾限，被縮減的欄位會回報在 `_meta.telemetry.clampedFields` 中。
 
 完整的多分身註冊範例（`workbee-scout` / `workbee-verifier` / `workbee-editor`）、單一動態註冊、前導標記縮窄規則與 ACP／`bee_spawn` MCP 選用時機，請參閱英文[整合指南](docs/integration.md)。
 
@@ -150,8 +150,8 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 - **一個常駐程式，一份設定。** 所有用戶端共用同一個 broker，而 broker 使用它啟動時載入的設定，並回報該設定的指紋。用戶端發現自己的設定不同時會記錄警告，`workbee status`、`workbee broker status` 與 `workbee doctor` 也會顯示。修改 `config.toml` 後請執行 `workbee broker restart`。
 - `WORKBEE_LLM_BASE_URL` 與 `WORKBEE_LLM_MODEL` 覆寫 `[llm] base_url`／`model`；`WORKBEE_DATA_DIR` 覆寫 `storage.data_dir`（皆未設定時回退至 `~/.workbee`）；`WORKBEE_RUNTIME_DIR` 覆寫 `broker.sock` 與 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD` 與 `WORKBEE_KEEP_WORKTREE` 會覆蓋 `config.toml` 中 `[acp]` 的 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`）。
-- `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/4`、`1/2`、`1x`），且一律夾限在 `[limits]` 內。
+- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE` 與 `WORKBEE_REUSE_LINKED_WORKTREE` 會覆蓋 `config.toml` 中 `[acp]` 的 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`）。
+- `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/3` 且步數下限為 8、`2/3`、`1x`），且一律夾限在 `[limits]` 內。
 - `config.toml` 的 `[mcp.servers.<name>]` 讓工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 呼叫該 stdio MCP 伺服器的工具，並依角色過濾。只有本機管理者能宣告伺服器，詳見[下游 MCP 伺服器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 專案根目錄下的 `.workbee/RULES.md` 可放精簡的專案規則，並依內容雜湊納入共用前綴（上限 1,500 tokens）。預設不會自動把 `AGENTS.md` 或 `skills/` 目錄載入共用前綴。
 

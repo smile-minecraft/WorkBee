@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.1.6 - 2026-12-07
+
+### Added
+
+- **`tools.writeFile`, `tools.deleteFile`, and `tools.moveFile` for `editor` sessions.** `writeFile` creates or overwrites a file (creating missing parent directories) inside `scopePaths`; `deleteFile` removes a file inside `scopePaths`; `moveFile` moves or renames a file between two paths inside `scopePaths`.
+- **Configurable `[permissions]`, `[code_mode]`, `[guardrails]`, `[presets]`, and `[rules].system_prompt_append` in `config.toml`.**
+  - `[permissions]` exposes `allow_non_git_editor` (`true`), `allow_in_place_editor` (`true`), `allow_protected_branch_in_place` (`false`), `reuse_linked_worktree` (`true`), `default_editor_scope_to_cwd` (`true`), `allow_network` (`false`), `extra_sensitive_patterns` (`[]`), `allow_sensitive_patterns` (`[]`), `max_consecutive_policy_denies` (`5`), `search_tools_consumes_step` (`false`), and `free_search_tools_calls` (`8`).
+  - `[code_mode]` configures `memory_limit_mb` (`64`), `max_script_bytes` (`65536`), `max_host_calls` (`64`), `timeout_secs` (`60`), `max_search_results` (`16`), `spill_threshold_bytes` (`24576`), `spill_preview_lines` (`60`), and `spill_read_max_lines` (`400`).
+  - `[guardrails]` configures `loop_breaker_threshold` (`4`), `noop_threshold` (`3`), `max_compactions` (`16`), and `max_consecutive_preset_denies` (`5`).
+  - `[presets]` makes all three profiles (`scout`, `editor`, `verifier`) configurable with practical defaults (`scout` defaults to `["rg", "git status", "git diff", "git log", "ls", "cat", "head", "tail", "wc"]`), alongside `allow_shell` (`false`) and `env_passthrough` (`[]`).
+  - `[rules].system_prompt_append` appends operator instructions to the frozen system prefix across all sessions.
+- **ACP embedded resources, `systemPrompt`, and `additionalDirectories`.** `initialize` advertises `embeddedContext`, `systemPrompt`, and `additionalDirectories` capabilities. `session/prompt` renders embedded text resources and degrades binary or image blocks cleanly, while `session/new` injects `systemPrompt` into the dynamic task section (preserving the frozen KV-cache prefix) and canonicalizes existing `additionalDirectories` as extra read-only workspace roots.
+- **Wildcard `editor_allow = ["*"]` and `editor_allow_all` for downstream MCP servers.** `[mcp.servers.<name>]` can allow every tool on a server for `editor` sessions, discovered on demand via Code Mode `search_tools`.
+- **Non-atomic `bee_spawn` batches by default.** `bee_spawn` validates and spawns each task independently so valid tasks still run while invalid or rejected tasks return per-entry errors; passing `atomic: true` restores all-or-nothing rollback.
+- **`[storage.retention].kept_worktree_ttl_mins` (default `1440`; `0` never reclaims).** `keepWorktree` is persisted as a `<sessionId>.keep` sidecar so kept worktrees survive broker restarts, while `stale_worktree_ttl_mins` (`60`) now reclaims unmarked leftover worktrees only. ACP hand-off messages display the configured retention TTL (or note that kept worktrees remain until manually removed when set to `0`).
+
+### Changed
+
+- **`editor` is now the primary mode across ACP, MCP, and CLI.** `[acp]` defaults to `default_profile = "editor"`, `scope_to_cwd = true`, `keep_worktree = true`, and `reuse_linked_worktree = true`; MCP `bee_spawn` defaults `profile` to `"editor"` and `keepWorktree` to `true` for isolated worktrees; `workbee run` defaults `--profile` to `editor`. Registering a strictly read-only agent remains supported via `--default-profile scout --max-profile scout`.
+- **Higher default execution and concurrency ceilings.** `[limits]` raises `max_io_concurrency` (`20` → `32`), `max_exec_concurrency` (`3` → `8`), `default_max_steps` (`16` → `48`), `scout_max_steps` (`10` → `24`), and `default_timeout_secs` (`180` → `600`), and `[rules].max_explicit_skills` increases from `2` to `8`. Built-in `[budgets]` scaling shifts from `1/4` (`quick`) and `1/2` (`standard`) to `1/3` (with an 8-step floor when the ceiling allows) and `2/3`.
+- **No hard cap on downstream MCP servers.** Removed the 8-server limit on `[mcp.servers]`; Code Mode `search_tools` keeps model context bounded by returning matching signatures on demand.
+- **Flexible workspace and worktree handling for `editor` sessions.** Non-git directories can be edited in place (`allow_non_git_editor = true`), linked Git worktrees on feature branches are reused by default across both ACP and MCP (`reuse_linked_worktree = true`), newly `git init`ed repositories with an unborn `HEAD` use `git worktree add --orphan`, and protected branches (`main`/`master`) remain isolated in a worktree unless `allow_protected_branch_in_place = true`.
+- **Recoverable policy denials and paused QuickJS clock on downstream MCP I/O.** Single policy denials (such as a path outside `scopePaths` or a sensitive-path block) return a tool error so the worker can adjust and continue; the session stops with `policy_denied` only after `[permissions].max_consecutive_policy_denies` (default `5`) consecutive denials. Downstream MCP calls pause the QuickJS execution timer while waiting on I/O, matching `tools.runPreset` and `tools.publishPr`.
+- **Per-session ceiling on free `search_tools` calls.** `search_tools` remains free by default (`[permissions].search_tools_consumes_step = false`), but only the first `[permissions].free_search_tools_calls` (`8`) calls per session are free; subsequent calls consume one step each so a model cannot search indefinitely.
+- **Immediate cleanup for untouched kept worktrees.** When a kept `editor` worktree ends with `HEAD` unmoved and a clean working tree, the broker removes it before publishing the final status and stops reporting its `worktreePath`.
+
+### Fixed
+
+- **Real glob matching in `tools.listFiles`.** Glob patterns such as `src/**/*.rs` now match relative paths via `globset` instead of falling back to plain substring matching.
+- **In-place Git `editor` sessions run from the checkout root.** When editing in place from a repository subdirectory, the session sets its working root to `git rev-parse --show-toplevel` so repo-relative `scopePaths` (including the default `cwd` scope) match writes accurately.
+- **Escaped `cwd` globs in `--scope-to-cwd`.** Subdirectory names containing glob metacharacters (for example Next.js `app/[id]`) are automatically escaped instead of producing broken write scopes.
+- **Unborn `HEAD` and root-commit diff reporting in ACP delivery.** `collect_changes` inspects `git status` or root-commit diffs cleanly on newly initialized repositories, and session finalization clears stale `worktreePath` entries when a worktree was already removed during cancellation.
+
+### Security
+
+- **`find` removed from default `scout` presets and dangerous primaries blocked.** `find` is no longer in `[presets].scout` by default; when an operator adds `find` to a preset allowlist, `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`, and `-fls` are rejected even when passed after `--`.
+- **Consistent `SensitivePathPolicy` across `runPreset`, `searchText`, `listFiles`, and `additionalDirectories`.** Path-like arguments to `tools.runPreset` and results from `tools.searchText` / `tools.listFiles` (across both the workspace and any `additional_directories`) are filtered by the same `SensitivePathPolicy` as `tools.readFile`.
+- **Workspace-relative matching for directory sensitive patterns.** `extra_sensitive_patterns` and `allow_sensitive_patterns` containing `/` now match normalized workspace-relative paths across every root, preventing `./` prefixes or absolute paths from bypassing directory rules and allowing directory allow-patterns to take effect.
+- **Regular-file-only `tools.moveFile` without overwrite.** `tools.moveFile` moves regular files only and refuses existing destination paths.
+- **No symlink traversal in file walking and `searchText` fallback.** `tools.listFiles` and the Rust globset fallback for `tools.searchText` (when `rg` is missing) skip symlinks, matching `rg` defaults so a symlink cannot expose a sensitive target.
+
 ## 0.1.5 - 2026-12-06
 
 ### Added
