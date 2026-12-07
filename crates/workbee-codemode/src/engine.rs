@@ -17,7 +17,7 @@ use crate::mcp::McpBridge;
 use crate::metrics::CodeModeMetricsCollector;
 use crate::preflight::run_preflight;
 use crate::registry::{SearchToolsRequest, SearchToolsResponse, ToolRegistry};
-use crate::sandbox::{SandboxConfig, SandboxRunParams, execute_in_sandbox};
+use crate::sandbox::{SandboxConfig, SandboxRunParams, SandboxWorker, execute_in_sandbox};
 
 /// Request payload for `execute_code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +56,9 @@ pub struct CodeModeEngine {
     registry: ToolRegistry,
     config: SandboxConfig,
     metrics: Arc<CodeModeMetricsCollector>,
+    /// Long-lived sandbox worker (one thread + one Tokio runtime per engine,
+    /// i.e. per session), created lazily on the first `execute_code`.
+    sandbox_worker: SandboxWorker,
 }
 
 impl CodeModeEngine {
@@ -85,6 +88,7 @@ impl CodeModeEngine {
             registry,
             config,
             metrics: Arc::new(CodeModeMetricsCollector::new()),
+            sandbox_worker: SandboxWorker::new(),
         }
     }
 
@@ -143,16 +147,19 @@ impl CodeModeEngine {
 
         self.metrics.record_exec_call();
 
-        let run = execute_in_sandbox(SandboxRunParams {
-            code: req.code.clone(),
-            config: self.config.clone(),
-            policy: Arc::clone(&self.policy),
-            registry: self.registry.clone(),
-            host_tools: Arc::clone(&self.host_tools),
-            mcp_bridge: Arc::clone(&self.mcp_bridge),
-            metrics: Arc::clone(&self.metrics),
-            external_cancel: cancel_token,
-        })
+        let run = execute_in_sandbox(
+            SandboxRunParams {
+                code: req.code.clone(),
+                config: self.config.clone(),
+                policy: Arc::clone(&self.policy),
+                registry: self.registry.clone(),
+                host_tools: Arc::clone(&self.host_tools),
+                mcp_bridge: Arc::clone(&self.mcp_bridge),
+                metrics: Arc::clone(&self.metrics),
+                external_cancel: cancel_token,
+            },
+            &self.sandbox_worker,
+        )
         .await?;
 
         let output = match spill_guard {
@@ -396,6 +403,40 @@ mod tests {
         assert!(
             matches!(write, Err(CodeModeError::PolicyDenied { .. })),
             "{write:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sandbox_worker_thread_is_reused_across_calls_and_exits_on_drop() {
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+
+        // No worker thread exists until the first execute_code.
+        assert_eq!(engine.sandbox_worker.spawned.load(Ordering::SeqCst), 0);
+        assert!(!engine.sandbox_worker.alive.load(Ordering::SeqCst));
+
+        for _ in 0..25 {
+            run(&engine, "return 1 + 1;").await.expect("run");
+        }
+        // The same OS thread + Tokio runtime served every call.
+        assert_eq!(
+            engine.sandbox_worker.spawned.load(Ordering::SeqCst),
+            1,
+            "execute_code must reuse one long-lived worker thread"
+        );
+        assert!(engine.sandbox_worker.alive.load(Ordering::SeqCst));
+
+        let alive = Arc::clone(&engine.sandbox_worker.alive);
+        drop(engine);
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "worker thread must exit when the engine is dropped"
         );
     }
 

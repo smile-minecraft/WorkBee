@@ -2,7 +2,12 @@
 //!
 //! Enforces `.project-doc/workbee-v1-spec.md` §5.1 and §5.2:
 //! - Every `execute_code` invocation creates a brand-new `AsyncRuntime` and `AsyncContext`
-//!   and drops both immediately upon completion.
+//!   and drops both immediately upon completion. The OS thread and the `current_thread`
+//!   Tokio runtime hosting them are long-lived: a single worker thread per
+//!   `CodeModeEngine` (per session) is spawned lazily on the first call and reused
+//!   afterwards, so a step no longer pays for a fresh 4 MiB-stack thread plus a fresh
+//!   Tokio runtime. Isolation is unchanged because the QuickJS runtime/context pair
+//!   remains per-call.
 //! - Global scope contains NO `fetch`, `fs`, `process`, `require`, `import`, `eval`,
 //!   `setTimeout`, `setInterval`, or `Proxy`; only policy-filtered `tools.*` and
 //!   `mcp.<server>.<tool>` async functions are injected (and frozen).
@@ -16,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic;
@@ -24,7 +30,7 @@ use rquickjs::{
     AsyncContext, AsyncRuntime, Ctx, Error as JsError, Function, Object, Promise, Value,
 };
 use serde_json::Value as JsonValue;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use workbee_core::PolicyEngine;
 
@@ -266,10 +272,244 @@ pub(crate) struct SandboxRunParams {
     pub external_cancel: CancellationToken,
 }
 
+/// One queued `execute_code` run dispatched to a [`SandboxWorker`].
+struct SandboxJob {
+    code: String,
+    config: SandboxConfig,
+    policy: Arc<PolicyEngine>,
+    registry: ToolRegistry,
+    host_tools: Arc<dyn HostTools>,
+    mcp_bridge: Arc<McpBridge>,
+    state: Arc<ExecState>,
+    reply: oneshot::Sender<Result<SandboxRunOutput, CodeModeError>>,
+}
+
+/// Long-lived QuickJS execution worker bound to a single [`crate::CodeModeEngine`]
+/// (i.e. one per session).
+///
+/// Owns one dedicated OS thread (4 MiB stack) running a persistent `current_thread`
+/// Tokio runtime + `LocalSet`, created lazily on the first `execute_code` and reused
+/// for the engine's lifetime. A step therefore no longer pays for spawning a fresh
+/// OS thread and building a fresh Tokio runtime.
+///
+/// Every job still builds a brand-new `AsyncRuntime`/`AsyncContext` from scratch,
+/// applies the memory limit, stack-size cap, interrupt handler, and host-call
+/// guardrails, and drops both on completion — only the thread and Tokio runtime are
+/// pooled, so the isolation guarantees are unchanged.
+///
+/// Dropping the owning engine closes the job channel and joins the thread, so a
+/// worker never outlives its engine.
+#[derive(Debug)]
+pub(crate) struct SandboxWorker {
+    state: StdMutex<Option<WorkerState>>,
+    /// Total worker threads spawned over this handle's lifetime. Stays at 1 across
+    /// arbitrarily many `execute_code` calls unless a dead worker had to be replaced.
+    pub(crate) spawned: AtomicUsize,
+    /// `true` while the worker thread is running. Shared with the thread so
+    /// lifecycle checks can observe it race-free.
+    pub(crate) alive: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct WorkerState {
+    tx: mpsc::UnboundedSender<SandboxJob>,
+    handle: JoinHandle<()>,
+}
+
+impl SandboxWorker {
+    /// Creates an idle worker handle; no thread is spawned until the first job.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: StdMutex::new(None),
+            spawned: AtomicUsize::new(0),
+            alive: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Queues `job` on the worker, (re)starting the thread if needed.
+    fn submit(&self, job: SandboxJob) -> Result<(), CodeModeError> {
+        let tx = self.ensure_running()?;
+        tx.send(job).map_err(|_| {
+            CodeModeError::RuntimeInit("sandbox worker terminated unexpectedly".to_string())
+        })
+    }
+
+    /// Returns a sender for the live worker, starting (or restarting) the
+    /// thread when none is alive.
+    fn ensure_running(&self) -> Result<mpsc::UnboundedSender<SandboxJob>, CodeModeError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = guard.as_ref().is_some_and(|ws| !ws.tx.is_closed());
+        if !running {
+            if let Some(dead) = guard.take() {
+                // The previous thread has exited (its channel is closed), so
+                // joining it returns immediately and reaps it.
+                let WorkerState { handle, .. } = dead;
+                let _ = handle.join();
+            }
+            let started = start_worker(Arc::clone(&self.alive))?;
+            self.spawned.fetch_add(1, Ordering::AcqRel);
+            *guard = Some(started);
+        }
+        Ok(guard.as_ref().expect("worker just started").tx.clone())
+    }
+}
+
+impl Drop for SandboxWorker {
+    fn drop(&mut self) {
+        let slot = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(WorkerState { tx, handle }) = slot.take() {
+            // Close the job channel, then wait for the worker to finish its
+            // current job (if any) and exit. `execute_code` borrows the
+            // engine, so no job is in flight here unless its caller future
+            // was dropped — in which case the job observes abandonment,
+            // cancels promptly, and this join still returns quickly.
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Clears the worker's `alive` flag when the worker thread exits (incl. panic).
+struct WorkerAliveGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn start_worker(alive: Arc<AtomicBool>) -> Result<WorkerState, CodeModeError> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<SandboxJob>();
+    let handle = std::thread::Builder::new()
+        .name("workbee-qjs".to_string())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || {
+            alive.store(true, Ordering::Release);
+            let _alive_guard = WorkerAliveGuard(Arc::clone(&alive));
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                // Nothing can run without a runtime; `ensure_running` sees the
+                // closed channel and respawns on the next submit.
+                Err(_) => return,
+            };
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                while let Some(job) = rx.recv().await {
+                    run_job(job).await;
+                }
+            });
+        })
+        .map_err(|err| {
+            CodeModeError::RuntimeInit(format!("failed to spawn QuickJS worker thread: {err}"))
+        })?;
+    Ok(WorkerState { tx, handle })
+}
+
+/// Runs one queued job on the worker: arms the timeout watchdog, executes the
+/// snippet in a fresh QuickJS runtime/context, and replies on the job's
+/// oneshot channel.
+///
+/// If the caller abandons the run (drops its receive future) the job is
+/// cancelled promptly instead of occupying the worker until its own timeout;
+/// a job that was still queued when abandoned is skipped entirely.
+async fn run_job(job: SandboxJob) {
+    let SandboxJob {
+        code,
+        config,
+        policy,
+        registry,
+        host_tools,
+        mcp_bridge,
+        state,
+        mut reply,
+    } = job;
+    let outcome = if reply.is_closed() {
+        Err(CodeModeError::Cancelled)
+    } else {
+        // Watchdog: cancels in-flight host futures immediately on timeout or
+        // external cancel. It runs as a local task on this worker's runtime; the
+        // guard stops it when the job ends (also on panic).
+        let watcher_done = CancellationToken::new();
+        let _watcher = WatcherGuard {
+            done: watcher_done.clone(),
+            handle: Some(tokio::task::spawn_local(watch_limits(
+                Arc::clone(&state),
+                watcher_done,
+            ))),
+        };
+
+        let mut run = Box::pin(run_quickjs_async(
+            code,
+            config,
+            policy,
+            registry,
+            host_tools,
+            mcp_bridge,
+            Arc::clone(&state),
+        ));
+        let mut abandoned = false;
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut run => break res,
+                _ = reply.closed(), if !abandoned => {
+                    abandoned = true;
+                    state.cancelled.store(true, Ordering::Release);
+                    state.exec_cancel.cancel();
+                }
+            }
+        }
+    };
+    let _ = reply.send(outcome);
+}
+
+/// Aborts a per-job watchdog task on drop (job end, panic, or abandonment).
+struct WatcherGuard {
+    done: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.done.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Timeout/cancel watchdog for one run: flags the terminal state and cancels
+/// in-flight host futures immediately on timeout or external cancellation.
+async fn watch_limits(state: Arc<ExecState>, done: CancellationToken) {
+    loop {
+        let wait = state.clock.remaining().unwrap_or(PAUSED_CLOCK_POLL);
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {
+                if state.clock.expired() {
+                    state.timed_out.store(true, Ordering::Release);
+                    state.exec_cancel.cancel();
+                    break;
+                }
+            }
+            () = state.external_cancel.cancelled() => {
+                state.cancelled.store(true, Ordering::Release);
+                state.exec_cancel.cancel();
+                break;
+            }
+            () = done.cancelled() => break,
+        }
+    }
+}
+
 /// Executes a pre-flight-validated JavaScript snippet inside a brand-new, ephemeral
-/// QuickJS-NG `AsyncRuntime` / `AsyncContext` on a dedicated worker thread.
+/// QuickJS-NG `AsyncRuntime` / `AsyncContext`, dispatched to the engine's long-lived
+/// sandbox worker thread.
 pub(crate) async fn execute_in_sandbox(
     params: SandboxRunParams,
+    worker: &SandboxWorker,
 ) -> Result<SandboxRunOutput, CodeModeError> {
     let SandboxRunParams {
         code,
@@ -302,91 +542,21 @@ pub(crate) async fn execute_in_sandbox(
         metrics: Arc::clone(&metrics),
     });
 
-    // Background watcher cancels in-flight host futures immediately on timeout or external cancel.
-    let watcher_state = Arc::clone(&state);
-    let watcher_done = CancellationToken::new();
-    let watcher_done_child = watcher_done.clone();
-    let watcher = tokio::spawn(async move {
-        loop {
-            let wait = watcher_state.clock.remaining().unwrap_or(PAUSED_CLOCK_POLL);
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {
-                    if watcher_state.clock.expired() {
-                        watcher_state.timed_out.store(true, Ordering::Release);
-                        watcher_state.exec_cancel.cancel();
-                        break;
-                    }
-                }
-                () = watcher_state.external_cancel.cancelled() => {
-                    watcher_state.cancelled.store(true, Ordering::Release);
-                    watcher_state.exec_cancel.cancel();
-                    break;
-                }
-                () = watcher_done_child.cancelled() => break,
-            }
-        }
-    });
-
-    let (tx, rx) = oneshot::channel();
-    let thread_state = Arc::clone(&state);
-
-    let spawn_res = std::thread::Builder::new()
-        .name("workbee-qjs".to_string())
-        .stack_size(4 * 1024 * 1024)
-        .spawn(move || {
-            let outcome = run_sandbox_thread(
-                code,
-                config,
-                policy,
-                registry,
-                host_tools,
-                mcp_bridge,
-                thread_state,
-            );
-            let _ = tx.send(outcome);
-        });
-
-    if let Err(err) = spawn_res {
-        watcher_done.cancel();
-        watcher.abort();
-        return Err(CodeModeError::RuntimeInit(format!(
-            "failed to spawn QuickJS worker thread: {err}"
-        )));
-    }
-
-    let outcome = rx.await.map_err(|_| {
-        CodeModeError::RuntimeInit("QuickJS worker thread terminated unexpectedly".to_string())
+    let (reply_tx, reply_rx) = oneshot::channel();
+    worker.submit(SandboxJob {
+        code,
+        config,
+        policy,
+        registry,
+        host_tools,
+        mcp_bridge,
+        state,
+        reply: reply_tx,
     })?;
 
-    watcher_done.cancel();
-    let _ = watcher.await;
-
-    outcome
-}
-
-fn run_sandbox_thread(
-    code: String,
-    config: SandboxConfig,
-    policy: Arc<PolicyEngine>,
-    registry: ToolRegistry,
-    host_tools: Arc<dyn HostTools>,
-    mcp_bridge: Arc<McpBridge>,
-    state: Arc<ExecState>,
-) -> Result<SandboxRunOutput, CodeModeError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| {
-            CodeModeError::RuntimeInit(format!("failed to create local async runtime: {err}"))
-        })?;
-
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async move {
-        run_quickjs_async(
-            code, config, policy, registry, host_tools, mcp_bridge, state,
-        )
-        .await
-    })
+    reply_rx.await.map_err(|_| {
+        CodeModeError::RuntimeInit("sandbox worker terminated unexpectedly".to_string())
+    })?
 }
 
 async fn run_quickjs_async(
@@ -408,6 +578,12 @@ async fn run_quickjs_async(
     qjs_rt
         .set_interrupt_handler(Some(Box::new(move || {
             if int_state.host_call_exceeded.load(Ordering::Acquire) {
+                return true;
+            }
+            // Also covers caller abandonment (the execute_code future was
+            // dropped): abort promptly instead of spinning until the clock ends.
+            if int_state.cancelled.load(Ordering::Acquire) {
+                int_state.exec_cancel.cancel();
                 return true;
             }
             if int_state.external_cancel.is_cancelled() {

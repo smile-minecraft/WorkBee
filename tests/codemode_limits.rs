@@ -31,6 +31,8 @@ use workbee_core::{
 #[derive(Debug, Default)]
 struct MockHostTools {
     calls: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
     read_delay: Duration,
 }
 
@@ -39,11 +41,35 @@ impl MockHostTools {
         Self {
             calls: AtomicUsize::new(0),
             read_delay,
+            ..Self::default()
         }
     }
 
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    /// High-water mark of simultaneously in-flight `read_file` calls.
+    fn peak_in_flight(&self) -> usize {
+        self.peak_in_flight.load(Ordering::SeqCst)
+    }
+}
+
+/// Marks one `read_file` call in flight for its whole lifetime (incl. across
+/// the artificial delay), so tests can prove host calls overlap.
+struct InFlightGuard<'a>(&'a MockHostTools);
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(host: &'a MockHostTools) -> Self {
+        let current = host.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        host.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+        Self(host)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -51,6 +77,7 @@ impl HostTools for MockHostTools {
     fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
         let delay = self.read_delay;
         Box::pin(async move {
+            let _in_flight = InFlightGuard::enter(self);
             self.calls.fetch_add(1, Ordering::SeqCst);
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -663,6 +690,108 @@ async fn sandbox_enforces_16mb_memory_limit_and_records_oom_kill() {
         "expected MemoryLimitExceeded, got {err:?}"
     );
     assert_eq!(engine.metrics().sandbox_oom_kills, 1);
+}
+
+#[tokio::test]
+async fn sandbox_promise_all_runs_host_calls_concurrently_not_serialized() {
+    let ws = tempdir().expect("ws");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(ws.path().join("src").join(name), "x").expect("write fixture");
+    }
+    let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
+    let delay = Duration::from_millis(250);
+    let host_impl = Arc::new(MockHostTools::with_delay(delay));
+    let host: Arc<dyn HostTools> = host_impl.clone();
+    let engine = CodeModeEngine::new(policy, host, Arc::new(McpBridge::empty()));
+
+    let started = Instant::now();
+    let response = engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"
+                    const results = await Promise.all([
+                        tools.readFile({ path: "src/a.txt" }),
+                        tools.readFile({ path: "src/b.txt" }),
+                        tools.readFile({ path: "src/c.txt" }),
+                        tools.readFile({ path: "src/d.txt" }),
+                    ]);
+                    return results.map((r) => r.path);
+                "#
+                .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("promise.all run");
+    let elapsed = started.elapsed();
+
+    assert_eq!(host_impl.call_count(), 4, "all four host calls must run");
+    assert_eq!(response.host_calls, 4);
+    assert!(
+        host_impl.peak_in_flight() >= 3,
+        "host calls must overlap in flight (peak = {}), not queue behind a lock",
+        host_impl.peak_in_flight()
+    );
+    assert!(
+        elapsed < delay * 2,
+        "4 concurrent {delay:?} host calls must finish in ~{delay:?}, not {:?} (serialized): {elapsed:?}",
+        delay * 4
+    );
+
+    let ExecuteCodeOutput::Inline(text) = response.output else {
+        panic!("expected inline output");
+    };
+    let parsed: Value = serde_json::from_str(&text).expect("parse json");
+    assert_eq!(
+        parsed,
+        json!(["src/a.txt", "src/b.txt", "src/c.txt", "src/d.txt"]),
+        "Promise.all must preserve result order"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_repeated_runs_do_not_accumulate_memory_on_the_worker() {
+    let ws = tempdir().expect("ws");
+    let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
+    let host = Arc::new(MockHostTools::default());
+    let engine = CodeModeEngine::new(policy, host, Arc::new(McpBridge::empty()));
+
+    // Each run allocates ~40 MiB (comfortably under the 64 MiB cap) and drops it
+    // with its ephemeral runtime. If allocations leaked across runs on the reused
+    // worker thread, the second iteration alone would exceed the cap and OOM.
+    let expected_sizes = "8388608,8388608,8388608,8388608,8388608";
+    for iteration in 0..30 {
+        let response = engine
+            .execute_code(
+                &ExecuteCodeRequest {
+                    code: r#"
+                        const chunks = [];
+                        for (let k = 0; k < 5; k++) {
+                            chunks.push("x".repeat(8 * 1024 * 1024));
+                        }
+                        return chunks.map((c) => c.length).join(",");
+                    "#
+                    .to_string(),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("iteration {iteration}: {err:?}"));
+        assert_eq!(
+            response.output,
+            ExecuteCodeOutput::Inline(expected_sizes.to_string()),
+            "iteration {iteration}"
+        );
+    }
+    assert_eq!(
+        engine.metrics().sandbox_oom_kills,
+        0,
+        "no run may OOM across 30 reused-worker iterations"
+    );
+    assert_eq!(engine.metrics().host_calls_total, 0);
 }
 
 #[tokio::test]
