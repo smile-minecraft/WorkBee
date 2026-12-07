@@ -532,10 +532,11 @@ impl LlmConfig {
             .unwrap_or_else(|| ApiKeySource::Env {
                 name: ENV_WORKBEE_LLM_API_KEY.to_string(),
             });
-        let pricing = over
-            .and_then(|o| o.pricing)
-            .or(self.pricing)
-            .or_else(|| self.builtin_pricing.then(|| builtin_pricing(&model)).flatten());
+        let pricing = over.and_then(|o| o.pricing).or(self.pricing).or_else(|| {
+            self.builtin_pricing
+                .then(|| builtin_pricing(&model))
+                .flatten()
+        });
         Some(ResolvedLlmEndpoint {
             protocol: self.protocol_for(profile),
             base_url,

@@ -1342,6 +1342,8 @@ mod tests {
             repo_root: None,
             prompt_preview: None,
             model: None,
+            batch_id: None,
+            cost_usd: None,
         };
         let frame = EventFrame::new(Event::SessionUpdate(Box::new(status)));
         let line = serde_json::to_string(&frame).expect("serialize event");

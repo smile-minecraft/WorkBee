@@ -112,6 +112,27 @@ pub enum BudgetBreach {
     },
 }
 
+impl std::fmt::Display for BudgetBreach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session { spent_usd, cap_usd } => {
+                write!(f, "session spent ${spent_usd:.4} of ${cap_usd:.4}")
+            }
+            Self::Batch {
+                batch_id,
+                spent_usd,
+                cap_usd,
+            } => write!(f, "batch {batch_id} spent ${spent_usd:.4} of ${cap_usd:.4}"),
+            Self::Daily { spent_usd, cap_usd } => {
+                write!(f, "today spent ${spent_usd:.4} of ${cap_usd:.4}")
+            }
+            Self::DailyTokens { spent, cap } => {
+                write!(f, "today spent {spent} of {cap} tokens")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
     tokens: u64,
@@ -127,7 +148,7 @@ impl Tally {
 
 #[derive(Debug)]
 struct SessionSpend {
-        batch_id: Option<String>,
+    batch_id: Option<String>,
     tally: Tally,
 }
 
@@ -202,7 +223,11 @@ impl CostLedger {
     ///
     /// Telemetry only records finished sessions, so the seeded total lands in both the live and
     /// the finished counters: a restarted daemon keeps enforcing the budget it had before.
-    pub fn seed_from_telemetry(files: &[PathBuf], caps: CostCaps, token_budget: Option<u64>) -> Self {
+    pub fn seed_from_telemetry(
+        files: &[PathBuf],
+        caps: CostCaps,
+        token_budget: Option<u64>,
+    ) -> Self {
         use std::io::BufRead;
 
         let ledger = Self::new(caps, token_budget);
@@ -312,7 +337,7 @@ impl CostLedger {
             .batches
             .iter()
             .map(|(batch_id, entry)| BatchSpend {
-        batch_id: batch_id.clone(),
+                batch_id: batch_id.clone(),
                 sessions: entry.sessions,
                 running: entry.running,
                 tokens: entry.tally.tokens,
@@ -354,7 +379,12 @@ impl CostLedger {
         let tokens = usage.input.saturating_add(usage.output);
         let usd = pricing
             .map(|pricing| {
-                pricing.estimate_usd(usage.input, usage.cache_read, usage.cache_write, usage.output)
+                pricing.estimate_usd(
+                    usage.input,
+                    usage.cache_read,
+                    usage.cache_write,
+                    usage.output,
+                )
             })
             .unwrap_or(0.0);
         let mut state = self.state();
@@ -365,7 +395,7 @@ impl CostLedger {
             .sessions
             .entry(session_id.to_string())
             .or_insert_with(|| SessionSpend {
-        batch_id: batch_id.map(str::to_string),
+                batch_id: batch_id.map(str::to_string),
                 tally: Tally::default(),
             });
         if entry.batch_id.is_none() {
@@ -391,6 +421,7 @@ impl CostLedger {
         let mut state = self.state();
         state.roll();
         let entry = state.sessions.remove(session_id);
+        state.breached.remove(session_id);
         let recorded = entry.as_ref().map(|entry| entry.tally).unwrap_or_default();
         let delta_tokens = tokens.saturating_sub(recorded.tokens);
         let delta_usd = (usd - recorded.usd).max(0.0);
@@ -517,10 +548,11 @@ mod tests {
         let ledger = CostLedger::default();
         ledger.settle("mock", 400, 0.0);
         assert_eq!(ledger.daily_tokens(), 400);
-        // Admission now knows one finished session averaging 400 tokens.
-        assert_eq!(ledger.admit(1_000, 1), Admission::Admit);
+        // Admission now knows one finished session averaging 400 tokens: a single bee reserves
+        // 800 (running one + the new one), which still fits, while two running bees do not.
+        assert_eq!(ledger.admit(1_000, 0), Admission::Admit);
         assert_eq!(
-            ledger.admit(1_000, 2),
+            ledger.admit(1_000, 1),
             Admission::Refuse {
                 used: 400,
                 reserved: 800

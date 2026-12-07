@@ -239,18 +239,29 @@ pub fn ps(all: bool, json: bool) -> ExitCode {
         Err(err) => return fail(format!("configuration error: {err}")),
     };
     let listed = block_on(async {
-        match connect_existing(&context).await? {
-            Some(client) => client
-                .list_sessions(ListSessionsParams {
-                    include_finished: all,
-                })
-                .await
-                .map(|list| Some(list.sessions)),
+        let outcome: Result<
+            Option<(
+                Vec<SessionStatus>,
+                workbee_broker::protocol::BrokerInfoResult,
+            )>,
+            BrokerError,
+        > = match connect_existing(&context).await? {
+            Some(client) => {
+                let sessions = client
+                    .list_sessions(ListSessionsParams {
+                        include_finished: all,
+                    })
+                    .await?
+                    .sessions;
+                let info = client.broker_info().await?;
+                Ok(Some((sessions, info)))
+            }
             None => Ok(None),
-        }
+        };
+        outcome
     });
-    let sessions = match listed {
-        Ok(Ok(Some(sessions))) => sessions,
+    let (sessions, info) = match listed {
+        Ok(Ok(Some(listed))) => listed,
         Ok(Ok(None)) => {
             if json {
                 return print_json(&Vec::<SessionStatus>::new());
@@ -266,31 +277,38 @@ pub fn ps(all: bool, json: bool) -> ExitCode {
     }
     if sessions.is_empty() {
         println!("no {}bees", if all { "" } else { "active " });
-        return ExitCode::SUCCESS;
-    }
-    println!(
-        "{:<30} {:<9} {:<8} {:>7} {:>7}  {:<18} {:<14} PROMPT",
-        "SESSION", "STATE", "PROFILE", "STEPS", "AGE", "CALLER", "WORK"
-    );
-    for session in &sessions {
+    } else {
         println!(
-            "{:<30} {:<9} {:<8} {:>7} {:>7}  {:<18} {:<14} {}",
-            session.session_id,
-            crate::status::state_label(session),
-            profile_name(session.profile),
-            crate::status::steps_progress(session.steps, session.max_steps),
-            crate::status::human_duration(session.elapsed_ms),
-            clip(
-                &session
-                    .caller
-                    .as_ref()
-                    .map(|caller| caller.display_name())
-                    .unwrap_or_else(|| "-".to_string()),
-                18
-            ),
-            clip(session.work_id.as_deref().unwrap_or("-"), 14),
-            clip(session.prompt_preview.as_deref().unwrap_or(""), 60),
+            "{:<30} {:<9} {:<8} {:>7} {:>7} {:>10}  {:<18} {:<14} PROMPT",
+            "SESSION", "STATE", "PROFILE", "STEPS", "AGE", "COST", "CALLER", "WORK"
         );
+        for session in &sessions {
+            println!(
+                "{:<30} {:<9} {:<8} {:>7} {:>7} {:>10}  {:<18} {:<14} {}",
+                session.session_id,
+                crate::status::state_label(session),
+                profile_name(session.profile),
+                crate::status::steps_progress(session.steps, session.max_steps),
+                crate::status::human_duration(session.elapsed_ms),
+                session
+                    .cost_usd
+                    .map(crate::status::human_usd)
+                    .unwrap_or_else(|| "-".to_string()),
+                clip(
+                    &session
+                        .caller
+                        .as_ref()
+                        .map(|caller| caller.display_name())
+                        .unwrap_or_else(|| "-".to_string()),
+                    18
+                ),
+                clip(session.work_id.as_deref().unwrap_or("-"), 14),
+                clip(session.prompt_preview.as_deref().unwrap_or(""), 60),
+            );
+        }
+    }
+    for line in crate::status::fleet_lines(&info) {
+        println!("{line}");
     }
     ExitCode::SUCCESS
 }
@@ -306,7 +324,14 @@ pub fn clip(text: &str, max: usize) -> String {
 }
 
 /// Runs `workbee cancel`.
-pub fn cancel(session_ids: Vec<String>, cleanup_worktrees: bool) -> ExitCode {
+pub fn cancel(
+    session_ids: Vec<String>,
+    batch_ids: Vec<String>,
+    cleanup_worktrees: bool,
+) -> ExitCode {
+    if session_ids.is_empty() && batch_ids.is_empty() {
+        return fail("nothing to cancel: pass session ids or --batch <id>".to_string());
+    }
     let context = match RuntimeContext::load(None) {
         Ok(context) => context,
         Err(err) => return fail(format!("configuration error: {err}")),
@@ -318,6 +343,7 @@ pub fn cancel(session_ids: Vec<String>, cleanup_worktrees: bool) -> ExitCode {
         client
             .cancel_session(CancelSessionParams {
                 session_ids,
+                batch_ids,
                 cleanup_worktrees,
             })
             .await

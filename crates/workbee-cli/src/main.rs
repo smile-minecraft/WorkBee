@@ -234,8 +234,10 @@ enum Commands {
     /// Cancel running bees.
     Cancel {
         /// Session ids (`sess_...`).
-        #[arg(required = true)]
         session_ids: Vec<String>,
+        /// Batch ids whose live sessions are all cancelled.
+        #[arg(long = "batch")]
+        batch_ids: Vec<String>,
         /// Also remove their worktrees.
         #[arg(long)]
         cleanup: bool,
@@ -468,8 +470,9 @@ fn main() -> ExitCode {
         }),
         Some(Commands::Cancel {
             session_ids,
+            batch_ids,
             cleanup,
-        }) => ops::cancel(session_ids, cleanup),
+        }) => ops::cancel(session_ids, batch_ids, cleanup),
         Some(Commands::Logs { lines, follow }) => ops::logs(lines, follow),
         Some(Commands::Broker { action }) => ops::broker(match action {
             BrokerCommand::Status { json } => ops::BrokerAction::Status { json },

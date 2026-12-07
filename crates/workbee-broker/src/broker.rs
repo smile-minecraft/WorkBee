@@ -667,8 +667,7 @@ impl Broker {
                 .values()
                 .filter(|entry| !entry.record.is_finished())
                 .count();
-            if let Admission::Refuse { used, reserved } = self.cost().admit(budget, running)
-            {
+            if let Admission::Refuse { used, reserved } = self.cost().admit(budget, running) {
                 return Err(BrokerError::BudgetExhausted {
                     used,
                     reserved,
@@ -1124,14 +1123,31 @@ impl Broker {
         &self,
         params: CancelSessionParams,
     ) -> Result<CancelSessionResult, BrokerError> {
-        if params.session_ids.is_empty() {
+        let mut session_ids = params.session_ids;
+        if !params.batch_ids.is_empty() {
+            let sessions = self.sessions();
+            for entry in sessions.values() {
+                if entry.record.is_finished() {
+                    continue;
+                }
+                let in_batch = entry
+                    .record
+                    .batch_id
+                    .as_deref()
+                    .is_some_and(|batch| params.batch_ids.iter().any(|wanted| wanted == batch));
+                if in_batch && !session_ids.contains(&entry.record.session_id) {
+                    session_ids.push(entry.record.session_id.clone());
+                }
+            }
+        }
+        if session_ids.is_empty() {
             return Err(BrokerError::InvalidRequest(
-                "sessionIds must contain at least one id".to_string(),
+                "sessionIds or batchIds must match at least one live session".to_string(),
             ));
         }
 
-        let mut cancellations = Vec::with_capacity(params.session_ids.len());
-        for session_id in params.session_ids {
+        let mut cancellations = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
             cancellations.push(self.cancel_one(&session_id, params.cleanup_worktrees).await);
         }
         Ok(CancelSessionResult { cancellations })
@@ -1699,6 +1715,20 @@ mod tests {
             .expect("spawn session")
     }
 
+    async fn spawn_in_batch(
+        client: &mut BrokerClient,
+        prompt: &str,
+        cwd: &Path,
+        batch_id: &str,
+    ) -> SpawnSessionResult {
+        let mut task = spawn_task(prompt, cwd, None);
+        task.batch_id = Some(batch_id.to_string());
+        client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn session")
+    }
+
     async fn next_session_update(client: &mut BrokerClient) -> SessionStatus {
         let frame = timeout(Duration::from_secs(5), client.next_event())
             .await
@@ -1821,6 +1851,61 @@ mod tests {
         assert!(cancelled.cancellations[0].cancelled);
         assert_eq!(cancelled.cancellations[0].state, SessionState::Finished);
 
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_by_batch_stops_every_live_session_in_it() {
+        let mut test = TestBroker::start().await;
+        let cwd = Path::new("/repo");
+        let first = spawn_in_batch(&mut test.client, "hold", cwd, "batch_test").await;
+        let second = spawn_in_batch(&mut test.client, "hold", cwd, "batch_test").await;
+        let other = spawn(&mut test.client, "hold", cwd, None).await;
+        assert_eq!(first.batch_id.as_deref(), Some("batch_test"));
+
+        let cancelled = test
+            .client
+            .cancel_session(CancelSessionParams {
+                session_ids: Vec::new(),
+                batch_ids: vec!["batch_test".to_string()],
+                cleanup_worktrees: false,
+            })
+            .await
+            .expect("cancel batch");
+        let ids: Vec<&str> = cancelled
+            .cancellations
+            .iter()
+            .map(|outcome| outcome.session_id.as_str())
+            .collect();
+        assert!(ids.contains(&first.session_id.as_str()));
+        assert!(ids.contains(&second.session_id.as_str()));
+        assert!(!ids.contains(&other.session_id.as_str()));
+        assert!(
+            cancelled
+                .cancellations
+                .iter()
+                .all(|outcome| outcome.cancelled)
+        );
+
+        let live = test
+            .client
+            .list_sessions(ListSessionsParams {
+                include_finished: false,
+            })
+            .await
+            .expect("list sessions")
+            .sessions;
+        assert_eq!(live.len(), 1, "only the other batch stays live");
+        assert_eq!(live[0].session_id, other.session_id);
+
+        test.client
+            .cancel_session(CancelSessionParams {
+                session_ids: vec![other.session_id],
+                batch_ids: Vec::new(),
+                cleanup_worktrees: false,
+            })
+            .await
+            .expect("cancel the remaining session");
         test.stop().await;
     }
 
@@ -2325,12 +2410,12 @@ mod tests {
 
     #[test]
     fn running_bees_are_charged_todays_average_before_another_is_admitted() {
-        let mut usage = DailyUsage::today();
+        let usage = CostLedger::new(CostCaps::default(), Some(1_000));
         // Nothing finished yet: no estimate, so the first wave is admitted on the total alone.
         assert_eq!(usage.admit(1_000, 20), Admission::Admit);
 
-        usage.record(100);
-        usage.record(300);
+        usage.settle("sess_1", 100, 0.0);
+        usage.settle("sess_2", 300, 0.0);
         // used 400, average 200: 2 running + this one reserve 600 -> exactly 1_000 fits.
         assert_eq!(usage.admit(1_000, 2), Admission::Admit);
         // A third running bee would push the estimate past the budget.
@@ -2341,7 +2426,7 @@ mod tests {
                 reserved: 800
             }
         );
-        usage.record(600);
+        usage.settle("sess_3", 600, 0.0);
         assert_eq!(
             usage.admit(1_000, 0),
             Admission::Refuse {

@@ -518,6 +518,7 @@ impl ConnectionState {
         let result = client
             .cancel_session(CancelSessionParams {
                 session_ids: vec![broker_session.to_string()],
+                batch_ids: Vec::new(),
                 cleanup_worktrees: false,
             })
             .await?;
@@ -546,6 +547,7 @@ impl ConnectionState {
         let result = client
             .cancel_session(CancelSessionParams {
                 session_ids: sessions,
+                batch_ids: Vec::new(),
                 cleanup_worktrees: false,
             })
             .await?;

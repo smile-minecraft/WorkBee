@@ -492,6 +492,8 @@ impl Harness {
             worktree_path: None,
             branch_name: None,
             base_commit: None,
+            batch_id: None,
+            cost: Arc::new(workbee_broker::cost::CostLedger::default()),
             cancel,
         }
     }
@@ -2569,13 +2571,13 @@ async fn a_rate_limited_bee_releases_the_io_slot_while_waiting() {
     let probe = server.clone_for_probe();
     wait_for_requests(&probe, 1).await;
 
-    // While bee A backs off on Retry-After, bee B must get the only I/O slot and finish.
+    // While bee A backs off on Retry-After, bee B (another model, so another AIMD bucket) must
+    // get the only I/O slot and finish.
+    let mut task_b = harness.task("sess_retry_b", CancellationToken::new());
+    task_b.model = Some("mock-model-b".to_string());
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        runner.run(
-            harness.task("sess_retry_b", CancellationToken::new()),
-            Arc::new(SessionMeter::new()),
-        ),
+        runner.run(task_b, Arc::new(SessionMeter::new())),
     )
     .await
     .expect("bee B must not wait out bee A's Retry-After")
@@ -4201,6 +4203,81 @@ async fn overlapping_rereads_are_hinted_then_blocked_across_turns() {
         "the 4th overlapping read must be blocked: {}",
         outputs[3]
     );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_over_its_usd_budget_wraps_up_then_is_cancelled_after_grace() {
+    let mut harness = Harness::new(TranscriptsMode::Off);
+    harness.workbee.limits.session_usd_budget = Some(0.001);
+    let code = json!({"code": "return 1;"});
+    let server = MockLlmServer::start(vec![
+        // 10k input tokens at $100/Mtok is $1, far past the $0.001 session ceiling; the tool
+        // call keeps the loop going so the wrap-up turn actually happens.
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &code,
+            "",
+            usage(10_000, 0, 0, 100),
+        )),
+        // The summary turn hangs past the grace, so the session is cancelled mid-request.
+        MockResponse::SlowChunks(
+            text_chunks("budget summary", usage(10, 0, 0, 1)),
+            Duration::from_secs(5),
+        ),
+    ])
+    .await;
+
+    let (events, _rx) = broadcast::channel(64);
+    let mut llm = LlmClientConfig::new(server.base_url(), "mock-model");
+    llm.pricing = Some(workbee_core::llm_config::LlmPricing {
+        input_per_mtok: 100.0,
+        output_per_mtok: 100.0,
+        cache_read_per_mtok: None,
+        cache_write_per_mtok: None,
+    });
+    let config = AgentLoopConfig::new(harness.workbee.clone(), harness.layout.clone())
+        .with_llm(llm)
+        .with_budget_grace(Duration::from_millis(150));
+    let runner = Arc::new(AgentLoopRunner::new(
+        config,
+        test_scheduler(4),
+        Arc::new(ReadCache::new(8 * 1024 * 1024)),
+        events,
+    ));
+
+    let mut task = harness.task("sess_budget", CancellationToken::new());
+    task.batch_id = Some("batch_budget".to_string());
+    let ledger = Arc::new(workbee_broker::cost::CostLedger::new(
+        workbee_broker::cost::CostCaps::from_limits(&harness.workbee.limits),
+        harness.workbee.limits.daily_token_budget,
+    ));
+    task.cost = Arc::clone(&ledger);
+    let meter = Arc::new(SessionMeter::new());
+    let outcome = runner
+        .run(task, Arc::clone(&meter))
+        .await
+        .expect("session runs");
+
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "the summary turn is the second request");
+    let summary = requests[1]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .any(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("spending ceiling"))
+        });
+    assert!(
+        summary,
+        "the second request must be the budget summary turn"
+    );
+    assert!(ledger.session_usd("sess_budget") > 0.0);
+    assert!(meter.cost_usd() > 0.0);
 
     server.stop().await;
 }
