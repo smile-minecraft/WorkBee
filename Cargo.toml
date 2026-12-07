@@ -67,6 +67,7 @@ tracing = "0.1"
 
 # Testing
 tempfile = "3.27"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
