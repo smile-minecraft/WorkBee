@@ -453,7 +453,7 @@ async fn twenty_concurrent_clients_start_exactly_one_broker() {
     );
 
     // The clients must all have hit the same daemon.
-    let mut client = BrokerClient::connect(&swarm.runtime)
+    let client = BrokerClient::connect(&swarm.runtime)
         .await
         .expect("broker must still be reachable");
     let info = client.broker_info().await.expect("broker info");
@@ -531,12 +531,66 @@ async fn the_exec_pool_never_grants_more_than_the_configured_ceiling() {
     assert_eq!(status.available, ceiling);
 
     // The same numbers must be visible over IPC, since that is what `bee_broker_info` reports.
-    let mut client = BrokerClient::connect(&swarm.runtime)
+    let client = BrokerClient::connect(&swarm.runtime)
         .await
         .expect("broker must be reachable");
     let info = client.broker_info().await.expect("broker info");
     assert_eq!(info.queue.exec.limit, ceiling);
     assert_eq!(info.queue.io.limit, 20);
+
+    swarm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_connection_serves_a_cancel_while_a_status_wait_is_pending() {
+    // The control API is one socket per client: a blocking `get_status(wait: true)` must not
+    // starve the cancel that is supposed to settle it.
+    let swarm = Swarm::prepare();
+    let canonical = std::fs::canonicalize(swarm.workspace()).expect("canonical workspace");
+    let client = swarm
+        .launcher()
+        .connect_or_spawn()
+        .await
+        .expect("broker must start");
+    let held = client
+        .spawn_session(SpawnSessionParams {
+            task: spawn_task(&canonical, "hold"),
+        })
+        .await
+        .expect("spawn held session")
+        .session_id;
+
+    let waiting = client.get_status(GetStatusParams {
+        session_ids: vec![held.clone()],
+        wait: true,
+        wait_mode: WaitMode::All,
+        wait_timeout_secs: Some(STEP.as_secs()),
+    });
+    tokio::pin!(waiting);
+    assert!(
+        timeout(Duration::from_millis(150), &mut waiting)
+            .await
+            .is_err(),
+        "the held session must keep the status request pending"
+    );
+
+    let cancelled = timeout(
+        Duration::from_secs(10),
+        client.cancel_session(CancelSessionParams {
+            session_ids: vec![held],
+            cleanup_worktrees: false,
+        }),
+    )
+    .await
+    .expect("cancel must not queue behind the status wait")
+    .expect("cancel session");
+    assert!(cancelled.cancellations[0].cancelled);
+
+    let settled = timeout(STEP, waiting)
+        .await
+        .expect("the status wait must settle after the cancel")
+        .expect("status");
+    assert_eq!(settled.sessions[0].state, SessionState::Finished);
 
     swarm.stop().await;
 }
@@ -550,7 +604,7 @@ async fn acp_and_mcp_share_one_broker_without_interfering() {
     let canonical = std::fs::canonicalize(swarm.workspace()).expect("canonical workspace");
 
     // The "MCP side" is the same broker control API `bee_spawn` / `bee_cancel` are built on.
-    let mut control = swarm
+    let control = swarm
         .launcher()
         .connect_or_spawn()
         .await

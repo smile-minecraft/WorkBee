@@ -510,7 +510,7 @@ impl ConnectionState {
         &self,
         broker_session: &str,
     ) -> Result<Vec<String>, AcpError> {
-        let mut client = match self.connect().await {
+        let client = match self.connect().await {
             Ok(client) => client,
             Err(AcpError::Broker(BrokerError::NotRunning)) => return Ok(Vec::new()),
             Err(err) => return Err(err),
@@ -538,7 +538,7 @@ impl ConnectionState {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = match self.connect().await {
+        let client = match self.connect().await {
             Ok(client) => client,
             Err(AcpError::Broker(BrokerError::NotRunning)) => return Ok(Vec::new()),
             Err(err) => return Err(err),

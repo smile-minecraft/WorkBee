@@ -208,12 +208,23 @@ impl RamGate {
     }
 
     /// Drives the periodic monitor until `interval` ticks forever (callers abort the task).
+    ///
+    /// The `sysinfo` refresh walks the host's memory tables synchronously and its handle sits
+    /// behind a std mutex, so it runs on the blocking pool: a Tokio worker thread never stalls
+    /// (or holds a synchronous lock) while the host is sampled.
     pub async fn monitor_loop(self: Arc<Self>, interval: Duration) {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            self.refresh();
+            let gate = Arc::clone(&self);
+            if tokio::task::spawn_blocking(move || gate.refresh())
+                .await
+                .is_err()
+            {
+                // The blocking pool is gone (runtime shutting down): stop monitoring.
+                return;
+            }
         }
     }
 }
@@ -582,6 +593,48 @@ mod tests {
         })
         .await;
         assert!(throttled.is_ok(), "monitor loop must observe low RAM");
+        monitor.abort();
+    }
+
+    /// A probe that blocks the calling thread, like a real `sysinfo` refresh under load.
+    #[derive(Debug, Default)]
+    struct BlockingProbe {
+        calls: AtomicUsize,
+        hold: Duration,
+    }
+
+    impl MemoryProbe for BlockingProbe {
+        fn free_ratio(&self) -> Option<f64> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.hold);
+            Some(0.9)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn monitor_loop_keeps_the_blocking_probe_off_the_async_thread() {
+        let hold = Duration::from_millis(200);
+        let probe = Arc::new(BlockingProbe {
+            calls: AtomicUsize::new(0),
+            hold,
+        });
+        let gate = Arc::new(RamGate::new(probe.clone(), 0.2));
+        let monitor = tokio::spawn(Arc::clone(&gate).monitor_loop(Duration::from_millis(1)));
+
+        // The probe is now sleeping on the blocking pool. If it ran inline on the single
+        // async worker, this timer could only fire after the sleep finished.
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            1,
+            "the monitor must have sampled the probe"
+        );
+        assert!(
+            elapsed < hold,
+            "the async thread was blocked by the probe for {elapsed:?}"
+        );
         monitor.abort();
     }
 }

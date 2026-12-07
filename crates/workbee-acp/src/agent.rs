@@ -533,7 +533,7 @@ async fn stream_turn(
     connection: &ConnectionTo<Client>,
     cancel: &RequestCancellation,
 ) -> Result<SessionStatus, AcpError> {
-    let mut events = state.connect().await?;
+    let events = state.connect().await?;
     events
         .subscribe_events(SubscribeEventsParams {
             session_ids: vec![broker_session.to_string()],

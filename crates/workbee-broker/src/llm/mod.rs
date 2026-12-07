@@ -751,6 +751,25 @@ pub(crate) fn slice_is_empty<T>(slice: &&[T]) -> bool {
     slice.is_empty()
 }
 
+/// Builds a pooled HTTP client that every session of one broker process can share.
+///
+/// A `reqwest::Client` is a handle over one connection pool, so cloning it is cheap and every
+/// clone reuses the same keep-alive connections. Building one client per session (or per turn)
+/// would discard the pool each time and pay a fresh TCP/TLS handshake for the next request.
+///
+/// TCP keepalive keeps idle pooled connections alive through NAT timeouts, and the pool idle
+/// timeout reaps them before a peer does.
+pub(crate) fn pooled_http_client(connect_timeout: Duration) -> Result<reqwest::Client, LlmError> {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
+        .connect_timeout(connect_timeout)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .build()
+        .map_err(|err| LlmError::Transport(err.to_string()))
+}
+
 /// Client that streams completions from one endpoint.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
@@ -766,17 +785,24 @@ impl LlmClient {
         Self::with_api_key_provider(config, keys)
     }
 
-    /// Builds a client with an explicit [`ApiKeyProvider`].
+    /// Builds a client with an explicit [`ApiKeyProvider`] and its own HTTP pool.
     pub fn with_api_key_provider(
         config: LlmClientConfig,
         keys: Arc<dyn ApiKeyProvider>,
     ) -> Result<Self, LlmError> {
+        let http = pooled_http_client(config.connect_timeout)?;
+        Self::with_api_key_provider_and_http(config, keys, http)
+    }
+
+    /// Builds a client that reuses an existing pooled HTTP client.
+    ///
+    /// The broker passes one pool to every session so connections survive across sessions.
+    pub(crate) fn with_api_key_provider_and_http(
+        config: LlmClientConfig,
+        keys: Arc<dyn ApiKeyProvider>,
+        http: reqwest::Client,
+    ) -> Result<Self, LlmError> {
         config.endpoint()?;
-        let http = reqwest::Client::builder()
-            .tls_backend_rustls()
-            .connect_timeout(config.connect_timeout)
-            .build()
-            .map_err(|err| LlmError::Transport(err.to_string()))?;
         Ok(Self { config, keys, http })
     }
 

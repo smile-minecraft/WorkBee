@@ -3,8 +3,12 @@
 //! A shim never starts a second daemon when another shim is already bringing one up: spawning is
 //! serialised by the advisory lock on `<runtime_dir>/broker.lock`, and the lock is held until the
 //! socket accepts a connection.
+//!
+//! [`BrokerClient`] multiplexes one UDS connection: a background reader matches responses to
+//! their requests by `id` and forwards pushed events, so a long `get_status(wait: true)` never
+//! blocks a `cancel_session` or an event read on the same connection.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,13 +20,15 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::broker::ENV_WORKBEE_RUNTIME_DIR;
 use crate::error::BrokerError;
 use crate::protocol::{
     BrokerInfoParams, BrokerInfoResult, CancelSessionParams, CancelSessionResult, EventFrame,
     GetStatusParams, GetStatusResult, ListSessionsParams, ListSessionsResult, Request, RequestBody,
-    ServerFrame, ShutdownParams, ShutdownResult, SpawnSessionParams, SpawnSessionResult,
+    Response, ServerFrame, ShutdownParams, ShutdownResult, SpawnSessionParams, SpawnSessionResult,
     SubscribeEventsParams, SubscribeEventsResult, encode_frame,
 };
 use crate::runtime::{RuntimePaths, SingleInstanceLock};
@@ -235,13 +241,41 @@ impl BrokerLauncher {
     }
 }
 
+/// Responses awaited by in-flight requests, keyed by request id.
+type PendingResponses = std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>;
+
+/// Removes a request from the pending table when its future is dropped before the response.
+struct PendingGuard {
+    id: u64,
+    pending: Arc<PendingResponses>,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        lock_pending(&self.pending).remove(&self.id);
+    }
+}
+
+fn lock_pending(
+    pending: &PendingResponses,
+) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Response>>> {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Line-delimited JSON client for one UDS connection.
+///
+/// The connection is full duplex: requests are written through a serialised writer while one
+/// background reader resolves each response by `id` and queues pushed events. Every method takes
+/// `&self`, so one client can be shared by concurrent tasks.
 #[derive(Debug)]
 pub struct BrokerClient {
-    reader: BufReader<OwnedReadHalf>,
-    stream: OwnedWriteHalf,
+    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    pending: Arc<PendingResponses>,
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<EventFrame>>,
     next_id: AtomicU64,
-    pending_events: VecDeque<EventFrame>,
+    reader: JoinHandle<()>,
 }
 
 impl BrokerClient {
@@ -250,12 +284,16 @@ impl BrokerClient {
         let stream = UnixStream::connect(runtime.socket_path())
             .await
             .map_err(|_| BrokerError::NotRunning)?;
-        let (reader, stream) = stream.into_split();
+        let (read_half, write_half) = stream.into_split();
+        let pending: Arc<PendingResponses> = Arc::default();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(read_loop(read_half, Arc::clone(&pending), event_tx));
         Ok(Self {
-            reader: BufReader::new(reader),
-            stream,
+            writer: tokio::sync::Mutex::new(write_half),
+            pending,
+            events: tokio::sync::Mutex::new(event_rx),
             next_id: AtomicU64::new(1),
-            pending_events: VecDeque::new(),
+            reader,
         })
     }
 
@@ -265,41 +303,39 @@ impl BrokerClient {
     }
 
     /// Sends one typed request and waits for its matching response.
-    pub async fn request<T: DeserializeOwned>(
-        &mut self,
-        body: RequestBody,
-    ) -> Result<T, BrokerError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = Request::new(id, body);
-        let frame = encode_frame(&request)?;
-        self.stream
-            .write_all(&frame)
-            .await
-            .map_err(|source| BrokerError::io("<broker socket>", source))?;
-        self.stream
-            .flush()
-            .await
-            .map_err(|source| BrokerError::io("<broker socket>", source))?;
+    pub async fn request<T: DeserializeOwned>(&self, body: RequestBody) -> Result<T, BrokerError> {
+        self.send(body).await?.into_result()
+    }
 
-        loop {
-            match self.read_frame().await? {
-                ServerFrame::Response(response) if response.id == id => {
-                    return response.into_result();
-                }
-                ServerFrame::Response(other) => {
-                    return Err(BrokerError::Protocol(format!(
-                        "unexpected response id {} (expected {id})",
-                        other.id
-                    )));
-                }
-                ServerFrame::Event(event) => self.pending_events.push_back(event),
-            }
+    /// Writes one request frame and resolves with the response carrying its id.
+    async fn send(&self, body: RequestBody) -> Result<Response, BrokerError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_frame(&Request::new(id, body))?;
+        let (tx, rx) = oneshot::channel();
+        lock_pending(&self.pending).insert(id, tx);
+        let _guard = PendingGuard {
+            id,
+            pending: Arc::clone(&self.pending),
+        };
+
+        {
+            let mut writer = self.writer.lock().await;
+            writer
+                .write_all(&frame)
+                .await
+                .map_err(|source| BrokerError::io("<broker socket>", source))?;
+            writer
+                .flush()
+                .await
+                .map_err(|source| BrokerError::io("<broker socket>", source))?;
         }
+
+        rx.await.map_err(|_| BrokerError::NotRunning)
     }
 
     /// Starts one session and returns the admission receipt immediately.
     pub async fn spawn_session(
-        &mut self,
+        &self,
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
         self.request(RequestBody::SpawnSession(Box::new(params)))
@@ -307,8 +343,11 @@ impl BrokerClient {
     }
 
     /// Reads session state, optionally waiting for a settle condition.
+    ///
+    /// With `wait: true` this future stays pending until the condition or timeout settles, while
+    /// the same client keeps serving other requests and events.
     pub async fn get_status(
-        &mut self,
+        &self,
         params: GetStatusParams,
     ) -> Result<GetStatusResult, BrokerError> {
         self.request(RequestBody::GetStatus(params)).await
@@ -316,7 +355,7 @@ impl BrokerClient {
 
     /// Cancels sessions and optionally removes their worktrees.
     pub async fn cancel_session(
-        &mut self,
+        &self,
         params: CancelSessionParams,
     ) -> Result<CancelSessionResult, BrokerError> {
         self.request(RequestBody::CancelSession(params)).await
@@ -324,58 +363,76 @@ impl BrokerClient {
 
     /// Subscribes the current connection to session lifecycle events.
     pub async fn subscribe_events(
-        &mut self,
+        &self,
         params: SubscribeEventsParams,
     ) -> Result<SubscribeEventsResult, BrokerError> {
         self.request(RequestBody::SubscribeEvents(params)).await
     }
 
     /// Reads the broker's immutable status snapshot (never mutates broker state).
-    pub async fn broker_info(&mut self) -> Result<BrokerInfoResult, BrokerError> {
+    pub async fn broker_info(&self) -> Result<BrokerInfoResult, BrokerError> {
         self.request(RequestBody::BrokerInfo(BrokerInfoParams {}))
             .await
     }
 
     /// Lists retained sessions (`list_sessions`).
     pub async fn list_sessions(
-        &mut self,
+        &self,
         params: ListSessionsParams,
     ) -> Result<ListSessionsResult, BrokerError> {
         self.request(RequestBody::ListSessions(params)).await
     }
 
     /// Asks the daemon to stop (`shutdown`).
-    pub async fn shutdown(
-        &mut self,
-        params: ShutdownParams,
-    ) -> Result<ShutdownResult, BrokerError> {
+    pub async fn shutdown(&self, params: ShutdownParams) -> Result<ShutdownResult, BrokerError> {
         self.request(RequestBody::Shutdown(params)).await
     }
 
-    /// Returns the next buffered or streamed event frame.
-    pub async fn next_event(&mut self) -> Result<EventFrame, BrokerError> {
-        if let Some(event) = self.pending_events.pop_front() {
-            return Ok(event);
-        }
-        loop {
-            if let ServerFrame::Event(event) = self.read_frame().await? {
-                return Ok(event);
-            }
-        }
+    /// Returns the next streamed event frame.
+    pub async fn next_event(&self) -> Result<EventFrame, BrokerError> {
+        let mut events = self.events.lock().await;
+        events.recv().await.ok_or(BrokerError::NotRunning)
     }
+}
 
-    async fn read_frame(&mut self) -> Result<ServerFrame, BrokerError> {
-        let mut line = String::new();
-        let bytes = self
-            .reader
-            .read_line(&mut line)
-            .await
-            .map_err(|source| BrokerError::io("<broker socket>", source))?;
-        if bytes == 0 {
-            return Err(BrokerError::NotRunning);
-        }
-        crate::protocol::decode_server_frame(line.trim_end())
+impl Drop for BrokerClient {
+    fn drop(&mut self) {
+        // Without this the reader task would keep the socket half alive after the client is gone.
+        self.reader.abort();
     }
+}
+
+/// Reads frames until the peer closes, resolving requests and queueing events.
+async fn read_loop(
+    read_half: OwnedReadHalf,
+    pending: Arc<PendingResponses>,
+    events: mpsc::UnboundedSender<EventFrame>,
+) {
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => match crate::protocol::decode_server_frame(line.trim_end()) {
+                Ok(ServerFrame::Response(response)) => {
+                    let waiter = lock_pending(&pending).remove(&response.id);
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(response);
+                    }
+                }
+                Ok(ServerFrame::Event(event)) => {
+                    if events.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+        }
+    }
+    // Dropping the pending senders wakes every waiter with `RecvError` (reported as
+    // `NotRunning`), and dropping `events` ends `next_event`.
+    lock_pending(&pending).clear();
 }
 
 /// Interpreters and shells that usually wrap the real orchestrator; [`local_caller`] looks one
@@ -508,5 +565,89 @@ mod tests {
             .await
             .expect_err("no listener");
         assert!(matches!(err, BrokerError::NotRunning));
+    }
+
+    /// Reads one request line from `reader` and returns it decoded.
+    async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> crate::protocol::Request {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read request");
+        crate::protocol::decode_request(line.trim_end()).expect("request frame")
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_resolve_by_id_even_when_responses_arrive_out_of_order() {
+        let (_tmp, runtime) = short_runtime();
+        runtime.ensure_dir().expect("runtime dir");
+        let listener = tokio::net::UnixListener::bind(runtime.socket_path()).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let first = read_request(&mut reader).await;
+            let second = read_request(&mut reader).await;
+            // Answer in reverse arrival order.
+            for id in [second.id, first.id] {
+                let response = Response::protocol_failure(id, "test", format!("response {id}"));
+                write_half
+                    .write_all(&encode_frame(&response).expect("encode"))
+                    .await
+                    .expect("write response");
+                write_half.flush().await.expect("flush");
+            }
+        });
+
+        let client = BrokerClient::connect(&runtime).await.expect("connect");
+        let (first, second) = tokio::join!(
+            client.request::<serde_json::Value>(RequestBody::BrokerInfo(BrokerInfoParams {})),
+            client.request::<serde_json::Value>(RequestBody::BrokerInfo(BrokerInfoParams {})),
+        );
+        let first = first.expect_err("first request fails with its own response");
+        let second = second.expect_err("second request fails with its own response");
+        assert!(first.to_string().contains("response 1"), "{first}");
+        assert!(second.to_string().contains("response 2"), "{second}");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn events_pushed_before_a_response_stay_available_to_next_event() {
+        use crate::protocol::{BrokerShutdown, Event, ShutdownReason};
+
+        let (_tmp, runtime) = short_runtime();
+        runtime.ensure_dir().expect("runtime dir");
+        let listener = tokio::net::UnixListener::bind(runtime.socket_path()).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let request = read_request(&mut reader).await;
+            let event = EventFrame::new(Event::BrokerShutdown(BrokerShutdown {
+                reason: ShutdownReason::Idle,
+            }));
+            write_half
+                .write_all(&encode_frame(&event).expect("encode event"))
+                .await
+                .expect("write event");
+            let response = Response::protocol_failure(request.id, "test", "after the event");
+            write_half
+                .write_all(&encode_frame(&response).expect("encode response"))
+                .await
+                .expect("write response");
+            write_half.flush().await.expect("flush");
+        });
+
+        let client = BrokerClient::connect(&runtime).await.expect("connect");
+        let error = client
+            .request::<serde_json::Value>(RequestBody::BrokerInfo(BrokerInfoParams {}))
+            .await
+            .expect_err("the response is an error");
+        assert!(error.to_string().contains("after the event"), "{error}");
+        let frame = client.next_event().await.expect("the event is queued");
+        assert!(matches!(
+            frame.event,
+            Event::BrokerShutdown(BrokerShutdown {
+                reason: ShutdownReason::Idle
+            })
+        ));
+        server.await.expect("server task");
     }
 }

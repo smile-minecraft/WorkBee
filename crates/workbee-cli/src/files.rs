@@ -38,7 +38,7 @@ pub fn live_sessions(context: &RuntimeContext) -> Result<BTreeSet<String>, Strin
     let runtime = context.runtime();
     block_on(async {
         match connect_existing(context).await {
-            Ok(Some(mut client)) => {
+            Ok(Some(client)) => {
                 let params = ListSessionsParams {
                     include_finished: false,
                 };
