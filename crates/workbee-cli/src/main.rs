@@ -10,6 +10,7 @@
 //! published binary is enough to run the whole swarm.
 
 mod broker_daemon;
+mod connect;
 mod context;
 mod doctor;
 mod files;
@@ -130,6 +131,30 @@ enum ProfileFlag {
     Verifier,
     /// Isolated git worktree writes inside `scopePaths`.
     Editor,
+}
+
+/// Preset family accepted by `workbee init --preset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PresetFlag {
+    /// A locally detected endpoint (Ollama first, then LM Studio); no key needed.
+    Local,
+    /// One cloud endpoint from `--llm-base-url` / `--llm-model`.
+    Cloud,
+    /// A different model per profile (`[llm.profiles.scout|editor|verifier]`).
+    PerRole,
+    /// Hand-specified endpoint via the `--llm-*` flags.
+    Custom,
+}
+
+impl From<PresetFlag> for init::InitPreset {
+    fn from(value: PresetFlag) -> Self {
+        match value {
+            PresetFlag::Local => Self::Local,
+            PresetFlag::Cloud => Self::Cloud,
+            PresetFlag::PerRole => Self::PerRole,
+            PresetFlag::Custom => Self::Custom,
+        }
+    }
 }
 
 impl From<ProfileFlag> for PolicyProfile {
@@ -316,6 +341,41 @@ enum Commands {
         /// fails with a named remedy when no terminal is attached.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Preset family: `local` (detected Ollama/LM Studio, no key), `cloud` (one endpoint
+        /// from `--llm-*`), `per-role` (a different model per `[llm.profiles.*]`), or `custom`
+        /// (the `--llm-*` flags as given). Preset runs probe the local endpoints first.
+        #[arg(long, value_enum)]
+        preset: Option<PresetFlag>,
+        /// Scout model for `--preset per-role` (falls back to `--llm-model`, then detection).
+        #[arg(long)]
+        llm_scout_model: Option<String>,
+        /// Editor model for `--preset per-role` (falls back to `--llm-model`, then detection).
+        #[arg(long)]
+        llm_editor_model: Option<String>,
+        /// Verifier model for `--preset per-role` (falls back to `--llm-model`, then detection).
+        #[arg(long)]
+        llm_verifier_model: Option<String>,
+        /// Skip the pre-write smoke test that requires one successful `execute_code` round-trip
+        /// against the selected endpoint.
+        #[arg(long)]
+        skip_smoke_test: bool,
+    },
+    /// Connect a main agent (Claude Code, Codex CLI, Cursor) to this WorkBee.
+    ///
+    /// Prints the MCP configuration each detected agent needs; `--write` backs up and updates
+    /// the target files, `--remove` takes the `workbee` entry back out.
+    Connect {
+        /// Write the `workbee` MCP entry into each detected agent's configuration (with a
+        /// backup of the previous file). Without this flag nothing is written.
+        #[arg(long, conflicts_with = "remove")]
+        write: bool,
+        /// Remove the `workbee` entry from each detected agent's configuration.
+        #[arg(long)]
+        remove: bool,
+        /// Also install the dispatch-guide skill template into each detected agent's skill
+        /// directory (`--write` only; without `--write` the paths are only printed).
+        #[arg(long)]
+        install_skill: bool,
     },
     /// Diagnose the host: sandbox, git, rg, config, data directory, LLM endpoint, broker.
     Doctor {
@@ -510,6 +570,11 @@ fn main() -> ExitCode {
             llm_model,
             llm_api_key_env,
             yes,
+            preset,
+            llm_scout_model,
+            llm_editor_model,
+            llm_verifier_model,
+            skip_smoke_test,
         }) => init::run(
             data_dir,
             force,
@@ -517,9 +582,25 @@ fn main() -> ExitCode {
                 base_url: llm_base_url,
                 model: llm_model,
                 api_key_env: llm_api_key_env,
+                preset: preset.map(Into::into),
+                profiles: init::ProfileModels {
+                    scout: llm_scout_model,
+                    editor: llm_editor_model,
+                    verifier: llm_verifier_model,
+                },
+                skip_smoke_test,
             },
             !yes,
         ),
+        Some(Commands::Connect {
+            write,
+            remove,
+            install_skill,
+        }) => connect::run(connect::ConnectOptions {
+            write,
+            remove,
+            install_skill,
+        }),
         Some(Commands::Doctor { json, offline }) => doctor::run(json, offline),
         Some(Commands::Gc { dry_run, json }) => gc::run(dry_run, json),
         Some(Commands::Completions { shell }) => {

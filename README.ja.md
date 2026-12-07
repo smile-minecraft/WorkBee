@@ -33,18 +33,37 @@ WorkBee `v0.1.6` は [GitHub Releases](https://github.com/smile-minecraft/WorkBe
 
 > リリース成果物は `dist-workspace.toml` から `cargo-dist`（`0.34.0`）が生成する `.github/workflows/release.yml` によって作成され、CI は `dist generate --mode=ci --check` でワークフローの整合性を検証します。各リリースには `workbee.rb` が添付され、`smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）はリリースワークフローの `publish-homebrew-formula` ジョブによって自動更新されます。
 
-### 初回実行
+### ステップ 1 — `workbee init` で設定する
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
-  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
+workbee init                      # 端末: 自動検出してから尋ねる
+workbee init --preset local       # ローカルの Ollama/LM Studio モデル(無料、キー不要)
+workbee init --preset per-role \
+  --llm-scout-model 安価モデル --llm-editor-model 中級モデル --llm-verifier-model 厳格モデル
 workbee doctor
-workbee run "Summarise this repository"
 ```
 
-`workbee init` は `~/.config/workbee/config.toml`（または `WORKBEE_CONFIG` のパス）に、bee が接続する `[llm]` エンドポイントを含む設定を書き込み、データディレクトリ（既定は `~/.workbee`、`WORKBEE_DATA_DIR` または `--data-dir` で変更可）を準備します。端末で `--llm-*` フラグを省略するとエンドポイントを対話的に尋ね、`-y` を付けると一切尋ねません。API キー自体は設定に書き込まれず、`[llm]` にはキーを保持する環境変数、`0600` のファイル（`api_key_file`）、またはキーを返すコマンド（`api_key_command`）だけを記録します。`--data-dir` は外付けドライブを推奨します。macOS では `/Volumes/...` のパスを書き込み前に実際のマウントポイントか検証し、未マウントならシステムディスクに書かず失敗します。
+`workbee init` は `~/.config/workbee/config.toml`(または `$WORKBEE_CONFIG`)に書き込み、データディレクトリ(既定は `~/.workbee`、`WORKBEE_DATA_DIR` または `--data-dir` で変更可)を準備します。macOS では `/Volumes/...` のパスを書き込み前に実際のマウントポイントか検証し、未マウントならシステムディスクに書かず失敗します。ローカルの Ollama(`127.0.0.1:11434`)と LM Studio(`127.0.0.1:1234`)の OpenAI 互換エンドポイントをプローブしてモデル一覧を表示し、どの一般的な API キー環境変数が設定されているかを名前だけで報告します。キー値そのものは決して読み出し・表示・書き込みされません。`[llm]` には取得元(`api_key_env`、`0600` の `api_key_file`、または `api_key_command`)だけを記録します。プリセットは `local`、`cloud`(`--llm-*` フラグの単一エンドポイント)、`per-role`(`[llm.profiles.scout|editor|verifier]` を書き込む — 安価な scout、中級の editor、厳格な verifier)、および `custom` です。書き込み前に init は選択したエンドポイントでスモークテストを行います。最小の bee が実際の `execute_code`(QuickJS `tools.*`)ラウンドトリップを1回成功させる必要があります。失敗した場合は理由を示します — tool calling 非対応、サンドボックスに拒否される Code Mode、またはタイムアウト — モデルを変更するか、強制的に書き込むかを選択できます(`--skip-smoke-test` でテストをスキップし、`-y` ではプリセットが対話なしで既定値を補います)。端末で `--llm-*` フラグなしで実行するとエンドポイントを尋ね、端末なしではエンドポイントなしの設定を書かずに明確なエラーで終了します。その後の `workbee doctor` がサンドボックス、git、設定、データディレクトリ、LLM エンドポイント、ブローカーを検証します。
 
-`workbee doctor` はサンドボックス、`git`、`rg`、実行ファイル、`config.toml`、`data_dir`、LLM エンドポイント（キーの有無、到達性、モデルの存在。`--offline` でネットワーク検査を省略）と稼働中のブローカー（バージョンと同じ設定を読み込んでいるか）を検査します。致命的な問題があれば非ゼロで終了し、`--json` でスクリプトから扱えます。
+### ステップ 2 — `workbee connect` でメインエージェントを接続する
+
+```sh
+workbee connect                        # プレビュー: 対象を表示するだけ、何も書かない
+workbee connect --write --install-skill
+workbee connect --remove               # エントリを取り消す
+```
+
+`workbee connect` はこのマシンの Claude Code、Codex CLI、Cursor を検出し、それぞれに追加する MCP エントリと対象ファイル(`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`)を表示します。その他のメインエージェントには手動設定を表示します。ファイルに触れるのは `--write` のときだけで、元のファイルをバックアップしてから `workbee` エントリだけを追加し、他の設定のバイト列は一切変えません。`--install-skill` を付けると派遣ガイド `workbee-swarm` もエージェントのスキルディレクトリにインストールされます — いつ bee を派遣し、いつ自分で行い、`bee_status` でどう収束させるかを示します。
+
+### ステップ 3 — 初めての swarm を実行する
+
+メインエージェントから4つの orchestrator ツール(`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`)が使えるようになります。60秒で再現できるパターンが3つあります。
+
+1. **未知のプロジェクトの地図を描く** — scopePaths が重ならない `scout` bee を3匹まとめて起動(`エントリポイントを描く`、`テストを描く`、`ビルドと設定を描く`)し、全員が揃うのを待って地図を貼り合わせる。
+2. **モジュールごとに並行して修正する** — モジュールごとに `editor` bee を1匹、ファイル範囲とブランチを分けて起動し、diff をレビューして検証を再実行してからマージする。
+3. **同じ diff を多角的にレビューする** — 同じ diff に対して観点(正確性、セキュリティ、テスト)の異なる `verifier` bee を並行実行し、最後の判断は自分で総合する。
+
+端末からは `workbee run "このリポジトリを要約して"` で bee を1匹実行できます。
 
 ### 運用コマンド
 
@@ -60,7 +79,9 @@ workbee run "Summarise this repository"
 | `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee が残した worktree を確認・削除します（`diff` は未コミットや新規ファイルも含み、実行中の bee の `drop` は拒否します）。 |
 | `workbee transcripts list\|show <session> [--full]` | 保存されたセッションのトランスクリプトを読みます。 |
 | `workbee usage [--days 7] [--json]` | `telemetry.jsonl` から日別・モデル別のトークンを集計し、`[llm.pricing]` があれば概算費用も出します。 |
-| `workbee init` / `workbee doctor [--json] [--offline]` | 初期設定と診断（上記）。 |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--skip-smoke-test] [-y]` | 初期設定(上記ステップ1): ローカルエンドポイントを自動検出し、`execute_code` を実測してから `config.toml` に書き込む。 |
+| `workbee connect [--write] [--remove] [--install-skill]` | 接続(上記ステップ2): Claude Code、Codex CLI、Cursor の `workbee` MCP エントリをプレビュー/書き込み/削除する。 |
+| `workbee doctor [--json] [--offline]` | 診断(上記ステップ1)。 |
 | `workbee gc [--dry-run] [--json]` | 古い worktree、残ったスピル、期限切れトランスクリプトを回収します。稼働中のブローカーが保持するセッションには触れません。 |
 | `workbee completions <bash\|zsh\|fish\|…>` | シェル補完スクリプトを出力します。 |
 | `workbee` / `workbee mcp` / `workbee --broker` | stdio の ACP v1（既定）、Orchestrator MCP サーバー、ブローカーデーモン（通常はオンデマンドで起動）。 |

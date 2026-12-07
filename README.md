@@ -33,18 +33,37 @@ WorkBee `v0.1.6` is published on [GitHub Releases](https://github.com/smile-mine
 
 > Release artifacts are produced by `.github/workflows/release.yml`, which `cargo-dist` (`0.34.0`) generates from `dist-workspace.toml`. CI checks that the committed workflow stays in sync via `dist generate --mode=ci --check`. Each release attaches `workbee.rb`, and `smile-minecraft/homebrew-tap` (`Formula/workbee.rb`) is updated automatically by the release workflow's `publish-homebrew-formula` job.
 
-### First Run
+### Step 1 — Configure with `workbee init`
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
-  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
+workbee init                      # terminal: auto-detects, then asks
+workbee init --preset local       # local Ollama/LM Studio models, free, no key
+workbee init --preset per-role \
+  --llm-scout-model cheap-model --llm-editor-model mid-model --llm-verifier-model strict-model
 workbee doctor
-workbee run "Summarise this repository"
 ```
 
-`workbee init` writes `~/.config/workbee/config.toml` (or the path in `WORKBEE_CONFIG`), including the `[llm]` endpoint bees talk to, and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`). On a terminal it asks for the endpoint when the `--llm-*` flags are omitted; without a terminal it fails instead of writing an endpoint-less config, and `-y` never prompts (writes the configuration as given). The API key itself is never written: `[llm]` names the environment variable, a `0600` file (`api_key_file`) or a command (`api_key_command`) that holds it. Pinning `--data-dir` to an external drive is recommended; on macOS, any `/Volumes/...` path is verified as a real mountpoint before anything is written, so an unmounted drive fails closed instead of writing to the system disk.
+`workbee init` writes `~/.config/workbee/config.toml` (or `$WORKBEE_CONFIG`) and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`; on macOS any `/Volumes/...` path is verified as a real mountpoint first, so an unmounted drive fails closed instead of writing to the system disk). It probes the local Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) OpenAI-compatible endpoints, lists their models, and reports which common API-key environment variables are set — names only: a key value is never read, printed, or written; `[llm]` stores only where to find it (`api_key_env`, a `0600` `api_key_file`, or `api_key_command`). Presets: `local`, `cloud` (one endpoint from your `--llm-*` flags), `per-role` (writes `[llm.profiles.scout|editor|verifier]` — cheap scout, mid editor, strict verifier), and `custom`. Before writing, init smoke-tests the selected endpoint: one minimal bee must complete a real `execute_code` (QuickJS `tools.*`) round-trip. When it cannot, init says why — no tool calling, Code Mode the sandbox rejects, or a timeout — and lets you switch models or force the write (`--skip-smoke-test` skips the test; with `-y` a preset supplies the defaults without prompting). On a terminal without `--llm-*` flags it asks for the endpoint; on a non-terminal it fails with a named remedy instead of writing an endpoint-less config. `workbee doctor` then verifies the sandbox backend, `git`, `rg`, the executable, `config.toml`, `data_dir`, the LLM endpoint, and the running broker.
 
-`workbee doctor` probes the sandbox backend, `git`, `rg`, the executable, `config.toml`, `data_dir`, the LLM endpoint (key found, reachable, model listed; `--offline` skips the network) and the running broker (version and whether it loaded the same configuration). It exits non-zero on blocking failures, and `--json` makes it script-friendly.
+### Step 2 — Connect your main agent with `workbee connect`
+
+```sh
+workbee connect                        # preview: prints targets, writes nothing
+workbee connect --write --install-skill
+workbee connect --remove               # undo the entry again
+```
+
+`workbee connect` detects Claude Code, Codex CLI, and Cursor on this machine and prints the exact MCP entry and target file for each (`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`); other main agents get printed manual setup. Only `--write` touches files: it backs up the original first and adds only the `workbee` entry, leaving every other setting byte-identical. `--install-skill` additionally installs the `workbee-swarm` dispatch guide into the agent's skill directory — when to fan out bees, when to do the work yourself, and how to converge with `bee_status`.
+
+### Step 3 — Run your first swarm
+
+Your main agent now sees the four orchestrator tools (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`). Three 60-second patterns:
+
+1. **Map an unfamiliar repository** — spawn three `scout` bees in one batch ("map the entry points", "map the tests", "map the build/config"), each with disjoint `scopePaths`, then wait for all of them and stitch the maps together.
+2. **Fix different modules in parallel** — one `editor` bee per module, each scoped to its own files and branch; review each diff, re-run its verification, then merge.
+3. **Review one diff from several angles** — run `verifier` bees concurrently over the same diff with different lenses (correctness, security, tests), then synthesize one verdict yourself.
+
+From the terminal, `workbee run "Summarise this repository"` runs a single bee the same way.
 
 ### Operator Commands
 
@@ -60,7 +79,9 @@ workbee run "Summarise this repository"
 | `workbee worktrees list\|diff <session>\|drop <session>` | Reviews and removes worktrees kept by `editor` bees (`diff` includes uncommitted and new files; `drop` refuses while the bee runs). |
 | `workbee transcripts list\|show <session> [--full]` | Reads persisted session transcripts. |
 | `workbee usage [--days 7] [--json]` | Tokens per day and model from `telemetry.jsonl`, with cost estimates when `[llm.pricing]` is set. |
-| `workbee init` / `workbee doctor [--json] [--offline]` | Setup and diagnostics (above). |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--llm-scout-model M --llm-editor-model M --llm-verifier-model M] [--skip-smoke-test] [-y]` | Setup (Step 1 above): auto-detects local endpoints, smoke-tests one real `execute_code` round-trip, then writes `config.toml`. |
+| `workbee connect [--write] [--remove] [--install-skill]` | Connect (Step 2 above): preview/apply/remove the `workbee` MCP entry in Claude Code, Codex CLI, and Cursor. |
+| `workbee doctor [--json] [--offline]` | Diagnostics (Step 1 above). |
 | `workbee gc [--dry-run] [--json]` | Reclaims stale worktrees, leaked spills and expired transcripts. Sessions a running broker still owns are left alone. |
 | `workbee completions <bash\|zsh\|fish\|…>` | Prints a shell completion script. |
 | `workbee` / `workbee mcp` / `workbee --broker` | ACP v1 over stdio (default), the Orchestrator MCP server, and the broker daemon (normally started on demand). |

@@ -33,18 +33,37 @@ WorkBee `v0.1.6`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee
 
 > 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 각 릴리스에는 `workbee.rb`가 첨부되며, `smile-minecraft/homebrew-tap`(`Formula/workbee.rb`)은 릴리스 워크플로의 `publish-homebrew-formula` 작업이 자동으로 업데이트합니다.
 
-### 첫 실행
+### 1단계 — `workbee init`으로 설정하기
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
-  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
+workbee init                      # 터미널: 자동 탐지 후 질문
+workbee init --preset local       # 로컬 Ollama/LM Studio 모델, 무료, 키 불필요
+workbee init --preset per-role \
+  --llm-scout-model 저렴한-모델 --llm-editor-model 중간-모델 --llm-verifier-model 엄격한-모델
 workbee doctor
-workbee run "Summarise this repository"
 ```
 
-`workbee init`은 bee가 연결할 `[llm]` 엔드포인트를 포함해 `~/.config/workbee/config.toml`(또는 `WORKBEE_CONFIG` 경로)을 작성하고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. 터미널에서 `--llm-*` 플래그를 생략하면 엔드포인트를 대화식으로 묻고, `-y`를 주면 묻지 않습니다. API 키 자체는 설정에 기록되지 않으며, `[llm]`에는 키를 담은 환경 변수, `0600` 파일(`api_key_file`), 또는 키를 출력하는 명령(`api_key_command`)만 기록됩니다. `--data-dir`은 외장 드라이브를 권장합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다.
+`workbee init`은 `~/.config/workbee/config.toml`(또는 `$WORKBEE_CONFIG`)에 쓰고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다. 로컬 Ollama(`127.0.0.1:11434`)와 LM Studio(`127.0.0.1:1234`)의 OpenAI 호환 엔드포인트를 탐색해 모델 목록을 표시하고, 어떤 일반적인 API 키 환경 변수가 설정돼 있는지 이름만으로 보고합니다. 키 값 자체는 절대 읽거나 출력하거나 쓰지 않으며, `[llm]`에는 키를 어디서 가져오는지(`api_key_env`, `0600` 파일인 `api_key_file`, 또는 `api_key_command`)만 기록합니다. 프리셋은 `local`, `cloud`(`--llm-*` 플래그의 단일 엔드포인트), `per-role`(`[llm.profiles.scout|editor|verifier]` 작성 — 저렴한 scout, 중간 editor, 엄격한 verifier), 그리고 `custom`입니다. 쓰기 전에 init은 선택한 엔드포인트로 스모크 테스트를 실행합니다. 최소 bee 한 마리가 실제 `execute_code`(QuickJS `tools.*`) 왕복 호출 한 번을 성공해야 합니다. 실패하면 이유를 알려줍니다 — tool calling 미지원, 샌드박스가 거부하는 Code Mode, 또는 시간 초과 — 모델을 바꾸거나 강제 쓰기를 선택할 수 있습니다(`--skip-smoke-test`로 테스트를 건너뛰고, `-y`에서는 프리셋이 묻지 않고 기본값을 채웁니다). 터미널에서 `--llm-*` 플래그 없이 실행하면 엔드포인트를 묻고, 터미널이 없으면 엔드포인트 없는 설정을 쓰지 않고 명확한 오류로 종료합니다. 이어지는 `workbee doctor`는 샌드박스 백엔드, git, 실행 파일, 설정, 데이터 디렉터리, LLM 엔드포인트, 실행 중인 브로커를 검증합니다.
 
-`workbee doctor`는 샌드박스, `git`, `rg`, 실행 파일, `config.toml`, `data_dir`, LLM 엔드포인트(키 존재, 연결 가능 여부, 모델 존재; `--offline`은 네트워크 검사 생략), 실행 중인 브로커(버전과 같은 설정을 불러왔는지)를 점검합니다. 차단 문제가 있으면 0이 아닌 코드로 종료하며 `--json`으로 스크립트에서 쓰기 쉽습니다.
+### 2단계 — `workbee connect`로 메인 에이전트 연결하기
+
+```sh
+workbee connect                        # 미리보기: 대상만 출력, 아무것도 쓰지 않음
+workbee connect --write --install-skill
+workbee connect --remove               # 항목 다시 제거
+```
+
+`workbee connect`는 이 장비의 Claude Code, Codex CLI, Cursor를 탐지하고 각 메인 에이전트에 추가할 MCP 항목과 대상 파일(`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`)을 출력합니다. 다른 메인 에이전트에게는 수동 설정을 출력합니다. 파일을 건드리는 것은 `--write`일 때뿐이며, 원본 파일을 먼저 백업하고 `workbee` 항목만 추가해 나머지 설정의 바이트는 바꾸지 않습니다. `--install-skill`을 주면 `workbee-swarm` 디스패치 가이드도 에이전트의 스킬 디렉터리에 설치됩니다 — 언제 bee를 파견하고, 언제 직접 일하고, `bee_status`로 어떻게 수렴하는지를 안내합니다.
+
+### 3단계 — 첫 swarm 실행하기
+
+이제 메인 에이전트는 네 가지 오케스트레이터 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 볼 수 있습니다. 60초에 재현할 수 있는 패턴 세 가지:
+
+1. **낯선 프로젝트 지도 그리기** — `scopePaths`가 겹치지 않는 `scout` bee 세 마리를 한 번에 띄우고("진입점 그리기", "테스트 배치 그리기", "빌드와 설정 그리기"), 전부 돌아오면 지도를 이어 붙이기.
+2. **모듈별로 나눠 고치기** — 모듈마다 `editor` bee 한 마리씩, 파일 범위와 브랜치를 나눠 띄우고, 각 diff를 검토하고 검증을 다시 돌린 뒤 병합하기.
+3. **같은 diff를 여러 관점으로 리뷰하기** — 같은 diff에 대해 관점(정확성, 보안, 테스트)이 다른 `verifier` bee들을 병렬로 실행하고, 최종 판단은 직접 종합하기.
+
+터미널에서는 `workbee run "이 저장소 요약해줘"`로 bee 한 마리를 실행할 수 있습니다.
 
 ### 운영 명령어
 
@@ -60,7 +79,9 @@ workbee run "Summarise this repository"
 | `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee가 남긴 worktree를 검토하고 삭제합니다(`diff`는 커밋되지 않은 파일과 새 파일도 포함하며, 실행 중인 bee의 `drop`은 거부). |
 | `workbee transcripts list\|show <session> [--full]` | 저장된 세션 트랜스크립트를 읽습니다. |
 | `workbee usage [--days 7] [--json]` | `telemetry.jsonl`에서 일별·모델별 토큰을 집계하고, `[llm.pricing]`이 있으면 예상 비용도 표시합니다. |
-| `workbee init` / `workbee doctor [--json] [--offline]` | 초기 설정과 진단(위 참고). |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--skip-smoke-test] [-y]` | 설정(위 1단계): 로컬 엔드포인트 자동 탐지, `execute_code` 실측 후 `config.toml` 작성. |
+| `workbee connect [--write] [--remove] [--install-skill]` | 연결(위 2단계): Claude Code, Codex CLI, Cursor의 `workbee` MCP 항목 미리보기/쓰기/제거. |
+| `workbee doctor [--json] [--offline]` | 진단(위 1단계). |
 | `workbee gc [--dry-run] [--json]` | 오래된 worktree, 남은 스필, 만료된 트랜스크립트를 회수합니다. 실행 중인 브로커가 보유한 세션은 건드리지 않습니다. |
 | `workbee completions <bash\|zsh\|fish\|…>` | 셸 자동 완성 스크립트를 출력합니다. |
 | `workbee` / `workbee mcp` / `workbee --broker` | stdio ACP v1(기본), Orchestrator MCP 서버, 브로커 데몬(보통 필요할 때 자동 시작). |
