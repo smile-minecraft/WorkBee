@@ -233,29 +233,24 @@ impl Canvas {
     /// Writes `text` from `x`, clipped to `max` display columns with a trailing `…`, and returns
     /// the number of columns used.
     ///
-    /// A wide character (CJK, most emoji) takes two cells: the symbol and a blank cell the terminal
-    /// draws over, as ratatui's own `Buffer::set_stringn` does. Zero-width characters such as
-    /// combining marks join the symbol before them.
+    /// Text is laid out by grapheme cluster, so an emoji with a variation selector or a ZWJ
+    /// sequence stays one symbol. A wide cluster (CJK, most emoji) takes two cells: the symbol and
+    /// a blank cell the terminal draws over, as ratatui's own `Buffer::set_stringn` does.
     fn text(&mut self, x: usize, y: usize, text: &str, max: usize, style: Style) -> usize {
-        let fits = display_width(text) <= max;
+        let span = Span::raw(text);
+        let graphemes: Vec<(&str, usize)> = span
+            .styled_graphemes(Style::new())
+            .map(|grapheme| (grapheme.symbol, display_width(grapheme.symbol)))
+            .filter(|(_, width)| *width > 0)
+            .collect();
+        let fits = graphemes.iter().map(|(_, width)| width).sum::<usize>() <= max;
         let budget = if fits { max } else { max.saturating_sub(1) };
         let mut column = 0;
-        let mut last: Option<usize> = None;
-        for ch in text.chars() {
-            let mut utf8 = [0; 4];
-            let symbol = ch.encode_utf8(&mut utf8);
-            let width = display_width(symbol);
-            if width == 0 {
-                if let Some(i) = last {
-                    self.cells[i].0.push(ch);
-                }
-                continue;
-            }
+        for (symbol, width) in graphemes {
             if column + width > budget {
                 break;
             }
             self.put(x + column, y, symbol, style);
-            last = self.index(x + column, y);
             for pad in 1..width {
                 self.put(x + column + pad, y, " ", style);
             }

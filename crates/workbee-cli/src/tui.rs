@@ -808,12 +808,12 @@ mod tests {
     }
 
     #[test]
-    fn wide_characters_in_names_keep_every_glyph_and_the_box_border() {
+    fn wide_characters_and_emoji_sequences_keep_every_glyph_and_the_box_border() {
         use crate::status::fixtures::{caller, session};
         use workbee_broker::protocol::CallerKind;
 
         let mut snapshot = crate::status::fixtures::snapshot();
-        let client = caller("用戶端", 700, CallerKind::Mcp);
+        let client = caller("❤️用戶端", 700, CallerKind::Mcp);
         snapshot.sessions = vec![
             session(
                 "sess_01EEEEEEEEEEEEEEEEEEEEEEEE",
@@ -824,7 +824,7 @@ mod tests {
             session(
                 "sess_01FFFFFFFFFFFFFFFFFFFFFFFF",
                 Some(client),
-                Some(&"工作項目".repeat(5)),
+                Some(&format!("👨‍👩‍👧{}", "工作項目".repeat(5))),
                 SessionState::Running,
             ),
         ];
@@ -837,12 +837,12 @@ mod tests {
                     .any(|line| display_width(line) > width as usize),
                 "{width}x{height}: {text}"
             );
-            assert!(text.contains("┃ 用戶端 "), "selected caller box: {text}");
+            assert!(text.contains("┃ ❤️用戶端 "), "selected caller box: {text}");
             assert!(text.contains("│ work 工作項目 "), "{text}");
             // The long id is clipped by display width and the right border stays in place.
             let long = text
                 .lines()
-                .find(|line| line.contains("│ work 工作項目") && line.contains('…'))
+                .find(|line| line.contains("│ work 👨‍👩‍👧工作項") && line.contains('…'))
                 .expect("clipped long work id");
             assert!(long.contains("…│") || long.contains("… │"), "{long}");
         }
