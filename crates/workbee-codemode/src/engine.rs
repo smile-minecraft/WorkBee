@@ -469,4 +469,88 @@ mod tests {
             hit.signature
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn console_shim_collects_logs_without_changing_plain_output() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+
+        // No console output: byte-for-byte the previous rendering.
+        let plain = run(&engine, "return { ok: true, n: 2 };")
+            .await
+            .expect("plain return");
+        assert_eq!(inline(&plain), "{\"ok\":true,\"n\":2}");
+        let nothing = run(&engine, "return undefined;")
+            .await
+            .expect("undefined return");
+        assert_eq!(inline(&nothing), "null");
+
+        // Logs only (the script returned undefined) become the answer.
+        let logs = run(
+            &engine,
+            "console.log('hello', 42); console.warn('careful');",
+        )
+        .await
+        .expect("logs only");
+        assert_eq!(inline(&logs), "hello 42\n[warn] careful");
+
+        // A real return value keeps the logs after the marker.
+        let both = run(&engine, "console.info('note'); return 'done';")
+            .await
+            .expect("value and logs");
+        assert_eq!(inline(&both), "done\n[console logs]\n[info] note");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn console_logs_go_through_the_spill_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        let mut guard = SessionSpillGuard::with_limits(tmp.path().join("spills"), 256, 5);
+        let response = engine
+            .execute_code(
+                &ExecuteCodeRequest {
+                    code: "for (let i = 0; i < 200; i++) console.log('log line', i);".to_string(),
+                },
+                Some(&mut guard),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("overflowing logs run");
+        match response.output {
+            ExecuteCodeOutput::Spilled(preview) => {
+                assert!(preview.total_bytes > 256, "{preview:?}");
+                assert!(preview.preview.contains("log line"), "{preview:?}");
+            }
+            other => panic!("expected a spill, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_runtime_globals_point_at_the_builtin_tools() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        for (code, expected) in [
+            ("return process.env.HOME;", "tools.runPreset"),
+            ("return require('fs');", "tools.readFile"),
+            ("return fs.readFileSync('x');", "tools.readFile"),
+            ("return Deno.cwd();", "tools.runPreset"),
+            ("return Bun.version;", "tools.runPreset"),
+        ] {
+            let err = run(&engine, code).await.expect_err(code);
+            assert!(err.to_string().contains(expected), "{code}: {err}");
+            assert!(!err.to_string().contains("is not defined"), "{code}: {err}");
+        }
+    }
 }

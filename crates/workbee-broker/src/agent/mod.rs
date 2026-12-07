@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::{
     CodeModeEngine, CodeModeError, ExecuteCodeRequest, McpBridge, McpServerStdioConfig,
-    SearchToolsRequest,
+    SearchToolsRequest, ToolRegistry,
 };
 use workbee_core::llm_config::auto_prompt_cache_key;
 use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
@@ -395,50 +395,6 @@ impl AgentLoopRunner {
                 source,
             })?;
 
-        let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;
-        let skills = load_explicit_skills(
-            &task.limits.skills,
-            &self.config.workbee.rules,
-            &repo_root,
-            self.config.home_dir.as_deref(),
-        )?;
-        let repo_name = repo_root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Block 3 carries only values that survive a commit; the checked-out commit travels in the
-        // dynamic tail, so a swarm keeps one frozen prefix (and one provider cache) across commits.
-        let repo_summary = frozen_repo_summary(&repo_name, env!("CARGO_PKG_VERSION"));
-        let head = head_sha(&repo_root)?;
-        let prefix = FrozenPrefix::assemble_with_append(
-            &rules,
-            &repo_summary,
-            self.config.workbee.rules.system_prompt_append.as_deref(),
-        );
-        let dynamic = DynamicTaskPrompt {
-            session_id: task.session_id.clone(),
-            work_id: task.work_id.clone(),
-            profile: task.limits.profile,
-            scope_paths: task.scope_paths.clone(),
-            allowed_presets: PresetAllowlist::for_profile(
-                task.limits.profile,
-                &self.config.workbee.presets,
-            )
-            .allowed_presets()
-            .iter()
-            .cloned()
-            .collect(),
-            worktree_path: task
-                .worktree_path
-                .clone()
-                .unwrap_or_else(|| task.working_dir.clone()),
-            skills,
-            extra_instructions: task.system_prompt_append.clone(),
-            head_sha: head,
-            objective: task.prompt.clone(),
-            acceptance: task.acceptance.clone(),
-        };
-
         let policy = Arc::new(PolicyEngine::new(PolicyConfig {
             profile: task.limits.profile,
             worktree_root: workspace.clone(),
@@ -466,6 +422,57 @@ impl AgentLoopRunner {
                 .allow_sensitive_patterns
                 .clone(),
         })?);
+
+        let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;
+        let skills = load_explicit_skills(
+            &task.limits.skills,
+            &self.config.workbee.rules,
+            &repo_root,
+            self.config.home_dir.as_deref(),
+        )?;
+        let repo_name = repo_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Block 3 carries only values that survive a commit; the checked-out commit travels in the
+        // dynamic tail, so a swarm keeps one frozen prefix (and one provider cache) across commits.
+        let repo_summary = frozen_repo_summary(&repo_name, env!("CARGO_PKG_VERSION"));
+        let head = head_sha(&repo_root)?;
+        // Block 1b: the built-in signatures this profile may actually call. They live in the
+        // frozen prefix so the model never spends a turn searching for a tool it already has;
+        // `search_tools` is then only needed to discover MCP tools. The block is derived from the
+        // permitted registry entries, so narrowing the policy narrows the prompt too.
+        let builtin_tools_block = ToolRegistry::build(&policy, Vec::new()).builtin_signatures();
+        let prefix = FrozenPrefix::assemble_with_append(
+            &rules,
+            &repo_summary,
+            self.config.workbee.rules.system_prompt_append.as_deref(),
+            &builtin_tools_block,
+        );
+        let dynamic = DynamicTaskPrompt {
+            session_id: task.session_id.clone(),
+            work_id: task.work_id.clone(),
+            profile: task.limits.profile,
+            scope_paths: task.scope_paths.clone(),
+            allowed_presets: PresetAllowlist::for_profile(
+                task.limits.profile,
+                &self.config.workbee.presets,
+            )
+            .allowed_presets()
+            .iter()
+            .cloned()
+            .collect(),
+            worktree_path: task
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| task.working_dir.clone()),
+            skills,
+            extra_instructions: task.system_prompt_append.clone(),
+            head_sha: head,
+            objective: task.prompt.clone(),
+            acceptance: task.acceptance.clone(),
+        };
+
         let build_cache_dir = if task.limits.profile == PolicyProfile::Editor
             && self.config.workbee.storage.share_build_caches
             && !task.env.is_empty()

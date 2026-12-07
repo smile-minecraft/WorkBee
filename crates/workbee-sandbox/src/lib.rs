@@ -28,7 +28,7 @@ pub mod preset;
 pub mod process;
 
 pub use error::SandboxError;
-pub use preset::{ResolvedPreset, validate_and_resolve_preset};
+pub use preset::{ResolvedPreset, resolve_executable, validate_and_resolve_preset};
 pub use process::{DEFAULT_MAX_OUTPUT_BYTES, ProcessRunResult, kill_process_group, process_exists};
 
 /// Embedded macOS Seatbelt read-only profile template.
@@ -398,8 +398,19 @@ impl SandboxRunner {
             &request.args,
         )?;
 
+        // Resolve before sandboxing: a tool that is not installed is then one clear error
+        // naming the preset and the executable on every platform, and the sandbox launches a
+        // single absolute path instead of relying on its own PATH lookup.
+        let program = resolve_executable(&resolved.program).ok_or_else(|| {
+            SandboxError::ExecutableNotFound {
+                preset: resolved.preset.clone(),
+                program: resolved.program.clone(),
+            }
+        })?;
+        let program = program.to_string_lossy().into_owned();
+
         self.exec_internal(
-            &resolved.program,
+            &program,
             &resolved.args,
             &request.env,
             request.timeout,
@@ -608,6 +619,48 @@ mod tests {
         );
         assert_eq!(out.stdout.len(), 64);
         assert!(out.stdout_truncated);
+    }
+
+    #[tokio::test]
+    async fn a_preset_with_a_missing_executable_names_the_preset_and_program() {
+        let ws = tempdir().expect("ws");
+        let cfg = SandboxConfig {
+            profile: PolicyProfile::Scout,
+            workspace_root: ws.path().to_path_buf(),
+            session_tmp_dir: None,
+            build_cache_dir: None,
+            presets: PresetsConfig {
+                scout: vec!["workbee-definitely-missing-tool --flag".to_string()],
+                ..PresetsConfig::default()
+            },
+            require_network_isolation: false,
+            allow_network: false,
+            linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
+        };
+        let runner = SandboxRunner::new(cfg).expect("scout runner");
+        let err = runner
+            .run_preset(
+                &PresetRequest::new("workbee-definitely-missing-tool --flag", Vec::new()),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("missing tool");
+        assert!(
+            matches!(
+                &err,
+                SandboxError::ExecutableNotFound { preset, program }
+                    if preset == "workbee-definitely-missing-tool --flag"
+                        && program == "workbee-definitely-missing-tool"
+            ),
+            "{err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("workbee-definitely-missing-tool"),
+            "{message}"
+        );
+        assert!(message.contains("PATH"), "{message}");
     }
 
     #[tokio::test]
