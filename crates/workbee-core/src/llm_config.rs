@@ -82,6 +82,58 @@ impl std::fmt::Display for LlmProtocol {
     }
 }
 
+/// How the stable `prompt_cache_key` routing hint is produced.
+///
+/// OpenAI-style endpoints route a request to a backend by this key; a key that is stable per
+/// repository prefix keeps a swarm's requests on the backend that already holds the cached prefix.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptCacheKeyMode {
+    /// Derive a key from the frozen prefix hash and the repository root unless
+    /// `[llm].prompt_cache_key` names one explicitly.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Never send a derived key; only an explicit `[llm].prompt_cache_key` is sent.
+    #[serde(rename = "off")]
+    Off,
+}
+
+/// Which explicit prompt-cache breakpoints requests carry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CacheControlMode {
+    /// Never emit `cache_control` breakpoints.
+    #[serde(rename = "off")]
+    Off,
+    /// Protocol defaults: Anthropic Messages marks its stable prefix and rolling turn; the OpenAI
+    /// protocols rely on automatic prefix caching plus `prompt_cache_key`.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Emit Anthropic-style `cache_control: {"type": "ephemeral"}` breakpoints for every protocol
+    /// that accepts them, including OpenAI-compatible gateways that proxy Anthropic caching.
+    #[serde(rename = "anthropic_ephemeral")]
+    AnthropicEphemeral,
+}
+
+impl CacheControlMode {
+    /// `true` when the transport should attach `cache_control` breakpoints.
+    pub const fn injects_breakpoints(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Derives the stable `prompt_cache_key` for one frozen prefix and repository root.
+///
+/// The key changes only when the prompt prefix or the repository changes, so every bee of a swarm
+/// working on the same checkout keeps landing on the backend that holds the cached prefix.
+pub fn auto_prompt_cache_key(prefix_hash: &str, repo_root: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(prefix_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(repo_root.to_string_lossy().as_bytes());
+    format!("workbee-{}", hasher.finalize().to_hex())
+}
+
 /// Where the bearer token for one endpoint comes from. Never holds the key itself.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -238,8 +290,12 @@ pub struct LlmConfig {
     pub anthropic_beta: Option<String>,
     /// Stable routing hint sent as `prompt_cache_key` so cached prefixes stay on one backend.
     pub prompt_cache_key: Option<String>,
-    /// `prompt_cache_retention` (`in_memory` or `24h`), sent with OpenAI-style requests.
+    /// `prompt_cache_retention` (`in_memory` or `24h`) for OpenAI-style requests.
     pub prompt_cache_retention: Option<String>,
+    /// Whether a stable `prompt_cache_key` is derived from the frozen prefix automatically.
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
+    /// Which explicit `cache_control` breakpoints requests carry.
+    pub cache_control_mode: CacheControlMode,
     /// Per-profile endpoint routing.
     pub profiles: LlmProfiles,
 }
@@ -266,6 +322,8 @@ impl Default for LlmConfig {
             anthropic_beta: None,
             prompt_cache_key: None,
             prompt_cache_retention: None,
+            prompt_cache_key_mode: PromptCacheKeyMode::default(),
+            cache_control_mode: CacheControlMode::default(),
             profiles: LlmProfiles::default(),
         }
     }
@@ -299,6 +357,10 @@ pub struct ResolvedLlmEndpoint {
     pub prompt_cache_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_retention: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
+    #[serde(default)]
+    pub cache_control_mode: CacheControlMode,
 }
 
 impl LlmConfig {
@@ -374,6 +436,8 @@ impl LlmConfig {
             anthropic_beta: self.anthropic_beta.clone(),
             prompt_cache_key: self.prompt_cache_key.clone(),
             prompt_cache_retention: self.prompt_cache_retention.clone(),
+            prompt_cache_key_mode: self.prompt_cache_key_mode,
+            cache_control_mode: self.cache_control_mode,
         })
     }
 
@@ -523,6 +587,20 @@ fn check_protocol_options(config: &LlmConfig) -> Result<(), CoreError> {
                     .to_string(),
             ));
         }
+    }
+    if config.cache_control_mode == CacheControlMode::AnthropicEphemeral
+        && !uses(|protocol| {
+            matches!(
+                protocol,
+                LlmProtocol::AnthropicMessages | LlmProtocol::OpenAiChat
+            )
+        })
+    {
+        return Err(CoreError::Config(
+            "[llm].cache_control_mode = \"anthropic_ephemeral\" needs an anthropic_messages or \
+             openai_chat endpoint; openai_responses and google_gemini manage caching natively"
+                .to_string(),
+        ));
     }
     if let Some(budget) = config.thinking_budget_tokens {
         if budget == 0 {
@@ -895,6 +973,87 @@ thinking_budget_tokens = 512
         )
         .expect("parse");
         gemini.validate().expect("Gemini has no 1024 floor");
+    }
+
+    #[test]
+    fn prompt_cache_modes_default_to_auto_and_resolve_into_the_endpoint() {
+        let config =
+            parse("base_url = \"https://api.openai.com/v1\"\nmodel = \"gpt-5\"\n").expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(config.prompt_cache_key_mode, PromptCacheKeyMode::Auto);
+        assert_eq!(config.cache_control_mode, CacheControlMode::Auto);
+        assert!(config.cache_control_mode.injects_breakpoints());
+
+        let resolved = config
+            .resolve(PolicyProfile::Editor, None)
+            .expect("endpoint");
+        assert_eq!(resolved.prompt_cache_key_mode, PromptCacheKeyMode::Auto);
+        assert_eq!(resolved.cache_control_mode, CacheControlMode::Auto);
+    }
+
+    #[test]
+    fn explicit_prompt_cache_modes_are_parsed_and_validated() {
+        let config = parse(
+            r#"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+prompt_cache_key_mode = "off"
+cache_control_mode = "off"
+"#,
+        )
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(config.prompt_cache_key_mode, PromptCacheKeyMode::Off);
+        assert_eq!(config.cache_control_mode, CacheControlMode::Off);
+        assert!(!config.cache_control_mode.injects_breakpoints());
+
+        let anthropic = parse(
+            r#"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4"
+protocol = "anthropic_messages"
+cache_control_mode = "anthropic_ephemeral"
+"#,
+        )
+        .expect("parse");
+        anthropic
+            .validate()
+            .expect("anthropic takes the breakpoints");
+
+        let gemini = parse(
+            r#"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-pro"
+protocol = "google_gemini"
+cache_control_mode = "anthropic_ephemeral"
+"#,
+        )
+        .expect("parse");
+        let err = gemini
+            .validate()
+            .expect_err("Gemini cannot carry the blocks");
+        assert!(err.to_string().contains("cache_control_mode"), "{err}");
+
+        assert!(parse("cache_control_mode = \"ephemeral\"\n").is_err());
+        assert!(parse("prompt_cache_key_mode = \"always\"\n").is_err());
+    }
+
+    #[test]
+    fn auto_prompt_cache_key_is_stable_per_prefix_and_repo_root() {
+        let key = auto_prompt_cache_key("blake3:aaaa", Path::new("/work/repo-a"));
+        assert!(key.starts_with("workbee-"), "{key}");
+        assert_eq!(
+            key,
+            auto_prompt_cache_key("blake3:aaaa", Path::new("/work/repo-a"))
+        );
+        assert_ne!(
+            key,
+            auto_prompt_cache_key("blake3:bbbb", Path::new("/work/repo-a"))
+        );
+        assert_ne!(
+            key,
+            auto_prompt_cache_key("blake3:aaaa", Path::new("/work/repo-b"))
+        );
     }
 
     #[test]

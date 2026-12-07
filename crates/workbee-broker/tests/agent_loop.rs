@@ -927,6 +927,136 @@ async fn five_concurrent_sessions_share_a_frozen_prefix_hash_without_drift() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_sessions_across_a_commit_share_the_frozen_prefix_and_move_head_into_the_tail() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    let harness = Harness::new(TranscriptsMode::Off);
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&harness.root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let commit = |message: &str| {
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=WorkBee",
+            "-c",
+            "user.email=workbee@example.test",
+            "commit",
+            "-qm",
+            message,
+        ]);
+        git(&["rev-parse", "HEAD"])
+    };
+
+    git(&["init", "-q"]);
+    let first_head = commit("first");
+
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(text_chunks("first done", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("second done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+
+    runner
+        .run(
+            harness.task("sess_commit_before", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("first session");
+
+    std::fs::write(
+        harness.root.join("src/second.rs"),
+        "pub fn second() -> u32 { 43 }\n",
+    )
+    .expect("write second");
+    let second_head = commit("second");
+    assert_ne!(first_head, second_head);
+
+    runner
+        .run(
+            harness.task("sess_commit_after", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("second session");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    // The checked-out commit lives in the dynamic tail and changes with the commit.
+    let tails: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request["messages"][1]["content"]
+                .as_str()
+                .expect("user tail")
+                .to_string()
+        })
+        .collect();
+    assert!(
+        tails[0].ends_with(&format!("head_sha: {first_head}\n")),
+        "{}",
+        tails[0]
+    );
+    assert!(
+        tails[1].ends_with(&format!("head_sha: {second_head}\n")),
+        "{}",
+        tails[1]
+    );
+    // The frozen system prefix and tool schema stay byte-identical across the commit boundary, so
+    // the provider prompt cache survives it.
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert!(
+        !requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("system")
+            .contains("head_sha"),
+        "the commit must not leak into the frozen prefix"
+    );
+
+    // The derived prompt_cache_key is stable for the shared prefix as well.
+    let key = requests[0]["prompt_cache_key"]
+        .as_str()
+        .expect("derived prompt_cache_key");
+    assert!(key.starts_with("workbee-"), "{key}");
+    assert_eq!(requests[1]["prompt_cache_key"], key);
+
+    let records = harness.telemetry_records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0].prompt_prefix_hash, records[1].prompt_prefix_hash,
+        "the frozen prefix hash must not move with the commit"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record.cache.prefix_drift_count == 0)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn context_above_seventy_five_percent_compacts_exactly_once() {
     let harness = Harness::new(TranscriptsMode::All);
     // ~120 KiB of assistant text exceeds the 24k-token (96 KiB) threshold for a 32k budget.

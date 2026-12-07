@@ -61,10 +61,13 @@ struct SessionEntry {
     pending_prompt: Option<String>,
 }
 
-/// Appends earlier turns to `prompt` so a follow-up has the conversation's context.
+/// Appends earlier turns before `prompt` so a follow-up has the conversation's context.
 ///
 /// Each broker session starts from a fresh frozen prefix, so the history travels in the dynamic
-/// task text and never disturbs the shared KV-cache prefix.
+/// task text and never disturbs the shared KV-cache prefix. Render order matters for that cache:
+/// old turns come first, oldest to newest, and the new request sits at the very end. Turn N+1
+/// therefore repeats turn N's history bytes verbatim, and the provider's prefix cache only has to
+/// process the newly appended turn instead of re-reading the whole conversation.
 fn with_history(
     history: &std::collections::VecDeque<(String, String)>,
     prompt: &str,
@@ -81,11 +84,8 @@ fn with_history(
         }
         clipped
     };
-    // The current request comes first so the model (and operator views, which show the first
-    // line) see what this turn is about; earlier turns follow as reference material.
-    let mut out = format!(
-        "{prompt}\n\n---\nEarlier turns of this conversation, oldest first, for context only:\n"
-    );
+    let mut out =
+        String::from("Earlier turns of this conversation, oldest first, for context only:\n");
     for (index, (request, result)) in history.iter().enumerate() {
         let turn = index + 1;
         out.push_str(&format!(
@@ -94,6 +94,8 @@ fn with_history(
             clip(result, max_result_chars.max(1))
         ));
     }
+    out.push_str("\n---\nCurrent request:\n");
+    out.push_str(prompt);
     out
 }
 
@@ -848,17 +850,36 @@ mod tests {
     }
 
     #[test]
-    fn follow_ups_lead_with_the_current_request_and_keep_only_carried_turns() {
+    fn follow_ups_append_the_new_request_after_the_carried_history() {
         let mut history = std::collections::VecDeque::new();
         assert_eq!(with_history(&history, "first", 400, 1_200), "first");
         history.push_back(("first".to_string(), "x".repeat(1_250)));
-        let prompt = with_history(&history, "second", 400, 1_200);
-        assert!(prompt.starts_with("second\n\n---\n"), "{prompt}");
-        assert!(prompt.contains("[turn 1 request]\nfirst\n"), "{prompt}");
+        let second = with_history(&history, "second", 400, 1_200);
         assert!(
-            prompt.ends_with(" …\n"),
-            "long results are clipped: {prompt}"
+            second.starts_with("Earlier turns of this conversation, oldest first"),
+            "{second}"
         );
+        assert!(second.contains("[turn 1 request]\nfirst\n"), "{second}");
+        assert!(
+            second.ends_with("---\nCurrent request:\nsecond"),
+            "the new request closes the prompt: {second}"
+        );
+        assert!(
+            second.contains(" …\n"),
+            "long results are clipped: {second}"
+        );
+
+        // Turn 3 re-sends turn 2's history bytes unchanged, so the provider prefix cache covers
+        // the earlier turns and only the appended turn is new.
+        let mut later = history.clone();
+        later.push_back(("second".to_string(), "answer".to_string()));
+        let third = with_history(&later, "third", 400, 1_200);
+        let second_history = &second[..second.find("\n---\nCurrent request:\n").expect("boundary")];
+        assert!(
+            third.starts_with(second_history),
+            "earlier turns must be a byte prefix of the next prompt: {third}"
+        );
+        assert!(third.ends_with("---\nCurrent request:\nthird"), "{third}");
     }
 
     #[test]

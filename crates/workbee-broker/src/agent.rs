@@ -23,6 +23,8 @@ use workbee_codemode::{
     MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest,
     RunPresetRequest, SearchTextRequest, SearchToolsRequest, WriteFileRequest,
 };
+use workbee_core::llm_config::auto_prompt_cache_key;
+use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
     MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
@@ -39,7 +41,7 @@ use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stam
 use crate::error::BrokerError;
 use crate::llm::{
     ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
-    SourceApiKeyProvider, ToolCall, ToolChoice,
+    PromptCacheKeyMode, SourceApiKeyProvider, ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -356,8 +358,9 @@ impl AgentLoopRunner {
             truncated: false,
             warnings: Vec::new(),
         };
-        let prefix_hash = FrozenPrefix::assemble_default(&empty_rules, "")
-            .prefix_hash()
+        let default_prefix = FrozenPrefix::assemble_default(&empty_rules, "");
+        let prefix_hash = PrefixHashGuard::new(&default_prefix)
+            .expected_hash()
             .to_string();
         let telemetry = RunTelemetry {
             schema_version: workbee_core::SCHEMA_VERSION,
@@ -458,17 +461,19 @@ impl AgentLoopRunner {
             &repo_root,
             self.config.home_dir.as_deref(),
         )?;
-        let repo_summary = format!(
-            "head_sha={}\nworkbee_version={}",
-            head_sha(&repo_root)?.unwrap_or_else(|| "unknown".to_string()),
-            env!("CARGO_PKG_VERSION")
-        );
+        let repo_name = repo_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Block 3 carries only values that survive a commit; the checked-out commit travels in the
+        // dynamic tail, so a swarm keeps one frozen prefix (and one provider cache) across commits.
+        let repo_summary = frozen_repo_summary(&repo_name, env!("CARGO_PKG_VERSION"));
+        let head = head_sha(&repo_root)?;
         let prefix = FrozenPrefix::assemble_with_append(
             &rules,
             &repo_summary,
             self.config.workbee.rules.system_prompt_append.as_deref(),
         );
-        let prefix_guard = PrefixHashGuard::new(&prefix);
         let dynamic = DynamicTaskPrompt {
             session_id: task.session_id.clone(),
             work_id: task.work_id.clone(),
@@ -488,6 +493,7 @@ impl AgentLoopRunner {
                 .unwrap_or_else(|| task.working_dir.clone()),
             skills,
             extra_instructions: task.system_prompt_append.clone(),
+            head_sha: head,
             objective: task.prompt.clone(),
             acceptance: task.acceptance.clone(),
         };
@@ -592,7 +598,7 @@ impl AgentLoopRunner {
             spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
         });
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
-        let llm_config = self
+        let mut llm_config = self
             .config
             .endpoint_for(task.limits.profile, task.model.as_deref())
             .ok_or_else(|| {
@@ -601,6 +607,15 @@ impl AgentLoopRunner {
                     task.limits.profile
                 ))
             })?;
+        // A derived key keeps every request for this prefix on the backend that already holds it;
+        // an explicitly configured key always wins, and `"off"` disables derivation.
+        if llm_config.prompt_cache_key.is_none()
+            && llm_config.prompt_cache_key_mode == PromptCacheKeyMode::Auto
+            && llm_config.protocol.supports_prompt_cache_key()
+        {
+            llm_config.prompt_cache_key =
+                Some(auto_prompt_cache_key(prefix.prefix_hash(), &repo_root));
+        }
         let keys = self.keys_for(&llm_config);
         let llm = LlmClient::with_api_key_provider(llm_config, keys)?;
 
@@ -634,6 +649,10 @@ impl AgentLoopRunner {
                 content: user_message.clone(),
             },
         ];
+        // The guard fingerprints the serialized system turn plus the frozen tool schema handed to
+        // the transport, so drift in the request prefix is detected instead of self-comparing.
+        let prefix_guard =
+            PrefixHashGuard::from_wire_bytes(prefix_wire_bytes(&messages[0], &tools)?);
         let transcript = vec![
             transcript_entry(
                 &task.session_id,
@@ -659,7 +678,6 @@ impl AgentLoopRunner {
             task: task.clone(),
             meter,
             run_id,
-            prefix,
             prefix_guard,
             llm,
             tools,
@@ -745,7 +763,6 @@ struct AgentSession {
     task: SessionTask,
     meter: Arc<SessionMeter>,
     run_id: String,
-    prefix: FrozenPrefix,
     prefix_guard: PrefixHashGuard,
     llm: LlmClient,
     tools: Vec<Value>,
@@ -1289,7 +1306,13 @@ impl AgentSession {
     }
 
     fn check_prefix(&mut self) {
-        if let PrefixCheckResult::Drifted { .. } = self.prefix_guard.check(&self.prefix) {
+        let Some(system) = self.messages.first() else {
+            return;
+        };
+        let Ok(sent) = prefix_wire_bytes(system, &self.tools) else {
+            return;
+        };
+        if let PrefixCheckResult::Drifted { .. } = self.prefix_guard.check_bytes(&sent) {
             self.emit(0, "prefix_drift", "frozen prefix drift detected", None);
         }
     }
