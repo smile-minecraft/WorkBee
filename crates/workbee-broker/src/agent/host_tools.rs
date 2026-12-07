@@ -1,0 +1,3680 @@
+//! Broker-backed host tools: filesystem access, text search, symbol outlines,
+//! read-only git inspection, patch application and preset execution.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use workbee_codemode::host::{
+    EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
+    OutlineLanguage, ReadFilesRequest, parse_outline, split_patch_sections, validate_git_revision,
+};
+use workbee_codemode::{
+    ApplyPatchRequest, CodeModeError, DeleteFileRequest, EditFileRequest, HostFuture, HostTools,
+    ListFilesRequest, MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest,
+    ReadSpillRequest, RunPresetRequest, SearchTextRequest, WriteFileRequest,
+};
+use workbee_core::{NoOpDecision, NoOpGuard, PolicyEngine, SessionSpillGuard};
+use workbee_sandbox::SandboxRunner;
+
+use crate::cache::{CacheEntry, CacheKey, FileKey, FileStamp, ReadCache, SnapshotStamp};
+use crate::scheduler::Scheduler;
+use crate::session::SessionMeter;
+
+use super::{preset_runner, publish_pr, truncate_chars};
+
+/// Broker-backed implementation of the Code Mode host callbacks.
+#[derive(Debug)]
+pub(super) struct BrokerHostTools {
+    pub(super) workspace: PathBuf,
+    pub(super) spills_dir: PathBuf,
+    pub(super) policy: Arc<PolicyEngine>,
+    pub(super) cache: Arc<ReadCache>,
+    /// Read-cache inserts this session attempted but the byte budget or per-file ceiling
+    /// rejected.
+    pub(super) cache_rejections: Arc<AtomicU64>,
+    pub(super) snapshot: SnapshotStamp,
+    pub(super) scheduler: Arc<Scheduler>,
+    pub(super) sandbox: Arc<SandboxRunner>,
+    pub(super) meter: Arc<SessionMeter>,
+    pub(super) cancel: CancellationToken,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) skill_dirs: Vec<PathBuf>,
+    pub(super) home_dir: Option<PathBuf>,
+    /// `[limits].preset_timeout_secs`: ceiling for one `tools.runPreset` command.
+    pub(super) preset_timeout: Duration,
+    /// Wall-clock end of the session; no preset may outlive it.
+    pub(super) session_deadline: tokio::time::Instant,
+    /// Whether `tools.publishPr` may run: a broker-managed worktree, or an external linked
+    /// worktree reused in place.
+    pub(super) can_publish_pr: bool,
+    pub(super) branch_name: Option<String>,
+    pub(super) base_commit: Option<String>,
+    pub(super) published_pr: Arc<std::sync::Mutex<Option<String>>>,
+    pub(super) spill_read_max_lines: usize,
+    /// Session spill directory shared with `execute_code`, so `runPreset` output is bounded too.
+    pub(super) spill_guard: SessionSpillGuard,
+    /// Cross-turn exploration guard shared by every host tool call of this session.
+    pub(super) exploration: Arc<std::sync::Mutex<NoOpGuard>>,
+}
+
+/// Maximum symbols reported by one `tools.getOutline` call.
+const MAX_OUTLINE_SYMBOLS: usize = 1000;
+/// Maximum symbols reported by one `tools.findSymbols` call.
+const FIND_SYMBOLS_MAX_RESULTS: usize = 100;
+/// Matches kept while ranking one `tools.findSymbols` search.
+const FIND_SYMBOLS_MAX_MATCHES: usize = 2000;
+/// Files parsed by one `tools.findSymbols` search.
+const FIND_SYMBOLS_MAX_FILES: usize = 2000;
+/// Largest file `tools.findSymbols` reads (the same ceiling ripgrep searches with).
+const MAX_SYMBOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Context lines `tools.searchText` accepts before and after each hit.
+const MAX_SEARCH_CONTEXT_LINES: usize = 20;
+/// Longest single hit or context line `tools.searchText` returns.
+const MAX_SEARCH_LINE_CHARS: usize = 500;
+/// Byte budget of the hits one `tools.searchText` call may return.
+const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// One `tools.searchText` request, shared by the ripgrep and Rust fallback paths.
+struct SearchOptions<'a> {
+    query: &'a str,
+    glob: Option<&'a str>,
+    max_results: usize,
+    context_lines: usize,
+    files_only: bool,
+    case_sensitive: bool,
+    multiline: bool,
+}
+
+/// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
+/// fallback walker) from "the query is not a valid regex" (retry once with `--fixed-strings`).
+enum RgRun {
+    Hits { hits: Vec<Value>, truncated: bool },
+    Files { files: Vec<String>, truncated: bool },
+    NotFound,
+    RegexError,
+}
+
+/// Hard cap on raw stdout of one read-only git invocation.
+///
+/// Status and path listings are parsed, so a truncated stream is an error there; the diff text
+/// is bounded again by [`GIT_TOOL_MAX_DIFF_BYTES`] before it reaches Code Mode.
+const GIT_TOOL_RAW_OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Display cap on the git diff text returned to Code Mode.
+const GIT_TOOL_MAX_DIFF_BYTES: usize = 256 * 1024;
+
+/// Default number of commits returned by `tools.gitLog`.
+const GIT_LOG_DEFAULT_LIMIT: usize = 20;
+
+/// Maximum number of commits one `tools.gitLog` call may return.
+const GIT_LOG_MAX_LIMIT: usize = 200;
+
+/// Byte-bounded stdout of one read-only git invocation.
+struct GitCommandOutput {
+    stdout: Vec<u8>,
+    truncated: bool,
+}
+
+impl RgRun {
+    /// Converts a completed run; `None` means the caller must retry or fall back.
+    fn into_value(self) -> Option<Value> {
+        match self {
+            Self::Hits { hits, truncated } => Some(search_hits_value(hits, truncated)),
+            Self::Files { files, truncated } => Some(search_files_value(files, truncated)),
+            Self::NotFound | Self::RegexError => None,
+        }
+    }
+}
+
+/// Result payload of a text search.
+fn search_hits_value(hits: Vec<Value>, truncated: bool) -> Value {
+    let mut value = json!({ "hits": hits, "total": hits.len() });
+    if truncated {
+        value["truncated"] = Value::Bool(true);
+    }
+    value
+}
+
+/// Result payload of a file-only text search.
+fn search_files_value(files: Vec<String>, truncated: bool) -> Value {
+    let mut value = json!({ "files": files, "total": files.len() });
+    if truncated {
+        value["truncated"] = Value::Bool(true);
+    }
+    value
+}
+
+/// Ranks a symbol name against the query: exact, case-insensitive exact, prefix, substring.
+fn symbol_rank(name: &str, query: &str, query_lower: &str) -> u8 {
+    if name == query {
+        0
+    } else if name.eq_ignore_ascii_case(query) {
+        1
+    } else if name.to_ascii_lowercase().starts_with(query_lower) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Returns whether `haystack` contains `needle`, folding ASCII case only.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+impl BrokerHostTools {
+    fn cache_key(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<CacheKey, workbee_core::CoreError> {
+        CacheKey::new(&self.workspace, self.snapshot.clone(), tool_name, args)
+            .map_err(|err| workbee_core::CoreError::Config(err.to_string()))
+    }
+
+    fn cached(&self, key: &CacheKey) -> Option<Value> {
+        match self.cache.get_result(key) {
+            Some(entry) => {
+                self.meter.record_cache_hit();
+                serde_json::from_slice(&entry.payload).ok()
+            }
+            None => {
+                self.meter.record_cache_miss();
+                None
+            }
+        }
+    }
+
+    fn remember(&self, key: CacheKey, value: &Value) {
+        if let Ok(payload) = serde_json::to_vec(value)
+            && !self.cache.insert_result(key, CacheEntry::new(payload))
+        {
+            self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one read-only call in the cross-turn exploration guard.
+    fn exploration_check(&self, target: &str, range: Option<(usize, usize)>) -> NoOpDecision {
+        let mut guard = self
+            .exploration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.check_exploration(target, range)
+    }
+
+    /// Forgets exploration history after a mutation, so re-reading a changed file is not a loop.
+    pub(super) fn exploration_mutation(&self) {
+        let mut guard = self
+            .exploration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_mutation();
+    }
+
+    /// A `git` command pinned to this session's workspace with no pager, no terminal prompt and
+    /// no optional index locks, so inspection can never write to the repository.
+    fn git_command(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("--no-pager")
+            .arg("-C")
+            .arg(&self.workspace)
+            // A repository's own config must not run commands behind a read-only inspection.
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    /// Runs one read-only git command under the session timeout and cancellation.
+    ///
+    /// The raw stdout is returned byte-bounded by [`GIT_TOOL_RAW_OUTPUT_CAP`]; callers decide
+    /// whether a truncated stream is an error (metadata that must be parsed) or a display cap.
+    async fn run_git_readonly(
+        &self,
+        tool: &str,
+        args: &[&str],
+    ) -> Result<GitCommandOutput, CodeModeError> {
+        let mut cmd = self.git_command();
+        cmd.args(args);
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, cmd.output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!("failed to launch git: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!("git timed out after {}s", timeout.as_secs().max(1)),
+                    });
+                }
+            },
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: format!(
+                    "git {} failed ({}): {}",
+                    args.join(" "),
+                    output.status,
+                    stderr.trim()
+                ),
+            });
+        }
+        let truncated = output.stdout.len() > GIT_TOOL_RAW_OUTPUT_CAP;
+        let mut stdout = output.stdout;
+        stdout.truncate(GIT_TOOL_RAW_OUTPUT_CAP);
+        Ok(GitCommandOutput { stdout, truncated })
+    }
+
+    /// Drops one file's cached text after this session rewrote it.
+    ///
+    /// Only that file's entry goes away: its stamp already proved whether it changed, while every
+    /// other file of the same worktree keeps its cached text. Query results are retired for the
+    /// whole workspace because a new file name or a changed line can appear in their answers.
+    fn invalidate_path(&self, path: &Path) {
+        self.cache.invalidate_file(&self.workspace, path);
+    }
+
+    fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
+        // `rg` accepts a file as its search root; mirror that instead of failing with
+        // "Not a directory" when the caller targets a single file.
+        if root.is_file() {
+            return Ok(vec![root.to_path_buf()]);
+        }
+        let mut stack = vec![root.to_path_buf()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|err| err.to_string())?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == ".git" || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                if self.policy.is_sensitive(&path) {
+                    continue;
+                }
+                // Like `rg`, never follow symlinks: a link's own name says nothing about whether
+                // its target is sensitive or even inside the workspace.
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    stack.push(path);
+                } else if file_type.is_file() {
+                    files.push(path);
+                    if files.len() >= max_results {
+                        return Ok(files);
+                    }
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Runs ripgrep once for `tools.searchText`.
+    ///
+    /// Returns [`RgRun::NotFound`] when `rg` is not installed and [`RgRun::RegexError`] when the
+    /// query is not a valid regex, so the caller can retry with `--fixed-strings` or fall back to
+    /// the Rust walker.
+    async fn run_rg(
+        &self,
+        root: &Path,
+        options: &SearchOptions<'_>,
+        fixed_strings: bool,
+    ) -> Result<RgRun, CodeModeError> {
+        let mut cmd = tokio::process::Command::new("rg");
+        if options.files_only {
+            cmd.arg("--files-with-matches");
+        } else {
+            cmd.arg("--json").arg("--no-heading");
+        }
+        cmd.arg("--color=never").arg("--max-filesize").arg("2M");
+        if !options.case_sensitive {
+            cmd.arg("--ignore-case");
+        }
+        if options.multiline {
+            cmd.arg("--multiline");
+        }
+        if options.context_lines > 0 && !options.files_only {
+            cmd.arg("--context").arg(options.context_lines.to_string());
+        }
+        if fixed_strings {
+            cmd.arg("--fixed-strings");
+        }
+        if let Some(glob_pat) = options.glob {
+            cmd.arg("--glob").arg(glob_pat);
+        }
+        cmd.arg("--")
+            .arg(options.query)
+            .arg(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RgRun::NotFound),
+            Err(err) => {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.searchText".to_string(),
+                    message: format!("failed to launch rg: {err}"),
+                });
+            }
+        };
+
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message: format!("rg execution failed: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.searchText".to_string(),
+                        message: "rg timed out".to_string(),
+                    });
+                }
+            },
+        };
+
+        // Exit code 2 with a regex syntax error -> signal caller to retry with `--fixed-strings`.
+        // Any other non-0/1 exit (e.g. an invalid glob on the fixed-strings retry) is a real
+        // failure, reported explicitly instead of silently looking like "no matches".
+        let exit = output.status.code();
+        if exit == Some(2) && !fixed_strings {
+            return Ok(RgRun::RegexError);
+        }
+        if !matches!(exit, Some(0) | Some(1)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: if detail.is_empty() {
+                    format!("rg exited with status {}", output.status)
+                } else {
+                    format!("rg failed with status {}: {detail}", output.status)
+                },
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if options.files_only {
+            let mut files: Vec<String> = Vec::new();
+            let mut truncated = false;
+            for line in stdout.lines() {
+                let path = Path::new(line);
+                if line.is_empty() || self.policy.is_sensitive(path) {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&self.workspace)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned();
+                if files.contains(&rel) {
+                    continue;
+                }
+                if files.len() >= options.max_results {
+                    truncated = true;
+                    break;
+                }
+                files.push(rel);
+            }
+            files.sort();
+            return Ok(RgRun::Files { files, truncated });
+        }
+
+        // Group JSON events per file so a hit can carry the context lines around it.
+        let mut matches: Vec<(String, u64)> = Vec::new();
+        let mut lines: BTreeMap<String, BTreeMap<u64, (String, bool)>> = BTreeMap::new();
+        for line in stdout.lines() {
+            // One extra match keeps the trailing context of the last reported hit complete.
+            if matches.len() > options.max_results {
+                break;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let kind = event.get("type").and_then(Value::as_str);
+            let Some(data) = event.get("data") else {
+                continue;
+            };
+            let Some(raw_path) = data
+                .get("path")
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let path = Path::new(raw_path);
+            if self.policy.is_sensitive(path) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&self.workspace)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            let Some(line_number) = data.get("line_number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let text = truncate_chars(
+                data.get("lines")
+                    .and_then(|l| l.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n']),
+                MAX_SEARCH_LINE_CHARS,
+            );
+            match kind {
+                Some("match") => {
+                    matches.push((rel.clone(), line_number));
+                    lines
+                        .entry(rel)
+                        .or_default()
+                        .insert(line_number, (text, true));
+                }
+                Some("context") => {
+                    lines
+                        .entry(rel)
+                        .or_default()
+                        .entry(line_number)
+                        .or_insert((text, false));
+                }
+                _ => {}
+            }
+        }
+
+        let mut hits = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        for (path, line_number) in matches {
+            if hits.len() >= options.max_results {
+                truncated = true;
+                break;
+            }
+            let Some(file_lines) = lines.get(&path) else {
+                continue;
+            };
+            let (text, _) = file_lines.get(&line_number).cloned().unwrap_or_default();
+            let mut hit = json!({
+                "path": path,
+                "line": line_number,
+                "text": truncate_chars(&text, MAX_SEARCH_LINE_CHARS),
+            });
+            if options.context_lines > 0 {
+                let context = |from: u64, to: u64| -> Vec<Value> {
+                    (from..to)
+                        .filter_map(|context_line| {
+                            file_lines.get(&context_line).map(|(text, _)| {
+                                json!({
+                                    "line": context_line,
+                                    "text": truncate_chars(text, MAX_SEARCH_LINE_CHARS),
+                                })
+                            })
+                        })
+                        .collect()
+                };
+                let before = context(
+                    line_number.saturating_sub(options.context_lines as u64),
+                    line_number,
+                );
+                let after = context(
+                    line_number + 1,
+                    line_number + 1 + options.context_lines as u64,
+                );
+                if !before.is_empty() {
+                    hit["contextBefore"] = Value::Array(before);
+                }
+                if !after.is_empty() {
+                    hit["contextAfter"] = Value::Array(after);
+                }
+            }
+            bytes += hit.to_string().len();
+            if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                truncated = true;
+                break;
+            }
+            hits.push(hit);
+        }
+        Ok(RgRun::Hits { hits, truncated })
+    }
+
+    /// Rust walker used by `tools.searchText` when ripgrep is unavailable.
+    async fn search_text_fallback(
+        &self,
+        root: &Path,
+        options: &SearchOptions<'_>,
+    ) -> Result<Value, CodeModeError> {
+        const FALLBACK_MAX_FILES: usize = 20_000;
+        let glob_matcher = options
+            .glob
+            .map(|pat| {
+                let normalized = if pat.contains('/') {
+                    pat.to_string()
+                } else {
+                    format!("**/{pat}")
+                };
+                globset::Glob::new(&normalized)
+                    .or_else(|_| globset::Glob::new(pat))
+                    .map(|g| g.compile_matcher())
+            })
+            .transpose()
+            .map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: format!("invalid glob pattern: {err}"),
+            })?;
+        let files = self
+            .walk_files(root, FALLBACK_MAX_FILES)
+            .map_err(|message| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message,
+            })?;
+        let query_lower = options.query.to_lowercase();
+        let line_matches = |line: &str| {
+            if options.case_sensitive {
+                line.contains(options.query)
+            } else {
+                line.to_lowercase().contains(&query_lower)
+            }
+        };
+        let context_items = |lines: &[&str], from: usize, to: usize| -> Vec<Value> {
+            (from..to.min(lines.len()))
+                .map(|index| {
+                    json!({
+                        "line": index + 1,
+                        "text": truncate_chars(lines[index], MAX_SEARCH_LINE_CHARS),
+                    })
+                })
+                .collect()
+        };
+
+        let mut hits: Vec<Value> = Vec::new();
+        let mut matched_files: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        'files: for file in files {
+            let rel = file.strip_prefix(&self.workspace).unwrap_or(&file);
+            if let Some(matcher) = &glob_matcher
+                && !matcher.is_match(rel)
+                && !file.file_name().is_some_and(|name| matcher.is_match(name))
+            {
+                continue;
+            }
+            let Ok(text) = tokio::fs::read_to_string(&file).await else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().into_owned();
+            if options.files_only {
+                let found = if options.multiline {
+                    if options.case_sensitive {
+                        text.contains(options.query)
+                    } else {
+                        text.to_lowercase().contains(&query_lower)
+                    }
+                } else {
+                    text.lines().any(line_matches)
+                };
+                if found {
+                    if matched_files.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    matched_files.push(rel);
+                }
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            if options.multiline {
+                // Match on a lowercased copy when case-insensitive, but keep every offset in
+                // haystack coordinates: newlines survive lowercasing, so line numbers counted
+                // on the haystack are exactly the original text's line numbers.
+                let (haystack, needle) = if options.case_sensitive {
+                    (text.clone(), options.query.to_string())
+                } else {
+                    (text.to_lowercase(), query_lower.clone())
+                };
+                let mut offset = 0usize;
+                while !needle.is_empty()
+                    && let Some(position) = haystack[offset..].find(&needle)
+                {
+                    let start = offset + position;
+                    let end = (start + needle.len()).min(haystack.len());
+                    let line_at = |offset: usize| {
+                        haystack
+                            .get(..offset.min(haystack.len()))
+                            .map_or(lines.len(), |prefix| prefix.matches('\n').count())
+                            + 1
+                    };
+                    let start_line = line_at(start);
+                    // The last matched byte decides the final line, so a match ending on a
+                    // newline does not pull in the next line.
+                    let end_line = line_at(end.saturating_sub(1).max(start)).max(start_line);
+                    if hits.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    // Like ripgrep, report the complete lines the match spans rather than just
+                    // the matched bytes, so both search paths return the same shape.
+                    let hit_text = lines
+                        .get(start_line.saturating_sub(1)..end_line)
+                        .map(|slice| slice.join("\n"))
+                        .unwrap_or_default();
+                    let mut hit = json!({
+                        "path": rel,
+                        "line": start_line,
+                        "text": truncate_chars(&hit_text, MAX_SEARCH_LINE_CHARS),
+                    });
+                    if options.context_lines > 0 {
+                        let before = context_items(
+                            &lines,
+                            start_line.saturating_sub(options.context_lines + 1),
+                            start_line.saturating_sub(1),
+                        );
+                        let after =
+                            context_items(&lines, end_line, end_line + options.context_lines);
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    hits.push(hit);
+                    offset = end.max(start + 1);
+                }
+            } else {
+                for (index, line) in lines.iter().enumerate() {
+                    if !line_matches(line) {
+                        continue;
+                    }
+                    if hits.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    let mut hit = json!({
+                        "path": rel,
+                        "line": index + 1,
+                        "text": truncate_chars(line, MAX_SEARCH_LINE_CHARS),
+                    });
+                    if options.context_lines > 0 {
+                        let before = context_items(
+                            &lines,
+                            index.saturating_sub(options.context_lines),
+                            index,
+                        );
+                        let after =
+                            context_items(&lines, index + 1, index + 1 + options.context_lines);
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    hits.push(hit);
+                }
+            }
+        }
+        if options.files_only {
+            Ok(search_files_value(matched_files, truncated))
+        } else {
+            Ok(search_hits_value(hits, truncated))
+        }
+    }
+
+    /// Lists candidate files for `tools.findSymbols`.
+    ///
+    /// Prefers `rg --files`, which honours `.gitignore`, and returns `None` when ripgrep is
+    /// unavailable so the caller can walk the tree itself.
+    async fn rg_files(
+        &self,
+        root: &Path,
+        glob: Option<&str>,
+    ) -> Result<Option<Vec<PathBuf>>, CodeModeError> {
+        let mut cmd = tokio::process::Command::new("rg");
+        cmd.arg("--files").arg("--color=never");
+        if let Some(glob_pat) = glob {
+            cmd.arg("--glob").arg(glob_pat);
+        }
+        cmd.arg("--")
+            .arg(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: format!("failed to launch rg: {err}"),
+                });
+            }
+        };
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.findSymbols".to_string(),
+                        message: format!("rg execution failed: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.findSymbols".to_string(),
+                        message: "rg timed out".to_string(),
+                    });
+                }
+            },
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message: format!(
+                    "rg --files failed with status {}: {}",
+                    output.status,
+                    stderr.trim()
+                ),
+            });
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        ))
+    }
+
+    /// Returns the resident whole-file text of `path`, reading it once on a cache miss.
+    ///
+    /// The whole file is cached once and sliced in memory, so a second line range of the same file
+    /// never re-reads it. The stamp decides whether the resident text is still the file's text; a
+    /// write drops the entry outright.
+    async fn load_file_text(&self, path: &Path) -> Result<Arc<str>, CodeModeError> {
+        let metadata = tokio::fs::metadata(path).await.map_err(|source| {
+            CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })?;
+        let stamp = FileStamp::from_metadata(&metadata);
+        let key = FileKey::new(&self.workspace, path);
+        if let Some(text) = self.cache.file_text(&key, stamp) {
+            self.meter.record_cache_hit();
+            return Ok(text);
+        }
+        self.meter.record_cache_miss();
+        let text: Arc<str> =
+            Arc::from(tokio::fs::read_to_string(path).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            })?);
+        if !self.cache.insert_file(key, stamp, Arc::clone(&text)) {
+            self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(text)
+    }
+
+    async fn write_file_atomic(&self, path: &Path, content: &str) -> Result<(), CodeModeError> {
+        let temp = self.stage_file(path, content).await?;
+        if let Err(source) = tokio::fs::rename(&temp, path).await {
+            // Best-effort cleanup so a failed rename never leaves staging files behind.
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }));
+        }
+        self.invalidate_path(path);
+        Ok(())
+    }
+
+    /// Writes `content` to a unique staging file next to `path` and returns its location.
+    ///
+    /// The caller renames it into place, so a multi-file write can stage every file first and only
+    /// then commit the renames.
+    async fn stage_file(&self, path: &Path, content: &str) -> Result<PathBuf, CodeModeError> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })
+            })?;
+        }
+        // Unique temp suffix (pid + a process-wide sequence) so concurrent writes to the same
+        // target never share a `.workbee-tmp` path and stomp each other's staging file.
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
+        temp_name.push(format!(".workbee-tmp-{}-{seq}", std::process::id()));
+        let temp = path.with_file_name(temp_name);
+        tokio::fs::write(&temp, content.as_bytes())
+            .await
+            .map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: temp.clone(),
+                    source,
+                })
+            })?;
+        Ok(temp)
+    }
+
+    /// Commits several staged writes as one unit.
+    ///
+    /// Every file is staged before the first rename. If a rename fails, renamed files are restored
+    /// from their original contents (or removed when they were created) and the remaining staging
+    /// files are deleted, so a multi-file patch never leaves a half-applied set behind.
+    async fn commit_staged_writes(&self, staged: Vec<StagedWrite>) -> Result<(), CodeModeError> {
+        let mut committed: Vec<StagedWrite> = Vec::new();
+        for write in staged {
+            if let Err(source) = tokio::fs::rename(&write.temp, &write.path).await {
+                let _ = tokio::fs::remove_file(&write.temp).await;
+                // Roll back everything already renamed so the patch is all-or-nothing.
+                for done in committed.into_iter().rev() {
+                    match done.original {
+                        Some(text) => {
+                            if let Ok(temp) = self.stage_file(&done.path, &text).await {
+                                let _ = tokio::fs::rename(&temp, &done.path).await;
+                            }
+                        }
+                        None => {
+                            let _ = tokio::fs::remove_file(&done.path).await;
+                        }
+                    }
+                    self.invalidate_path(&done.path);
+                }
+                return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: write.path,
+                    source,
+                }));
+            }
+            self.invalidate_path(&write.path);
+            committed.push(write);
+        }
+        Ok(())
+    }
+}
+
+/// One file write staged for [`BrokerHostTools::commit_staged_writes`].
+struct StagedWrite {
+    path: PathBuf,
+    temp: PathBuf,
+    /// Previous file text; `None` when the file did not exist.
+    original: Option<String>,
+}
+
+/// One file of a multi-section `tools.applyPatch`, with its pre-image kept for rollback.
+struct WorkingFile {
+    /// Path as the patch named it, for the result and error messages.
+    name: String,
+    path: PathBuf,
+    /// Text after every applied section.
+    text: String,
+    /// Pre-image; `None` when the file did not exist.
+    original: Option<String>,
+}
+
+impl HostTools for BrokerHostTools {
+    fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let path = self.policy.check_read(Path::new(&req.path))?;
+            let text = self.load_file_text(&path).await?;
+            let (content, start, end, total_lines) =
+                slice_lines(&text, req.start_line, req.end_line);
+            let mut value = json!({
+                "path": req.path,
+                "startLine": start,
+                "endLine": end,
+                "totalLines": total_lines,
+                "content": content,
+            });
+            let decision = self.exploration_check(
+                &format!("readFile:{}", req.path),
+                Some(read_range(req.start_line, req.end_line)),
+            );
+            apply_exploration_decision(&mut value, decision, "tools.readFile")?;
+            Ok(value)
+        })
+    }
+
+    fn read_files(&self, req: ReadFilesRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            // Validate every path up front so one denied read fails the batch before any I/O.
+            let mut planned: Vec<(ReadFileRequest, PathBuf)> =
+                Vec::with_capacity(req.requests.len());
+            for range in req.requests {
+                let path = self.policy.check_read(Path::new(&range.path))?;
+                planned.push((range, path));
+            }
+            // Load each distinct file once, concurrently: several ranges of one file cost one
+            // cache lookup and at most one disk read, and distinct files read in parallel.
+            let mut order: Vec<PathBuf> = Vec::new();
+            for (_, path) in &planned {
+                if !order.contains(path) {
+                    order.push(path.clone());
+                }
+            }
+            let loaded: Vec<Arc<str>> =
+                futures::future::try_join_all(order.iter().map(|path| self.load_file_text(path)))
+                    .await?;
+            let texts: BTreeMap<&Path, Arc<str>> =
+                order.iter().map(PathBuf::as_path).zip(loaded).collect();
+
+            let mut reads = Vec::with_capacity(planned.len());
+            let mut decision = NoOpDecision::Allow;
+            for (range, path) in &planned {
+                let text = texts
+                    .get(path.as_path())
+                    .expect("every planned path was loaded");
+                let (content, start, end, total_lines) =
+                    slice_lines(text, range.start_line, range.end_line);
+                reads.push(json!({
+                    "path": range.path,
+                    "startLine": start,
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": content,
+                }));
+                // Every range of the batch loaded, so this call really explored them.
+                decision = combine_exploration(
+                    decision,
+                    self.exploration_check(
+                        &format!("readFile:{}", range.path),
+                        Some(read_range(range.start_line, range.end_line)),
+                    ),
+                );
+            }
+            let total = reads.len();
+            let mut value = json!({ "reads": reads, "total": total });
+            apply_exploration_decision(&mut value, decision, "tools.readFiles")?;
+            Ok(value)
+        })
+    }
+
+    fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("searchText", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(
+                    &format!(
+                        "searchText:{}|{}|{}",
+                        req.query,
+                        req.path.as_deref().unwrap_or(""),
+                        req.glob.as_deref().unwrap_or("")
+                    ),
+                    None,
+                );
+                apply_exploration_decision(&mut value, decision, "tools.searchText")?;
+                return Ok(value);
+            }
+            if req.query.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.searchText".to_string(),
+                    message: "query must not be empty".to_string(),
+                });
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| self.policy.check_read(Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let options = SearchOptions {
+                query: &req.query,
+                glob: req.glob.as_deref(),
+                max_results: req.max_results.unwrap_or(50).min(200),
+                context_lines: req.context_lines.unwrap_or(0).min(MAX_SEARCH_CONTEXT_LINES),
+                files_only: req.files_only,
+                case_sensitive: req.case_sensitive,
+                multiline: req.multiline,
+            };
+
+            // Prefer ripgrep (`rg --json`) for speed, regex support, and `.gitignore` respect.
+            // Retry with `--fixed-strings` when the query is not a valid regex, and fall back to
+            // a full-repo Rust walker if `rg` is unavailable.
+            let value = match self.run_rg(&root, &options, false).await? {
+                RgRun::RegexError => self.run_rg(&root, &options, true).await?.into_value(),
+                other => other.into_value(),
+            };
+            let mut value = match value {
+                Some(value) => value,
+                None => self.search_text_fallback(&root, &options).await?,
+            };
+            self.remember(key, &value);
+            let decision = self.exploration_check(
+                &format!(
+                    "searchText:{}|{}|{}",
+                    req.query,
+                    req.path.as_deref().unwrap_or(""),
+                    req.glob.as_deref().unwrap_or("")
+                ),
+                None,
+            );
+            apply_exploration_decision(&mut value, decision, "tools.searchText")?;
+            Ok(value)
+        })
+    }
+
+    fn get_outline(&self, req: GetOutlineRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.getOutline".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("getOutline", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let path = self.policy.check_read(Path::new(&req.path))?;
+            let language =
+                OutlineLanguage::from_path(&path).ok_or_else(|| CodeModeError::HostToolError {
+                    tool: "tools.getOutline".to_string(),
+                    message: format!(
+                        "unsupported file type '{}'; supported: Rust, TypeScript, JavaScript, \
+                         Python, Go, Swift",
+                        req.path
+                    ),
+                })?;
+            // Whole-file text comes from the shared read cache, so outlining a file that was
+            // already read never touches the disk twice.
+            let text = self.load_file_text(&path).await?;
+            let symbols = parse_outline(&text, language);
+            let total = symbols.len();
+            let truncated = total > MAX_OUTLINE_SYMBOLS;
+            let symbols: Vec<_> = symbols.into_iter().take(MAX_OUTLINE_SYMBOLS).collect();
+            let mut value = json!({
+                "path": req.path,
+                "language": language.as_str(),
+                "symbols": symbols,
+                "total": total,
+            });
+            if truncated {
+                value["truncated"] = Value::Bool(true);
+            }
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn find_symbols(&self, req: FindSymbolsRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let query = req.query.trim().to_string();
+            if query.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: "query must not be empty".to_string(),
+                });
+            }
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("findSymbols", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| self.policy.check_read(Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let glob_matcher = req
+                .glob
+                .as_deref()
+                .map(|pat| {
+                    let trimmed = pat.trim();
+                    let normalized = if trimmed.contains('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("**/{trimmed}")
+                    };
+                    globset::Glob::new(&normalized)
+                        .or_else(|_| globset::Glob::new(trimmed))
+                        .map(|g| g.compile_matcher())
+                })
+                .transpose()
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: format!("invalid glob pattern: {err}"),
+                })?;
+            let kind_filter = req
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_ascii_lowercase);
+            let query_lower = query.to_ascii_lowercase();
+
+            let (mut files, rg_listed) = match self.rg_files(&root, req.glob.as_deref()).await? {
+                Some(files) => (files, true),
+                None => (
+                    self.walk_files(&root, FIND_SYMBOLS_MAX_FILES)
+                        .map_err(|message| CodeModeError::HostToolError {
+                            tool: "tools.findSymbols".to_string(),
+                            message,
+                        })?,
+                    false,
+                ),
+            };
+            files.sort();
+
+            let mut found: Vec<(u8, String, workbee_codemode::host::OutlineSymbol)> = Vec::new();
+            let mut scanned = 0usize;
+            let mut truncated = false;
+            'files: for path in files {
+                if scanned >= FIND_SYMBOLS_MAX_FILES {
+                    truncated = true;
+                    break;
+                }
+                if self.policy.is_sensitive(&path) {
+                    continue;
+                }
+                if !rg_listed {
+                    let rel = path.strip_prefix(&self.workspace).unwrap_or(&path);
+                    if let Some(matcher) = &glob_matcher
+                        && !matcher.is_match(rel)
+                        && !path.file_name().is_some_and(|name| matcher.is_match(name))
+                    {
+                        continue;
+                    }
+                }
+                let Some(language) = OutlineLanguage::from_path(&path) else {
+                    continue;
+                };
+                let Ok(metadata) = tokio::fs::metadata(&path).await else {
+                    continue;
+                };
+                if metadata.len() > MAX_SYMBOL_FILE_BYTES {
+                    continue;
+                }
+                let Ok(text) = self.load_file_text(&path).await else {
+                    continue;
+                };
+                scanned += 1;
+                // Cheap prefilter: a file without the query text cannot define a matching symbol.
+                if !contains_ignore_ascii_case(&text, &query) {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&self.workspace)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                for symbol in parse_outline(&text, language) {
+                    if !symbol.name.to_ascii_lowercase().contains(&query_lower) {
+                        continue;
+                    }
+                    if let Some(kind) = &kind_filter
+                        && symbol.kind.to_ascii_lowercase() != *kind
+                    {
+                        continue;
+                    }
+                    found.push((
+                        symbol_rank(&symbol.name, &query, &query_lower),
+                        rel.clone(),
+                        symbol,
+                    ));
+                    if found.len() >= FIND_SYMBOLS_MAX_MATCHES {
+                        truncated = true;
+                        break 'files;
+                    }
+                }
+            }
+
+            found.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.line.cmp(&b.2.line))
+                    .then_with(|| a.2.name.cmp(&b.2.name))
+            });
+            let total = found.len();
+            if total > FIND_SYMBOLS_MAX_RESULTS {
+                truncated = true;
+            }
+            let symbols: Vec<Value> = found
+                .into_iter()
+                .take(FIND_SYMBOLS_MAX_RESULTS)
+                .map(|(_, path, symbol)| {
+                    let mut value = json!({
+                        "path": path,
+                        "name": symbol.name,
+                        "kind": symbol.kind,
+                        "line": symbol.line,
+                        "endLine": symbol.end_line,
+                    });
+                    if let Some(container) = symbol.container {
+                        value["container"] = Value::String(container);
+                    }
+                    value
+                })
+                .collect();
+            let mut value = json!({
+                "symbols": symbols,
+                "total": total,
+                "scannedFiles": scanned,
+            });
+            if truncated {
+                value["truncated"] = Value::Bool(true);
+            }
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.listFiles".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("listFiles", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(
+                    &format!(
+                        "listFiles:{}|{}",
+                        req.path.as_deref().unwrap_or(""),
+                        req.glob.as_deref().unwrap_or("")
+                    ),
+                    None,
+                );
+                apply_exploration_decision(&mut value, decision, "tools.listFiles")?;
+                return Ok(value);
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| self.policy.check_read(Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let max_results = req.max_results.unwrap_or(200).min(1000);
+            let glob_matcher = req
+                .glob
+                .as_deref()
+                .map(|pat| {
+                    let trimmed = pat.trim();
+                    let normalized = if trimmed.contains('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("**/{trimmed}")
+                    };
+                    globset::Glob::new(&normalized)
+                        .or_else(|_| globset::Glob::new(trimmed))
+                        .map(|g| g.compile_matcher())
+                })
+                .transpose()
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: "tools.listFiles".to_string(),
+                    message: format!("invalid glob pattern: {err}"),
+                })?;
+            // Walk more files when a glob filter is active so matching entries deeper in the tree
+            // are not hidden by the unfiltered walk cap.
+            let walk_cap = if glob_matcher.is_some() {
+                (max_results.saturating_mul(20)).min(20_000)
+            } else {
+                max_results
+            };
+            let files = self.walk_files(&root, walk_cap).map_err(|message| {
+                CodeModeError::HostToolError {
+                    tool: "tools.listFiles".to_string(),
+                    message,
+                }
+            })?;
+            let names: Vec<String> = files
+                .iter()
+                .filter_map(|path| {
+                    let rel = path.strip_prefix(&self.workspace).unwrap_or(path);
+                    if let Some(matcher) = &glob_matcher
+                        && !matcher.is_match(rel)
+                        && !path.file_name().is_some_and(|name| matcher.is_match(name))
+                    {
+                        return None;
+                    }
+                    Some(rel.to_string_lossy().into_owned())
+                })
+                .take(max_results)
+                .collect();
+            let mut value = json!({ "files": names, "total": names.len() });
+            self.remember(key, &value);
+            let decision = self.exploration_check(
+                &format!(
+                    "listFiles:{}|{}",
+                    req.path.as_deref().unwrap_or(""),
+                    req.glob.as_deref().unwrap_or("")
+                ),
+                None,
+            );
+            apply_exploration_decision(&mut value, decision, "tools.listFiles")?;
+            Ok(value)
+        })
+    }
+
+    fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let name = req.name.trim();
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSkill".to_string(),
+                    reason: "invalid skill name".to_string(),
+                });
+            }
+            for dir in &self.skill_dirs {
+                let expanded = workbee_core::expand_tilde(dir, self.home_dir.as_deref());
+                let base = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.workspace.join(expanded)
+                };
+                for candidate in [
+                    base.join(name).join("SKILL.md"),
+                    base.join(format!("{name}.md")),
+                ] {
+                    if candidate.is_file() {
+                        let content =
+                            tokio::fs::read_to_string(&candidate)
+                                .await
+                                .map_err(|source| {
+                                    CodeModeError::Core(workbee_core::CoreError::Io {
+                                        path: candidate.clone(),
+                                        source,
+                                    })
+                                })?;
+                        return Ok(json!({
+                            "name": name,
+                            "path": candidate.to_string_lossy(),
+                            "content": content,
+                        }));
+                    }
+                }
+            }
+            Err(CodeModeError::HostToolError {
+                tool: "tools.readSkill".to_string(),
+                message: format!("skill '{name}' not found in configured skill_dirs"),
+            })
+        })
+    }
+
+    fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let id = req.id.trim();
+            if id.is_empty()
+                || id.contains('/')
+                || id.contains('\\')
+                || id.contains("..")
+                || id.contains('\0')
+            {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSpill".to_string(),
+                    reason: format!("invalid spill id '{}'", req.id),
+                });
+            }
+            let candidate = self.spills_dir.join(id);
+            let canonical_root = tokio::fs::canonicalize(&self.spills_dir)
+                .await
+                .map_err(|_| CodeModeError::HostToolError {
+                    tool: "tools.readSpill".to_string(),
+                    message: format!("spill '{id}' not found"),
+                })?;
+            let canonical_file = tokio::fs::canonicalize(&candidate).await.map_err(|_| {
+                CodeModeError::HostToolError {
+                    tool: "tools.readSpill".to_string(),
+                    message: format!("spill '{id}' not found"),
+                }
+            })?;
+            if !canonical_file.starts_with(&canonical_root) {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: "tools.readSpill".to_string(),
+                    reason: "spill path escaped session spill directory".to_string(),
+                });
+            }
+            let text = tokio::fs::read_to_string(&canonical_file)
+                .await
+                .map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: canonical_file.clone(),
+                        source,
+                    })
+                })?;
+            let max_spill_read_lines = self.spill_read_max_lines.max(1);
+            let lines: Vec<&str> = text.lines().collect();
+            let total_lines = lines.len();
+            let start = req.start_line.unwrap_or(1).max(1);
+            let requested_end = req
+                .end_line
+                .unwrap_or_else(|| start.saturating_add(max_spill_read_lines - 1))
+                .max(start);
+            // Clamp to what actually exists: an empty spill reports `endLine: 0`, and a start
+            // past the last line reports `endLine: total_lines` with empty content, rather than
+            // claiming a line beyond the file.
+            let end = if total_lines == 0 {
+                0
+            } else if start > total_lines {
+                total_lines
+            } else {
+                requested_end
+                    .min(start.saturating_add(max_spill_read_lines - 1))
+                    .min(total_lines)
+            };
+            let selected: Vec<&str> = lines
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index + 1 >= start && *index < end)
+                .map(|(_, line)| *line)
+                .collect();
+            let mut value = json!({
+                "id": id,
+                "startLine": start,
+                "endLine": end,
+                "totalLines": total_lines,
+                "content": selected.join("\n"),
+            });
+            let decision = self.exploration_check(
+                &format!("readSpill:{id}"),
+                Some(read_range(req.start_line, req.end_line)),
+            );
+            apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+            Ok(value)
+        })
+    }
+
+    fn git_status(&self) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitStatus";
+            let args = Value::Object(serde_json::Map::new());
+            let key = self
+                .cache_key("gitStatus", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check("gitStatus", None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            let output = self
+                .run_git_readonly(
+                    tool,
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "-z",
+                        "--branch",
+                        "--untracked-files=normal",
+                    ],
+                )
+                .await?;
+            if output.truncated {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "git status output is too large to inspect safely".to_string(),
+                });
+            }
+            let raw = require_utf8(tool, &output.stdout)?;
+            let report =
+                parse_git_status_z(raw).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+
+            let mut entries = Vec::new();
+            let mut filtered_sensitive = 0usize;
+            for entry in report.entries {
+                if self.policy.is_sensitive(Path::new(&entry.path))
+                    || entry
+                        .orig_path
+                        .as_deref()
+                        .is_some_and(|orig| self.policy.is_sensitive(Path::new(orig)))
+                {
+                    filtered_sensitive += 1;
+                    continue;
+                }
+                let mut value = json!({ "status": entry.status, "path": entry.path });
+                if let Some(orig) = entry.orig_path {
+                    value["origPath"] = Value::String(orig);
+                }
+                entries.push(value);
+            }
+            let total = entries.len();
+            let mut value = json!({
+                "branch": report.branch,
+                "upstream": report.upstream,
+                "ahead": report.ahead,
+                "behind": report.behind,
+                "entries": entries,
+                "total": total,
+                "filteredSensitive": filtered_sensitive,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check("gitStatus", None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+
+    fn git_diff(&self, req: GitDiffRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitDiff";
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string);
+            if let Some(path) = path.as_deref() {
+                self.policy.check_read(Path::new(path))?;
+            }
+            let base = req
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|base| !base.is_empty())
+                .map(str::to_string);
+            if let Some(base) = base.as_deref() {
+                validate_git_revision(base).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+            }
+            let args = json!({ "path": path, "staged": req.staged, "base": base });
+            let key = self
+                .cache_key("gitDiff", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision =
+                    self.exploration_check(&git_diff_target(&path, req.staged, &base), None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            // Read-only revision arguments; `--` keeps a path that looks like an option from
+            // being parsed as one.
+            let mut diff_args: Vec<String> = vec![
+                "diff".to_string(),
+                "--no-color".to_string(),
+                "--no-ext-diff".to_string(),
+                "--no-textconv".to_string(),
+            ];
+            if req.staged {
+                diff_args.push("--cached".to_string());
+            }
+            if let Some(base) = &base {
+                diff_args.push(base.clone());
+            }
+            diff_args.push("--".to_string());
+            if let Some(path) = &path {
+                diff_args.push(path.clone());
+            }
+            let diff_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+            let diff = self.run_git_readonly(tool, &diff_refs).await?;
+            // Sections are filtered by their own header paths (both sides, so a rename or copy
+            // out of a sensitive path disappears entirely) instead of trusting a name listing.
+            let rendered = String::from_utf8_lossy(&diff.stdout);
+            let (kept, filtered_sensitive, files) = filter_diff_sections(&rendered, |entry| {
+                self.policy.is_sensitive(Path::new(entry))
+            });
+            let (diff_text, display_truncated) = bounded_text(&kept, GIT_TOOL_MAX_DIFF_BYTES);
+
+            let total = files.len();
+            let mut value = json!({
+                "path": path,
+                "staged": req.staged,
+                "base": base,
+                "files": files,
+                "total": total,
+                "filteredSensitive": filtered_sensitive,
+                "diff": diff_text,
+                "truncated": diff.truncated || display_truncated,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check(&git_diff_target(&path, req.staged, &base), None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+
+    fn git_log(&self, req: GitLogRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitLog";
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string);
+            if let Some(path) = path.as_deref() {
+                self.policy.check_read(Path::new(path))?;
+            }
+            let limit = req
+                .limit
+                .unwrap_or(GIT_LOG_DEFAULT_LIMIT)
+                .clamp(1, GIT_LOG_MAX_LIMIT);
+            let args = json!({ "limit": limit, "path": path });
+            let key = self
+                .cache_key("gitLog", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(&git_log_target(limit, &path), None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            // One extra commit detects truncation without a second invocation.
+            let max_count = format!("-n{}", limit.saturating_add(1));
+            let mut log_args: Vec<String> = vec![
+                "log".to_string(),
+                "-z".to_string(),
+                "--no-color".to_string(),
+                "--no-show-signature".to_string(),
+                format!("--format={GIT_LOG_FORMAT}"),
+                max_count,
+            ];
+            if let Some(path) = &path {
+                log_args.push("--".to_string());
+                log_args.push(path.clone());
+            }
+            let log_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+            let output = self.run_git_readonly(tool, &log_refs).await?;
+            if output.truncated {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "git log output is too large to inspect safely".to_string(),
+                });
+            }
+            let raw = require_utf8(tool, &output.stdout)?;
+            let mut commits =
+                parse_git_log_z(raw).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+            let truncated = commits.len() > limit;
+            commits.truncate(limit);
+
+            let total = commits.len();
+            let mut value = json!({
+                "commits": commits,
+                "total": total,
+                "limit": limit,
+                "path": path,
+                "truncated": truncated,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check(&git_log_target(limit, &path), None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+
+    fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.exploration_mutation();
+            let sections = split_patch_sections(&req.patch);
+            if sections.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.applyPatch".to_string(),
+                    message: "patch is empty".to_string(),
+                });
+            }
+            let pin = req.path.trim();
+
+            // Resolve every section's target and validate each distinct file (read + write,
+            // i.e. scope and sensitive paths) before touching the filesystem.
+            let mut targets: Vec<(PathBuf, String)> = Vec::new();
+            let mut section_target: Vec<usize> = Vec::with_capacity(sections.len());
+            for (index, section) in sections.iter().enumerate() {
+                if section.deletes_file {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!(
+                            "patch section {} deletes a file; use tools.deleteFile",
+                            index + 1
+                        ),
+                    });
+                }
+                if section.target.is_some() && !section.has_hunk {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!(
+                            "patch section {} has file headers but no hunks",
+                            index + 1
+                        ),
+                    });
+                }
+                let name = match (pin, section.target.as_deref()) {
+                    ("", None) => {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!(
+                                "patch section {} has no file header; pass path for a headerless patch",
+                                index + 1
+                            ),
+                        });
+                    }
+                    ("", Some(target)) => target.to_string(),
+                    (path, Some(target)) if target != path => {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!(
+                                "patch section {} targets '{target}' but path is '{path}'; omit path for a multi-file patch",
+                                index + 1
+                            ),
+                        });
+                    }
+                    (path, _) => path.to_string(),
+                };
+                let resolved = self.policy.check_read(Path::new(&name))?;
+                self.policy.check_write(Path::new(&name))?;
+                let position = match targets.iter().position(|(path, _)| *path == resolved) {
+                    Some(position) => position,
+                    None => {
+                        targets.push((resolved, name));
+                        targets.len() - 1
+                    }
+                };
+                section_target.push(position);
+            }
+
+            // Load every pre-image and apply all sections in memory. Nothing is written unless
+            // every section applies cleanly to every file.
+            let mut working: Vec<WorkingFile> = Vec::with_capacity(targets.len());
+            for (path, name) in targets {
+                let original = match tokio::fs::read_to_string(&path).await {
+                    Ok(text) => Some(text),
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(source) => {
+                        return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                            path,
+                            source,
+                        }));
+                    }
+                };
+                working.push(WorkingFile {
+                    name,
+                    path,
+                    text: original.clone().unwrap_or_default(),
+                    original,
+                });
+            }
+
+            for (section, position) in sections.iter().zip(&section_target) {
+                let file = &mut working[*position];
+                let is_new_file = file.original.is_none() || section.creates_file;
+                if section.creates_file && file.original.as_deref().is_some_and(|t| !t.is_empty()) {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!(
+                            "{}: file already exists; patch it without a creation header",
+                            file.name
+                        ),
+                    });
+                }
+                let updated = apply_unified_patch(&file.text, &section.text, is_new_file).map_err(
+                    |message| CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!("{}: {message}", file.name),
+                    },
+                )?;
+                file.text = updated;
+            }
+
+            // Stage every file first, then commit the renames as one unit.
+            let mut staged = Vec::with_capacity(working.len());
+            for file in &working {
+                match self.stage_file(&file.path, &file.text).await {
+                    Ok(temp) => staged.push(StagedWrite {
+                        path: file.path.clone(),
+                        temp,
+                        original: file.original.clone(),
+                    }),
+                    Err(err) => {
+                        for write in staged {
+                            let _ = tokio::fs::remove_file(&write.temp).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            self.commit_staged_writes(staged).await?;
+
+            let total = working.len();
+            let entries: Vec<Value> = working
+                .iter()
+                .map(|file| {
+                    json!({
+                        "path": file.name,
+                        "bytes": file.text.len(),
+                        "created": file.original.is_none(),
+                    })
+                })
+                .collect();
+            let mut value = json!({ "files": entries, "total": total });
+            if total == 1 {
+                // Preserve the single-file result shape older callers rely on.
+                let only = value["files"][0].clone();
+                value["path"] = only["path"].clone();
+                value["bytes"] = only["bytes"].clone();
+                value["created"] = only["created"].clone();
+            }
+            Ok(value)
+        })
+    }
+
+    fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.exploration_mutation();
+            let path = self.policy.check_read(Path::new(&req.path))?;
+            self.policy.check_write(Path::new(&req.path))?;
+            let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => (text, false),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    (String::new(), true)
+                }
+                Err(source) => {
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }));
+                }
+            };
+
+            let (updated, replacements, edits_applied) = match &req.edits {
+                Some(edits) => {
+                    if !req.old_text.is_empty()
+                        || !req.new_text.is_empty()
+                        || req.replace_all
+                        || req.expected_line.is_some()
+                    {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.editFile".to_string(),
+                            message: "pass either edits or oldText/newText, not both".to_string(),
+                        });
+                    }
+                    let (text, count) = apply_edit_operations(&original, edits, &req.path)?;
+                    (text, count, edits.len())
+                }
+                None => {
+                    if req.old_text.is_empty() {
+                        if !is_new_file && !original.is_empty() {
+                            return Err(CodeModeError::HostToolError {
+                                tool: "tools.editFile".to_string(),
+                                message: format!(
+                                    "oldText is empty but '{}' already exists and is non-empty; provide oldText to replace",
+                                    req.path
+                                ),
+                            });
+                        }
+                        (req.new_text.clone(), 1usize, 1usize)
+                    } else {
+                        let operation = EditOperation {
+                            old_text: req.old_text.clone(),
+                            new_text: req.new_text.clone(),
+                            replace_all: req.replace_all,
+                            expected_line: req.expected_line,
+                        };
+                        let (text, count) = apply_edit_operations(
+                            &original,
+                            std::slice::from_ref(&operation),
+                            &req.path,
+                        )?;
+                        (text, count, 1usize)
+                    }
+                }
+            };
+
+            // The whole file is written once, so a failing edit never leaves a partial result.
+            self.write_file_atomic(&path, &updated).await?;
+            Ok(json!({
+                "path": req.path,
+                "bytes": updated.len(),
+                "replacements": replacements,
+                "edits": edits_applied,
+                "created": is_new_file,
+            }))
+        })
+    }
+
+    fn write_file(&self, req: WriteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.exploration_mutation();
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            let existed = tokio::fs::metadata(&path).await.is_ok();
+            self.write_file_atomic(&path, &req.content).await?;
+            Ok(json!({
+                "path": req.path,
+                "bytes": req.content.len(),
+                "created": !existed,
+            }))
+        })
+    }
+
+    fn delete_file(&self, req: DeleteFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.exploration_mutation();
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {
+                    self.invalidate_path(&path);
+                    Ok(json!({ "path": req.path, "deleted": true }))
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(json!({ "path": req.path, "deleted": false }))
+                }
+                Err(source) => Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path,
+                    source,
+                })),
+            }
+        })
+    }
+
+    fn move_file(&self, req: MoveFileRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            self.exploration_mutation();
+            let from = self.policy.check_write(Path::new(&req.from))?;
+            let to = self.policy.check_write(Path::new(&req.to))?;
+            // Policy checks cover only the two paths, so a directory move would carry entries
+            // that were never checked; overwriting would silently drop the target's content.
+            let is_regular_file = tokio::fs::symlink_metadata(&from)
+                .await
+                .is_ok_and(|meta| meta.file_type().is_file());
+            if !is_regular_file {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.moveFile".to_string(),
+                    message: format!("source '{}' is not a regular file", req.from),
+                });
+            }
+            if tokio::fs::symlink_metadata(&to).await.is_ok() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.moveFile".to_string(),
+                    message: format!(
+                        "target '{}' already exists; delete it first to replace it",
+                        req.to
+                    ),
+                });
+            }
+            if let Some(parent) = to.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                    CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })
+                })?;
+            }
+            tokio::fs::rename(&from, &to).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: from.clone(),
+                    source,
+                })
+            })?;
+            // Both ends changed identity: the source is gone and the target now has new content.
+            self.invalidate_path(&from);
+            self.invalidate_path(&to);
+            Ok(json!({ "from": req.from, "to": req.to, "moved": true }))
+        })
+    }
+
+    fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
+        preset_runner::run_preset(self, req)
+    }
+
+    fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
+        publish_pr::publish_pr(self, req)
+    }
+}
+
+/// Slices `text` to the 1-based inclusive line range `[start_line, end_line]`.
+///
+/// Returns the selected lines joined by `\n`, the clamped start, the clamped end, and the file's
+/// total line count. Out-of-range requests clamp instead of failing, which is what the previous
+/// per-range cache lookups did.
+fn slice_lines(
+    text: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (String, usize, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(lines.len().max(1)).max(start);
+    let selected: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index + 1 >= start && *index < end)
+        .map(|(_, line)| *line)
+        .collect();
+    (selected.join("\n"), start, end, lines.len())
+}
+
+/// NUL-separated `git log` record: full hash, short hash, author, author date, subject.
+const GIT_LOG_FORMAT: &str = "%H%x1f%h%x1f%an%x1f%aI%x1f%s";
+
+/// Exploration identity of one `tools.gitDiff` call.
+fn git_diff_target(path: &Option<String>, staged: bool, base: &Option<String>) -> String {
+    format!(
+        "gitDiff:{}|{staged}|{}",
+        path.as_deref().unwrap_or(""),
+        base.as_deref().unwrap_or("")
+    )
+}
+
+/// Exploration identity of one `tools.gitLog` call.
+fn git_log_target(limit: usize, path: &Option<String>) -> String {
+    format!("gitLog:{limit}|{}", path.as_deref().unwrap_or(""))
+}
+
+/// 1-based inclusive line range one read request covers.
+///
+/// A missing end line means "to the end of the file", which [`workbee_core::guard::WHOLE_FILE_RANGE`]
+/// represents as `usize::MAX` so overlap comparisons stay exact.
+fn read_range(start_line: Option<usize>, end_line: Option<usize>) -> (usize, usize) {
+    let start = start_line.unwrap_or(1).max(1);
+    (start, end_line.unwrap_or(usize::MAX).max(start))
+}
+
+/// Combines two exploration decisions, keeping the most severe one (and its hint).
+fn combine_exploration(current: NoOpDecision, next: NoOpDecision) -> NoOpDecision {
+    fn severity(decision: &NoOpDecision) -> u8 {
+        match decision {
+            NoOpDecision::Allow => 0,
+            NoOpDecision::Hint { .. } => 1,
+            NoOpDecision::Blocked { .. } => 2,
+        }
+    }
+    if severity(&next) >= severity(&current) {
+        next
+    } else {
+        current
+    }
+}
+
+/// Attaches a steering hint to a host tool result, or turns a block into its error.
+fn apply_exploration_decision(
+    value: &mut Value,
+    decision: NoOpDecision,
+    tool: &str,
+) -> Result<(), CodeModeError> {
+    match decision {
+        NoOpDecision::Allow => Ok(()),
+        NoOpDecision::Hint { hint, .. } => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("explorationHint".to_string(), Value::String(hint));
+            }
+            Ok(())
+        }
+        NoOpDecision::Blocked { hint, .. } => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: hint,
+        }),
+    }
+}
+
+/// Decodes git stdout strictly: metadata that is parsed must not be silently mangled.
+fn require_utf8<'a>(tool: &str, raw: &'a [u8]) -> Result<&'a str, CodeModeError> {
+    std::str::from_utf8(raw).map_err(|err| CodeModeError::HostToolError {
+        tool: tool.to_string(),
+        message: format!("git output is not valid UTF-8: {err}"),
+    })
+}
+
+/// Caps display text at `max_bytes`, keeping whole lines and character boundaries.
+fn bounded_text(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut kept = &text[..cut];
+    if let Some(position) = kept.rfind('\n') {
+        kept = &kept[..=position];
+    }
+    (kept.to_string(), true)
+}
+
+/// Keeps only the diff sections whose old and new paths are both allowed.
+///
+/// Returns the kept diff text, how many sections were dropped as sensitive, and the new path of
+/// every kept section. A header that cannot be parsed unambiguously drops its section: an
+/// unvetted path is never rendered.
+fn filter_diff_sections(
+    diff: &str,
+    is_sensitive: impl Fn(&str) -> bool,
+) -> (String, usize, Vec<String>) {
+    let mut kept = String::new();
+    let mut dropped = 0usize;
+    let mut files = Vec::new();
+    let mut saw_section = false;
+    let mut include_current = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            saw_section = true;
+            include_current = match parse_diff_git_header(rest) {
+                Some((old, new)) if !is_sensitive(&old) && !is_sensitive(&new) => {
+                    files.push(new);
+                    true
+                }
+                Some(_) => {
+                    dropped += 1;
+                    false
+                }
+                None => {
+                    dropped += 1;
+                    false
+                }
+            };
+        }
+        // Anything before the first section header is preamble, not file content.
+        if saw_section && include_current {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    (kept, dropped, files)
+}
+
+/// Splits `a/<old> b/<new>` (or its C-quoted form) from a `diff --git` header line.
+///
+/// Returns `None` when the paths are ambiguous or not valid UTF-8, so the caller drops the
+/// section instead of guessing which file it belongs to.
+fn parse_diff_git_header(rest: &str) -> Option<(String, String)> {
+    if rest.starts_with('"') {
+        let (old, rest) = parse_c_quoted_path(rest)?;
+        let (new, _) = parse_c_quoted_path(rest.trim_start())?;
+        return Some((
+            strip_diff_side(&old)?.to_string(),
+            strip_diff_side(&new)?.to_string(),
+        ));
+    }
+    // More than one ` b/` makes the split ambiguous (either path could contain it).
+    if rest.matches(" b/").count() != 1 {
+        return None;
+    }
+    let (old, new) = rest.rsplit_once(" b/")?;
+    let old = old.strip_prefix("a/")?;
+    Some((old.to_string(), new.to_string()))
+}
+
+/// Strips the `a/` or `b/` prefix git puts on header paths.
+fn strip_diff_side(path: &str) -> Option<&str> {
+    path.strip_prefix("a/").or_else(|| path.strip_prefix("b/"))
+}
+
+/// Parses one C-quoted path at the start of `rest`, returning the path and the remainder.
+fn parse_c_quoted_path(rest: &str) -> Option<(String, &str)> {
+    let mut chars = rest.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                let path = String::from_utf8(bytes).ok()?;
+                return Some((path, &rest[index + 1..]));
+            }
+            '\\' => {
+                let (_, escape) = chars.next()?;
+                match escape {
+                    'a' => bytes.push(0x07),
+                    'b' => bytes.push(0x08),
+                    'f' => bytes.push(0x0c),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    't' => bytes.push(b'\t'),
+                    'v' => bytes.push(0x0b),
+                    '\\' => bytes.push(b'\\'),
+                    '"' => bytes.push(b'"'),
+                    digit @ '0'..='7' => {
+                        let mut value = digit.to_digit(8)? as u8;
+                        for _ in 0..2 {
+                            match chars.clone().next() {
+                                Some((_, next @ '0'..='7')) => {
+                                    chars.next();
+                                    value = value
+                                        .checked_mul(8)?
+                                        .checked_add(next.to_digit(8)? as u8)?;
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(value);
+                    }
+                    _ => return None,
+                }
+            }
+            other => {
+                let mut buffer = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    None
+}
+
+/// One parsed `git status --porcelain=v1 -z` record.
+struct GitStatusEntry {
+    status: String,
+    path: String,
+    orig_path: Option<String>,
+}
+
+/// Parsed `git status --porcelain=v1 -z --branch` output.
+#[derive(Default)]
+struct GitStatusReport {
+    branch: Option<String>,
+    upstream: Option<String>,
+    ahead: u64,
+    behind: u64,
+    entries: Vec<GitStatusEntry>,
+}
+
+/// Parses `git status --porcelain=v1 -z --branch` output.
+fn parse_git_status_z(raw: &str) -> Result<GitStatusReport, String> {
+    let mut report = GitStatusReport::default();
+    let mut records = raw.split('\0');
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(header) = record.strip_prefix("## ") {
+            parse_git_branch_header(header, &mut report);
+            continue;
+        }
+        let bytes = record.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return Err(format!(
+                "unexpected git status entry '{}'",
+                record.escape_debug()
+            ));
+        }
+        let status = record
+            .get(..2)
+            .ok_or_else(|| "git status entry is not valid UTF-8".to_string())?
+            .trim()
+            .to_string();
+        let path = record
+            .get(3..)
+            .ok_or_else(|| "git status entry is not valid UTF-8".to_string())?
+            .to_string();
+        // Rename (`R`) and copy (`C`) records carry the original path as the next NUL field.
+        let orig_path = if status.contains('R') || status.contains('C') {
+            records
+                .next()
+                .filter(|orig| !orig.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        report.entries.push(GitStatusEntry {
+            status,
+            path,
+            orig_path,
+        });
+    }
+    Ok(report)
+}
+
+/// Parses the part of the `## ` header after the marker.
+fn parse_git_branch_header(header: &str, report: &mut GitStatusReport) {
+    if let Some(branch) = header.strip_prefix("No commits yet on ") {
+        report.branch = Some(branch.trim().to_string());
+        return;
+    }
+    if header.starts_with("HEAD (no branch)") {
+        return;
+    }
+    let (head, tail) = match header.split_once("...") {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (header, None),
+    };
+    let head = head.split(" [").next().unwrap_or(head).trim();
+    if !head.is_empty() {
+        report.branch = Some(head.to_string());
+    }
+    let Some(tail) = tail else {
+        return;
+    };
+    let (name, annotation) = match tail.split_once(" [") {
+        Some((name, annotation)) => (name.trim(), Some(annotation.trim_end_matches(']'))),
+        None => (tail.trim(), None),
+    };
+    if !name.is_empty() && name != "(gone)" {
+        report.upstream = Some(name.to_string());
+    }
+    if let Some(annotation) = annotation {
+        for part in annotation.split(',') {
+            let part = part.trim();
+            if let Some(count) = part.strip_prefix("ahead ") {
+                report.ahead = count.parse().unwrap_or(0);
+            } else if let Some(count) = part.strip_prefix("behind ") {
+                report.behind = count.parse().unwrap_or(0);
+            }
+        }
+    }
+}
+
+/// Parses NUL-separated `git log -z` records produced by [`GIT_LOG_FORMAT`].
+fn parse_git_log_z(raw: &str) -> Result<Vec<Value>, String> {
+    let mut commits = Vec::new();
+    for record in raw.split('\0').filter(|record| !record.is_empty()) {
+        let mut fields = record.split('\x1f');
+        let (Some(hash), Some(short), Some(author), Some(date)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("unexpected git log record".to_string());
+        };
+        // The subject is the rest of the record; a literal separator inside it stays intact.
+        let subject = fields.collect::<Vec<_>>().join("\x1f");
+        commits.push(json!({
+            "hash": hash,
+            "shortHash": short,
+            "author": author,
+            "date": date,
+            "subject": subject,
+        }));
+    }
+    Ok(commits)
+}
+
+#[derive(Debug)]
+struct PatchHunk<'a> {
+    /// 1-indexed starting line in the original file when parsed from `@@ -N,... @@`, or `None`
+    /// for headerless patches.
+    old_start: Option<usize>,
+    lines: Vec<HunkLine<'a>>,
+}
+
+#[derive(Debug)]
+enum HunkLine<'a> {
+    Context(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+/// Parses the 1-indexed `old_start` from a unified diff hunk header (`@@ -50,6 +50,7 @@`).
+fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@")?.trim_start();
+    let minus = rest.strip_prefix('-')?;
+    let digits: String = minus.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+/// Applies a unified diff (single- or multi-hunk) or headerless patch to `original`.
+///
+/// Honors `@@ -old_start,old_count +new_start,new_count @@` hunk positions (with nearby fuzzy
+/// matching when a model's line numbers drift slightly) and preserves blank context lines.
+fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result<String, String> {
+    let source_lines: Vec<&str> = original.lines().collect();
+    let patch_lines: Vec<&str> = patch.lines().collect();
+
+    let mut hunks: Vec<PatchHunk<'_>> = Vec::new();
+    let mut current: Option<PatchHunk<'_>> = None;
+    let mut idx = 0usize;
+
+    while idx < patch_lines.len() {
+        let line = patch_lines[idx];
+        if line.starts_with("@@") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            current = Some(PatchHunk {
+                old_start: parse_hunk_old_start(line),
+                lines: Vec::new(),
+            });
+            idx += 1;
+            continue;
+        }
+
+        if current.is_none() {
+            if line.trim().is_empty()
+                || line.starts_with("diff --git ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("index ")
+            {
+                idx += 1;
+                continue;
+            }
+            if line.starts_with("--- ")
+                && patch_lines
+                    .get(idx + 1)
+                    .is_some_and(|next| next.starts_with("+++ "))
+            {
+                idx += 2;
+                continue;
+            }
+            current = Some(PatchHunk {
+                old_start: None,
+                lines: Vec::new(),
+            });
+        }
+
+        if line.starts_with("\\ No newline at end of file") {
+            idx += 1;
+            continue;
+        }
+
+        let hunk = current.as_mut().expect("current hunk initialized");
+        if let Some(text) = line.strip_prefix('+') {
+            hunk.lines.push(HunkLine::Add(text));
+        } else if let Some(text) = line.strip_prefix('-') {
+            hunk.lines.push(HunkLine::Remove(text));
+        } else if let Some(text) = line.strip_prefix(' ') {
+            hunk.lines.push(HunkLine::Context(text));
+        } else {
+            // Preserve unprefixed blank lines inside hunks as blank context lines.
+            hunk.lines.push(HunkLine::Context(line));
+        }
+        idx += 1;
+    }
+    if let Some(hunk) = current {
+        hunks.push(hunk);
+    }
+
+    let mut output: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+
+    for (hunk_idx, hunk) in hunks.iter().enumerate() {
+        let expected_old: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                HunkLine::Context(s) | HunkLine::Remove(s) => Some(*s),
+                HunkLine::Add(_) => None,
+            })
+            .collect();
+
+        let match_pos = if expected_old.is_empty() {
+            // Pure insertion hunk (e.g. new file or `@@ -0,0 +1,N @@` or headerless `+line`).
+            // For a zero-count hunk the unified-diff `old_start` is already the 0-indexed
+            // insertion point (0 = file head, 5 = after line 5), so no `saturating_sub(1)` here.
+            let desired = hunk.old_start.unwrap_or(cursor);
+            desired.max(cursor).min(source_lines.len())
+        } else {
+            let hint = hunk
+                .old_start
+                .map(|s| s.saturating_sub(1))
+                .unwrap_or(cursor)
+                .max(cursor);
+            find_hunk_position(&source_lines, cursor, hint, &expected_old).ok_or_else(|| {
+                format!(
+                    "patch context mismatch in hunk {} near line {}",
+                    hunk_idx + 1,
+                    hint + 1
+                )
+            })?
+        };
+
+        output.extend(
+            source_lines[cursor..match_pos]
+                .iter()
+                .map(|line| (*line).to_string()),
+        );
+        for line in &hunk.lines {
+            match line {
+                HunkLine::Context(text) | HunkLine::Add(text) => output.push((*text).to_string()),
+                HunkLine::Remove(_) => {}
+            }
+        }
+        cursor = match_pos + expected_old.len();
+    }
+
+    output.extend(
+        source_lines[cursor..]
+            .iter()
+            .map(|line| (*line).to_string()),
+    );
+
+    if is_new_file && output.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", output.join("\n")))
+    }
+}
+
+/// Applies `edits` in order to `original`, returning the resulting text and the total number of
+/// replacements.
+///
+/// Each edit runs against the text produced by the edits before it, so later edits may target
+/// text an earlier edit introduced. The caller writes the file once at the end, which makes the
+/// whole batch atomic: any failing edit aborts with the file untouched.
+fn apply_edit_operations(
+    original: &str,
+    edits: &[EditOperation],
+    path: &str,
+) -> Result<(String, usize), CodeModeError> {
+    if edits.is_empty() {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.editFile".to_string(),
+            message: "edits must contain at least one replacement".to_string(),
+        });
+    }
+    let mut current = original.to_string();
+    let mut replacements = 0usize;
+    for (index, edit) in edits.iter().enumerate() {
+        if edit.old_text.is_empty() {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.editFile".to_string(),
+                message: format!(
+                    "edit {} has an empty oldText; use oldText/newText to create a file",
+                    index + 1
+                ),
+            });
+        }
+        let matches: Vec<usize> = current
+            .match_indices(&edit.old_text)
+            .map(|(offset, _)| offset)
+            .collect();
+        if matches.is_empty() {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.editFile".to_string(),
+                message: format!(
+                    "edit {}: oldText not found in '{path}'{}",
+                    index + 1,
+                    if index == 0 {
+                        String::new()
+                    } else {
+                        format!(" after {} earlier edit(s)", index)
+                    }
+                ),
+            });
+        }
+
+        let offset = if let Some(expected) = edit.expected_line {
+            let line_of = |offset: usize| current[..offset].matches('\n').count() + 1;
+            let anchored: Vec<usize> = matches
+                .iter()
+                .copied()
+                .filter(|offset| line_of(*offset) == expected)
+                .collect();
+            if anchored.is_empty() {
+                let actual: Vec<usize> = matches.iter().map(|offset| line_of(*offset)).collect();
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.editFile".to_string(),
+                    message: format!(
+                        "edit {}: expectedLine {expected} but oldText starts at line(s) {actual:?} in '{path}'",
+                        index + 1
+                    ),
+                });
+            }
+            anchored[0]
+        } else {
+            if matches.len() > 1 && !edit.replace_all {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.editFile".to_string(),
+                    message: format!(
+                        "edit {}: oldText matched {} times in '{path}'; include more surrounding context, pass replaceAll: true, or anchor with expectedLine",
+                        index + 1,
+                        matches.len()
+                    ),
+                });
+            }
+            matches[0]
+        };
+
+        if edit.replace_all {
+            replacements += matches.len();
+            current = current.replace(&edit.old_text, &edit.new_text);
+        } else {
+            replacements += 1;
+            current.replace_range(offset..offset + edit.old_text.len(), &edit.new_text);
+        }
+    }
+    Ok((current, replacements))
+}
+
+fn find_hunk_position(
+    source_lines: &[&str],
+    min_pos: usize,
+    hint: usize,
+    expected: &[&str],
+) -> Option<usize> {
+    let matches_at = |pos: usize| -> bool {
+        pos >= min_pos
+            && pos + expected.len() <= source_lines.len()
+            && source_lines[pos..pos + expected.len()] == *expected
+    };
+
+    if matches_at(hint) {
+        return Some(hint);
+    }
+
+    // Search outward from `hint` so minor line-number drift in model-generated diffs still applies
+    // cleanly at the nearest exact context match.
+    let max_pos = source_lines.len().saturating_sub(expected.len());
+    let max_delta = hint
+        .saturating_sub(min_pos)
+        .max(max_pos.saturating_sub(hint));
+    for delta in 1..=max_delta {
+        if let Some(before) = hint.checked_sub(delta)
+            && before >= min_pos
+            && matches_at(before)
+        {
+            return Some(before);
+        }
+        let after = hint.saturating_add(delta);
+        if after <= max_pos && matches_at(after) {
+            return Some(after);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::snapshot_stamp;
+    use tempfile::tempdir;
+    use workbee_core::{PolicyConfig, PolicyProfile};
+    use workbee_sandbox::SandboxConfig as SandboxRunnerConfig;
+
+    fn test_host_tools(workspace: &Path, spills_dir: &Path) -> BrokerHostTools {
+        let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
+        let spills_dir = std::fs::canonicalize(spills_dir).expect("canonical spills");
+        let policy = Arc::new(
+            PolicyEngine::new(PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: workspace.clone(),
+                scope_paths: vec!["**".to_string()],
+                session_temp_dir: Some(spills_dir.clone()),
+                allow_in_place: true,
+                allow_network: false,
+                presets: workbee_core::PresetsConfig::default(),
+                mcp_allowlist: std::collections::BTreeSet::new(),
+                extra_read_roots: Vec::new(),
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
+            })
+            .expect("policy"),
+        );
+        let sandbox = Arc::new(
+            SandboxRunner::new(SandboxRunnerConfig {
+                profile: PolicyProfile::Editor,
+                workspace_root: workspace.clone(),
+                session_tmp_dir: Some(spills_dir.clone()),
+                build_cache_dir: None,
+                presets: workbee_core::PresetsConfig::default(),
+                require_network_isolation: false,
+                allow_network: false,
+                linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+                sensitive: policy.sensitive_policy().clone(),
+            })
+            .expect("sandbox"),
+        );
+        BrokerHostTools {
+            workspace: workspace.clone(),
+            spills_dir: spills_dir.clone(),
+            policy,
+            cache: Arc::new(ReadCache::new(1024 * 1024)),
+            cache_rejections: Arc::new(AtomicU64::new(0)),
+            snapshot: snapshot_stamp(&workspace).expect("snapshot"),
+            scheduler: Arc::new(Scheduler::new(
+                4,
+                2,
+                Arc::new(crate::scheduler::RamGate::new(
+                    Arc::new(crate::scheduler::FixedMemoryProbe::new(0.9)),
+                    0.2,
+                )),
+            )),
+            sandbox,
+            meter: Arc::new(SessionMeter::default()),
+            cancel: CancellationToken::new(),
+            env: BTreeMap::new(),
+            skill_dirs: Vec::new(),
+            home_dir: None,
+            preset_timeout: Duration::from_secs(30),
+            session_deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
+            can_publish_pr: false,
+            branch_name: None,
+            base_commit: None,
+            published_pr: Arc::new(std::sync::Mutex::new(None)),
+            spill_read_max_lines: 200,
+            spill_guard: SessionSpillGuard::with_limits(
+                spills_dir.join("test_session"),
+                workbee_core::DEFAULT_SPILL_THRESHOLD_BYTES,
+                workbee_core::DEFAULT_PREVIEW_LINES,
+            ),
+            exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::default())),
+        }
+    }
+
+    #[test]
+    fn apply_unified_patch_handles_mid_file_multi_hunk_blank_lines_and_fuzzy_drift() {
+        let mut lines = Vec::new();
+        for i in 1..=60 {
+            if i == 25 {
+                lines.push(String::new());
+            } else {
+                lines.push(format!("line_{i:02}"));
+            }
+        }
+        let original = format!("{}\n", lines.join("\n"));
+
+        // Two hunks: first around line 24-26 (including a blank context line) and second
+        // intentionally drifted (claims line 47 when target is actually at line 50).
+        let patch = "\
+--- a/sample.txt
++++ b/sample.txt
+@@ -24,3 +24,3 @@
+ line_24
+
+-line_26
++line_26_updated
+@@ -47,3 +47,3 @@
+ line_50
+-line_51
++line_51_updated
+ line_52
+";
+
+        let updated = apply_unified_patch(&original, patch, false).expect("patch should apply");
+        let out_lines: Vec<&str> = updated.lines().collect();
+        assert_eq!(out_lines.len(), 60);
+        assert_eq!(out_lines[23], "line_24");
+        assert_eq!(out_lines[24], "");
+        assert_eq!(out_lines[25], "line_26_updated");
+        assert_eq!(out_lines[49], "line_50");
+        assert_eq!(out_lines[50], "line_51_updated");
+        assert_eq!(out_lines[51], "line_52");
+    }
+
+    #[test]
+    fn apply_unified_patch_handles_new_file_and_headerless_patch() {
+        let new_file_patch = "\
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++alpha
++beta
+";
+        let created = apply_unified_patch("", new_file_patch, true).expect("new file patch");
+        assert_eq!(created, "alpha\nbeta\n");
+
+        let headerless = " alpha\n-beta\n+gamma\n";
+        let patched = apply_unified_patch(&created, headerless, false).expect("headerless patch");
+        assert_eq!(patched, "alpha\ngamma\n");
+    }
+
+    #[test]
+    fn apply_unified_patch_pure_insertions_land_at_head_and_mid_file() {
+        let original = "one\ntwo\nthree\nfour\nfive\n";
+
+        // `@@ -0,0 +1,2 @@` inserts at the very head of a non-empty file.
+        let head_patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -0,0 +1,2 @@
++zero_a
++zero_b
+";
+        let updated = apply_unified_patch(original, head_patch, false).expect("head insertion");
+        assert_eq!(updated, "zero_a\nzero_b\none\ntwo\nthree\nfour\nfive\n");
+
+        // `@@ -3,0 +4,2 @@` inserts after line 3 (0-indexed position 3), not after line 2.
+        let mid_patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -3,0 +4,2 @@
++mid_a
++mid_b
+";
+        let updated = apply_unified_patch(original, mid_patch, false).expect("mid insertion");
+        assert_eq!(updated, "one\ntwo\nthree\nmid_a\nmid_b\nfour\nfive\n");
+    }
+
+    #[test]
+    fn walk_files_skips_symlinks() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::write(ws.path().join(".env"), "TOKEN=1").expect("env");
+        std::fs::write(ws.path().join("plain.txt"), "x").expect("plain");
+        std::os::unix::fs::symlink(".env", ws.path().join("harmless.txt")).expect("symlink");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let names: Vec<String> = host
+            .walk_files(&host.workspace, 100)
+            .expect("walk")
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["plain.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn move_file_only_moves_regular_files_without_overwriting() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("pkg")).expect("mkdir pkg");
+        std::fs::write(ws.path().join("pkg/.env"), "TOKEN=1").expect("env");
+        std::fs::write(ws.path().join("a.txt"), "a").expect("a");
+        std::fs::write(ws.path().join("b.txt"), "b").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+        let mv = |from: &str, to: &str| MoveFileRequest {
+            from: from.to_string(),
+            to: to.to_string(),
+        };
+
+        host.move_file(mv("pkg", "pkg2"))
+            .await
+            .expect_err("directories must not be moved wholesale");
+        assert!(ws.path().join("pkg/.env").exists());
+
+        host.move_file(mv("a.txt", "b.txt"))
+            .await
+            .expect_err("existing targets must not be overwritten");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("b.txt")).expect("b"),
+            "b"
+        );
+
+        host.move_file(mv("a.txt", "moved/a.txt"))
+            .await
+            .expect("regular file moves");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("moved/a.txt")).expect("moved"),
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_edit_file_and_read_spill_work_with_guards() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/lib.rs"), "foo\nbar\nfoo\n").expect("write lib.rs");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Ambiguous match rejected when replace_all is false.
+        let err = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: "foo".to_string(),
+                new_text: "baz".to_string(),
+                replace_all: false,
+                expected_line: None,
+                edits: None,
+            })
+            .await
+            .expect_err("ambiguous edit must fail");
+        assert!(err.to_string().contains("matched 2 times"));
+
+        // replace_all: true succeeds and replaces both occurrences.
+        let res = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: "foo".to_string(),
+                new_text: "baz".to_string(),
+                replace_all: true,
+                expected_line: None,
+                edits: None,
+            })
+            .await
+            .expect("replace_all should succeed");
+        assert_eq!(res["replacements"], 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/lib.rs")).expect("read"),
+            "baz\nbar\nbaz\n"
+        );
+
+        // Creating a brand-new file with empty old_text succeeds.
+        let created = host
+            .edit_file(EditFileRequest {
+                path: "src/new_mod.rs".to_string(),
+                old_text: String::new(),
+                new_text: "pub const X: u32 = 1;\n".to_string(),
+                replace_all: false,
+                expected_line: None,
+                edits: None,
+            })
+            .await
+            .expect("new file via edit_file");
+        assert_eq!(created["created"], true);
+
+        // read_spill paginates cleanly and blocks path traversal.
+        let mut spill_content = String::new();
+        for i in 1..=250 {
+            spill_content.push_str(&format!("spill-line-{i:03}\n"));
+        }
+        std::fs::write(spills.path().join("0001-exec.txt"), &spill_content).expect("write spill");
+
+        let page = host
+            .read_spill(ReadSpillRequest {
+                id: "0001-exec.txt".to_string(),
+                start_line: Some(10),
+                end_line: Some(250),
+            })
+            .await
+            .expect("read spill page");
+        assert_eq!(page["startLine"], 10);
+        // Capped at 200 lines per call (10..=209).
+        assert_eq!(page["endLine"], 209);
+        assert_eq!(page["totalLines"], 250);
+        assert!(page["content"].as_str().unwrap().contains("spill-line-010"));
+        assert!(page["content"].as_str().unwrap().contains("spill-line-209"));
+
+        let err = host
+            .read_spill(ReadSpillRequest {
+                id: "../escape.txt".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect_err("traversal must be denied");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_search_text_handles_regex_fixed_strings_and_sensitive_exclusion() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn target_fn() { foo(bar); }\n",
+        )
+        .expect("write main.rs");
+        std::fs::write(ws.path().join(".env"), "SECRET=target_fn\n").expect("write .env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Normal search finds src/main.rs and excludes sensitive .env.
+        let res = host
+            .search_text(SearchTextRequest {
+                query: "target_fn".to_string(),
+                path: None,
+                glob: None,
+                max_results: Some(20),
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
+            })
+            .await
+            .expect("search_text");
+        let hits = res["hits"].as_array().expect("hits array");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], "src/main.rs");
+
+        // Unbalanced regex (`foo(bar`) automatically retries as fixed-strings and still matches.
+        let fixed = host
+            .search_text(SearchTextRequest {
+                query: "foo(bar".to_string(),
+                path: None,
+                glob: Some("*.rs".to_string()),
+                max_results: Some(20),
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
+            })
+            .await
+            .expect("fixed-string fallback search_text");
+        let fixed_hits = fixed["hits"].as_array().expect("fixed hits");
+        assert_eq!(fixed_hits.len(), 1);
+        assert_eq!(fixed_hits[0]["path"], "src/main.rs");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_search_text_supports_context_files_only_case_and_multiline() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn first() {}\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write main.rs");
+        std::fs::write(ws.path().join("src/other.rs"), "// nothing here\n")
+            .expect("write other.rs");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let base = |query: &str| SearchTextRequest {
+            query: query.to_string(),
+            path: None,
+            glob: None,
+            max_results: Some(20),
+            context_lines: None,
+            files_only: false,
+            case_sensitive: false,
+            multiline: false,
+        };
+
+        // contextLines attaches the surrounding lines to each hit.
+        let res = host
+            .search_text(SearchTextRequest {
+                context_lines: Some(1),
+                ..base("needle")
+            })
+            .await
+            .expect("context search");
+        let hits = res["hits"].as_array().expect("hits");
+        assert_eq!(hits.len(), 1, "{res}");
+        assert_eq!(hits[0]["line"], 2);
+        assert_eq!(hits[0]["contextBefore"][0]["line"], 1);
+        assert_eq!(hits[0]["contextBefore"][0]["text"], "fn first() {}");
+        assert_eq!(hits[0]["contextAfter"][0]["line"], 3);
+        assert_eq!(hits[0]["contextAfter"][0]["text"], "fn third() {}");
+
+        // filesOnly returns each matching path once, without hits.
+        let files = host
+            .search_text(SearchTextRequest {
+                files_only: true,
+                ..base("fn")
+            })
+            .await
+            .expect("files-only search");
+        assert_eq!(files["files"], json!(["src/main.rs"]), "{files}");
+        assert_eq!(files["total"], 1);
+
+        // caseSensitive distinguishes `NEEDLE` from `needle`.
+        let insensitive = host
+            .search_text(base("NEEDLE"))
+            .await
+            .expect("case-insensitive search");
+        assert_eq!(insensitive["total"], 1, "{insensitive}");
+        let sensitive = host
+            .search_text(SearchTextRequest {
+                case_sensitive: true,
+                ..base("NEEDLE")
+            })
+            .await
+            .expect("case-sensitive search");
+        assert_eq!(sensitive["total"], 0, "{sensitive}");
+
+        // multiline matches across a line break.
+        let multiline = host
+            .search_text(SearchTextRequest {
+                multiline: true,
+                ..base("fn needle() {}\nfn third")
+            })
+            .await
+            .expect("multiline search");
+        assert_eq!(multiline["total"], 1, "{multiline}");
+        let hit = &multiline["hits"][0];
+        assert_eq!(hit["line"], 2);
+        assert_eq!(hit["text"], "fn needle() {}\nfn third() {}");
+    }
+
+    #[tokio::test]
+    async fn search_text_fallback_matches_ripgrep_result_shapes() {
+        // The Rust walker only runs when `rg` is missing (or rejects the query), so this test
+        // calls it directly: CI runners without ripgrep must see exactly what the rg path returns.
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn first() {}\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write main.rs");
+        let host = test_host_tools(ws.path(), spills.path());
+        let options = SearchOptions {
+            query: "fn needle() {}\nfn third",
+            glob: None,
+            max_results: 20,
+            context_lines: 1,
+            files_only: false,
+            case_sensitive: false,
+            multiline: true,
+        };
+
+        let value = host
+            .search_text_fallback(&host.workspace.clone(), &options)
+            .await
+            .expect("fallback multiline search");
+        let hits = value["hits"].as_array().expect("hits");
+        assert_eq!(hits.len(), 1, "{value}");
+        assert_eq!(hits[0]["line"], 2);
+        // Full lines, not just the matched substring, and no rg-specific extra fields.
+        assert_eq!(hits[0]["text"], "fn needle() {}\nfn third() {}");
+        assert!(hits[0].get("endLine").is_none(), "{value}");
+        assert_eq!(hits[0]["contextBefore"][0]["text"], "fn first() {}");
+
+        // A multi-byte character whose lowercase form is longer must not shift line numbers.
+        std::fs::write(
+            ws.path().join("src/unicode.rs"),
+            "\u{130} prefix\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write unicode.rs");
+        let unicode = host
+            .search_text_fallback(
+                &host.workspace.clone(),
+                &SearchOptions {
+                    glob: Some("unicode.rs"),
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback unicode multiline search");
+        let hits = unicode["hits"].as_array().expect("unicode hits");
+        assert_eq!(hits.len(), 1, "{unicode}");
+        assert_eq!(hits[0]["line"], 2, "{unicode}");
+        assert_eq!(
+            hits[0]["text"], "fn needle() {}\nfn third() {}",
+            "{unicode}"
+        );
+
+        let files = host
+            .search_text_fallback(
+                &host.workspace.clone(),
+                &SearchOptions {
+                    files_only: true,
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback files-only search");
+        assert_eq!(
+            files["files"],
+            json!(["src/main.rs", "src/unicode.rs"]),
+            "{files}"
+        );
+
+        // A single file works as the search root, exactly like `rg <file>`.
+        let single = host
+            .search_text_fallback(
+                &host.workspace.join("src/main.rs"),
+                &SearchOptions {
+                    query: "third",
+                    multiline: false,
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback single-file search");
+        assert_eq!(single["total"], 1, "{single}");
+        assert_eq!(single["hits"][0]["line"], 3, "{single}");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_outline_and_find_symbols_use_the_read_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub struct Widget;\n\nimpl Widget {\n    pub fn render(&self) -> u8 { 1 }\n}\n",
+        )
+        .expect("write lib.rs");
+        std::fs::write(
+            ws.path().join("src/app.ts"),
+            "export class App {\n  run() {}\n}\n",
+        )
+        .expect("write app.ts");
+        std::fs::write(ws.path().join(".env"), "SECRET=Widget\n").expect("write .env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let outline = host
+            .get_outline(GetOutlineRequest {
+                path: "src/lib.rs".to_string(),
+            })
+            .await
+            .expect("outline");
+        assert_eq!(outline["language"], "rust");
+        assert_eq!(outline["total"], 3, "{outline}");
+        assert_eq!(outline["symbols"][0]["kind"], "struct");
+        assert_eq!(outline["symbols"][0]["name"], "Widget");
+        assert_eq!(outline["symbols"][1]["kind"], "impl");
+        assert_eq!(outline["symbols"][2]["kind"], "method");
+        assert_eq!(outline["symbols"][2]["container"], "Widget");
+
+        // Re-outlining the same file answers from the query cache.
+        let (hits, misses) = host.meter.cache_counts();
+        host.get_outline(GetOutlineRequest {
+            path: "src/lib.rs".to_string(),
+        })
+        .await
+        .expect("cached outline");
+        assert_eq!(host.meter.cache_counts(), (hits + 1, misses));
+
+        // A sensitive target is denied before any read.
+        let err = host
+            .get_outline(GetOutlineRequest {
+                path: ".env".to_string(),
+            })
+            .await
+            .expect_err("sensitive outline target");
+        assert!(
+            matches!(
+                err,
+                CodeModeError::Core(workbee_core::CoreError::SensitivePathBlocked { .. })
+            ),
+            "{err:?}"
+        );
+
+        // An unsupported extension is reported instead of returning an empty outline.
+        let err = host
+            .get_outline(GetOutlineRequest {
+                path: "src/notes.txt".to_string(),
+            })
+            .await
+            .expect_err("unsupported language");
+        assert!(err.to_string().contains("unsupported file type"), "{err}");
+
+        let (hits, misses) = host.meter.cache_counts();
+        let symbols = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Widget".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find symbols");
+        assert_eq!(symbols["total"], 2, "{symbols}");
+        let names: Vec<&str> = symbols["symbols"]
+            .as_array()
+            .expect("symbols")
+            .iter()
+            .map(|symbol| symbol["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(names, vec!["Widget", "Widget"]);
+        // lib.rs was already resident from getOutline, app.ts is loaded once, and the query
+        // lookup itself is one miss.
+        let (after_hits, after_misses) = host.meter.cache_counts();
+        assert_eq!(after_hits, hits + 1);
+        assert_eq!(after_misses, misses + 2);
+
+        // A repeated lookup is a query-cache hit, and a kind filter narrows the answer.
+        host.find_symbols(FindSymbolsRequest {
+            query: "Widget".to_string(),
+            path: None,
+            glob: None,
+            kind: Some("struct".to_string()),
+        })
+        .await
+        .expect("filtered symbols");
+        let filtered = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Widget".to_string(),
+                path: None,
+                glob: None,
+                kind: Some("struct".to_string()),
+            })
+            .await
+            .expect("cached filtered symbols");
+        assert_eq!(filtered["total"], 1, "{filtered}");
+
+        let ts_only = host
+            .find_symbols(FindSymbolsRequest {
+                query: "App".to_string(),
+                path: None,
+                glob: Some("*.ts".to_string()),
+                kind: None,
+            })
+            .await
+            .expect("glob symbols");
+        assert_eq!(ts_only["total"], 1, "{ts_only}");
+        assert_eq!(ts_only["symbols"][0]["path"], "src/app.ts");
+
+        // The file text loaded by findSymbols stays resident for a later readFile.
+        let (hits, _) = host.meter.cache_counts();
+        host.read_file(ReadFileRequest {
+            path: "src/lib.rs".to_string(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .expect("read after find");
+        assert_eq!(host.meter.cache_counts().0, hits + 1);
+    }
+
+    #[test]
+    fn split_patch_sections_separates_files_with_and_without_git_headers() {
+        let patch = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,3 @@
+ line one
++inserted
+ line two
+diff --git a/src/b.rs b/src/b.rs
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-old b
++new b
+";
+        let sections = split_patch_sections(patch);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].target.as_deref(), Some("src/a.rs"));
+        assert_eq!(sections[1].target.as_deref(), Some("src/b.rs"));
+        assert!(!sections[1].creates_file);
+    }
+
+    #[test]
+    fn split_patch_sections_handles_multiple_files_without_git_headers() {
+        // A removed line whose content starts with `--` must not be mistaken for a file header:
+        // the `@@` counts say when the first hunk ends.
+        let patch = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,2 +1,2 @@
+ keep
+--- removed-looking
++replacement
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1,2 @@
+ two
++more
+";
+        let sections = split_patch_sections(patch);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].target.as_deref(), Some("one.txt"));
+        assert_eq!(sections[1].target.as_deref(), Some("two.txt"));
+    }
+
+    #[test]
+    fn split_patch_sections_marks_creations_and_keeps_headerless_patches_whole() {
+        let created =
+            split_patch_sections("--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn new() {}\n");
+        assert_eq!(created.len(), 1);
+        assert!(created[0].creates_file);
+        assert_eq!(created[0].target.as_deref(), Some("src/new.rs"));
+
+        let headerless = split_patch_sections("+first\n+second\n");
+        assert_eq!(headerless.len(), 1);
+        assert!(headerless[0].target.is_none());
+
+        let deletion = split_patch_sections("--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n");
+        assert_eq!(deletion.len(), 1);
+        assert!(deletion[0].deletes_file);
+        assert_eq!(deletion[0].target.as_deref(), Some("gone.rs"));
+    }
+
+    #[test]
+    fn apply_edit_operations_are_sequential_anchored_and_all_or_nothing() {
+        let original = "alpha\nbeta\ngamma\nbeta\n";
+        let edits = vec![
+            EditOperation {
+                old_text: "beta".to_string(),
+                new_text: "BETA".to_string(),
+                replace_all: false,
+                expected_line: Some(4),
+            },
+            EditOperation {
+                old_text: "BETA".to_string(),
+                new_text: "delta".to_string(),
+                replace_all: false,
+                expected_line: None,
+            },
+        ];
+        let (updated, replacements) =
+            apply_edit_operations(original, &edits, "f").expect("edits apply");
+        assert_eq!(updated, "alpha\nbeta\ngamma\ndelta\n");
+        assert_eq!(replacements, 2);
+
+        // A wrong anchor names the lines the oldText actually starts on.
+        let err = apply_edit_operations(
+            original,
+            &[EditOperation {
+                old_text: "beta".to_string(),
+                new_text: "x".to_string(),
+                replace_all: false,
+                expected_line: Some(3),
+            }],
+            "f",
+        )
+        .expect_err("anchor mismatch");
+        assert!(err.to_string().contains("expectedLine 3"), "{err}");
+
+        // A failing later edit aborts the whole batch; nothing is returned for a partial apply.
+        let err = apply_edit_operations(
+            original,
+            &[
+                EditOperation {
+                    old_text: "alpha".to_string(),
+                    new_text: "ALPHA".to_string(),
+                    replace_all: false,
+                    expected_line: None,
+                },
+                EditOperation {
+                    old_text: "missing".to_string(),
+                    new_text: "x".to_string(),
+                    replace_all: false,
+                    expected_line: None,
+                },
+            ],
+            "f",
+        )
+        .expect_err("second edit missing");
+        assert!(err.to_string().contains("edit 2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_read_files_reads_each_file_once_for_many_ranges() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/a.txt"), "one\ntwo\nthree\n").expect("a");
+        std::fs::write(ws.path().join("src/b.txt"), "bee\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let first = host
+            .read_files(ReadFilesRequest {
+                requests: vec![
+                    ReadFileRequest {
+                        path: "src/a.txt".to_string(),
+                        start_line: Some(2),
+                        end_line: Some(3),
+                    },
+                    ReadFileRequest {
+                        path: "src/b.txt".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    ReadFileRequest {
+                        path: "src/a.txt".to_string(),
+                        start_line: Some(1),
+                        end_line: Some(1),
+                    },
+                ],
+            })
+            .await
+            .expect("batch read");
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["reads"][0]["content"], "two\nthree");
+        assert_eq!(first["reads"][1]["content"], "bee");
+        assert_eq!(first["reads"][2]["content"], "one");
+        // Two distinct files were read once each, despite three requested ranges.
+        assert_eq!(host.meter.cache_counts(), (0, 2));
+
+        // A second batch for the same files is served entirely from the whole-file cache.
+        host.read_files(ReadFilesRequest {
+            requests: vec![ReadFileRequest {
+                path: "src/a.txt".to_string(),
+                start_line: Some(3),
+                end_line: Some(3),
+            }],
+        })
+        .await
+        .expect("cached read");
+        assert_eq!(host.meter.cache_counts(), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_apply_patch_writes_several_files_atomically() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/a.rs"), "one\n").expect("a");
+        std::fs::write(ws.path().join("src/b.rs"), "two\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let patch = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++alpha
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-two
++beta
+";
+        let applied = host
+            .apply_patch(ApplyPatchRequest {
+                path: String::new(),
+                patch: patch.to_string(),
+            })
+            .await
+            .expect("multi-file patch");
+        assert_eq!(applied["total"], 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/a.rs")).expect("a"),
+            "one\nalpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/b.rs")).expect("b"),
+            "beta\n"
+        );
+
+        // A section that cannot apply leaves every file untouched: the patch is computed in
+        // memory and only written when all sections succeed.
+        let bad = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++more
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-not there
++nope
+";
+        host.apply_patch(ApplyPatchRequest {
+            path: String::new(),
+            patch: bad.to_string(),
+        })
+        .await
+        .expect_err("second section mismatches");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/a.rs")).expect("a"),
+            "one\nalpha\n",
+            "the first file must not be written when a later section fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/b.rs")).expect("b"),
+            "beta\n"
+        );
+    }
+
+    #[test]
+    fn diff_sections_from_sensitive_paths_are_dropped_whole() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/.env b/public.txt
+similarity index 100%
+rename from .env
+rename to public.txt
+diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1 +1 @@
+-x
++y
+";
+        let (kept, dropped, files) = filter_diff_sections(diff, |path| path == ".env");
+        assert_eq!(dropped, 1, "the rename out of .env must be dropped whole");
+        assert_eq!(
+            files,
+            vec!["src/lib.rs".to_string(), "notes.md".to_string()]
+        );
+        assert!(kept.contains("src/lib.rs"), "{kept}");
+        assert!(kept.contains("notes.md"), "{kept}");
+        assert!(!kept.contains(".env"), "{kept}");
+        assert!(!kept.contains("public.txt"), "{kept}");
+    }
+
+    #[test]
+    fn ambiguous_diff_headers_are_dropped_instead_of_guessed() {
+        // Two ` b/` occurrences: either side could contain the separator.
+        let diff = "diff --git a/x b/y b/z\n--- a/x\n+++ b/y b/z\n@@ -1 +1 @@\n-a\n+b\n";
+        let (kept, dropped, files) = filter_diff_sections(diff, |_| false);
+        assert_eq!(dropped, 1);
+        assert!(kept.is_empty(), "{kept}");
+        assert!(files.is_empty());
+
+        // A C-quoted path is decoded before the sensitivity check.
+        let diff = "diff --git \"a/tab\\tname.rs\" \"b/tab\\tname.rs\"\n--- \"a/tab\\tname.rs\"\n+++ \"b/tab\\tname.rs\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let (_, dropped, _) = filter_diff_sections(diff, |path| path == "tab\tname.rs");
+        assert_eq!(dropped, 1, "the decoded quoted path must be checked");
+    }
+}
