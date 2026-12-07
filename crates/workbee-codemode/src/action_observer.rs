@@ -14,8 +14,8 @@ use serde_json::Value as JsonValue;
 pub const MAX_OBSERVED_DIFF_BYTES: usize = 64 * 1024;
 /// Maximum side-channel text preview for commands and failures.
 pub const MAX_OBSERVED_PREVIEW_CHARS: usize = 480;
-/// Maximum number of individual action cards before the broker collapses them into a summary.
-pub const MAX_OBSERVED_ACTIONS: usize = 16;
+/// Maximum number of individual action events before the broker collapses them into a summary.
+pub const MAX_OBSERVED_ACTIONS: usize = 32;
 
 /// ACP-style category of one observed sandbox action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

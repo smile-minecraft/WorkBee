@@ -6,7 +6,6 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use serde_json::Value as JsonValue;
 use tokio::sync::broadcast;
 use workbee_codemode::{
     MAX_OBSERVED_ACTIONS, SandboxActionEvent, SandboxActionKind, SandboxActionObserver,
@@ -80,13 +79,8 @@ impl SandboxActionEmitter {
             };
         }
 
-        let frame_bytes = serde_json::to_vec(&action).map_or(0, |bytes| bytes.len());
-        if frame_bytes > MAX_SAFE_EVENT_BYTES {
-            action.old_text = None;
-            action.new_text = None;
-            action.output_preview = None;
-            action.error = Some("event content omitted: IPC size limit".to_string());
-            action.truncated = true;
+        if serialized_size(&action) > MAX_SAFE_EVENT_BYTES {
+            action = downgrade_to_locations(action);
         }
 
         let _ = self.events.send(EventFrame::new(Event::SandboxAction(Box::new(
@@ -169,19 +163,18 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
-/// Serialized size check used by the tests to prove late downgrade works.
+/// Serialized size check used before broadcasting an action event.
 pub fn serialized_size(action: &SandboxActionEvent) -> usize {
     serde_json::to_vec(action).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// Test helper: strips content when the serialized event approaches the IPC frame ceiling.
+/// Strips content when the serialized event approaches the IPC frame ceiling.
 pub fn downgrade_to_locations(mut action: SandboxActionEvent) -> SandboxActionEvent {
     action.old_text = None;
     action.new_text = None;
     action.output_preview = None;
     action.error = Some("event content omitted: IPC size limit".to_string());
     action.truncated = true;
-    let _ = JsonValue::Null;
     action
 }
 

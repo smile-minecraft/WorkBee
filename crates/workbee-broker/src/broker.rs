@@ -2013,6 +2013,7 @@ mod tests {
         test.client
             .subscribe_events(SubscribeEventsParams {
                 session_ids: Vec::new(),
+                include_sandbox_actions: false,
             })
             .await
             .expect("subscribe");
@@ -2042,6 +2043,7 @@ mod tests {
         test.client
             .subscribe_events(SubscribeEventsParams {
                 session_ids: Vec::new(),
+                include_sandbox_actions: false,
             })
             .await
             .expect("subscribe");
