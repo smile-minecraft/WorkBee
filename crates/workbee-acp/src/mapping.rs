@@ -20,10 +20,10 @@ use crate::options::ResolvedSession;
 
 /// Maps a canonical broker stop reason onto the ACP v1 turn outcome.
 ///
-/// ACP has no timeout, stall, loop-breaker or policy-denial outcome, so every non-successful
-/// reason that is not a step ceiling or a cancellation reports `refusal`: the turn produced no
-/// applicable result and the client should not treat it as a successful end of turn. The exact
-/// broker reason stays available in `_meta.telemetry.stopReason`.
+/// ACP has no timeout, stall, loop-breaker, context-exhaustion or policy-denial outcome, so every
+/// non-successful reason that is not a step ceiling or a cancellation reports `refusal`: the turn
+/// produced no applicable result and the client should not treat it as a successful end of turn.
+/// The exact broker reason stays available in `_meta.telemetry.stopReason`.
 pub fn acp_stop_reason(reason: BrokerStopReason) -> AcpStopReason {
     match reason {
         BrokerStopReason::Completed => AcpStopReason::EndTurn,
@@ -33,6 +33,7 @@ pub fn acp_stop_reason(reason: BrokerStopReason) -> AcpStopReason {
         | BrokerStopReason::Timeout
         | BrokerStopReason::LoopBreaker
         | BrokerStopReason::PolicyDenied
+        | BrokerStopReason::ContextExhausted
         | BrokerStopReason::Failed => AcpStopReason::Refusal,
     }
 }
@@ -431,6 +432,7 @@ mod tests {
             BrokerStopReason::Stalled,
             BrokerStopReason::LoopBreaker,
             BrokerStopReason::PolicyDenied,
+            BrokerStopReason::ContextExhausted,
             BrokerStopReason::Failed,
         ] {
             assert_eq!(acp_stop_reason(reason), AcpStopReason::Refusal);
