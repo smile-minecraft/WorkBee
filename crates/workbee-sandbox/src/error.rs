@@ -27,6 +27,10 @@ pub enum SandboxError {
     #[error("invalid command argument '{arg}': {reason}")]
     InvalidArgument { arg: String, reason: String },
 
+    /// A preset's executable is not installed or not on `PATH`.
+    #[error("preset '{preset}' cannot run: executable '{program}' was not found on PATH")]
+    ExecutableNotFound { preset: String, program: String },
+
     /// Sandbox root or temporary directory path is invalid or contains unsafe characters.
     #[error("invalid sandbox {label} path {path}: {reason}")]
     InvalidSandboxPath {
