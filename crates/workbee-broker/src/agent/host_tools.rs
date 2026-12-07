@@ -1677,7 +1677,12 @@ impl HostTools for BrokerHostTools {
 
             let mut found: Vec<(u8, String, OutlineSymbol)> = Vec::new();
             let mut scanned = 0usize;
-            'candidates: while let Some(Some((path, symbols))) = stream.next().await {
+            'candidates: while let Some(loaded) = stream.next().await {
+                // A candidate that vanished, outgrew the ceiling or is not UTF-8 is skipped;
+                // it must not end the scan for the candidates after it.
+                let Some((path, symbols)) = loaded else {
+                    continue;
+                };
                 scanned += 1;
                 let rel = path
                     .strip_prefix(&self.workspace)
@@ -3618,6 +3623,34 @@ mod tests {
         {
             assert_eq!(relative(&candidates), walked);
         }
+    }
+
+    #[tokio::test]
+    async fn find_symbols_skips_an_unreadable_candidate_and_keeps_scanning() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("src");
+        // Sorts first and contains the query, but is not UTF-8, so its outline cannot load.
+        std::fs::write(
+            ws.path().join("src/a_latin1.rs"),
+            b"// caf\xe9\npub struct NeedleLatin;\n",
+        )
+        .expect("latin1");
+        std::fs::write(ws.path().join("src/b_ok.rs"), "pub struct NeedleOk;\n").expect("ok");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let found = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Needle".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find");
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(found["symbols"][0]["path"], "src/b_ok.rs", "{found}");
+        assert_eq!(found["scannedFiles"], 1, "{found}");
     }
 
     #[tokio::test]
