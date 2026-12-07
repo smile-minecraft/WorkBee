@@ -39,17 +39,34 @@ pub struct LlmSetup {
 }
 
 impl LlmSetup {
-    /// Asks for missing values on a terminal. Empty answers keep the defaults; the API key itself
-    /// is never asked for, only the name of the variable that holds it.
-    fn prompt_missing(mut self, env: &EnvOverrides) -> std::io::Result<Self> {
+    /// Asks for missing values on the process terminals.
+    fn prompt_missing(self, env: &EnvOverrides) -> std::io::Result<Self> {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
+        let mut output = std::io::stderr().lock();
+        self.prompt_missing_from(&mut input, &mut output, env)
+    }
+
+    /// Asks for missing values from `input`, writing questions to `output`.
+    ///
+    /// Empty answers keep the defaults; the API key itself is never asked for, only the name
+    /// of the variable that holds it.
+    fn prompt_missing_from<R: BufRead, W: Write>(
+        mut self,
+        input: &mut R,
+        output: &mut W,
+        env: &EnvOverrides,
+    ) -> std::io::Result<Self> {
+        writeln!(
+            output,
+            "workbee init: the LLM endpoint bees talk to (OpenAI-compatible /v1 API)."
+        )?;
         let mut ask = |question: &str, default: Option<&str>| -> std::io::Result<Option<String>> {
             match default {
-                Some(default) => eprint!("{question} [{default}]: "),
-                None => eprint!("{question}: "),
-            }
-            std::io::stderr().flush()?;
+                Some(default) => write!(output, "{question} [{default}]: "),
+                None => write!(output, "{question}: "),
+            }?;
+            output.flush()?;
             let mut line = String::new();
             input.read_line(&mut line)?;
             let answer = line.trim();
@@ -59,7 +76,6 @@ impl LlmSetup {
                 Some(answer.to_string())
             })
         };
-        eprintln!("workbee init: the LLM endpoint bees talk to (OpenAI-compatible /v1 API).");
         if self.base_url.is_none() {
             self.base_url = ask(
                 "  base URL, e.g. http://127.0.0.1:4000/v1 (empty to set later)",
@@ -100,25 +116,57 @@ impl LlmSetup {
     }
 }
 
+/// Whether `workbee init` may (and must) ask for the LLM endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptGate {
+    /// Ask for the missing values on the terminal.
+    Prompt,
+    /// Write the configuration from the flags/defaults without asking.
+    Proceed,
+    /// Refuse: the endpoint is missing, prompting was requested, but no terminal is attached.
+    RefuseNonTerminal,
+}
+
+/// Decides the prompting gate for [`run`].
+///
+/// Prompting is only needed while no base URL was supplied; `-y` (`interactive = false`)
+/// never prompts and writes the configuration as given. When prompting is expected but stdin
+/// or stderr is not a terminal (the ACP terminal-auth flow aside, scripts and CI), init fails
+/// with a named remedy instead of silently writing a config no bee can use.
+fn prompt_gate(base_url_missing: bool, interactive: bool, can_prompt: bool) -> PromptGate {
+    if !base_url_missing || !interactive {
+        PromptGate::Proceed
+    } else if can_prompt {
+        PromptGate::Prompt
+    } else {
+        PromptGate::RefuseNonTerminal
+    }
+}
+
 /// Runs `workbee init` against the process environment.
 ///
 /// `interactive` allows prompting for the LLM endpoint when stdin and stderr are terminals.
 pub fn run(data_dir: Option<PathBuf>, force: bool, llm: LlmSetup, interactive: bool) -> ExitCode {
     let env = EnvOverrides::from_process_env();
-    let llm = if interactive
-        && llm.base_url.is_none()
-        && std::io::stdin().is_terminal()
-        && std::io::stderr().is_terminal()
-    {
-        match llm.prompt_missing(&env) {
+    let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let llm = match prompt_gate(llm.base_url.is_none(), interactive, can_prompt) {
+        PromptGate::Prompt => match llm.prompt_missing(&env) {
             Ok(llm) => llm,
             Err(err) => {
                 eprintln!("workbee: {err}");
                 return ExitCode::FAILURE;
             }
+        },
+        PromptGate::Proceed => llm,
+        PromptGate::RefuseNonTerminal => {
+            eprintln!(
+                "workbee: no LLM endpoint configured and stdin is not a terminal, so \
+                 `workbee init` cannot ask for one; pass --llm-base-url (optionally \
+                 --llm-model and --llm-api-key-env), run `workbee init` in a terminal, or \
+                 pass -y to write a configuration without an endpoint"
+            );
+            return ExitCode::FAILURE;
         }
-    } else {
-        llm
     };
     let has_llm = llm.base_url.is_some();
     match initialise_with_llm(&env, data_dir, force, &llm) {
@@ -354,6 +402,57 @@ mod tests {
             home_dir: Some(home.to_path_buf()),
             ..EnvOverrides::default()
         }
+    }
+
+    #[test]
+    fn prompt_gate_refuses_only_a_missing_endpoint_without_a_terminal() {
+        // Terminal-auth / interactive use: ask from the first missing value.
+        assert_eq!(prompt_gate(true, true, true), PromptGate::Prompt);
+        // Scripts and CI: no terminal to ask on, so fail loudly instead of writing a
+        // configuration without an endpoint.
+        assert_eq!(
+            prompt_gate(true, true, false),
+            PromptGate::RefuseNonTerminal
+        );
+        // `-y` never prompts and keeps the old write-as-given behaviour.
+        assert_eq!(prompt_gate(true, false, false), PromptGate::Proceed);
+        assert_eq!(prompt_gate(true, false, true), PromptGate::Proceed);
+        // A supplied base URL never needs a terminal.
+        assert_eq!(prompt_gate(false, true, false), PromptGate::Proceed);
+        assert_eq!(prompt_gate(false, true, true), PromptGate::Proceed);
+    }
+
+    #[test]
+    fn prompt_missing_asks_base_url_model_and_key_variable_in_order() {
+        let mut input = std::io::Cursor::new(b"http://127.0.0.1:4000/v1\n\n\n".to_vec());
+        let mut output = Vec::new();
+        let llm = LlmSetup::default()
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default())
+            .expect("prompt from a scripted terminal");
+        assert_eq!(llm.base_url.as_deref(), Some("http://127.0.0.1:4000/v1"));
+        assert_eq!(llm.model.as_deref(), Some(workbee_core::DEFAULT_LLM_MODEL));
+        assert_eq!(
+            llm.api_key_env.as_deref(),
+            Some(workbee_core::ENV_WORKBEE_LLM_API_KEY)
+        );
+        let questions = String::from_utf8(output).expect("questions are utf-8");
+        for expected in [
+            "base URL",
+            "model",
+            "environment variable holding the API key",
+        ] {
+            assert!(questions.contains(expected), "{expected}: {questions}");
+        }
+
+        // An empty base URL answer means "set it later": nothing else is asked.
+        let mut input = std::io::Cursor::new(b"\n".to_vec());
+        let mut output = Vec::new();
+        let llm = LlmSetup::default()
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default())
+            .expect("empty answer");
+        assert_eq!(llm.base_url, None);
+        assert_eq!(llm.model, None);
+        assert_eq!(llm.api_key_env, None);
     }
 
     #[test]

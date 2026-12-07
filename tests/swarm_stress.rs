@@ -113,11 +113,22 @@ fn workbee_init_creates_a_config_and_refuses_to_overwrite_it() {
             .env("WORKBEE_CONFIG", &config)
             .env("HOME", tmp.path())
             .env_remove("WORKBEE_DATA_DIR")
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("run workbee init")
     };
+    // The endpoint is passed explicitly: without it these scripted runs are non-terminal
+    // and init now refuses instead of silently writing an endpoint-less configuration.
+    let llm_flags = [
+        "--llm-base-url",
+        "http://127.0.0.1:4000/v1",
+        "--llm-model",
+        "swarm-test-model",
+    ];
 
-    let first = run(&["init", "--data-dir", data.to_str().expect("utf-8 path")]);
+    let mut first_args = vec!["init", "--data-dir", data.to_str().expect("utf-8 path")];
+    first_args.extend(llm_flags);
+    let first = run(&first_args);
     assert!(
         first.status.success(),
         "first init must succeed; stderr: {}",
@@ -131,7 +142,7 @@ fn workbee_init_creates_a_config_and_refuses_to_overwrite_it() {
     assert!(data.is_dir(), "init must create the data directory");
 
     // Rewriting the config on a second run would silently discard the operator's tuning.
-    let second = run(&["init", "--data-dir", data.to_str().expect("utf-8 path")]);
+    let second = run(&first_args);
     assert!(
         !second.status.success(),
         "a second init must refuse to overwrite an existing config"
@@ -142,13 +153,54 @@ fn workbee_init_creates_a_config_and_refuses_to_overwrite_it() {
         "the existing config must survive untouched"
     );
 
-    let forced = run(&[
+    let mut forced_args = vec![
         "init",
         "--data-dir",
         data.to_str().expect("utf-8 path"),
         "--force",
-    ]);
+    ];
+    forced_args.extend(llm_flags);
+    let forced = run(&forced_args);
     assert!(forced.status.success(), "--force must replace the config");
+}
+
+#[test]
+fn workbee_init_without_llm_flags_fails_clearly_on_a_non_terminal() {
+    let tmp = tempfile::tempdir().expect("short /tmp dir");
+    let config = tmp.path().join("config.toml");
+    let run = |args: &[&str]| {
+        Command::new(built_binary())
+            .args(args)
+            .env("WORKBEE_CONFIG", &config)
+            .env("HOME", tmp.path())
+            .env_remove("WORKBEE_DATA_DIR")
+            .env_remove("WORKBEE_LLM_BASE_URL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run workbee init")
+    };
+
+    let refused = run(&["init"]);
+    assert!(
+        !refused.status.success(),
+        "a non-terminal init without an endpoint must fail"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("not a terminal"), "stderr: {stderr}");
+    assert!(stderr.contains("--llm-base-url"), "stderr: {stderr}");
+    assert!(
+        !config.exists(),
+        "a refused init must not write a configuration"
+    );
+
+    // `-y` is the explicit scripted escape hatch: write the configuration as given.
+    let accepted = run(&["init", "-y"]);
+    assert!(
+        accepted.status.success(),
+        "init -y must not prompt; stderr: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(config.is_file(), "init -y must write the configuration");
 }
 
 /// Path to the `workbee` binary built for this test run.
@@ -380,6 +432,9 @@ impl Swarm {
 /// Ceilings deliberately below the built-in defaults so a violation is visible.
 fn swarm_config() -> WorkbeeConfig {
     let mut config = WorkbeeConfig::default();
+    // Never contacted (the scripted runner replaces the real loop), but `session/new`
+    // refuses profiles with no endpoint, so the swarm configures one like production.
+    config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
     config.limits.max_io_concurrency = 20;
     config.limits.max_exec_concurrency = 3;
     config.limits.default_max_steps = 6;

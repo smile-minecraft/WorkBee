@@ -1,8 +1,13 @@
-//! Thin stdio shim: make sure a broker is running, then serve ACP over a transport.
+//! Thin stdio shim: serve ACP over a transport, starting the broker on demand.
 //!
 //! The shim deliberately owns no protocol logic. It reuses the broker's single-instance lock
 //! through [`BrokerLauncher`] so a second shim never starts a second daemon, and it cancels every
 //! session of this connection when the client goes away (`stdin` EOF or `SIGTERM`).
+//!
+//! The broker is *not* started before serving: `initialize` (and the `auth_required` answer to
+//! `session/new` on an unconfigured host) must succeed even when no configuration file exists,
+//! the default data directory has never been created, or the broker cannot start. The first
+//! prompt starts the daemon through the same `connect_or_spawn` path every other client uses.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -48,11 +53,9 @@ impl StdioShim {
         S: Future<Output = ()> + Send,
     {
         let state = Arc::clone(self.agent.state());
-        // One broker per user: start it now so the first prompt is not paying for a cold start,
-        // and so a shim that is asked to shut down immediately still owns a reachable daemon.
-        if state.ensure_broker().await? {
-            tracing::debug!("started the workbee broker for this ACP connection");
-        }
+        // Deliberately no broker start here: serving must begin (and answer `initialize`)
+        // even on a host where the broker cannot start. `session/prompt` connects through
+        // `connect_or_spawn`, which starts the daemon on first use.
 
         let served = self.agent.connect_to(transport);
         tokio::pin!(served);

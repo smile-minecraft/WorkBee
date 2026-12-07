@@ -1,5 +1,5 @@
 //! Stable ACP v1 agent: `initialize`, `session/new`, `session/set_config_option`,
-//! `session/prompt`, `session/cancel`.
+//! `session/prompt`, `session/cancel`, `authenticate`.
 //!
 //! The agent is a thin protocol face over the broker. It never runs the agent loop itself: one
 //! `session/prompt` admits one broker session, forwards every broker event as a `session/update`
@@ -8,9 +8,10 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, EmbeddedResourceResource, IdleStateUpdate,
-    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-    PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
+    AgentCapabilities, AuthMethod, AuthMethodId, AuthMethodTerminal, AuthenticateRequest,
+    AuthenticateResponse, CancelNotification, ContentBlock, EmbeddedResourceResource,
+    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
     SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
     SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StateUpdate, SubagentUpdate, SystemPrompt, SystemPromptMode,
@@ -29,7 +30,7 @@ use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
 
 use crate::config_options::{parse_config_change, session_config_options};
 use crate::delivery::{self, Delivery};
-use crate::error::{AcpError, supported_protocol_versions};
+use crate::error::{AcpError, auth_required_message, supported_protocol_versions};
 use crate::mapping::{
     idle_stop_reason, message_update, progress_update, telemetry_meta, thought_event_update,
     thought_update, tool_call_finished_update, tool_call_update, turn_stop_reason, usage_update,
@@ -37,6 +38,28 @@ use crate::mapping::{
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
 use crate::state::{ConnectionState, SessionRequest};
 use crate::{AGENT_NAME, AGENT_VERSION};
+
+/// Auth method id advertised in `initialize` for the terminal setup flow.
+pub const TERMINAL_AUTH_METHOD_ID: &str = "llm-endpoint";
+
+/// The single advertised auth method: interactive `workbee init` terminal setup.
+///
+/// The method is advertised unconditionally. The ACP Registry validator enables terminal auth
+/// through the legacy `clientCapabilities.terminal` flag and a `_meta` marker rather than the
+/// typed `auth.terminal` capability, so gating advertisement on the typed capability would
+/// fail its handshake; a client without terminal support simply cannot run the method (and
+/// must not pass it to `authenticate`, which this agent still answers by re-validating the
+/// configuration).
+pub fn terminal_auth_method() -> AuthMethod {
+    AuthMethod::Terminal(
+        AuthMethodTerminal::new(TERMINAL_AUTH_METHOD_ID, "Configure LLM endpoint")
+            .description(
+                "Run `workbee init` in an interactive terminal to set the LLM endpoint (base URL, \
+             model, and the environment variable holding the API key) that WorkBee bees talk to.",
+            )
+            .args(vec!["init".to_string()]),
+    )
+}
 
 /// Stable ACP v1 agent bound to one connection's configuration and broker launcher.
 #[derive(Debug, Clone)]
@@ -109,6 +132,7 @@ impl AcpAgent {
     fn v1_service(self) -> impl ConnectTo<Client> + 'static {
         let state = Arc::clone(&self.state);
         let initialize_state = Arc::clone(&state);
+        let authenticate_state = Arc::clone(&state);
         let new_session_state = Arc::clone(&state);
         let config_state = Arc::clone(&state);
         let prompt_state = Arc::clone(&state);
@@ -147,8 +171,20 @@ impl AcpAgent {
                     responder.respond(
                         InitializeResponse::new(version)
                             .agent_capabilities(capabilities)
+                            .auth_methods(vec![terminal_auth_method()])
                             .agent_info(Implementation::new(AGENT_NAME, AGENT_VERSION)),
                     )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: AuthenticateRequest,
+                            responder: Responder<AuthenticateResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    match authenticate(&authenticate_state, &request) {
+                        Ok(()) => responder.respond(AuthenticateResponse::new()),
+                        Err(err) => responder.respond_with_error(err.into_protocol_error()),
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -254,6 +290,27 @@ async fn release(
         ),
     }
     Ok(served?)
+}
+
+/// Answers an `authenticate` request by re-validating the local configuration.
+///
+/// The terminal setup itself runs in a separate interactive `workbee init` process: this ACP
+/// process cannot prompt because its stdin is the protocol channel. A client that calls
+/// `authenticate` therefore learns whether an LLM endpoint is configured now (`Ok`) or must
+/// run the terminal setup first (`auth_required`, `-32000`). Unknown method ids are rejected
+/// as invalid params naming the advertised method.
+fn authenticate(state: &ConnectionState, request: &AuthenticateRequest) -> Result<(), AcpError> {
+    if request.method_id != AuthMethodId::from(TERMINAL_AUTH_METHOD_ID) {
+        return Err(AcpError::Options(format!(
+            "unknown auth method '{}'; the advertised method is '{TERMINAL_AUTH_METHOD_ID}'",
+            request.method_id
+        )));
+    }
+    if state.llm_configured() {
+        Ok(())
+    } else {
+        Err(AcpError::AuthRequired(auth_required_message()))
+    }
 }
 
 /// Validates a `session/new` request and registers the resulting ACP session.
@@ -877,6 +934,60 @@ mod tests {
             rendered.contains("[omitted binary resource: file:///bin.dat"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn terminal_auth_method_serializes_as_the_registry_expects() {
+        let method = terminal_auth_method();
+        let value = serde_json::to_value(&method).expect("serialize auth method");
+        assert_eq!(value["type"], json!("terminal"), "{value}");
+        assert_eq!(value["id"], json!(TERMINAL_AUTH_METHOD_ID), "{value}");
+        assert_eq!(value["args"], json!(["init"]), "{value}");
+        let description = value["description"].as_str().expect("description");
+        assert!(description.contains("LLM endpoint"), "{description}");
+        assert!(description.contains("workbee init"), "{description}");
+        // The typed SDK client must read it back as a terminal method, not drop it.
+        let decoded: AuthMethod = serde_json::from_value(value).expect("decode auth method");
+        assert!(matches!(decoded, AuthMethod::Terminal(_)));
+    }
+
+    #[test]
+    fn authenticate_revalidates_the_llm_configuration() {
+        use agent_client_protocol::ErrorCode;
+        use workbee_broker::RuntimePaths;
+
+        let tmp = tempfile::tempdir_in("/tmp").expect("short /tmp dir");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let launcher = || BrokerLauncher::new(runtime.clone());
+
+        let unconfigured = ConnectionState::new(WorkbeeConfig::default(), launcher());
+        let err = authenticate(
+            &unconfigured,
+            &AuthenticateRequest::new(TERMINAL_AUTH_METHOD_ID),
+        )
+        .expect_err("an unconfigured agent must refuse authenticate");
+        let protocol = err.into_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::AUTH_REQUIRED);
+        assert!(
+            protocol.message.contains("workbee init"),
+            "{}",
+            protocol.message
+        );
+
+        let mut configured = WorkbeeConfig::default();
+        configured.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
+        let configured = ConnectionState::new(configured, launcher());
+        authenticate(
+            &configured,
+            &AuthenticateRequest::new(TERMINAL_AUTH_METHOD_ID),
+        )
+        .expect("a configured agent authenticates");
+
+        let err = authenticate(&configured, &AuthenticateRequest::new("bogus-method"))
+            .expect_err("unknown methods must be rejected");
+        let protocol = err.into_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::INVALID_PARAMS);
+        assert!(protocol.data.is_some(), "{protocol:?}");
     }
 
     #[test]

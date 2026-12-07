@@ -18,6 +18,14 @@ One `workbee` binary exposes both protocol faces over stdio and routes both to t
 
 Bees talk to the OpenAI-compatible endpoint in `[llm]` of `config.toml` (`base_url`, `model`, and where the key comes from: `api_key_env`, `api_key_file`, or `api_key_command`). `[llm.profiles.<profile>]` can route `scout`, `verifier`, or `editor` to another model or endpoint. Because every ACP and MCP process shares one broker, the endpoint belongs in `config.toml` rather than in each client registration's `env`: the broker reports a fingerprint of the configuration it loaded, clients with a different configuration log a warning, and `workbee broker restart` applies an edited file. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file for the process that starts the broker.
 
+### Authentication: Terminal Auth (`workbee init`)
+
+WorkBee is the parallel worker-bee execution layer under a main agent, not an interactive chat agent, so it authenticates by configuring its LLM endpoint rather than by signing a user in:
+
+- `initialize` always advertises one terminal auth method — `{ type: "terminal", id: "llm-endpoint", args: ["init"] }` — and answers even with no `config.toml`, no data directory, and no broker running (the broker starts lazily on the first prompt). This is the handshake the ACP Registry validator performs in CI.
+- Until an endpoint resolves for the session's profile, `session/new` and `authenticate` return ACP `AUTH_REQUIRED` (`-32000`) with a message naming `workbee init`. `authenticate` only re-validates the configuration; the setup itself happens in the separate terminal process the client launches for terminal auth.
+- `workbee init` with no `--llm-*` flags asks for the base URL, model, and API-key variable name on a terminal; on a non-terminal it fails with that remedy named instead of writing an endpoint-less config (`-y` writes as given for scripts).
+
 ### Who Summoned Which Bee
 
 Every session records its caller, which `workbee status` (TUI, `--text`, `--mermaid`, `--html`, `--json`), `workbee ps`, and `list_sessions` report:

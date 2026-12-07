@@ -308,7 +308,10 @@ enum Commands {
         /// Environment variable holding the API key (`[llm] api_key_env`).
         #[arg(long)]
         llm_api_key_env: Option<String>,
-        /// Never prompt, even on a terminal.
+        /// Never prompt: write the configuration as given, even without an LLM endpoint.
+        ///
+        /// Without this flag, a run without `--llm-base-url` prompts on a terminal and
+        /// fails with a named remedy when no terminal is attached.
         #[arg(long, short = 'y')]
         yes: bool,
     },

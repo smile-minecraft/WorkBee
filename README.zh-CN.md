@@ -6,7 +6,7 @@
 [![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 
-WorkBee 是一个单可执行文件的轻量级 Rust ACP 代理与 Orchestrator MCP 服务器，专为高并发子代理蜂群场景设计。它在默认失败关闭（fail-closed）的操作系统沙箱中运行快速模型，并提供确定性的上下文治理、主机资源限制以及系统盘零堆积保障。
+WorkBee 是挂在主代理（ACP/MCP 编排者）之下的平行工蜂执行层，而不是交互式聊天代理：它是一个单可执行文件的轻量级 Rust ACP 代理与 Orchestrator MCP 服务器，专为高并发子代理蜂群场景设计。它在默认失败关闭（fail-closed）的操作系统沙箱中运行快速模型，并提供确定性的上下文治理、主机资源限制以及系统盘零堆积保障。
 
 ## 核心特性
 

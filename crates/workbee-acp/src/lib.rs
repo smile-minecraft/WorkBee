@@ -10,7 +10,8 @@
 //!   `session/set_config_option`; [`directive`] parses the narrowing-only
 //!   `<!-- workbee: {...} -->` prompt directive; [`delivery`] tells the client in plain text where
 //!   an `editor` turn left its changes.
-//! - [`agent`] is the protocol face: it answers `initialize`, `session/new`, `session/prompt` and
+//! - [`agent`] is the protocol face: it answers `initialize` (advertising the `workbee init`
+//!   terminal auth method), `authenticate`, `session/new`, `session/prompt` and
 //!   `session/cancel` by driving one broker session per prompt turn.
 //! - [`shim`] is the process entry point: it starts the broker when needed and serves ACP over
 //!   stdin/stdout, cancelling this connection's sessions when the peer disappears.
@@ -27,7 +28,7 @@ pub mod options;
 pub mod shim;
 pub mod state;
 
-pub use agent::AcpAgent;
+pub use agent::{AcpAgent, TERMINAL_AUTH_METHOD_ID, terminal_auth_method};
 pub use error::AcpError;
 pub use options::{
     AcpDefaults, AcpOverrides, META_KEY, ResolvedSession, SessionOptions, SessionSettings,
