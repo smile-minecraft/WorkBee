@@ -449,16 +449,16 @@ async fn run_job(job: SandboxJob) {
             ))),
         };
 
-        let mut run = Box::pin(run_quickjs_async(
+        let mut run = Box::pin(run_quickjs_async(QuickJsRun {
             code,
             config,
             policy,
             registry,
             host_tools,
             mcp_bridge,
-            Arc::clone(&state),
+            state: Arc::clone(&state),
             observer,
-        ));
+        }));
         let mut abandoned = false;
         loop {
             tokio::select! {
@@ -571,8 +571,8 @@ pub(crate) async fn execute_in_sandbox(
     })?
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_quickjs_async(
+/// Inputs of one QuickJS execution, grouped so the entry point stays readable.
+struct QuickJsRun {
     code: String,
     config: SandboxConfig,
     policy: Arc<PolicyEngine>,
@@ -581,7 +581,19 @@ async fn run_quickjs_async(
     mcp_bridge: Arc<McpBridge>,
     state: Arc<ExecState>,
     observer: Option<Arc<dyn SandboxActionObserver>>,
-) -> Result<SandboxRunOutput, CodeModeError> {
+}
+
+async fn run_quickjs_async(run: QuickJsRun) -> Result<SandboxRunOutput, CodeModeError> {
+    let QuickJsRun {
+        code,
+        config,
+        policy,
+        registry,
+        host_tools,
+        mcp_bridge,
+        state,
+        observer,
+    } = run;
     let qjs_rt = AsyncRuntime::new()
         .map_err(|err| CodeModeError::RuntimeInit(format!("AsyncRuntime::new failed: {err}")))?;
 

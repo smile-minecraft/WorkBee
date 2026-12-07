@@ -81,15 +81,11 @@ fn sandbox_action_frame(
 }
 
 /// One scripted sandbox action event with only the fields the ACP mapping reads.
-#[allow(clippy::too_many_arguments)]
 fn scripted_action(
     tool_name: &str,
     kind: SandboxActionKind,
     phase: SandboxActionPhase,
     path: &str,
-    old_text: Option<&str>,
-    new_text: Option<&str>,
-    output_preview: Option<&str>,
 ) -> SandboxActionEvent {
     SandboxActionEvent {
         action_id: format!("sandbox-1-{}", path.replace('/', "-")),
@@ -101,9 +97,9 @@ fn scripted_action(
         title: format!("{tool_name} {path}"),
         paths: vec![PathBuf::from(path)],
         lines: vec![1],
-        old_text: old_text.map(str::to_string),
-        new_text: new_text.map(str::to_string),
-        output_preview: output_preview.map(str::to_string),
+        old_text: None,
+        new_text: None,
+        output_preview: None,
         error: None,
         url: None,
         truncated: false,
@@ -300,35 +296,27 @@ impl SessionRunner for ScriptedRunner {
                 ] {
                     for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
                         let finished = phase == SandboxActionPhase::Finished;
-                        let _ = sender.send(sandbox_action_frame(
-                            &session_id,
-                            "call_exec_1",
-                            scripted_action(
-                                "editFile",
-                                SandboxActionKind::Edit,
-                                phase,
-                                path,
-                                finished.then_some(old),
-                                finished.then_some(new),
-                                None,
-                            ),
-                        ));
+                        let mut action =
+                            scripted_action("editFile", SandboxActionKind::Edit, phase, path);
+                        if finished {
+                            action.old_text = Some(old.to_string());
+                            action.new_text = Some(new.to_string());
+                        }
+                        let _ =
+                            sender.send(sandbox_action_frame(&session_id, "call_exec_1", action));
                     }
                 }
                 for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
-                    let _ = sender.send(sandbox_action_frame(
-                        &session_id,
-                        "call_exec_1",
-                        scripted_action(
-                            "runPreset",
-                            SandboxActionKind::Execute,
-                            phase,
-                            "/workspace",
-                            None,
-                            None,
-                            (phase == SandboxActionPhase::Finished).then_some("preset output"),
-                        ),
-                    ));
+                    let mut action = scripted_action(
+                        "runPreset",
+                        SandboxActionKind::Execute,
+                        phase,
+                        "/workspace",
+                    );
+                    if phase == SandboxActionPhase::Finished {
+                        action.output_preview = Some("preset output".to_string());
+                    }
+                    let _ = sender.send(sandbox_action_frame(&session_id, "call_exec_1", action));
                 }
                 send(Event::ToolCallFinished(Box::new(ToolCallFinished {
                     session_id: session_id.clone(),
