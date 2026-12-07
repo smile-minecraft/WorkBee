@@ -33,18 +33,37 @@ WorkBee `v0.1.6` 已在 [GitHub Releases](https://github.com/smile-minecraft/Wor
 
 > 发布产物由 `.github/workflows/release.yml` 生成，该工作流由 `cargo-dist`（`0.34.0`）根据 `dist-workspace.toml` 自动生成，CI 会通过 `dist generate --mode=ci --check` 校验配置一致性。每次发布均附带 `workbee.rb`，`smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）由发布工作流的 `publish-homebrew-formula` job 自动更新。
 
-### 首次运行
+### 步骤 1 — 用 `workbee init` 配置
 
 ```sh
-workbee init --data-dir /Volumes/YourExternalDrive/WorkBeeData \
-  --llm-base-url http://127.0.0.1:4000/v1 --llm-model your-model --llm-api-key-env MY_LLM_KEY
+workbee init                      # 终端：自动侦测后再询问
+workbee init --preset local       # 本机 Ollama/LM Studio 模型，免费免密钥
+workbee init --preset per-role \
+  --llm-scout-model 便宜模型 --llm-editor-model 中档模型 --llm-verifier-model 严格模型
 workbee doctor
-workbee run "Summarise this repository"
 ```
 
-`workbee init` 会写入 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径），其中包含 bee 要连接的 `[llm]` 端点，并准备数据目录（默认 `~/.workbee`，也可通过 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定）。在终端中省略 `--llm-*` 参数时会交互式询问端点；加上 `-y` 则从不询问。API 密钥本身永远不会写入配置：`[llm]` 只记录保存密钥的环境变量、`0600` 权限文件（`api_key_file`）或获取密钥的命令（`api_key_command`）。建议把 `--data-dir` 放在外置硬盘上；在 macOS 上，任何 `/Volumes/...` 路径都会在写入前验证是否为真实挂载点，硬盘未挂载时直接失败，不会误写系统盘。
+`workbee init` 会写入 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径），并准备数据目录（默认 `~/.workbee`，也可通过 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定；在 macOS 上，任何 `/Volumes/...` 路径都会先验证是否为真实挂载点，硬盘未挂载时直接失败，不会误写系统盘）。它会侦测本机 Ollama（`127.0.0.1:11434`）与 LM Studio（`127.0.0.1:1234`）的 OpenAI 兼容端点、列出模型，并报告哪些常见 API 密钥环境变量已设置——只看名称：密钥值永远不会被读取、打印或写入；`[llm]` 只记录密钥来源（`api_key_env`、`0600` 的 `api_key_file` 或 `api_key_command`）。预设组合：`local`、`cloud`（用你的 `--llm-*` 参数指定单一端点）、`per-role`（写入 `[llm.profiles.scout|editor|verifier]`——便宜的 scout、中档的 editor、严格的 verifier），以及 `custom`。写入前，init 会对选定端点跑冒烟测试：一只最小工蜂必须成功完成一次真实的 `execute_code`（QuickJS `tools.*`）调用。失败时 init 会说明原因——不支持 tool calling、Code Mode 被沙箱拒绝、或超时——并让你换模型或强制写入（`--skip-smoke-test` 可跳过实测；加上 `-y` 时预设组合会补齐默认值而不询问）。在终端且省略 `--llm-*` 参数时会交互询问端点；在非终端则以明确错误结束，不写入没有端点的配置。接着 `workbee doctor` 会验证沙箱后端、`git`、`rg`、可执行文件、`config.toml`、`data_dir`、LLM 端点与正在运行的 broker。
 
-`workbee doctor` 会检查沙箱后端、`git`、`rg`、可执行文件、`config.toml`、`data_dir`、LLM 端点（能否找到密钥、能否连通、模型是否存在；`--offline` 跳过网络探测）以及正在运行的 broker（版本以及是否加载了相同配置）。出现阻断性问题时返回非零退出码，`--json` 便于脚本使用。
+### 步骤 2 — 用 `workbee connect` 接入主代理
+
+```sh
+workbee connect                        # 预览：只打印目标，不写任何文件
+workbee connect --write --install-skill
+workbee connect --remove               # 撤销已加入的条目
+```
+
+`workbee connect` 会侦测本机的 Claude Code、Codex CLI 与 Cursor，并打印每个主代理需要加入的 MCP 配置与目标文件（`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`）；其他主代理会打印手动设置说明。只有 `--write` 才会动文件：写入前先备份原文件，且只新增 `workbee` 条目，其他设置字节不变。`--install-skill` 还会把 `workbee-swarm` 派工指南安装到主代理的 skill 目录——何时派工蜂、何时自己做，以及如何用 `bee_status` 收敛。
+
+### 步骤 3 — 跑第一次 swarm
+
+你的主代理现在能看到四个 orchestrator 工具（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）。三个 60 秒可复现的模式：
+
+1. **绘制陌生项目地图**——一次并行派出三只 `scout` 工蜂（「画出程序入口」「画出测试版图」「画出构建与配置」），scopePaths 互不重叠，再等全部回来拼成一张地图。
+2. **分头修不同模块**——每个模块一只 `editor` 工蜂，各自限定文件范围与分支；逐只审查 diff、重跑验证，再合并。
+3. **多角度审查同一份 diff**——同一份 diff 让多只 `verifier` 工蜂以不同角度（正确性、安全性、测试）并行审查，最后由你综合得出结论。
+
+在终端也能用 `workbee run "总结这个项目的结构"` 跑单只工蜂。
 
 ### 运维命令
 
@@ -60,7 +79,9 @@ workbee run "Summarise this repository"
 | `workbee worktrees list\|diff <session>\|drop <session>` | 查看并删除 `editor` bee 保留的 worktree（`diff` 包含未提交与新建的文件；bee 运行中时 `drop` 会拒绝）。 |
 | `workbee transcripts list\|show <session> [--full]` | 阅读已保存的 session 对话记录。 |
 | `workbee usage [--days 7] [--json]` | 从 `telemetry.jsonl` 统计每天、每个模型的 tokens，配置 `[llm.pricing]` 时附带费用估算。 |
-| `workbee init` / `workbee doctor [--json] [--offline]` | 初始化与诊断（见上文）。 |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--skip-smoke-test] [-y]` | 配置（见上文步骤 1）：自动侦测本机端点、实测一次 `execute_code` 后写入 `config.toml`。 |
+| `workbee connect [--write] [--remove] [--install-skill]` | 接入（见上文步骤 2）：预览/写入/撤销 Claude Code、Codex CLI、Cursor 中的 `workbee` MCP 条目。 |
+| `workbee doctor [--json] [--offline]` | 诊断（见上文步骤 1）。 |
 | `workbee gc [--dry-run] [--json]` | 回收过期 worktree、残留溢写文件与过期对话记录。正在运行的 broker 仍持有的 session 不会被动到。 |
 | `workbee completions <bash\|zsh\|fish\|…>` | 打印 shell 补全脚本。 |
 | `workbee` / `workbee mcp` / `workbee --broker` | 通过 stdio 提供 ACP v1（默认）、Orchestrator MCP 服务器，以及 broker 守护进程（通常按需自动启动）。 |
