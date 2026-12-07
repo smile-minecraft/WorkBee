@@ -20,20 +20,41 @@ use crate::options::ResolvedSession;
 
 /// Maps a canonical broker stop reason onto the ACP v1 turn outcome.
 ///
-/// ACP has no timeout, loop-breaker or policy-denial outcome, so every non-successful reason that
-/// is not a step ceiling or a cancellation reports `refusal`: the turn produced no applicable
-/// result and the client should not treat it as a successful end of turn. The exact broker reason
-/// stays available in `_meta.telemetry.stopReason`.
+/// ACP has no timeout, stall, loop-breaker or policy-denial outcome, so every non-successful
+/// reason that is not a step ceiling or a cancellation reports `refusal`: the turn produced no
+/// applicable result and the client should not treat it as a successful end of turn. The exact
+/// broker reason stays available in `_meta.telemetry.stopReason`.
 pub fn acp_stop_reason(reason: BrokerStopReason) -> AcpStopReason {
     match reason {
         BrokerStopReason::Completed => AcpStopReason::EndTurn,
         BrokerStopReason::MaxSteps => AcpStopReason::MaxTurnRequests,
         BrokerStopReason::Cancelled => AcpStopReason::Cancelled,
-        BrokerStopReason::Timeout
+        BrokerStopReason::Stalled
+        | BrokerStopReason::Timeout
         | BrokerStopReason::LoopBreaker
         | BrokerStopReason::PolicyDenied
         | BrokerStopReason::Failed => AcpStopReason::Refusal,
     }
+}
+
+/// Maps one finished turn onto the ACP outcome, honouring graceful max-step reporting.
+///
+/// When `[acp].graceful_max_steps_as_end_turn` is on (the default) a `MaxSteps` turn that still
+/// produced a non-empty summary is reported as `EndTurn`: the caller received the model's report,
+/// so marking the turn `max_turn_requests` (which T3 Code renders as `[failed]`) hides a complete
+/// answer. The precise reason stays in `_meta.telemetry.stopReason = "max_steps"`.
+pub fn turn_stop_reason(
+    reason: BrokerStopReason,
+    summary: Option<&str>,
+    graceful_max_steps_as_end_turn: bool,
+) -> AcpStopReason {
+    if reason == BrokerStopReason::MaxSteps
+        && graceful_max_steps_as_end_turn
+        && summary.is_some_and(|summary| !summary.trim().is_empty())
+    {
+        return AcpStopReason::EndTurn;
+    }
+    acp_stop_reason(reason)
 }
 
 /// Maps a v1 turn outcome onto the subagent idle-state stop reason.
@@ -54,25 +75,34 @@ pub fn idle_stop_reason(reason: AcpStopReason) -> IdleStopReason {
 /// Builds the `_meta` payload returned with a completed `session/prompt` response.
 ///
 /// The summary is condensed on purpose: callers receive counters plus the worktree the broker
-/// used, never raw logs.
+/// used, never raw logs. `graceful_max_steps_as_end_turn` mirrors `[acp]` so the reported
+/// `acpStopReason` matches the one the response carries.
 pub fn telemetry_meta(
     status: &BrokerStatus,
     resolved: &ResolvedSession,
     broker_session: &str,
+    graceful_max_steps_as_end_turn: bool,
 ) -> Meta {
     let summary = status.telemetry_summary.clone().unwrap_or_default();
     // A finished snapshot always carries a stop reason; the fallback keeps the summary total if a
     // future broker build reports a settled session without one.
     let stop_reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
+    let turn_stop = turn_stop_reason(
+        stop_reason,
+        status.summary.as_deref(),
+        graceful_max_steps_as_end_turn,
+    );
 
     let mut telemetry = Map::new();
     telemetry.insert("sessionId".to_string(), json!(broker_session));
     telemetry.insert("profile".to_string(), json!(status.profile));
     telemetry.insert("stopReason".to_string(), json!(stop_reason));
-    telemetry.insert(
-        "acpStopReason".to_string(),
-        json!(acp_stop_reason(stop_reason)),
-    );
+    telemetry.insert("acpStopReason".to_string(), json!(turn_stop));
+    if stop_reason == BrokerStopReason::MaxSteps && turn_stop == AcpStopReason::EndTurn {
+        // The step ceiling stopped the loop, but the report it produced was delivered as the
+        // turn's answer instead of as a failure.
+        telemetry.insert("gracefulMaxSteps".to_string(), json!(true));
+    }
     telemetry.insert("steps".to_string(), json!(summary.steps));
     telemetry.insert("maxSteps".to_string(), json!(summary.max_steps));
     telemetry.insert("timeoutSecs".to_string(), json!(resolved.timeout_secs));
@@ -377,12 +407,42 @@ mod tests {
         );
         for reason in [
             BrokerStopReason::Timeout,
+            BrokerStopReason::Stalled,
             BrokerStopReason::LoopBreaker,
             BrokerStopReason::PolicyDenied,
             BrokerStopReason::Failed,
         ] {
             assert_eq!(acp_stop_reason(reason), AcpStopReason::Refusal);
         }
+    }
+
+    #[test]
+    fn a_max_steps_turn_with_a_summary_ends_gracefully() {
+        assert_eq!(
+            turn_stop_reason(BrokerStopReason::MaxSteps, Some("done: report"), true),
+            AcpStopReason::EndTurn
+        );
+        for summary in [None, Some(""), Some("   \n")] {
+            assert_eq!(
+                turn_stop_reason(BrokerStopReason::MaxSteps, summary, true),
+                AcpStopReason::MaxTurnRequests,
+                "an empty max-steps turn must stay a failure"
+            );
+        }
+        assert_eq!(
+            turn_stop_reason(BrokerStopReason::MaxSteps, Some("done"), false),
+            AcpStopReason::MaxTurnRequests,
+            "the graceful mapping is opt-out"
+        );
+        assert_eq!(
+            turn_stop_reason(BrokerStopReason::Stalled, Some("partial"), true),
+            AcpStopReason::Refusal,
+            "only max_steps is reported as a graceful end of turn"
+        );
+        assert_eq!(
+            turn_stop_reason(BrokerStopReason::Completed, Some("done"), true),
+            AcpStopReason::EndTurn
+        );
     }
 
     #[test]
@@ -407,7 +467,7 @@ mod tests {
 
     #[test]
     fn telemetry_meta_carries_counters_tracking_and_worktree() {
-        let meta = telemetry_meta(&status(), &resolved(), "sess_test");
+        let meta = telemetry_meta(&status(), &resolved(), "sess_test", false);
         assert_eq!(
             serde_json::Value::Object(meta),
             json!({
@@ -441,6 +501,16 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn a_graceful_max_steps_turn_keeps_the_reason_but_ends_the_turn() {
+        let meta = telemetry_meta(&status(), &resolved(), "sess_test", true);
+        let telemetry = serde_json::Value::Object(meta)["telemetry"].clone();
+        assert_eq!(telemetry["stopReason"], json!("max_steps"));
+        assert_eq!(telemetry["acpStopReason"], json!("end_turn"));
+        assert_eq!(telemetry["gracefulMaxSteps"], json!(true));
+    }
+
     fn tool_started() -> ToolCallStarted {
         ToolCallStarted {
             session_id: "sess_test".to_string(),

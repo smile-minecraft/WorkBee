@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -26,9 +27,9 @@ use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
     MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
     PrefixCheckResult, PrefixHashGuard, PresetAllowlist, RulesSource, RunTelemetry,
-    SessionSpillGuard, StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole,
-    TranscriptWriter, WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash,
-    generate_run_id, load_explicit_skills, load_project_rules,
+    SessionSpillGuard, StepLimit, StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry,
+    TranscriptRole, TranscriptWriter, WorkbeeConfig, error_fingerprint, estimate_tokens,
+    format_blake3_hash, generate_run_id, load_explicit_skills, load_project_rules,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
@@ -38,7 +39,7 @@ use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stam
 use crate::error::BrokerError;
 use crate::llm::{
     ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
-    SourceApiKeyProvider, ToolCall,
+    SourceApiKeyProvider, ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -175,8 +176,18 @@ impl AgentLoopRunner {
         let started_at = Utc::now();
         let run_id = generate_run_id();
         let cancel = task.cancel.child_token();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(task.limits.timeout_secs.max(1));
+        let timeout_secs = task.limits.timeout_secs.max(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        // Keep a slice of the wall clock for one final summary turn instead of cancelling the
+        // session mid-stream with nothing written down. A quarter of the budget is the cap: a flat
+        // 30s reserve would otherwise pre-empt a session that only has 30s in total.
+        let reserve_secs = self
+            .config
+            .workbee
+            .limits
+            .timeout_wrapup_reserve_secs
+            .min(timeout_secs / 4)
+            .min(timeout_secs.saturating_sub(1));
 
         let temp_root = self.config.storage.data_dir().join("session-tmp");
         std::fs::create_dir_all(&temp_root).map_err(|source| AgentError::Io {
@@ -190,12 +201,21 @@ impl AgentLoopRunner {
         })?;
         let _temp_guard = DirectoryGuard(temp_dir.clone());
 
+        let io_cancel = cancel.child_token();
+        let activity = Arc::new(ActivityTracker::new());
+        let stalled = Arc::new(AtomicBool::new(false));
+        let wrapup = Arc::new(WrapupSignal::default());
+
         let mut session = match self
             .prepare(
                 &task,
                 Arc::clone(&meter),
                 temp_dir,
                 cancel.clone(),
+                io_cancel,
+                Arc::clone(&activity),
+                Arc::clone(&stalled),
+                Arc::clone(&wrapup),
                 run_id.clone(),
                 deadline,
             )
@@ -226,17 +246,31 @@ impl AgentLoopRunner {
             session.emit(0, "mcp", &warning, None);
         }
 
+        let wrapup_timer = (reserve_secs > 0).then(|| {
+            let wrapup = Arc::clone(&wrapup);
+            tokio::spawn(async move {
+                let at = deadline - Duration::from_secs(reserve_secs);
+                tokio::time::sleep_until(at).await;
+                wrapup.request();
+            })
+        });
+        let stall_watchdog = self.spawn_stall_watchdog(&session);
+
         let decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => LoopDecision {
-                stop_reason: StopReason::Cancelled,
+                stop_reason: if stalled.load(Ordering::SeqCst) {
+                    StopReason::Stalled
+                } else {
+                    StopReason::Cancelled
+                },
                 summary: "session cancelled by broker".to_string(),
             },
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.cancel();
                 LoopDecision {
                     stop_reason: StopReason::Timeout,
-                    summary: format!("session exceeded {}s wall-clock budget", task.limits.timeout_secs),
+                    summary: format!("session exceeded {timeout_secs}s wall-clock budget"),
                 }
             }
             result = session.loop_until_stop() => match result {
@@ -244,6 +278,13 @@ impl AgentLoopRunner {
                 Err(err) => decision_from_error(err),
             },
         };
+
+        if let Some(timer) = wrapup_timer {
+            timer.abort();
+        }
+        if let Some(watchdog) = stall_watchdog {
+            watchdog.abort();
+        }
 
         session
             .finish(
@@ -253,6 +294,43 @@ impl AgentLoopRunner {
                 temp_root,
             )
             .await
+    }
+
+    /// Starts the stall watchdog for one prepared session, if `[limits].stall_timeout_secs` is on.
+    ///
+    /// The watchdog observes [`ActivityTracker`]; once a session has made no progress at all for
+    /// the configured stretch it raises the session's I/O cancellation and marks it stalled, so
+    /// the loop can wrap up and report [`StopReason::Stalled`] instead of hanging forever.
+    fn spawn_stall_watchdog(&self, session: &AgentSession) -> Option<tokio::task::JoinHandle<()>> {
+        let stall_secs = self.config.workbee.limits.stall_timeout_secs;
+        if stall_secs == 0 {
+            return None;
+        }
+        let stall = Duration::from_secs(stall_secs);
+        let interval = Duration::from_millis(250).min(stall);
+        let activity = Arc::clone(&session.activity);
+        let stalled = Arc::clone(&session.stalled);
+        let io_cancel = session.io_cancel.clone();
+        let cancel = session.cancel.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                let idle = activity.idle_for();
+                if idle >= stall {
+                    tracing::warn!(
+                        idle_secs = idle.as_secs(),
+                        stall_timeout_secs = stall_secs,
+                        "session made no progress; cancelling its I/O"
+                    );
+                    stalled.store(true, Ordering::SeqCst);
+                    io_cancel.cancel();
+                    return;
+                }
+            }
+        }))
     }
 
     /// Writes a minimal, valid v1 record when a run fails before the loop can start.
@@ -344,12 +422,17 @@ impl AgentLoopRunner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
         task: &SessionTask,
         meter: Arc<SessionMeter>,
         temp_dir: PathBuf,
         cancel: CancellationToken,
+        io_cancel: CancellationToken,
+        activity: Arc<ActivityTracker>,
+        stalled: Arc<AtomicBool>,
+        wrapup: Arc<WrapupSignal>,
         run_id: String,
         deadline: tokio::time::Instant,
     ) -> Result<AgentSession, AgentError> {
@@ -484,7 +567,9 @@ impl AgentLoopRunner {
             scheduler: Arc::clone(&self.scheduler),
             sandbox,
             meter: Arc::clone(&meter),
-            cancel: cancel.clone(),
+            // Tools observe the I/O token so the stall watchdog can abort a hung child process
+            // without ending the session; a client cancel still reaches it through the parent.
+            cancel: io_cancel.clone(),
             env: task.env.clone(),
             skill_dirs: self.config.workbee.rules.skill_dirs.clone(),
             home_dir: self.config.home_dir.clone(),
@@ -588,6 +673,10 @@ impl AgentLoopRunner {
             ),
             events: self.events.clone(),
             cancel,
+            io_cancel,
+            activity,
+            stalled,
+            wrapup,
             tokens: LlmUsage::default(),
             noop: NoOpGuard::new(self.config.workbee.guardrails.noop_threshold),
             breaker: workbee_core::LoopBreaker::new(
@@ -615,7 +704,9 @@ impl AgentLoopRunner {
             } else {
                 self.config.workbee.permissions.free_search_tools_calls
             },
-            max_steps_requested: false,
+            summary_requested: None,
+            summary_tools_omitted: false,
+            wrapup_hinted: false,
             published_pr,
         })
     }
@@ -665,7 +756,17 @@ struct AgentSession {
     transcript: Vec<TranscriptEntry>,
     spill_guard: SessionSpillGuard,
     events: broadcast::Sender<EventFrame>,
+    /// Session-wide cancellation raised by the client, the broker, or the wall clock.
     cancel: CancellationToken,
+    /// Cancellation of the I/O in flight; the stall watchdog raises this one alone so the
+    /// session can still be wrapped up before it is closed.
+    io_cancel: CancellationToken,
+    /// Last observed progress, shared with the stall watchdog.
+    activity: Arc<ActivityTracker>,
+    /// Raised by the stall watchdog when it cancelled [`Self::io_cancel`].
+    stalled: Arc<AtomicBool>,
+    /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
+    wrapup: Arc<WrapupSignal>,
     tokens: LlmUsage,
     noop: NoOpGuard,
     breaker: workbee_core::LoopBreaker,
@@ -679,8 +780,60 @@ struct AgentSession {
     max_compactions: u32,
     /// `search_tools` calls that may still run without consuming a step.
     free_search_tools_left: u32,
-    max_steps_requested: bool,
+    /// Why the current turn is a text-only summary turn, once the loop reached a ceiling.
+    summary_requested: Option<StopReason>,
+    /// `true` once the provider rejected `tool_choice: "none"` and the schema was dropped.
+    summary_tools_omitted: bool,
+    /// `true` once the proactive wrap-up hint was attached to a tool result.
+    wrapup_hinted: bool,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Monotonic last-progress clock shared between one session and its stall watchdog.
+#[derive(Debug)]
+struct ActivityTracker {
+    started: Instant,
+    last_millis: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_millis: AtomicU64::new(0),
+        }
+    }
+
+    /// Records progress (streamed chunk, tool call, child output, lifecycle event).
+    fn touch(&self) {
+        let millis = self.started.elapsed().as_millis() as u64;
+        self.last_millis.store(millis, Ordering::Relaxed);
+    }
+
+    /// Time since the last recorded progress.
+    fn idle_for(&self) -> Duration {
+        let last = self.last_millis.load(Ordering::Relaxed);
+        self.started
+            .elapsed()
+            .saturating_sub(Duration::from_millis(last))
+    }
+}
+
+/// One-shot latch raised by the wall-clock wrap-up timer.
+#[derive(Debug, Default)]
+struct WrapupSignal {
+    requested: AtomicBool,
+}
+
+impl WrapupSignal {
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` exactly once after [`Self::request`].
+    fn take(&self) -> bool {
+        self.requested.swap(false, Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug)]
@@ -699,26 +852,17 @@ impl AgentSession {
         let mut steps = 0u32;
         loop {
             if self.cancel.is_cancelled() {
-                return Ok(LoopDecision {
-                    stop_reason: StopReason::Cancelled,
-                    summary: "session cancelled".to_string(),
-                });
+                return Ok(self.cancelled_decision("session cancelled"));
             }
 
             self.check_prefix();
             self.maybe_compact()?;
-            self.request_summary_turn_if_budget_spent(steps);
+            self.request_summary_turn_if_needed(steps);
 
-            let tool_schema: &[Value] = if self.max_steps_requested {
-                &[]
-            } else {
-                &self.tools
+            let completion = match self.stream_turn(steps).await {
+                Ok(completion) => completion,
+                Err(err) => return self.decision_after_stream_error(err).await,
             };
-            let _io_permit = self.scheduler_io_permit().await?;
-            let completion = self
-                .llm
-                .stream_chat(&self.messages, tool_schema, &self.cancel)
-                .await?;
             self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
             self.tokens.cache_read = self
                 .tokens
@@ -736,11 +880,7 @@ impl AgentSession {
             self.emit_usage(steps, &completion);
 
             if completion.tool_calls.is_empty() {
-                let stop_reason = if self.max_steps_requested {
-                    StopReason::MaxSteps
-                } else {
-                    StopReason::Completed
-                };
+                let stop_reason = self.summary_requested.unwrap_or(StopReason::Completed);
                 return Ok(LoopDecision {
                     stop_reason,
                     summary: if completion.content.trim().is_empty() {
@@ -751,10 +891,16 @@ impl AgentSession {
                 });
             }
 
-            if self.max_steps_requested {
+            if let Some(reason) = self.summary_requested {
+                // The provider ignored `tool_choice: "none"` and asked for a tool anyway; the
+                // summary turn is over, and its text (if any) is what the session reports.
                 return Ok(LoopDecision {
-                    stop_reason: StopReason::MaxSteps,
-                    summary: completion.content,
+                    stop_reason: reason,
+                    summary: if completion.content.trim().is_empty() {
+                        "summary turn requested a tool call".to_string()
+                    } else {
+                        completion.content
+                    },
                 });
             }
 
@@ -781,8 +927,10 @@ impl AgentSession {
 
                 let call_step = steps;
                 self.emit_tool_started(call_step, &call, &args);
+                self.activity.touch();
                 match self.execute_tool(&call, &args).await {
                     Ok((output, consumes_step)) => {
+                        self.activity.touch();
                         if consumes_step {
                             steps = steps.saturating_add(1);
                             self.meter.set_steps(steps);
@@ -855,10 +1003,7 @@ impl AgentSession {
                             ToolCallOutcome::Failed,
                             "tool execution cancelled",
                         );
-                        return Ok(LoopDecision {
-                            stop_reason: StopReason::Cancelled,
-                            summary: "tool execution cancelled".to_string(),
-                        });
+                        return Ok(self.cancelled_decision("tool execution cancelled"));
                     }
                     Err(ToolError::Preflight(message)) => {
                         self.push_tool_result(&call, &message);
@@ -896,16 +1041,36 @@ impl AgentSession {
         }
     }
 
-    /// Withdraws the tool schema and asks for a summary once the step budget is spent.
+    /// Requests the text-only summary turn once a ceiling is reached, and starts the turn.
     ///
     /// Checked before every `stream_chat` so a tool that consumed the last step still yields
-    /// `StopReason::MaxSteps` instead of being misreported as `Completed`.
-    fn request_summary_turn_if_budget_spent(&mut self, steps: u32) {
-        if self.max_steps_requested || steps < self.task.limits.max_steps {
+    /// `StopReason::MaxSteps` instead of being misreported as `Completed`. The wall-clock
+    /// wrap-up latch (`[limits].timeout_wrapup_reserve_secs`) uses the same turn with
+    /// `StopReason::Timeout`, so the last seconds of a session produce a report instead of a
+    /// cancelled stream.
+    fn request_summary_turn_if_needed(&mut self, steps: u32) {
+        if self.summary_requested.is_some() {
             return;
         }
-        self.max_steps_requested = true;
-        let prompt = "Maximum tool steps reached. Do not call tools; output a concise summary of progress and remaining work.";
+        let limit = self.step_limit();
+        let (reason, phase, prompt, note) = if limit.reached(steps) {
+            (
+                StopReason::MaxSteps,
+                "max_steps",
+                "Maximum tool steps reached. Do not call tools; output a concise summary of progress and remaining work.",
+                "max_steps reached; summary requested",
+            )
+        } else if self.wrapup.take() {
+            (
+                StopReason::Timeout,
+                "wrapup",
+                "The wall-clock budget is nearly exhausted. Do not call tools; output a concise summary of what was done, what is verified, and what remains.",
+                "wall-clock wrap-up; summary requested",
+            )
+        } else {
+            return;
+        };
+        self.summary_requested = Some(reason);
         self.messages.push(ChatMessage::User {
             content: prompt.to_string(),
         });
@@ -916,9 +1081,177 @@ impl AgentSession {
             steps,
             TranscriptRole::User,
             None,
-            "max_steps reached; summary requested".to_string(),
+            note.to_string(),
         ));
-        self.emit(steps, "max_steps", "tool schema withdrawn", None);
+        self.emit(
+            steps,
+            phase,
+            "tool schema kept; tool calls forbidden for the summary turn",
+            None,
+        );
+    }
+
+    /// Streams one turn, keeping the frozen tool schema on the summary turn.
+    ///
+    /// The summary turn first sends the session's real tool schema together with
+    /// `tool_choice: "none"`, which keeps the provider's prompt cache valid and every message
+    /// history shape intact. Only when the provider rejects that combination (a 4xx) does the
+    /// loop fall back to a request without any `tools` field.
+    async fn stream_turn(&mut self, steps: u32) -> Result<ChatCompletion, AgentError> {
+        let summary = self.summary_requested.is_some();
+        loop {
+            let omit_tools = summary && self.summary_tools_omitted;
+            let tools: Vec<Value> = if omit_tools {
+                Vec::new()
+            } else {
+                self.tools.clone()
+            };
+            let tool_choice = (summary && !omit_tools).then_some(ToolChoice::None);
+            let activity = Arc::clone(&self.activity);
+            let _permit = self.scheduler_io_permit().await?;
+            let result = self
+                .llm
+                .stream_chat_with(
+                    &self.messages,
+                    &tools,
+                    tool_choice,
+                    &self.io_cancel,
+                    Some(&move || activity.touch()),
+                )
+                .await;
+            match result {
+                Ok(completion) => {
+                    self.activity.touch();
+                    return Ok(completion);
+                }
+                Err(LlmError::HttpStatus(status))
+                    if summary && !omit_tools && (400..500).contains(&status) =>
+                {
+                    // The endpoint rejects `tool_choice` (or a tool schema on a text request);
+                    // retry once as a plain text request instead of failing the session.
+                    self.summary_tools_omitted = true;
+                    self.emit(
+                        steps,
+                        "summary",
+                        &format!(
+                            "provider rejected the tool hint (HTTP {status}); retrying the summary without tools"
+                        ),
+                        None,
+                    );
+                }
+                Err(err) => return Err(AgentError::Llm(err)),
+            }
+        }
+    }
+
+    /// Step ceiling of this session (`0` in `EffectiveLimits` means unlimited).
+    fn step_limit(&self) -> StepLimit {
+        StepLimit::from_raw(self.task.limits.max_steps)
+    }
+
+    /// Number of trailing steps that earn a proactive wrap-up hint (`max(3, 15%)`).
+    fn wrapup_window(limit: StepLimit) -> Option<u32> {
+        match limit {
+            StepLimit::Unlimited => None,
+            StepLimit::Bounded(bound) => Some(bound.saturating_mul(15).div_euclid(100).max(3)),
+        }
+    }
+
+    /// Returns the one-shot wrap-up hint once the remaining step budget is nearly spent.
+    fn take_wrapup_hint(&mut self) -> Option<String> {
+        if self.wrapup_hinted || self.summary_requested.is_some() {
+            return None;
+        }
+        let limit = self.step_limit();
+        let window = Self::wrapup_window(limit)?;
+        let remaining = limit.remaining(self.meter.steps())?;
+        if remaining > window {
+            return None;
+        }
+        self.wrapup_hinted = true;
+        Some(format!(
+            "\n\n[workbee] {remaining} tool step(s) remain before the hard step ceiling. Start wrapping up: finish the current change, run only the verification you still need, then summarize progress and remaining work."
+        ))
+    }
+
+    /// Turns a cancelled stop into [`StopReason::Stalled`] when the watchdog raised it.
+    fn cancelled_decision(&self, summary: &str) -> LoopDecision {
+        if self.stalled.load(Ordering::SeqCst) {
+            let idle = self.activity.idle_for();
+            return LoopDecision {
+                stop_reason: StopReason::Stalled,
+                summary: format!(
+                    "session stalled: no progress for {}s ({summary})",
+                    idle.as_secs()
+                ),
+            };
+        }
+        LoopDecision {
+            stop_reason: StopReason::Cancelled,
+            summary: summary.to_string(),
+        }
+    }
+
+    /// Returns the stall decision when a stream failed because the watchdog fired.
+    async fn decision_after_stream_error(
+        &mut self,
+        err: AgentError,
+    ) -> Result<LoopDecision, AgentError> {
+        if !self.stalled.load(Ordering::SeqCst) {
+            return Err(err);
+        }
+        Ok(self.stalled_decision().await)
+    }
+
+    /// Tries one short summary turn after a stall, then closes the session as `Stalled`.
+    async fn stalled_decision(&mut self) -> LoopDecision {
+        let idle_secs = self.activity.idle_for().as_secs();
+        let mut summary = format!(
+            "session stalled: no progress for {idle_secs}s; the stall watchdog cancelled the session"
+        );
+        self.messages.push(ChatMessage::User {
+            content: "The session stopped making progress and was interrupted. Output a short \
+                      summary of what was done, what is verified, and what remains."
+                .to_string(),
+        });
+        let token = self.cancel.child_token();
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(STALL_WRAPUP_TIMEOUT_SECS),
+            self.llm
+                .stream_chat_with(&self.messages, &[], None, &token, None),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(completion)) => {
+                self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+                self.tokens.cache_read = self
+                    .tokens
+                    .cache_read
+                    .saturating_add(completion.usage.cache_read);
+                self.tokens.cache_write = self
+                    .tokens
+                    .cache_write
+                    .saturating_add(completion.usage.cache_write);
+                self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+                if !completion.content.trim().is_empty() {
+                    self.record_assistant(&completion, self.meter.steps());
+                    summary = completion.content;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "stall wrap-up summary failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = STALL_WRAPUP_TIMEOUT_SECS,
+                    "stall wrap-up summary timed out"
+                );
+            }
+        }
+        LoopDecision {
+            stop_reason: StopReason::Stalled,
+            summary,
+        }
     }
 
     async fn scheduler_io_permit(&self) -> Result<crate::scheduler::IoPermit, AgentError> {
@@ -1061,6 +1394,29 @@ impl AgentSession {
             Some(call.function.name.clone()),
             output.to_string(),
         ));
+        // The wrap-up nudge travels as its own user message instead of being appended to the tool
+        // result: tool output is data the model parses (JSON, diffs, file contents), and appending
+        // prose to it corrupts structured results.
+        if let Some(hint) = self.take_wrapup_hint() {
+            self.messages.push(ChatMessage::User {
+                content: hint.clone(),
+            });
+            self.transcript.push(transcript_entry(
+                &self.task.session_id,
+                &self.run_id,
+                self.task.work_id.as_deref(),
+                self.meter.steps(),
+                TranscriptRole::User,
+                None,
+                hint,
+            ));
+            self.emit(
+                self.meter.steps(),
+                "wrapup",
+                "step budget nearly spent; wrap-up reminder sent",
+                None,
+            );
+        }
     }
 
     async fn execute_tool(
@@ -1114,7 +1470,11 @@ impl AgentSession {
                     })?;
                 match self
                     .engine
-                    .execute_code(&request, Some(&mut self.spill_guard), self.cancel.clone())
+                    .execute_code(
+                        &request,
+                        Some(&mut self.spill_guard),
+                        self.io_cancel.clone(),
+                    )
                     .await
                 {
                     Ok(response) => {
@@ -1251,6 +1611,8 @@ impl AgentSession {
     }
 
     fn send(&self, event: Event) {
+        // Any lifecycle event is progress as far as the stall watchdog is concerned.
+        self.activity.touch();
         let _ = self.events.send(EventFrame::new(event));
     }
 
@@ -1415,6 +1777,10 @@ fn preset_timeout(ceiling: Duration, session_deadline: tokio::time::Instant) -> 
         .min(session_deadline.saturating_duration_since(tokio::time::Instant::now()))
         .max(Duration::from_secs(1))
 }
+
+/// Budget for the single summary attempt after a stall: the endpoint already proved unresponsive,
+/// so it may not consume the rest of the session.
+const STALL_WRAPUP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug)]
 enum ToolError {

@@ -107,6 +107,15 @@ struct Cli {
     )]
     reuse_linked_worktree: Option<bool>,
 
+    /// ACP mode only: context token ceiling for this launch (default `[limits].max_context_tokens`).
+    ///
+    /// Any positive value is accepted (for example `300000` or `1000000`); nothing shrinks it to
+    /// a `quick`/`standard` fraction. `[llm.profiles.<profile>].max_context_tokens` narrows it per
+    /// profile. The broker daemon still enforces its own `[limits].max_context_tokens`, which
+    /// `WORKBEE_MAX_CONTEXT_TOKENS` raises for both processes at once.
+    #[arg(long, env = "WORKBEE_MAX_CONTEXT_TOKENS", value_name = "TOKENS")]
+    max_context_tokens: Option<usize>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -141,6 +150,7 @@ impl Cli {
             scope_to_cwd: self.scope_to_cwd,
             keep_worktree: self.keep_worktree,
             reuse_linked_worktree: self.reuse_linked_worktree,
+            max_context_tokens: self.max_context_tokens,
         }
     }
 }

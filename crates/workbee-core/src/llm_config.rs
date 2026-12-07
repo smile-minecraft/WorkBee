@@ -86,6 +86,9 @@ pub struct LlmEndpointOverride {
     pub api_key_file: Option<PathBuf>,
     pub api_key_command: Option<Vec<String>>,
     pub pricing: Option<LlmPricing>,
+    /// Context window of the model this profile talks to, overriding `[limits].max_context_tokens`
+    /// for that profile (for example `300_000` or `1_000_000`).
+    pub max_context_tokens: Option<usize>,
 }
 
 /// Per-profile endpoint routing (`[llm.profiles]`).
@@ -104,6 +107,13 @@ impl LlmProfiles {
             PolicyProfile::Verifier => self.verifier.as_ref(),
             PolicyProfile::Editor => self.editor.as_ref(),
         }
+    }
+
+    /// Context window declared for `profile`, when its endpoint override names one.
+    pub fn max_context_tokens(&self, profile: PolicyProfile) -> Option<usize> {
+        self.get(profile)
+            .and_then(|over| over.max_context_tokens)
+            .filter(|tokens| *tokens > 0)
     }
 
     fn iter(&self) -> impl Iterator<Item = (PolicyProfile, &LlmEndpointOverride)> {
@@ -198,6 +208,11 @@ impl LlmConfig {
                 .any(|(_, over)| set(over.base_url.as_deref()))
     }
 
+    /// Context window declared for `profile`, when its endpoint override names one.
+    pub fn max_context_tokens_for(&self, profile: PolicyProfile) -> Option<usize> {
+        self.profiles.max_context_tokens(profile)
+    }
+
     /// Resolves the endpoint `profile` uses, or `None` when no base URL is configured anywhere.
     pub fn resolve(
         &self,
@@ -271,6 +286,11 @@ impl LlmConfig {
             if over.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 return Err(CoreError::Config(format!(
                     "{section}.model must not be empty"
+                )));
+            }
+            if over.max_context_tokens == Some(0) {
+                return Err(CoreError::Config(format!(
+                    "{section}.max_context_tokens must be greater than 0"
                 )));
             }
         }

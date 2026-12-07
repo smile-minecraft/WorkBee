@@ -26,7 +26,7 @@ pub use client::{BrokerClient, BrokerLauncher, BrokerSpawner, ProcessSpawner, lo
 pub use error::BrokerError;
 pub use llm::{
     ApiKeyFuture, ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig,
-    LlmError, LlmUsage, ProbeReport, SourceApiKeyProvider, ToolCall, ToolFunction,
+    LlmError, LlmUsage, ProbeReport, SourceApiKeyProvider, ToolCall, ToolChoice, ToolFunction,
     WORKBEE_LLM_API_KEY_ENV,
 };
 pub use protocol::{Request, Response, ServerFrame};

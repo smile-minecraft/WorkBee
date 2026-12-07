@@ -24,10 +24,10 @@ pub use branch::{
 };
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
-    AcpConfig, CodeModeConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, EnvOverrides,
-    GuardrailsConfig, LimitsConfig, LoadedConfig, MissingDataDirPolicy, PermissionsConfig,
-    PresetsConfig, RetentionConfig, RulesConfig, StorageConfig, TranscriptsMode, WorkbeeConfig,
-    expand_tilde,
+    AcpConfig, CodeModeConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR,
+    ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides, GuardrailsConfig, LimitsConfig, LoadedConfig,
+    MissingDataDirPolicy, PermissionsConfig, PresetsConfig, RetentionConfig, RulesConfig,
+    StorageConfig, TranscriptsMode, WorkbeeConfig, expand_tilde,
 };
 pub use error::CoreError;
 pub use guard::{
@@ -92,10 +92,60 @@ pub enum StopReason {
     Completed,
     MaxSteps,
     Timeout,
+    /// No progress at all (stream chunk, tool call, or child output) for the configured
+    /// `[limits].stall_timeout_secs`; the blocking I/O was cancelled by the stall watchdog.
+    Stalled,
     LoopBreaker,
     Cancelled,
     PolicyDenied,
     Failed,
+}
+
+/// Step ceiling of one session: either a hard bound or no bound at all.
+///
+/// The wire representation stays a plain `u32` where `0` means unlimited, so telemetry, ACP
+/// telemetry and the broker IPC keep their existing shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StepLimit {
+    /// No step ceiling; the session runs until it finishes, stalls, or hits the wall clock.
+    Unlimited,
+    /// At most this many steps before the loop requests a summary.
+    Bounded(u32),
+}
+
+impl StepLimit {
+    /// Interprets the canonical `u32` form (`0` = unlimited).
+    pub const fn from_raw(raw: u32) -> Self {
+        if raw == 0 {
+            StepLimit::Unlimited
+        } else {
+            StepLimit::Bounded(raw)
+        }
+    }
+
+    /// Canonical `u32` form (`0` = unlimited).
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            StepLimit::Unlimited => 0,
+            StepLimit::Bounded(bound) => bound,
+        }
+    }
+
+    /// `true` when `steps` has reached a hard bound.
+    pub const fn reached(self, steps: u32) -> bool {
+        match self {
+            StepLimit::Unlimited => false,
+            StepLimit::Bounded(bound) => steps >= bound,
+        }
+    }
+
+    /// Steps left before the bound, or `None` when the limit is unlimited.
+    pub const fn remaining(self, steps: u32) -> Option<u32> {
+        match self {
+            StepLimit::Unlimited => None,
+            StepLimit::Bounded(bound) => Some(bound.saturating_sub(steps)),
+        }
+    }
 }
 
 /// Canonical transcript entry roles shared with SmileWork v0.5.
@@ -123,6 +173,7 @@ mod tests {
             (StopReason::Completed, "\"completed\""),
             (StopReason::MaxSteps, "\"max_steps\""),
             (StopReason::Timeout, "\"timeout\""),
+            (StopReason::Stalled, "\"stalled\""),
             (StopReason::LoopBreaker, "\"loop_breaker\""),
             (StopReason::Cancelled, "\"cancelled\""),
             (StopReason::PolicyDenied, "\"policy_denied\""),
@@ -133,5 +184,21 @@ mod tests {
             let serialized = serde_json::to_string(&reason).expect("serialize stop reason");
             assert_eq!(serialized, expected);
         }
+    }
+
+    #[test]
+    fn step_limits_round_trip_through_the_canonical_u32_form() {
+        assert_eq!(StepLimit::from_raw(0), StepLimit::Unlimited);
+        assert_eq!(StepLimit::from_raw(96), StepLimit::Bounded(96));
+        assert_eq!(StepLimit::Unlimited.as_raw(), 0);
+        assert_eq!(StepLimit::Bounded(128).as_raw(), 128);
+
+        assert!(!StepLimit::Unlimited.reached(u32::MAX));
+        assert_eq!(StepLimit::Unlimited.remaining(7), None);
+        assert!(!StepLimit::Bounded(4).reached(3));
+        assert!(StepLimit::Bounded(4).reached(4));
+        assert!(StepLimit::Bounded(4).reached(9));
+        assert_eq!(StepLimit::Bounded(4).remaining(3), Some(1));
+        assert_eq!(StepLimit::Bounded(4).remaining(9), Some(0));
     }
 }

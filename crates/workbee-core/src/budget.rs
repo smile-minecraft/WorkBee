@@ -5,6 +5,11 @@
 //! or the full ceiling (`deep`). `config.toml` `[budgets.<name>]` entries may replace individual
 //! values with absolute numbers, but every resolved value is still clamped to the `[limits]`
 //! ceiling for the active profile.
+//!
+//! Context tokens are deliberately *not* scaled by default (`[budgets].scale_context_tokens =
+//! false`): an operator who sets `[limits].max_context_tokens = 300_000` (or a per-profile window
+//! under `[llm.profiles.<profile>].max_context_tokens`) intends the model's real window, and a
+//! `quick`/`standard` budget must not silently shrink it to a third or two thirds of it.
 
 use std::str::FromStr;
 
@@ -68,10 +73,12 @@ pub struct BudgetLimits {
 /// Absolute replacements for the built-in values of one budget (`[budgets.<name>]`).
 ///
 /// Unset fields keep their built-in value. Set fields are clamped to the `[limits]` ceiling, and
-/// `0` is rejected while loading configuration.
+/// `timeout_secs`/`max_context_tokens` reject `0` while loading configuration. `max_steps = 0`
+/// (or `"unlimited"`) is valid and removes the step ceiling for that budget.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetOverride {
+    #[serde(deserialize_with = "crate::config::deserialize_max_steps_option")]
     pub max_steps: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub max_context_tokens: Option<usize>,
@@ -80,9 +87,7 @@ pub struct BudgetOverride {
 impl BudgetOverride {
     /// Returns the name of the first field explicitly set to `0`, if any.
     pub(crate) fn zero_field(&self) -> Option<&'static str> {
-        if self.max_steps == Some(0) {
-            Some("max_steps")
-        } else if self.timeout_secs == Some(0) {
+        if self.timeout_secs == Some(0) {
             Some("timeout_secs")
         } else if self.max_context_tokens == Some(0) {
             Some("max_context_tokens")
@@ -99,6 +104,12 @@ pub struct BudgetsConfig {
     pub quick: BudgetOverride,
     pub standard: BudgetOverride,
     pub deep: BudgetOverride,
+    /// Scale `max_context_tokens` with the budget (`1/3` for `quick`, `2/3` for `standard`).
+    ///
+    /// Off by default: a context window is a property of the model, not of how much effort a
+    /// caller asks for, so `quick`/`standard` keep the full `[limits].max_context_tokens` unless
+    /// this is turned on. An explicit `[budgets.<name>].max_context_tokens` always applies.
+    pub scale_context_tokens: bool,
 }
 
 impl BudgetsConfig {
@@ -132,26 +143,52 @@ impl WorkbeeConfig {
     /// Resolves the effective [`BudgetLimits`] for `profile` at `budget`.
     ///
     /// The ceiling comes from `[limits]`: `max_steps_for(profile)`, `default_timeout_secs`, and
-    /// `max_context_tokens`. Built-in values scale that ceiling to `1/3` (`quick`, with a floor
-    /// of 8 steps when the ceiling is at least 8), `2/3` (`standard`), or the full ceiling
-    /// (`deep`), rounding up and never dropping below `1`. A matching `[budgets.<name>]` override
-    /// replaces the built-in value for that field and is clamped to the ceiling.
+    /// the effective context ceiling (`[llm.profiles.<profile>].max_context_tokens` when set,
+    /// otherwise `[limits].max_context_tokens`). Built-in values scale the step and timeout
+    /// ceilings to `1/3` (`quick`, with a floor of 8 steps when the ceiling is at least 8),
+    /// `2/3` (`standard`), or the full ceiling (`deep`), rounding up and never dropping below
+    /// `1`. Context tokens keep the full ceiling unless `[budgets].scale_context_tokens` is on.
+    /// An unlimited step ceiling stays unlimited in every budget; a matching
+    /// `[budgets.<name>]` override replaces the built-in value for that field and is clamped to
+    /// the ceiling.
     pub fn budget_limits(&self, profile: PolicyProfile, budget: Budget) -> BudgetLimits {
+        self.budget_limits_with_context_ceiling(
+            profile,
+            budget,
+            self.context_token_ceiling(profile),
+        )
+    }
+
+    /// [`Self::budget_limits`] with an explicit context ceiling.
+    ///
+    /// Used when a launch flag (`--max-context-tokens`) or a client request raises the ceiling
+    /// above `[limits].max_context_tokens`: the budget must then be derived from that ceiling
+    /// instead of silently clamping back down to the configured one.
+    pub fn budget_limits_with_context_ceiling(
+        &self,
+        profile: PolicyProfile,
+        budget: Budget,
+        context_ceiling: usize,
+    ) -> BudgetLimits {
         let ceiling = BudgetLimits {
             max_steps: self.limits.max_steps_for(profile),
             timeout_secs: self.limits.default_timeout_secs,
-            max_context_tokens: self.limits.max_context_tokens,
+            max_context_tokens: context_ceiling.max(1),
         };
         let overrides = self.budgets.for_budget(budget);
-        let max_steps = resolve_steps(ceiling.max_steps, budget, overrides.max_steps);
         BudgetLimits {
-            max_steps,
+            max_steps: resolve_steps(ceiling.max_steps, budget, overrides.max_steps),
             timeout_secs: resolve(ceiling.timeout_secs, budget, overrides.timeout_secs),
-            max_context_tokens: resolve(
-                ceiling.max_context_tokens,
-                budget,
-                overrides.max_context_tokens,
-            ),
+            max_context_tokens: if self.budgets.scale_context_tokens {
+                resolve(
+                    ceiling.max_context_tokens,
+                    budget,
+                    overrides.max_context_tokens,
+                )
+            } else {
+                let cap = ceiling.max_context_tokens.max(1);
+                overrides.max_context_tokens.unwrap_or(cap).max(1).min(cap)
+            },
         }
     }
 }
@@ -200,7 +237,23 @@ impl BudgetScalar for usize {
     }
 }
 
+/// Resolves the step ceiling of one budget.
+///
+/// `0` is the unlimited marker on both sides. An unlimited `[limits]` ceiling keeps every budget
+/// unlimited. An explicit `[budgets.<name>].max_steps` always wins over the derived value (it is an
+/// operator decision, including `0` for unlimited); any other explicit value is still capped by a
+/// finite ceiling, and the derived values never exceed it either.
 fn resolve_steps(ceiling: u32, budget: Budget, requested: Option<u32>) -> u32 {
+    if let Some(value) = requested {
+        return match ceiling {
+            0 => value,
+            // The operator asked for a concrete bound; keep it inside the global ceiling.
+            ceiling => value.min(ceiling),
+        };
+    }
+    if ceiling == 0 {
+        return 0;
+    }
     let builtin = match budget {
         Budget::Quick => {
             let scaled = ceiling.third();
@@ -214,7 +267,7 @@ fn resolve_steps(ceiling: u32, budget: Budget, requested: Option<u32>) -> u32 {
         Budget::Deep => ceiling,
     };
     let cap = ceiling.max(1);
-    requested.unwrap_or(builtin).max(1).min(cap)
+    builtin.max(1).min(cap)
 }
 
 /// Returns the built-in value for `budget` scaled from `ceiling`, or the requested override,
@@ -307,32 +360,32 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(scout, Budget::Quick),
             BudgetLimits {
-                max_steps: 8,
+                max_steps: 32,
                 timeout_secs: 200,
-                max_context_tokens: 42_667,
+                max_context_tokens: 128_000,
             }
         );
         assert_eq!(
             cfg.budget_limits(scout, Budget::Standard),
             BudgetLimits {
-                max_steps: 16,
+                max_steps: 64,
                 timeout_secs: 400,
-                max_context_tokens: 85_334,
+                max_context_tokens: 128_000,
             }
         );
         assert_eq!(
             cfg.budget_limits(scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 24,
+                max_steps: 96,
                 timeout_secs: 600,
                 max_context_tokens: 128_000,
             }
         );
 
         let editor = PolicyProfile::Editor;
-        assert_eq!(cfg.budget_limits(editor, Budget::Quick).max_steps, 16);
-        assert_eq!(cfg.budget_limits(editor, Budget::Standard).max_steps, 32);
-        assert_eq!(cfg.budget_limits(editor, Budget::Deep).max_steps, 48);
+        assert_eq!(cfg.budget_limits(editor, Budget::Quick).max_steps, 43);
+        assert_eq!(cfg.budget_limits(editor, Budget::Standard).max_steps, 86);
+        assert_eq!(cfg.budget_limits(editor, Budget::Deep).max_steps, 128);
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Verifier, Budget::Standard),
             cfg.budget_limits(editor, Budget::Standard)
@@ -345,6 +398,52 @@ mod tests {
     }
 
     #[test]
+    fn an_unlimited_ceiling_keeps_every_budget_unlimited() {
+        let mut cfg = limits_config(0, 0, 600, 32_000);
+        for budget in Budget::ALL {
+            assert_eq!(
+                cfg.budget_limits(PolicyProfile::Editor, budget).max_steps,
+                0,
+                "{budget:?} must stay unlimited"
+            );
+        }
+        // A budget may still name its own finite bound.
+        cfg.budgets.quick.max_steps = Some(12);
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Quick)
+                .max_steps,
+            12
+        );
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Standard)
+                .max_steps,
+            0
+        );
+    }
+
+    #[test]
+    fn context_tokens_are_only_scaled_when_the_operator_asks() {
+        let mut cfg = limits_config(20, 20, 600, 300_000);
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Quick)
+                .max_context_tokens,
+            300_000,
+            "a quick budget must keep the full window by default"
+        );
+        cfg.budgets.scale_context_tokens = true;
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Quick)
+                .max_context_tokens,
+            100_000
+        );
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Standard)
+                .max_context_tokens,
+            200_000
+        );
+    }
+
+    #[test]
     fn builtin_budgets_never_drop_below_one() {
         let cfg = limits_config(0, 0, 0, 0);
         for profile in PolicyProfile::ALL {
@@ -352,11 +451,12 @@ mod tests {
                 assert_eq!(
                     cfg.budget_limits(profile, budget),
                     BudgetLimits {
-                        max_steps: 1,
+                        // `0` steps is the unlimited marker, so it survives every budget.
+                        max_steps: 0,
                         timeout_secs: 1,
                         max_context_tokens: 1,
                     },
-                    "{profile:?}/{budget:?} must stay at 1"
+                    "{profile:?}/{budget:?} must stay unlimited and non-zero"
                 );
             }
         }
@@ -381,9 +481,9 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard),
             BudgetLimits {
-                max_steps: 32,
+                max_steps: 86,
                 timeout_secs: 400,
-                max_context_tokens: 85_334,
+                max_context_tokens: 128_000,
             }
         );
 
@@ -393,7 +493,7 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 24,
+                max_steps: 96,
                 timeout_secs: 600,
                 max_context_tokens: 128_000,
             }
@@ -401,7 +501,7 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Deep),
             BudgetLimits {
-                max_steps: 48,
+                max_steps: 128,
                 timeout_secs: 600,
                 max_context_tokens: 128_000,
             }
@@ -409,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_overrides_are_rejected_and_defensively_treated_as_one() {
+    fn zero_timeout_and_context_overrides_are_rejected() {
         let invalid = BudgetsConfig {
             standard: BudgetOverride {
                 timeout_secs: Some(0),
@@ -423,12 +523,14 @@ mod tests {
             "unexpected message: {err}"
         );
 
+        // `0` steps is the unlimited marker; an explicit operator override is honoured even
+        // though the global ceiling is finite (the wall clock still bounds the session).
         let mut cfg = WorkbeeConfig::default();
         cfg.budgets.quick.max_steps = Some(0);
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Editor, Budget::Quick)
                 .max_steps,
-            1
+            0
         );
     }
 }

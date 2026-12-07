@@ -434,18 +434,18 @@ mod tests {
 
         let resolved = resolve_limits(&task(None), &limits, &rules).expect("limits");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert_eq!(resolved.max_steps, 24, "scout ceiling applies");
+        assert_eq!(resolved.max_steps, 96, "scout ceiling applies");
         assert_eq!(resolved.timeout_secs, 600);
         assert_eq!(resolved.max_context_tokens, 128_000);
         assert!(!resolved.use_worktree, "scout never gets a worktree");
         assert!(!resolved.keep_worktree);
 
         let mut requested = task(Some(PolicyProfile::Editor));
-        requested.max_steps = Some(99);
+        requested.max_steps = Some(999);
         requested.timeout_secs = Some(9_999);
         requested.max_context_tokens = Some(999_999);
         let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
-        assert_eq!(resolved.max_steps, 48);
+        assert_eq!(resolved.max_steps, 128);
         assert_eq!(resolved.timeout_secs, 600);
         assert_eq!(resolved.max_context_tokens, 128_000);
         assert!(resolved.use_worktree, "editor defaults to a worktree");
