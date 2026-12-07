@@ -55,6 +55,9 @@ const SLOW: &str = "slow";
 /// Prompt that makes the scripted runner edit `README.md` and add `NOTE.md` in its worktree.
 const EDIT_FILES: &str = "edit files";
 
+/// Prompt whose session ends at the step ceiling with a report instead of a completed turn.
+const MAX_STEPS: &str = "max steps";
+
 /// Ceiling values deliberately far below the built-in defaults so clamping is observable.
 fn strict_config() -> WorkbeeConfig {
     let mut config = WorkbeeConfig::default();
@@ -193,6 +196,17 @@ impl SessionRunner for ScriptedRunner {
                 stop_reason: StopReason::Cancelled,
                 steps: 1,
                 summary: Some("cancelled by the ACP client".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+            });
+        }
+        if task.prompt == MAX_STEPS {
+            // The agent loop hit its step ceiling and still produced a report.
+            meter.set_steps(6);
+            return Ok(SessionOutcome {
+                stop_reason: StopReason::MaxSteps,
+                steps: 6,
+                summary: Some("report: 4 of 6 steps used, 2 acceptance items remain".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
             });
@@ -1798,10 +1812,11 @@ async fn set_config_option_switches_profile_and_budget_under_max_profile() {
 
     let observed = runner.observed_run();
     assert_eq!(observed.limits.profile, PolicyProfile::Verifier);
-    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is 1/3 rounded up.
+    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is 1/3 rounded up on
+    // steps and keeps the full context window (context scaling is opt-in).
     assert_eq!(observed.limits.max_steps, 2);
     assert_eq!(observed.limits.timeout_secs, 10);
-    assert_eq!(observed.limits.max_context_tokens, 667);
+    assert_eq!(observed.limits.max_context_tokens, 2_000);
     let telemetry = telemetry(&response);
     assert_eq!(telemetry["budget"], json!("quick"));
     assert_eq!(telemetry["profile"], json!("verifier"));
@@ -1942,6 +1957,67 @@ async fn prompt_directives_cannot_escalate_profile_or_widen_scope() {
             "{field} must be reported as ignored: {ignored}"
         );
     }
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_max_steps_turn_that_produced_a_report_ends_gracefully() {
+    // The step ceiling stops the loop, but the turn still delivered the model's report, so the
+    // client must not render the turn as a failure. The precise reason stays in `_meta.telemetry`.
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+
+    let response = with_client!(harness.agent(), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(workspace))
+            .block_task()
+            .await?;
+        cx.send_request(text_prompt(&session.session_id, MAX_STEPS))
+            .block_task()
+            .await
+    });
+
+    assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["stopReason"], json!("max_steps"));
+    assert_eq!(telemetry["acpStopReason"], json!("end_turn"));
+    assert_eq!(telemetry["gracefulMaxSteps"], json!(true));
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn graceful_max_steps_can_be_turned_off_for_strict_workflows() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let defaults = AcpDefaults::new(AcpConfig {
+        graceful_max_steps_as_end_turn: false,
+        ..Default::default()
+    })
+    .expect("defaults");
+
+    let response = with_client!(harness.agent_with(defaults), |cx| {
+        let session = cx
+            .send_request(NewSessionRequest::new(workspace))
+            .block_task()
+            .await?;
+        cx.send_request(text_prompt(&session.session_id, MAX_STEPS))
+            .block_task()
+            .await
+    });
+
+    assert_eq!(
+        response.stop_reason,
+        acp::v1::schema::StopReason::MaxTurnRequests
+    );
+    let telemetry = telemetry(&response);
+    assert_eq!(telemetry["stopReason"], json!("max_steps"));
+    assert_eq!(telemetry["acpStopReason"], json!("max_turn_requests"));
+    assert!(
+        telemetry.get("gracefulMaxSteps").is_none(),
+        "a strict ceiling is not reported as a graceful end of turn"
+    );
 
     harness.stop().await;
 }

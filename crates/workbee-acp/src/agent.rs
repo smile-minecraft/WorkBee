@@ -31,9 +31,8 @@ use crate::config_options::{parse_config_change, session_config_options};
 use crate::delivery::{self, Delivery};
 use crate::error::{AcpError, supported_protocol_versions};
 use crate::mapping::{
-    acp_stop_reason, idle_stop_reason, message_update, progress_update, telemetry_meta,
-    thought_event_update, thought_update, tool_call_finished_update, tool_call_update,
-    usage_update,
+    idle_stop_reason, message_update, progress_update, telemetry_meta, thought_event_update,
+    thought_update, tool_call_finished_update, tool_call_update, turn_stop_reason, usage_update,
 };
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
 use crate::state::{ConnectionState, SessionRequest};
@@ -469,6 +468,8 @@ async fn drive_running_turn(
     };
 
     let reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
+    let graceful_max_steps = state.defaults().graceful_max_steps_as_end_turn();
+    let turn_stop = turn_stop_reason(reason, status.summary.as_deref(), graceful_max_steps);
     state.record_turn(session_id, status.summary.as_deref().unwrap_or(""));
     if let Some(summary) = status.summary.as_deref()
         && !summary.trim().is_empty()
@@ -484,21 +485,18 @@ async fn drive_running_turn(
             session_id,
             subagent_update(
                 &broker_session,
-                StateUpdate::Idle(
-                    IdleStateUpdate::new().stop_reason(idle_stop_reason(acp_stop_reason(reason))),
-                ),
+                StateUpdate::Idle(IdleStateUpdate::new().stop_reason(idle_stop_reason(turn_stop))),
                 None,
             ),
         )?;
     }
 
-    Ok(
-        PromptResponse::new(acp_stop_reason(reason)).meta(telemetry_meta(
-            &status,
-            resolved,
-            &broker_session,
-        )),
-    )
+    Ok(PromptResponse::new(turn_stop).meta(telemetry_meta(
+        &status,
+        resolved,
+        &broker_session,
+        graceful_max_steps,
+    )))
 }
 
 /// Final message telling a generic client where an `editor` turn left its changes.
@@ -777,6 +775,7 @@ fn reason_label(reason: BrokerStopReason) -> &'static str {
         BrokerStopReason::Completed => "completed",
         BrokerStopReason::MaxSteps => "max_steps",
         BrokerStopReason::Timeout => "timeout",
+        BrokerStopReason::Stalled => "stalled",
         BrokerStopReason::LoopBreaker => "loop_breaker",
         BrokerStopReason::Cancelled => "cancelled",
         BrokerStopReason::PolicyDenied => "policy_denied",

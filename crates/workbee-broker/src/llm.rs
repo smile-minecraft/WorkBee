@@ -410,6 +410,21 @@ impl ChatCompletion {
     }
 }
 
+/// Tool-selection hint sent with a chat request.
+///
+/// Only the variant WorkBee needs is modelled: the summary turn keeps the frozen tool schema
+/// (so the provider's prompt cache and the message history stay valid) but forbids calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// The model must answer in text; tool calls are not allowed.
+    None,
+}
+
+/// Callback invoked whenever a byte of the response body arrived, so a caller can keep a
+/// liveness watchdog fed without owning the HTTP stream.
+pub type ActivityCallback<'a> = dyn Fn() + Send + Sync + 'a;
+
 /// Client that streams chat completions from an OpenAI-compatible endpoint.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
@@ -502,6 +517,24 @@ impl LlmClient {
         tools: &[Value],
         cancel: &CancellationToken,
     ) -> Result<ChatCompletion, LlmError> {
+        self.stream_chat_with(messages, tools, None, cancel, None)
+            .await
+    }
+
+    /// Streams one completion with an explicit tool-selection hint and liveness callback.
+    ///
+    /// An empty `tools` slice is omitted from the request instead of being sent as `"tools": []`:
+    /// several OpenAI-compatible gateways and Anthropic translation layers reject an empty array,
+    /// and dropping the field without `tool_choice` is the portable way to ask for plain text.
+    /// `on_activity` fires for every received body chunk.
+    pub async fn stream_chat_with(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        tool_choice: Option<ToolChoice>,
+        cancel: &CancellationToken,
+        on_activity: Option<&ActivityCallback<'_>>,
+    ) -> Result<ChatCompletion, LlmError> {
         if cancel.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
@@ -523,6 +556,7 @@ impl LlmClient {
             model: &self.config.model,
             messages,
             tools: &tools,
+            tool_choice,
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -588,6 +622,9 @@ impl LlmClient {
                 break;
             };
             let chunk = item.map_err(|err| LlmError::Transport(transport_message(err)))?;
+            if let Some(on_activity) = on_activity {
+                on_activity();
+            }
             buffer.extend_from_slice(&chunk);
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                 let raw: Vec<u8> = buffer.drain(..=position).collect();
@@ -633,11 +670,20 @@ fn header_value(raw: &str) -> Result<reqwest::header::HeaderValue, LlmError> {
 struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
+    /// Omitted entirely when empty: `"tools": []` is rejected by several gateways.
+    #[serde(skip_serializing_if = "slice_is_empty")]
     tools: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ToolChoice>,
     stream: bool,
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+}
+
+/// Returns `true` when a slice has no elements, for `skip_serializing_if`.
+fn slice_is_empty<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
 }
 
 #[derive(Debug, Serialize)]

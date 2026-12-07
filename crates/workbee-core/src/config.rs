@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::PolicyProfile;
+use crate::StepLimit;
 use crate::budget::BudgetsConfig;
 use crate::error::CoreError;
 use crate::llm_config::{
@@ -20,6 +21,9 @@ pub const ENV_WORKBEE_DATA_DIR: &str = "WORKBEE_DATA_DIR";
 
 /// Environment variable overriding the default config file path (`~/.config/workbee/config.toml`).
 pub const ENV_WORKBEE_CONFIG: &str = "WORKBEE_CONFIG";
+
+/// Environment variable overriding `[limits] max_context_tokens`.
+pub const ENV_WORKBEE_MAX_CONTEXT_TOKENS: &str = "WORKBEE_MAX_CONTEXT_TOKENS";
 
 /// Behavior when a macOS `/Volumes/<Vol>/...` data directory is not mounted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,12 +74,24 @@ pub struct LimitsConfig {
     pub max_io_concurrency: usize,
     pub max_exec_concurrency: usize,
     pub min_free_ram_ratio: f64,
+    /// Step ceiling for `editor`/`verifier`. `0` (or `"unlimited"`) removes the ceiling and the
+    /// session then runs until it finishes, stalls, or hits the wall-clock timeout.
+    #[serde(deserialize_with = "deserialize_max_steps")]
     pub default_max_steps: u32,
+    /// Step ceiling for `scout`; same `0`/`"unlimited"` semantics as `default_max_steps`.
+    #[serde(deserialize_with = "deserialize_max_steps")]
     pub scout_max_steps: u32,
     pub default_timeout_secs: u64,
     /// Wall-clock ceiling for one `tools.runPreset` command. A run is also cut off by the
     /// session's remaining time, whichever comes first.
     pub preset_timeout_secs: u64,
+    /// Longest stretch without any progress (LLM stream chunk, tool call, child output) before
+    /// the stall watchdog cancels the blocking I/O and closes the session with
+    /// [`crate::StopReason::Stalled`]. `0` disables the watchdog.
+    pub stall_timeout_secs: u64,
+    /// Seconds reserved at the end of `default_timeout_secs` for one final summary turn instead
+    /// of a hard cancel.
+    pub timeout_wrapup_reserve_secs: u64,
     pub max_context_tokens: usize,
     /// Tokens (input + output) per UTC day above which new sessions are refused; `None` is
     /// unlimited. Checked at admission, charging each running session (and the new one) today's
@@ -90,18 +106,69 @@ impl Default for LimitsConfig {
             max_io_concurrency: 32,
             max_exec_concurrency: 8,
             min_free_ram_ratio: 0.20,
-            default_max_steps: 48,
-            scout_max_steps: 24,
+            default_max_steps: 128,
+            scout_max_steps: 96,
             default_timeout_secs: 600,
             preset_timeout_secs: 300,
+            stall_timeout_secs: 1_800,
+            timeout_wrapup_reserve_secs: 30,
             max_context_tokens: 128_000,
             daily_token_budget: None,
         }
     }
 }
 
+/// Reads a step ceiling written either as an integer or as the string `"unlimited"`.
+///
+/// `0` and `"unlimited"` (case-insensitive) both mean "no step ceiling"; every other positive
+/// integer is a hard bound. Anything else is a configuration error.
+fn deserialize_max_steps<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_max_steps_option(deserializer)?.unwrap_or(0))
+}
+
+/// Same as [`deserialize_max_steps`], for an optional `[budgets.<name>].max_steps` override.
+pub(crate) fn deserialize_max_steps_option<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(f64),
+        Text(String),
+    }
+
+    match Option::<Raw>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Raw::Number(value)) => {
+            if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= u32::MAX as f64
+            {
+                Ok(Some(value as u32))
+            } else {
+                Err(D::Error::custom(
+                    "expected a non-negative integer step ceiling or \"unlimited\"",
+                ))
+            }
+        }
+        Some(Raw::Text(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "unlimited" | "unbounded" | "none" => Ok(Some(0)),
+            other => other.parse::<u32>().map(Some).map_err(|_| {
+                D::Error::custom(format!(
+                    "expected a non-negative integer step ceiling or \"unlimited\", got '{text}'"
+                ))
+            }),
+        },
+    }
+}
+
 impl LimitsConfig {
-    /// Returns the configured maximum step ceiling for the given [`PolicyProfile`].
+    /// Returns the configured maximum step ceiling for the given [`PolicyProfile`]; `0` means no
+    /// ceiling.
     pub fn max_steps_for(&self, profile: PolicyProfile) -> u32 {
         match profile {
             PolicyProfile::Scout => self.scout_max_steps,
@@ -109,12 +176,24 @@ impl LimitsConfig {
         }
     }
 
+    /// Returns the configured step ceiling for `profile` as a [`StepLimit`].
+    pub fn step_limit_for(&self, profile: PolicyProfile) -> StepLimit {
+        StepLimit::from_raw(self.max_steps_for(profile))
+    }
+
     /// Clamps a requested `max_steps` against the ceiling for `profile`.
+    ///
+    /// `0` is the unlimited marker on both sides: an unlimited ceiling keeps whatever the caller
+    /// asked for, and an "unlimited" request against a finite ceiling is capped at that ceiling
+    /// (the ceiling never widens because a client asked for more).
     pub fn clamp_max_steps(&self, profile: PolicyProfile, requested: Option<u32>) -> u32 {
         let ceiling = self.max_steps_for(profile);
-        match requested {
-            Some(val) if val > 0 => val.min(ceiling),
-            _ => ceiling,
+        match (ceiling, requested) {
+            (0, None) => 0,
+            (0, Some(value)) => value,
+            (ceiling, None) => ceiling,
+            (ceiling, Some(0)) => ceiling,
+            (ceiling, Some(value)) => value.min(ceiling),
         }
     }
 
@@ -424,6 +503,10 @@ pub struct AcpConfig {
     pub carry_prompt_chars: usize,
     /// Maximum characters replayed per carried turn result.
     pub carry_result_chars: usize,
+    /// Report a `MaxSteps` turn that still produced a non-empty summary as `EndTurn` instead of
+    /// `MaxTurnRequests`, so a client renders the finished report instead of a failed turn. The
+    /// exact reason stays visible in `_meta.telemetry.stopReason`.
+    pub graceful_max_steps_as_end_turn: bool,
 }
 
 impl Default for AcpConfig {
@@ -437,6 +520,7 @@ impl Default for AcpConfig {
             carry_turns: 3,
             carry_prompt_chars: 2_000,
             carry_result_chars: 4_000,
+            graceful_max_steps_as_end_turn: true,
         }
     }
 }
@@ -451,10 +535,13 @@ pub struct EnvOverrides {
     pub llm_base_url: Option<String>,
     /// `WORKBEE_LLM_MODEL`, folded over `[llm] model`.
     pub llm_model: Option<String>,
+    /// `WORKBEE_MAX_CONTEXT_TOKENS`, folded over `[limits] max_context_tokens`.
+    pub max_context_tokens: Option<usize>,
 }
 
 impl EnvOverrides {
-    /// Captures `WORKBEE_DATA_DIR`, `WORKBEE_CONFIG`, and the user's home directory from the process.
+    /// Captures `WORKBEE_DATA_DIR`, `WORKBEE_CONFIG`, the LLM overrides, and the user's home
+    /// directory from the process.
     pub fn from_process_env() -> Self {
         let non_empty = |key: &str| {
             std::env::var(key)
@@ -468,6 +555,8 @@ impl EnvOverrides {
             home_dir: dirs::home_dir(),
             llm_base_url: non_empty(ENV_WORKBEE_LLM_BASE_URL),
             llm_model: non_empty(ENV_WORKBEE_LLM_MODEL),
+            max_context_tokens: non_empty(ENV_WORKBEE_MAX_CONTEXT_TOKENS)
+                .and_then(|raw| raw.parse::<usize>().ok()),
         }
     }
 }
@@ -504,6 +593,17 @@ impl LoadedConfig {
 }
 
 impl WorkbeeConfig {
+    /// Effective context token ceiling for `profile`.
+    ///
+    /// `[llm.profiles.<profile>].max_context_tokens` (the model's real window) wins over
+    /// `[limits].max_context_tokens`; neither is scaled down by the budget presets.
+    pub fn context_token_ceiling(&self, profile: PolicyProfile) -> usize {
+        self.llm
+            .max_context_tokens_for(profile)
+            .unwrap_or(self.limits.max_context_tokens)
+            .max(1)
+    }
+
     /// Loads configuration from the current process environment.
     pub fn load() -> Result<LoadedConfig, CoreError> {
         Self::load_with_env(&EnvOverrides::from_process_env())
@@ -539,6 +639,15 @@ impl WorkbeeConfig {
             config.llm.model = model.clone();
             env_overrides.push(ENV_WORKBEE_LLM_MODEL);
         }
+        if let Some(tokens) = env.max_context_tokens {
+            if tokens == 0 {
+                return Err(CoreError::Config(format!(
+                    "{ENV_WORKBEE_MAX_CONTEXT_TOKENS} must be greater than 0"
+                )));
+            }
+            config.limits.max_context_tokens = tokens;
+            env_overrides.push(ENV_WORKBEE_MAX_CONTEXT_TOKENS);
+        }
         config.validate()?;
 
         let raw_data_dir = resolve_raw_data_dir(&config, env)?;
@@ -566,6 +675,11 @@ impl WorkbeeConfig {
         if self.limits.preset_timeout_secs == 0 {
             return Err(CoreError::Config(
                 "[limits].preset_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.limits.max_context_tokens == 0 {
+            return Err(CoreError::Config(
+                "[limits].max_context_tokens must be greater than 0".to_string(),
             ));
         }
         if self.limits.daily_token_budget == Some(0) {
@@ -749,10 +863,12 @@ mod tests {
         assert_eq!(cfg.limits.max_io_concurrency, 32);
         assert_eq!(cfg.limits.max_exec_concurrency, 8);
         assert!((cfg.limits.min_free_ram_ratio - 0.20).abs() < f64::EPSILON);
-        assert_eq!(cfg.limits.default_max_steps, 48);
-        assert_eq!(cfg.limits.scout_max_steps, 24);
+        assert_eq!(cfg.limits.default_max_steps, 128);
+        assert_eq!(cfg.limits.scout_max_steps, 96);
         assert_eq!(cfg.limits.default_timeout_secs, 600);
         assert_eq!(cfg.limits.preset_timeout_secs, 300);
+        assert_eq!(cfg.limits.stall_timeout_secs, 1_800);
+        assert_eq!(cfg.limits.timeout_wrapup_reserve_secs, 30);
         assert_eq!(cfg.limits.max_context_tokens, 128_000);
 
         assert_eq!(cfg.rules.rules_file, PathBuf::from(".workbee/RULES.md"));
@@ -885,11 +1001,144 @@ on_missing_data_dir = "fallback_tmp"
     #[test]
     fn limits_clamp_respects_profile_ceiling() {
         let limits = LimitsConfig::default();
-        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(50)), 24);
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(500)), 96);
         assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(4)), 4);
-        assert_eq!(limits.clamp_max_steps(PolicyProfile::Editor, Some(100)), 48);
+        assert_eq!(
+            limits.clamp_max_steps(PolicyProfile::Editor, Some(100)),
+            100
+        );
+        assert_eq!(
+            limits.clamp_max_steps(PolicyProfile::Editor, Some(1_000)),
+            128
+        );
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Editor, None), 128);
+        assert_eq!(
+            limits.clamp_max_steps(PolicyProfile::Editor, Some(0)),
+            128,
+            "a client asking for unlimited never widens a finite ceiling"
+        );
         assert_eq!(limits.clamp_timeout_secs(Some(999)), 600);
         assert_eq!(limits.clamp_context_tokens(Some(256_000)), 128_000);
+
+        let unlimited = LimitsConfig {
+            default_max_steps: 0,
+            scout_max_steps: 0,
+            ..LimitsConfig::default()
+        };
+        assert_eq!(unlimited.max_steps_for(PolicyProfile::Editor), 0);
+        assert_eq!(
+            unlimited.step_limit_for(PolicyProfile::Scout),
+            StepLimit::Unlimited
+        );
+        assert_eq!(unlimited.clamp_max_steps(PolicyProfile::Editor, None), 0);
+        assert_eq!(
+            unlimited.clamp_max_steps(PolicyProfile::Editor, Some(40)),
+            40
+        );
+    }
+
+    #[test]
+    fn step_ceilings_accept_zero_and_unlimited_text() {
+        let cfg: WorkbeeConfig =
+            toml::from_str("[limits]\ndefault_max_steps = \"unlimited\"\nscout_max_steps = 0\n")
+                .expect("parse unlimited step ceilings");
+        assert_eq!(cfg.limits.default_max_steps, 0);
+        assert_eq!(cfg.limits.scout_max_steps, 0);
+        assert!(!StepLimit::from_raw(cfg.limits.default_max_steps).reached(10_000));
+
+        let bounded: WorkbeeConfig = toml::from_str("[limits]\ndefault_max_steps = 96\n")
+            .expect("parse bounded step ceiling");
+        assert_eq!(bounded.limits.default_max_steps, 96);
+
+        // Budget overrides accept the same spellings.
+        let budgets: WorkbeeConfig = toml::from_str(
+            "[limits]\ndefault_max_steps = 12\n[budgets.deep]\nmax_steps = \"unlimited\"\n",
+        )
+        .expect("parse unlimited budget steps");
+        assert_eq!(budgets.budgets.deep.max_steps, Some(0));
+        budgets
+            .validate()
+            .expect("unlimited budget steps are valid");
+
+        assert!(
+            toml::from_str::<WorkbeeConfig>("[limits]\ndefault_max_steps = -1\n").is_err(),
+            "negative ceilings are rejected"
+        );
+        assert!(
+            toml::from_str::<WorkbeeConfig>("[limits]\ndefault_max_steps = \"many\"\n").is_err(),
+            "unknown words are rejected"
+        );
+    }
+
+    #[test]
+    fn the_stall_watchdog_defaults_to_thirty_minutes_and_can_be_disabled() {
+        assert_eq!(WorkbeeConfig::default().limits.stall_timeout_secs, 1_800);
+        let cfg: WorkbeeConfig =
+            toml::from_str("[limits]\nstall_timeout_secs = 0\n").expect("parse disabled watchdog");
+        assert_eq!(cfg.limits.stall_timeout_secs, 0);
+        cfg.validate().expect("0 disables the watchdog");
+    }
+
+    #[test]
+    fn the_env_override_raises_the_context_ceiling_and_rejects_zero() {
+        let tmp = tempdir().expect("tempdir");
+        let env = EnvOverrides {
+            home_dir: Some(tmp.path().join("home")),
+            max_context_tokens: Some(300_000),
+            ..EnvOverrides::default()
+        };
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("load");
+        assert_eq!(loaded.config.limits.max_context_tokens, 300_000);
+        assert_eq!(loaded.env_overrides, [ENV_WORKBEE_MAX_CONTEXT_TOKENS]);
+        assert_eq!(
+            loaded
+                .config
+                .budget_limits(PolicyProfile::Editor, Budget::Quick)
+                .max_context_tokens,
+            300_000,
+            "a quick budget must not shrink an explicit 300K window"
+        );
+
+        let zero = EnvOverrides {
+            home_dir: Some(tmp.path().join("home")),
+            max_context_tokens: Some(0),
+            ..EnvOverrides::default()
+        };
+        let err = WorkbeeConfig::load_with_env(&zero).expect_err("zero must fail");
+        assert!(
+            err.to_string().contains(ENV_WORKBEE_MAX_CONTEXT_TOKENS),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_profile_context_window_overrides_the_global_limit() {
+        let zero: WorkbeeConfig = toml::from_str("[llm.profiles.scout]\nmax_context_tokens = 0\n")
+            .expect("parse zero per-profile window");
+        let err = zero
+            .validate()
+            .expect_err("zero per-profile window must fail");
+        assert!(
+            err.to_string()
+                .contains("[llm.profiles.scout].max_context_tokens"),
+            "{err}"
+        );
+
+        let cfg: WorkbeeConfig =
+            toml::from_str("[llm.profiles.editor]\nmax_context_tokens = 300_000\n")
+                .expect("parse per-profile window");
+        cfg.validate().expect("valid");
+        assert_eq!(cfg.context_token_ceiling(PolicyProfile::Editor), 300_000);
+        assert_eq!(
+            cfg.context_token_ceiling(PolicyProfile::Scout),
+            128_000,
+            "profiles without an override keep the global ceiling"
+        );
+        assert_eq!(
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Standard)
+                .max_context_tokens,
+            300_000
+        );
     }
 
     #[test]
@@ -913,8 +1162,9 @@ editor = ["cargo fmt"]
             BudgetLimits {
                 max_steps: 6,
                 timeout_secs: 400,
-                max_context_tokens: 85_334,
-            }
+                max_context_tokens: 128_000,
+            },
+            "context tokens are not scaled by the budget unless asked"
         );
     }
 
@@ -944,7 +1194,7 @@ max_context_tokens = 256_000
             BudgetLimits {
                 max_steps: 2,
                 timeout_secs: 20,
-                max_context_tokens: 42_667,
+                max_context_tokens: 128_000,
             }
         );
         // Overrides never exceed the profile ceiling.
@@ -981,18 +1231,44 @@ max_context_tokens = 256_000
     }
 
     #[test]
-    fn zero_budget_override_fails_to_load() {
+    fn zero_budget_timeout_or_context_override_fails_to_load() {
+        let tmp = tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        for (field, expected) in [
+            ("timeout_secs", "[budgets.standard].timeout_secs"),
+            (
+                "max_context_tokens",
+                "[budgets.standard].max_context_tokens",
+            ),
+        ] {
+            let config_path = tmp.path().join(format!("config-{field}.toml"));
+            std::fs::write(&config_path, format!("[budgets.standard]\n{field} = 0\n"))
+                .expect("write config");
+
+            let env = EnvOverrides {
+                workbee_data_dir: None,
+                workbee_config: Some(config_path),
+                home_dir: Some(home.clone()),
+                ..EnvOverrides::default()
+            };
+            let err = WorkbeeConfig::load_with_env(&env).expect_err("zero override must fail");
+            assert!(
+                matches!(err, CoreError::Config(_)),
+                "expected CoreError::Config, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_budget_step_override_means_unlimited_and_loads() {
         let tmp = tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let config_path = tmp.path().join("config.toml");
-        std::fs::write(
-            &config_path,
-            r#"
-[budgets.standard]
-max_steps = 0
-"#,
-        )
-        .expect("write config");
+        std::fs::write(&config_path, "[budgets.standard]\nmax_steps = 0\n").expect("write config");
 
         let env = EnvOverrides {
             workbee_data_dir: None,
@@ -1000,14 +1276,15 @@ max_steps = 0
             home_dir: Some(home),
             ..EnvOverrides::default()
         };
-        let err = WorkbeeConfig::load_with_env(&env).expect_err("zero override must fail");
-        assert!(
-            matches!(err, CoreError::Config(_)),
-            "expected CoreError::Config, got {err:?}"
-        );
-        assert!(
-            err.to_string().contains("[budgets.standard].max_steps"),
-            "unexpected message: {err}"
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("unlimited steps load");
+        assert_eq!(loaded.config.budgets.standard.max_steps, Some(0));
+        assert_eq!(
+            loaded
+                .config
+                .budget_limits(PolicyProfile::Editor, Budget::Standard)
+                .max_steps,
+            0,
+            "the standard budget now runs without a step ceiling"
         );
     }
 }

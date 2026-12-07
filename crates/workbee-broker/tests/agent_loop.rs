@@ -38,6 +38,12 @@ enum MockResponse {
     InvalidSse,
     /// Send 200 headers and keep the body open until the server shuts down.
     Hang,
+    /// Reject an empty `"tools": []` array the way several gateways do (HTTP 400), otherwise
+    /// replay the chunks. Reproduces the summary-turn failure this task fixes.
+    RejectEmptyTools(Vec<Value>),
+    /// Reject any request carrying `tool_choice` (HTTP 400), otherwise replay the chunks.
+    /// Exercises the fallback to a request with no `tools` field at all.
+    RejectToolChoice(Vec<Value>),
 }
 
 /// Read-only view of a [`MockLlmServer`]'s received requests, usable from another task.
@@ -109,8 +115,32 @@ impl MockLlmServer {
                                 guard.remove(0)
                             }
                         };
-                        requests.lock().expect("requests").push(parsed);
+                        requests.lock().expect("requests").push(parsed.clone());
                         api_keys.lock().expect("keys").push(api_key);
+
+                        // A rejection variant answers 400 without consuming its chunks, so the
+                        // next request still replays them.
+                        let response = match response {
+                            MockResponse::RejectEmptyTools(chunks) => {
+                                if parsed
+                                    .get("tools")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(Vec::is_empty)
+                                {
+                                    MockResponse::Status(400)
+                                } else {
+                                    MockResponse::Chunks(chunks)
+                                }
+                            }
+                            MockResponse::RejectToolChoice(chunks) => {
+                                if parsed.get("tool_choice").is_some() {
+                                    MockResponse::Status(400)
+                                } else {
+                                    MockResponse::Chunks(chunks)
+                                }
+                            }
+                            other => other,
+                        };
 
                         match response {
                             MockResponse::Chunks(chunks) => {
@@ -156,6 +186,10 @@ impl MockLlmServer {
                                     _ = shutdown.cancelled() => {}
                                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                                 }
+                            }
+                            MockResponse::RejectEmptyTools(_)
+                            | MockResponse::RejectToolChoice(_) => {
+                                unreachable!("rejection variants are resolved before replying")
                             }
                         }
                     });
@@ -1222,10 +1256,17 @@ async fn max_steps_stops_tool_calls_and_requires_a_summary() {
 
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
+    let summary_tools = requests[1]["tools"]
+        .as_array()
+        .expect("the summary turn keeps the frozen tool schema");
+    assert!(
+        !summary_tools.is_empty(),
+        "an empty \"tools\" array is what broke providers; it must never be sent"
+    );
     assert_eq!(
-        requests[1]["tools"].as_array().map(Vec::len),
-        Some(0),
-        "tool schema must be withdrawn once the step budget is spent"
+        requests[1]["tool_choice"],
+        json!("none"),
+        "the summary turn forbids tool calls instead of withdrawing the schema"
     );
     assert!(
         requests[1]["messages"]
@@ -1233,6 +1274,209 @@ async fn max_steps_stops_tool_calls_and_requires_a_summary() {
             .contains("Maximum tool steps reached")
     );
     assert!(harness.transcript("sess_max").is_some());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_rejects_an_empty_tool_list_still_gets_the_summary() {
+    // Reproduces the field failure: a gateway rejects `"tools": []` with HTTP 400, which used to
+    // abort the whole session when the step budget ran out.
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::RejectEmptyTools(text_chunks("summary kept the schema", usage(11, 0, 0, 2))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_empty_tools",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 1,
+    )
+    .await;
+    assert_eq!(reason, StopReason::MaxSteps);
+    assert_eq!(steps, 1);
+    assert_eq!(record.stop_reason, StopReason::MaxSteps);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "no retry was needed: the schema was kept"
+    );
+    assert!(
+        requests[1].get("tools").and_then(Value::as_array).is_some(),
+        "the summary request must carry the tool schema, not an empty array"
+    );
+    assert_eq!(requests[1]["tool_choice"], json!("none"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_rejects_tool_choice_gets_a_tools_free_summary() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::RejectToolChoice(text_chunks("unused", usage(1, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("summary without tools", usage(12, 0, 0, 3))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_no_choice",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 1,
+    )
+    .await;
+    assert_eq!(reason, StopReason::MaxSteps);
+    assert_eq!(steps, 1);
+    assert_eq!(record.stop_reason, StopReason::MaxSteps);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "the summary turn retried once");
+    assert_eq!(requests[1]["tool_choice"], json!("none"));
+    assert!(
+        requests[2].get("tools").is_none(),
+        "the degraded request omits the tools field entirely"
+    );
+    assert!(
+        requests[2].get("tool_choice").is_none(),
+        "a request without tools must not ask for tool_choice"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlimited_step_budget_runs_past_the_finite_defaults() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let mut scripts: Vec<MockResponse> = (1..=6)
+        .map(|n| {
+            let code = json!({ "code": format!("return {n};") });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)))
+        })
+        .collect();
+    scripts.push(MockResponse::Chunks(text_chunks(
+        "finished without a ceiling",
+        usage(9, 0, 0, 2),
+    )));
+    let server = MockLlmServer::start(scripts).await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_unlimited",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 0,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 6, "0 means unlimited and must not stop the loop");
+    assert_eq!(
+        record.max_steps, 0,
+        "telemetry reports the unlimited marker"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(
+        requests[6]["tool_choice"],
+        Value::Null,
+        "an unlimited session never enters the summary turn"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_steps_carry_one_proactive_wrap_up_hint() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let mut scripts: Vec<MockResponse> = (1..=3)
+        .map(|n| {
+            let code = json!({ "code": format!("return {n};") });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)))
+        })
+        .collect();
+    scripts.push(MockResponse::Chunks(text_chunks(
+        "wrapped up in time",
+        usage(5, 0, 0, 1),
+    )));
+    let server = MockLlmServer::start(scripts).await;
+
+    let (reason, steps, _) = run_once(
+        &harness,
+        &server,
+        "sess_wrapup",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 3);
+
+    let requests = server.requests();
+    // Window is `max(3, 15% of 4) = 3` steps: the hint lands on the first tool result and only once.
+    let first_result = requests[1]["messages"].to_string();
+    assert_eq!(
+        first_result.matches("tool step(s) remain").count(),
+        1,
+        "the wrap-up hint must reach the model while there is still room"
+    );
+    assert!(first_result.contains("3 tool step(s) remain"));
+    let last = requests.last().expect("requests")["messages"].to_string();
+    assert_eq!(
+        last.matches("tool step(s) remain").count(),
+        1,
+        "the hint is attached once, not on every later step"
+    );
+    assert!(
+        !last.contains("2 tool step(s) remain") && !last.contains("1 tool step(s) remain"),
+        "later steps must not repeat the hint"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_without_progress_is_closed_as_stalled() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.limits.stall_timeout_secs = 1;
+    let server = MockLlmServer::start(vec![
+        MockResponse::Hang,
+        MockResponse::Chunks(text_chunks("summary after the stall", usage(7, 0, 0, 2))),
+    ])
+    .await;
+
+    let started = std::time::Instant::now();
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_stalled",
+        CancellationToken::new(),
+        |task| task.limits.timeout_secs = 30,
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(reason, StopReason::Stalled);
+    assert_eq!(record.stop_reason, StopReason::Stalled);
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the watchdog must close a stalled stream in about a second, took {elapsed:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "exactly one wrap-up summary is attempted after the stall"
+    );
 
     server.stop().await;
 }

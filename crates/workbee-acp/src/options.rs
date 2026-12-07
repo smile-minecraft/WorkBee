@@ -50,6 +50,9 @@ const KNOWN_FIELDS: [&str; 13] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpDefaults {
     launch: AcpConfig,
+    /// `--max-context-tokens` / `WORKBEE_MAX_CONTEXT_TOKENS`: this launch's context ceiling,
+    /// overriding `[llm.profiles.<profile>].max_context_tokens` and `[limits].max_context_tokens`.
+    max_context_tokens: Option<usize>,
 }
 
 impl Default for AcpDefaults {
@@ -57,6 +60,7 @@ impl Default for AcpDefaults {
     fn default() -> Self {
         Self {
             launch: AcpConfig::default(),
+            max_context_tokens: None,
         }
     }
 }
@@ -69,6 +73,8 @@ pub struct AcpOverrides {
     pub scope_to_cwd: Option<bool>,
     pub keep_worktree: Option<bool>,
     pub reuse_linked_worktree: Option<bool>,
+    /// Context token ceiling for this launch (`--max-context-tokens`, `0` is invalid).
+    pub max_context_tokens: Option<usize>,
 }
 
 impl AcpDefaults {
@@ -82,12 +88,15 @@ impl AcpDefaults {
                 launch.max_profile.as_str()
             )));
         }
-        Ok(Self { launch })
+        Ok(Self {
+            launch,
+            max_context_tokens: None,
+        })
     }
 
     /// Applies `overrides` on top of `config` and validates the result.
     pub fn resolve(config: &AcpConfig, overrides: AcpOverrides) -> Result<Self, AcpError> {
-        Self::new(AcpConfig {
+        let mut defaults = Self::new(AcpConfig {
             default_profile: overrides.default_profile.unwrap_or(config.default_profile),
             max_profile: overrides.max_profile.unwrap_or(config.max_profile),
             scope_to_cwd: overrides.scope_to_cwd.unwrap_or(config.scope_to_cwd),
@@ -98,7 +107,22 @@ impl AcpDefaults {
             carry_turns: config.carry_turns,
             carry_prompt_chars: config.carry_prompt_chars,
             carry_result_chars: config.carry_result_chars,
-        })
+            graceful_max_steps_as_end_turn: config.graceful_max_steps_as_end_turn,
+        })?;
+        if let Some(tokens) = overrides.max_context_tokens {
+            if tokens == 0 {
+                return Err(AcpError::LaunchFlags(
+                    "--max-context-tokens must be greater than 0".to_string(),
+                ));
+            }
+            defaults.max_context_tokens = Some(tokens);
+        }
+        Ok(defaults)
+    }
+
+    /// Context ceiling for this launch, when `--max-context-tokens` overrode the configuration.
+    pub fn max_context_tokens(&self) -> Option<usize> {
+        self.max_context_tokens
     }
 
     /// Profile a session starts with when the client names none (`scout` unless configured).
@@ -109,6 +133,11 @@ impl AcpDefaults {
     /// Highest profile any session may reach.
     pub fn max_profile(&self) -> PolicyProfile {
         self.launch.max_profile
+    }
+
+    /// Whether a `max_steps` turn that produced a summary is reported as `end_turn`.
+    pub fn graceful_max_steps_as_end_turn(&self) -> bool {
+        self.launch.graceful_max_steps_as_end_turn
     }
 
     /// Whether `editor` writes are locked to the session `cwd` when no scope is given.
@@ -344,7 +373,12 @@ pub fn resolve_session(
         tracing::warn!(%warning, "conflicting tracking ids");
     }
 
-    let budget = config.budget_limits(profile, settings.budget);
+    // `--max-context-tokens` wins over the profile's model window, which wins over `[limits]`.
+    let context_ceiling = defaults
+        .max_context_tokens()
+        .unwrap_or_else(|| config.context_token_ceiling(profile));
+    let budget =
+        config.budget_limits_with_context_ceiling(profile, settings.budget, context_ceiling);
     let mut clamped = Vec::new();
     let max_steps = clamp_u64(
         "maxSteps",
@@ -359,14 +393,16 @@ pub fn resolve_session(
         config.limits.default_timeout_secs,
         budget.timeout_secs,
         &mut clamped,
-    )?;
+    )?
+    .max(1);
     let max_context_tokens = clamp_u64(
         "maxContextTokens",
         options.max_context_tokens.map(|value| value as u64),
-        config.limits.max_context_tokens as u64,
+        context_ceiling as u64,
         budget.max_context_tokens as u64,
         &mut clamped,
-    )?;
+    )?
+    .max(1);
 
     let mut branch_name = options.branch_name.clone();
     if let Some(branch) = branch_name.as_deref() {
@@ -510,6 +546,10 @@ pub fn cwd_scope(cwd: &Path) -> Result<Vec<String>, AcpError> {
 
 /// Clamps an explicit request to `ceiling`; without one the budget value applies (itself never
 /// above the ceiling).
+///
+/// A `0` ceiling means "no ceiling" ([`workbee_core::LimitsConfig::max_steps_for`] uses it for
+/// unlimited steps), so an explicit request is honoured as-is and the budget value is used
+/// unchanged.
 fn clamp_u64(
     field: &'static str,
     requested: Option<u64>,
@@ -519,11 +559,12 @@ fn clamp_u64(
 ) -> Result<u64, AcpError> {
     match requested {
         Some(0) => Err(AcpError::Options(format!("`{field}` must be at least 1"))),
-        Some(value) if value > ceiling => {
+        Some(value) if ceiling != 0 && value > ceiling => {
             clamped.push(field.to_string());
             Ok(ceiling)
         }
         Some(value) => Ok(value),
+        None if ceiling == 0 => Ok(budget),
         None => Ok(budget.min(ceiling)),
     }
 }
@@ -1029,13 +1070,106 @@ mod tests {
         assert_eq!(resolved.budget, Budget::Quick);
         assert_eq!(resolved.max_steps, 2);
         assert_eq!(resolved.timeout_secs, 10);
-        assert_eq!(resolved.max_context_tokens, 667);
+        assert_eq!(
+            resolved.max_context_tokens, 2_000,
+            "a budget must not shrink the context window unless [budgets].scale_context_tokens says so"
+        );
 
         let explicit = options(json!({ "maxSteps": 3, "timeoutSecs": 999 }));
         let resolved = resolve_with(&cwd, &explicit, quick, &AcpDefaults::default()).expect("ok");
         assert_eq!(resolved.max_steps, 3);
         assert_eq!(resolved.timeout_secs, 30);
         assert_eq!(resolved.clamped, ["timeoutSecs".to_string()]);
+    }
+
+    #[test]
+    fn the_launch_flag_raises_the_context_ceiling_and_rejects_zero() {
+        let cwd = std::env::temp_dir();
+        let overrides = AcpOverrides {
+            max_context_tokens: Some(8_000),
+            ..AcpOverrides::default()
+        };
+        let defaults =
+            AcpDefaults::resolve(&WorkbeeConfig::default().acp, overrides).expect("launch flags");
+        assert_eq!(defaults.max_context_tokens(), Some(8_000));
+
+        let resolved = resolve_session(
+            &cwd,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            0,
+            &strict_config(),
+            &defaults,
+        )
+        .expect("ok");
+        assert_eq!(
+            resolved.max_context_tokens, 8_000,
+            "--max-context-tokens wins over [limits].max_context_tokens"
+        );
+
+        let zero = AcpOverrides {
+            max_context_tokens: Some(0),
+            ..AcpOverrides::default()
+        };
+        let err = AcpDefaults::resolve(&WorkbeeConfig::default().acp, zero)
+            .expect_err("a zero ceiling is a launch error");
+        assert!(err.to_string().contains("--max-context-tokens"), "{err}");
+    }
+
+    #[test]
+    fn a_profile_context_window_overrides_the_global_ceiling() {
+        let cwd = std::env::temp_dir();
+        let mut config = strict_config();
+        config
+            .llm
+            .profiles
+            .editor
+            .get_or_insert_with(Default::default)
+            .max_context_tokens = Some(9_000);
+
+        let resolved = resolve_session(
+            &cwd,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            0,
+            &config,
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert_eq!(resolved.max_context_tokens, 9_000);
+
+        let scout = resolve_session(
+            &cwd,
+            &SessionOptions::default(),
+            SessionSettings {
+                profile: Some(PolicyProfile::Scout),
+                ..SessionSettings::default()
+            },
+            0,
+            &config,
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert_eq!(
+            scout.max_context_tokens, 2_000,
+            "profiles without a window keep the global ceiling"
+        );
+
+        let greedy = options(json!({ "maxContextTokens": 64_000 }));
+        let resolved = resolve_session(
+            &cwd,
+            &greedy,
+            SessionSettings::default(),
+            0,
+            &config,
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert_eq!(
+            resolved.max_context_tokens, 9_000,
+            "an explicit request is clamped to the profile window"
+        );
+        assert_eq!(resolved.clamped, ["maxContextTokens".to_string()]);
     }
 
     #[test]
