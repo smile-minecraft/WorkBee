@@ -308,6 +308,51 @@ pub struct PresetsConfig {
     pub env_passthrough: Vec<String>,
 }
 
+impl PresetsConfig {
+    /// Presets that only inspect the worktree and therefore cannot invalidate a read cache.
+    ///
+    /// Matching is by preset name: an entry also covers a preset whose name continues after a
+    /// space, so `"git log"` covers `"git log --oneline"` when that exact string is allowlisted.
+    /// The list is deliberately limited to commands whose own behaviour is read-only; a deployment
+    /// that allowlists a wrapper around one of them is responsible for keeping it read-only, and a
+    /// preset that turns out to write only costs query-result cache misses (file text is always
+    /// revalidated against its `(mtime, size)` stamp).
+    pub const READONLY_PRESETS: [&'static str; 13] = [
+        "rg",
+        "git status",
+        "git diff",
+        "git log",
+        "git branch",
+        "git show",
+        "git rev-parse",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "fd",
+    ];
+
+    /// Returns `true` when running `preset` must not invalidate cached reads.
+    pub fn is_readonly_preset(preset: &str) -> bool {
+        let trimmed = preset.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        Self::READONLY_PRESETS
+            .iter()
+            .any(|entry| matches_preset_name(trimmed, entry))
+    }
+}
+
+/// Returns `true` when `preset` is `entry`, or continues `entry` after a space.
+fn matches_preset_name(preset: &str, entry: &str) -> bool {
+    match preset.strip_prefix(entry) {
+        Some(rest) => rest.is_empty() || rest.starts_with(' '),
+        None => false,
+    }
+}
+
 impl Default for PresetsConfig {
     fn default() -> Self {
         Self {
@@ -429,9 +474,14 @@ pub struct CodeModeConfig {
     pub timeout_secs: u64,
     /// Maximum tool signatures returned by `search_tools`.
     pub max_search_results: usize,
-    /// Byte threshold above which `execute_code` output spills to disk.
+    /// Byte threshold above which `execute_code` and `runPreset` output spills to disk.
+    ///
+    /// Defaults to [`crate::spill::DEFAULT_SPILL_THRESHOLD_BYTES`], the single source of truth for
+    /// the 6 KB ceiling in `.project-doc/workbee-v1-spec.md` §6.2.
     pub spill_threshold_bytes: usize,
     /// Number of head/tail preview lines returned inline when an output spills.
+    ///
+    /// Defaults to [`crate::spill::DEFAULT_PREVIEW_LINES`].
     pub spill_preview_lines: usize,
     /// Maximum lines returned by a single `tools.readSpill` call.
     pub spill_read_max_lines: usize,
@@ -445,8 +495,8 @@ impl Default for CodeModeConfig {
             max_host_calls: 64,
             timeout_secs: 60,
             max_search_results: 16,
-            spill_threshold_bytes: 24_576,
-            spill_preview_lines: 60,
+            spill_threshold_bytes: crate::spill::DEFAULT_SPILL_THRESHOLD_BYTES,
+            spill_preview_lines: crate::spill::DEFAULT_PREVIEW_LINES,
             spill_read_max_lines: 400,
         }
     }
@@ -890,8 +940,14 @@ mod tests {
         assert_eq!(cfg.code_mode.max_host_calls, 64);
         assert_eq!(cfg.code_mode.timeout_secs, 60);
         assert_eq!(cfg.code_mode.max_search_results, 16);
-        assert_eq!(cfg.code_mode.spill_threshold_bytes, 24_576);
-        assert_eq!(cfg.code_mode.spill_preview_lines, 60);
+        assert_eq!(
+            cfg.code_mode.spill_threshold_bytes,
+            crate::spill::DEFAULT_SPILL_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            cfg.code_mode.spill_preview_lines,
+            crate::spill::DEFAULT_PREVIEW_LINES
+        );
         assert_eq!(cfg.code_mode.spill_read_max_lines, 400);
 
         assert_eq!(cfg.guardrails.loop_breaker_threshold, 4);
@@ -1138,6 +1194,47 @@ on_missing_data_dir = "fallback_tmp"
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard)
                 .max_context_tokens,
             300_000
+        );
+    }
+
+    #[test]
+    fn readonly_presets_match_inspection_commands_by_name() {
+        for preset in [
+            "rg",
+            "git status",
+            "git diff",
+            "git log",
+            "git rev-parse",
+            "git log --oneline",
+            "ls",
+            "cat",
+            "fd",
+        ] {
+            assert!(
+                PresetsConfig::is_readonly_preset(preset),
+                "{preset} must be classified read-only"
+            );
+        }
+        for preset in [
+            "cargo test",
+            "cargo fmt",
+            "git add",
+            "git commit",
+            "make",
+            "npm run",
+            "rgx",
+            "catapult",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !PresetsConfig::is_readonly_preset(preset),
+                "{preset} must stay on the invalidating path"
+            );
+        }
+        assert!(
+            PresetsConfig::is_readonly_preset("  git status  "),
+            "surrounding whitespace must not change the classification"
         );
     }
 
