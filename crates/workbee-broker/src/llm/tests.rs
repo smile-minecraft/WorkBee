@@ -1,0 +1,972 @@
+//! Transport tests for every supported protocol against a scripted loopback HTTP server.
+//!
+//! Each protocol test asserts the three things a wrong transport would get wrong: the request
+//! path and authentication header, the request body shape the provider documents, and the
+//! assembly of the provider's own streaming events.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+
+/// One HTTP request as the scripted server received it.
+#[derive(Debug, Clone)]
+struct Captured {
+    head: String,
+    body: Value,
+}
+
+impl Captured {
+    /// Request target, including any query string.
+    fn target(&self) -> &str {
+        self.head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim())
+                .filter(|value| !value.is_empty())
+        })
+    }
+}
+
+/// Minimal HTTP/1.1 server answering each connection with the next canned response.
+async fn scripted_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&captured);
+    tokio::spawn(async move {
+        for response in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut seen = Vec::new();
+            let mut head_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                if head_end.is_none()
+                    && let Some(position) = seen.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    head_end = Some(position);
+                    let text = String::from_utf8_lossy(&seen[..position]).to_string();
+                    content_length = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                }
+                if let Some(end) = head_end
+                    && seen.len() >= end + 4 + content_length
+                {
+                    break;
+                }
+            }
+            if let Some(end) = head_end {
+                let head = String::from_utf8_lossy(&seen[..end]).to_string();
+                let body = seen[end + 4..].to_vec();
+                log.lock().expect("captured").push(Captured {
+                    head,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                });
+            }
+            if response == "HANG" {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+/// Builds a streaming HTTP response from raw SSE lines.
+fn sse(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn json_response(body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn status_only(code: u16, extra: &str) -> String {
+    format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n{extra}\r\n")
+}
+
+fn event(payload: Value) -> String {
+    format!("data: {payload}\n\n")
+}
+
+#[derive(Debug)]
+struct StaticKey(Option<&'static str>);
+
+impl ApiKeyProvider for StaticKey {
+    fn api_key(&self) -> ApiKeyFuture<'_> {
+        Box::pin(async move { self.0.map(str::to_string) })
+    }
+}
+
+fn client(base: &str, protocol: LlmProtocol, retries: u32) -> LlmClient {
+    client_with_key(base, protocol, retries, Some("test-key"))
+}
+
+fn client_with_key(
+    base: &str,
+    protocol: LlmProtocol,
+    retries: u32,
+    key: Option<&'static str>,
+) -> LlmClient {
+    let config = LlmClientConfig::new(base, "mock")
+        .with_protocol(protocol)
+        .with_retries(retries, Duration::from_millis(10))
+        .with_stream_idle_timeout(Duration::from_millis(500));
+    LlmClient::with_api_key_provider(config, Arc::new(StaticKey(key))).expect("client")
+}
+
+fn user(text: &str) -> Vec<ChatMessage> {
+    vec![ChatMessage::User {
+        content: text.to_string(),
+    }]
+}
+
+fn tool_schema() -> Vec<Value> {
+    vec![json!({
+        "name": "execute_code",
+        "description": "Run JavaScript",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "code": { "type": "string" } },
+            "required": ["code"],
+        },
+    })]
+}
+
+#[test]
+fn config_endpoint_normalizes_trailing_slash_and_rejects_non_http_urls() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1234/v1/", "mock")
+        .with_api_key_env("WORKBEE_TEST_LLM_KEY");
+    assert_eq!(
+        config.models_endpoint().expect("models"),
+        "http://127.0.0.1:1234/v1/models"
+    );
+    assert_eq!(
+        config.endpoint().expect("endpoint"),
+        "http://127.0.0.1:1234/v1/chat/completions"
+    );
+    let bad = LlmClientConfig::new("ftp://example.test", "mock");
+    assert!(matches!(bad.endpoint(), Err(LlmError::InvalidConfig(_))));
+}
+
+#[test]
+fn each_protocol_builds_its_documented_path() {
+    let responses = LlmClientConfig::new("https://api.openai.com/v1", "gpt-5")
+        .with_protocol(LlmProtocol::OpenAiResponses);
+    assert_eq!(
+        responses.endpoint().expect("responses"),
+        "https://api.openai.com/v1/responses"
+    );
+
+    let bare = LlmClientConfig::new("https://api.anthropic.com", "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages);
+    assert_eq!(
+        bare.endpoint().expect("anthropic"),
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        bare.models_endpoint().expect("anthropic models"),
+        "https://api.anthropic.com/v1/models"
+    );
+    let versioned = LlmClientConfig::new("https://api.anthropic.com/v1/", "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages);
+    assert_eq!(
+        versioned.endpoint().expect("no duplicated version"),
+        "https://api.anthropic.com/v1/messages"
+    );
+
+    let gemini = LlmClientConfig::new(
+        "https://generativelanguage.googleapis.com/v1beta",
+        "models/gemini-2.5-pro",
+    )
+    .with_protocol(LlmProtocol::GoogleGemini);
+    assert_eq!(
+        gemini.endpoint().expect("gemini"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+}
+
+#[test]
+fn chat_sse_lines_assemble_split_tool_calls_and_provider_usage_aliases() {
+    let mut state = Assembler::default();
+    let lines = [
+        r#"{"choices":[{"index":0,"delta":{"content":"working"},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_","arguments":"{\"code\":"}}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"code","arguments":"\"return 1;\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"input_tokens":100,"cache_read_input_tokens":80,"cache_creation_input_tokens":10,"output_tokens":12}}"#,
+    ];
+    for line in lines {
+        assert_eq!(
+            openai_chat::apply_event(line, &mut state).expect("parse line"),
+            EventOutcome::Continue
+        );
+    }
+    let completion = state.finish();
+    assert_eq!(completion.content, "working");
+    assert_eq!(completion.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        completion.usage,
+        LlmUsage {
+            input: 100,
+            cache_read: 80,
+            cache_write: 10,
+            output: 12,
+        }
+    );
+    assert_eq!(completion.tool_calls.len(), 1);
+    let call = &completion.tool_calls[0];
+    assert_eq!(call.id, "call_1");
+    assert_eq!(call.function.name, "execute_code");
+    assert_eq!(call.function.arguments, r#"{"code":"return 1;"}"#);
+}
+
+#[test]
+fn chat_accepts_overlapping_usage_aliases_and_token_details() {
+    let mut state = Assembler::default();
+    let line = r#"{"choices":[],"usage":{"prompt_tokens":120,"input_tokens":100,"cache_read_input_tokens":80,"cacheRead":80,"cache_creation_input_tokens":10,"cacheWrite":10,"completion_tokens":15,"output_tokens":15}}"#;
+    openai_chat::apply_event(line, &mut state).expect("parse overlapping aliases");
+    let completion = state.finish();
+    assert_eq!(completion.usage.input, 100);
+    assert_eq!(completion.usage.cache_read, 80);
+    assert_eq!(completion.usage.cache_write, 10);
+    assert_eq!(completion.usage.output, 15);
+
+    let mut details_state = Assembler::default();
+    let details_line = r#"{"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":50,"cache_creation_tokens":25},"completion_tokens_details":{"output":30}}}"#;
+    openai_chat::apply_event(details_line, &mut details_state).expect("parse details");
+    let details = details_state.finish();
+    assert_eq!(details.usage.input, 200);
+    assert_eq!(details.usage.cache_read, 50);
+    assert_eq!(details.usage.cache_write, 25);
+    assert_eq!(details.usage.output, 30);
+}
+
+#[tokio::test]
+async fn chat_requests_keep_the_legacy_body_shape_and_add_opt_in_cache_fields() {
+    let (base, captured) = scripted_server(vec![sse(&format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}))
+    ))])
+    .await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1"), "legacy-model")
+        .with_retries(0, Duration::from_millis(10));
+    config.max_tokens = Some(64);
+    let client = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("sk-chat"))))
+        .expect("client");
+    let completion = client
+        .stream_chat_with(
+            &user("hi"),
+            &tool_schema(),
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+    assert_eq!(completion.content, "ok");
+
+    let requests = captured.lock().expect("captured").clone();
+    let request = requests.first().expect("one request");
+    assert_eq!(request.target(), "/v1/chat/completions");
+    assert_eq!(request.header("authorization"), Some("Bearer sk-chat"));
+    assert_eq!(request.body["model"], "legacy-model");
+    assert_eq!(request.body["stream"], true);
+    assert_eq!(request.body["max_tokens"], 64);
+    // The legacy shape is preserved: flat tools with a top-level `type`.
+    assert_eq!(request.body["tools"][0]["type"], "function");
+    assert_eq!(request.body["tools"][0]["name"], "execute_code");
+    assert!(request.body.get("tool_choice").is_none());
+    assert!(request.body.get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn chat_sends_prompt_cache_and_reasoning_fields_when_configured() {
+    let (base, captured) = scripted_server(vec![sse(&format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    ))])
+    .await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5")
+        .with_retries(0, Duration::from_millis(10));
+    config.reasoning_effort = Some("high".to_string());
+    config.prompt_cache_key = Some("workbee-prefix".to_string());
+    config.prompt_cache_retention = Some("24h".to_string());
+    LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat_with(
+            &user("hi"),
+            &tool_schema(),
+            Some(ToolChoice::None),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    let requests = captured.lock().expect("captured").clone();
+    let body = &requests[0].body;
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(body["prompt_cache_key"], "workbee-prefix");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+    assert_eq!(body["tool_choice"], "none");
+    assert_eq!(body["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn responses_requests_carry_instructions_function_items_and_cache_hints() {
+    let body = [
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"reading "}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"think first"}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_9","name":"execute_code","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"code\":"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"return 2;\"}"}),
+        json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":"{\"code\":\"return 2;\"}"}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":96},"output_tokens":18,"output_tokens_details":{"reasoning_tokens":4}}}}),
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>();
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5")
+        .with_protocol(LlmProtocol::OpenAiResponses)
+        .with_retries(0, Duration::from_millis(10));
+    config.reasoning_effort = Some("medium".to_string());
+    config.prompt_cache_key = Some("workbee-prefix".to_string());
+    config.prompt_cache_retention = Some("in_memory".to_string());
+    config.max_tokens = Some(2048);
+    let completion = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("sk-resp"))))
+        .expect("client")
+        .stream_chat_with(
+            &[
+                ChatMessage::System {
+                    content: "frozen prefix".to_string(),
+                },
+                ChatMessage::User {
+                    content: "read the file".to_string(),
+                },
+                ChatMessage::Assistant {
+                    content: Some("on it".to_string()),
+                    tool_calls: vec![ToolCall {
+                        id: "call_0".to_string(),
+                        kind: "function".to_string(),
+                        function: ToolFunction {
+                            name: "readFile".to_string(),
+                            arguments: "{\"path\":\"a\"}".to_string(),
+                        },
+                    }],
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "call_0".to_string(),
+                    content: "fn main() {}".to_string(),
+                },
+            ],
+            &tool_schema(),
+            Some(ToolChoice::None),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    assert_eq!(completion.content, "reading ");
+    assert_eq!(completion.reasoning, "think first");
+    assert_eq!(
+        completion.usage,
+        LlmUsage {
+            input: 120,
+            cache_read: 96,
+            cache_write: 0,
+            output: 18,
+        }
+    );
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].id, "call_9");
+    assert_eq!(completion.tool_calls[0].function.name, "execute_code");
+    assert_eq!(
+        completion.tool_calls[0].function.arguments,
+        "{\"code\":\"return 2;\"}"
+    );
+
+    let requests = captured.lock().expect("captured").clone();
+    let request = requests.first().expect("one request");
+    assert_eq!(request.target(), "/v1/responses");
+    assert_eq!(request.header("authorization"), Some("Bearer sk-resp"));
+    assert_eq!(request.body["instructions"], "frozen prefix");
+    assert_eq!(request.body["stream"], true);
+    assert_eq!(request.body["max_output_tokens"], 2048);
+    assert_eq!(request.body["reasoning"]["effort"], "medium");
+    assert_eq!(request.body["prompt_cache_key"], "workbee-prefix");
+    assert_eq!(request.body["prompt_cache_retention"], "in_memory");
+    assert_eq!(request.body["tool_choice"], "none");
+    assert_eq!(request.body["tools"][0]["type"], "function");
+    assert_eq!(request.body["tools"][0]["name"], "execute_code");
+    let input = request.body["input"].as_array().expect("input array");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[2]["call_id"], "call_0");
+    assert_eq!(input[3]["type"], "function_call_output");
+    assert_eq!(input[3]["call_id"], "call_0");
+}
+
+#[tokio::test]
+async fn responses_failures_surface_as_provider_errors() {
+    let body = event(
+        json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream exploded"}}}),
+    );
+    let (base, _captured) = scripted_server(vec![sse(&body)]).await;
+    let config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5")
+        .with_protocol(LlmProtocol::OpenAiResponses)
+        .with_retries(0, Duration::from_millis(10));
+    let err = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("failed response");
+    assert!(
+        matches!(err, LlmError::Provider(ref message) if message.contains("upstream exploded")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_requests_use_x_api_key_cache_breakpoints_and_tool_results() {
+    let body = [
+        json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":400,"cache_creation_input_tokens":120,"cache_read_input_tokens":280,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"consider the tree"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"reading it"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"execute_code","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"code\":"}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"return 3;\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":64}}),
+        json!({"type":"message_stop"}),
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>();
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let mut config = LlmClientConfig::new(base.clone(), "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages)
+        .with_retries(0, Duration::from_millis(10));
+    config.thinking_budget_tokens = Some(2048);
+    config.max_tokens = Some(8192);
+    config.anthropic_beta = Some("prompt-caching-2024-07-31".to_string());
+    let completion = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("sk-ant"))))
+        .expect("client")
+        .stream_chat_with(
+            &[
+                ChatMessage::System {
+                    content: "frozen prefix".to_string(),
+                },
+                ChatMessage::User {
+                    content: "read the file".to_string(),
+                },
+                ChatMessage::Assistant {
+                    content: Some("on it".to_string()),
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_0".to_string(),
+                        kind: "function".to_string(),
+                        function: ToolFunction {
+                            name: "readFile".to_string(),
+                            arguments: "{\"path\":\"a\"}".to_string(),
+                        },
+                    }],
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "toolu_0".to_string(),
+                    content: "fn main() {}".to_string(),
+                },
+                ChatMessage::User {
+                    content: "now summarize".to_string(),
+                },
+            ],
+            &tool_schema(),
+            Some(ToolChoice::None),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    assert_eq!(completion.content, "reading it");
+    assert_eq!(completion.reasoning, "consider the tree");
+    assert_eq!(completion.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        completion.usage,
+        LlmUsage {
+            input: 400,
+            cache_read: 280,
+            cache_write: 120,
+            output: 64,
+        }
+    );
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].id, "toolu_1");
+    assert_eq!(completion.tool_calls[0].function.name, "execute_code");
+    assert_eq!(
+        completion.tool_calls[0].function.arguments,
+        "{\"code\":\"return 3;\"}"
+    );
+
+    let requests = captured.lock().expect("captured").clone();
+    let request = requests.first().expect("one request");
+    assert_eq!(request.target(), "/v1/messages");
+    assert_eq!(request.header("x-api-key"), Some("sk-ant"));
+    assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(
+        request.header("anthropic-beta"),
+        Some("prompt-caching-2024-07-31")
+    );
+    assert!(request.header("authorization").is_none());
+    assert_eq!(request.body["model"], "claude-sonnet-4");
+    assert_eq!(request.body["max_tokens"], 8192);
+    assert_eq!(request.body["stream"], true);
+    assert_eq!(request.body["thinking"]["type"], "enabled");
+    assert_eq!(request.body["thinking"]["budget_tokens"], 2048);
+    assert_eq!(request.body["tool_choice"]["type"], "none");
+    assert_eq!(request.body["system"][0]["type"], "text");
+    assert_eq!(
+        request.body["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(request.body["tools"][0]["input_schema"]["type"], "object");
+    // Anthropic takes strict JSON Schema, so the shared schema is passed through untouched.
+    assert_eq!(
+        request.body["tools"][0]["input_schema"]["additionalProperties"],
+        false
+    );
+    assert_eq!(
+        request.body["tools"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    let messages = request.body["messages"].as_array().expect("messages");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+    // The tool result opens the following user turn, before the wrap-up text.
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "toolu_0");
+    assert_eq!(messages[2]["content"][1]["type"], "text");
+    // The turn before the newest one carries the rolling cache breakpoint.
+    assert_eq!(
+        messages[1]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[tokio::test]
+async fn gemini_requests_use_api_key_system_instruction_and_function_declarations() {
+    let body = [
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"thinking hard","thought":true}]}}]}),
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"reading it"}]}}]}),
+        json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"execute_code","args":{"code":"return 4;"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":300,"cachedContentTokenCount":256,"candidatesTokenCount":20,"thoughtsTokenCount":10}}),
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>();
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1beta"), "models/gemini-2.5-pro")
+        .with_protocol(LlmProtocol::GoogleGemini)
+        .with_retries(0, Duration::from_millis(10));
+    config.thinking_budget_tokens = Some(1024);
+    config.max_tokens = Some(4096);
+    let completion =
+        LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("goog-key"))))
+            .expect("client")
+            .stream_chat_with(
+                &[
+                    ChatMessage::System {
+                        content: "frozen prefix".to_string(),
+                    },
+                    ChatMessage::User {
+                        content: "read the file".to_string(),
+                    },
+                    ChatMessage::Assistant {
+                        content: Some("on it".to_string()),
+                        tool_calls: vec![ToolCall {
+                            id: "call_0".to_string(),
+                            kind: "function".to_string(),
+                            function: ToolFunction {
+                                name: "readFile".to_string(),
+                                arguments: "{\"path\":\"a\"}".to_string(),
+                            },
+                        }],
+                    },
+                    ChatMessage::Tool {
+                        tool_call_id: "call_0".to_string(),
+                        content: "fn main() {}".to_string(),
+                    },
+                ],
+                &tool_schema(),
+                Some(ToolChoice::None),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("completes");
+
+    assert_eq!(completion.content, "reading it");
+    assert_eq!(completion.reasoning, "thinking hard");
+    assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(
+        completion.usage,
+        LlmUsage {
+            input: 300,
+            cache_read: 256,
+            cache_write: 0,
+            output: 30,
+        }
+    );
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].function.name, "execute_code");
+    assert_eq!(
+        completion.tool_calls[0].function.arguments,
+        "{\"code\":\"return 4;\"}"
+    );
+
+    let requests = captured.lock().expect("captured").clone();
+    let request = requests.first().expect("one request");
+    assert_eq!(
+        request.target(),
+        "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(request.header("x-goog-api-key"), Some("goog-key"));
+    assert!(request.header("authorization").is_none());
+    assert_eq!(
+        request.body["systemInstruction"]["parts"][0]["text"],
+        "frozen prefix"
+    );
+    assert_eq!(
+        request.body["tools"][0]["functionDeclarations"][0]["name"],
+        "execute_code"
+    );
+    // Gemini rejects `additionalProperties`, so the declaration carries only the documented subset.
+    assert!(
+        request.body["tools"][0]["functionDeclarations"][0]["parameters"]
+            .get("additionalProperties")
+            .is_none(),
+        "{}",
+        request.body["tools"][0]["functionDeclarations"][0]["parameters"]
+    );
+    assert_eq!(
+        request.body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["code"]["type"],
+        "string"
+    );
+    assert_eq!(
+        request.body["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+    assert_eq!(request.body["generationConfig"]["maxOutputTokens"], 4096);
+    assert_eq!(
+        request.body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        1024
+    );
+    assert_eq!(
+        request.body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+    let contents = request.body["contents"].as_array().expect("contents");
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "readFile");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(
+        contents[2]["parts"][0]["functionResponse"]["name"],
+        "readFile"
+    );
+}
+
+#[tokio::test]
+async fn gemini_errors_inside_the_stream_are_reported_as_provider_errors() {
+    let body = event(
+        json!({"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}),
+    );
+    let (base, _captured) = scripted_server(vec![sse(&body)]).await;
+    let config = LlmClientConfig::new(format!("{base}/v1beta"), "gemini-2.5-pro")
+        .with_protocol(LlmProtocol::GoogleGemini)
+        .with_retries(0, Duration::from_millis(10));
+    let err = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("provider error");
+    assert!(
+        matches!(err, LlmError::Provider(ref message) if message.contains("API key not valid")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_rejects_a_thinking_budget_that_leaves_no_output_room() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1", "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages)
+        .with_max_tokens(1024);
+    let mut config = config;
+    config.thinking_budget_tokens = Some(2048);
+    let client =
+        LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k")))).expect("client");
+    let err = client
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("max_tokens must exceed the thinking budget");
+    assert!(matches!(err, LlmError::InvalidConfig(_)), "{err:?}");
+    assert!(err.to_string().contains("thinking_budget_tokens"), "{err}");
+}
+
+#[tokio::test]
+async fn rate_limits_and_server_errors_are_retried_until_success() {
+    let (base, captured) = scripted_server(vec![
+        status_only(429, "retry-after: 0\r\n"),
+        status_only(503, ""),
+        sse(&format!(
+            "{}data: [DONE]\n\n",
+            event(
+                json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
+            )
+        )),
+    ])
+    .await;
+    let completion = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 2)
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect("third attempt succeeds");
+    assert_eq!(completion.content, "done");
+    assert_eq!(captured.lock().expect("captured").len(), 3);
+}
+
+#[tokio::test]
+async fn client_errors_fail_fast_and_retries_are_bounded() {
+    let (base, captured) = scripted_server(vec![status_only(401, "")]).await;
+    let err = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 3)
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("401 is not retried");
+    assert!(matches!(err, LlmError::HttpStatus(401)), "{err:?}");
+    assert_eq!(captured.lock().expect("captured").len(), 1);
+
+    let (base, captured) = scripted_server(vec![status_only(500, ""), status_only(500, "")]).await;
+    let err = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 1)
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("retries exhausted");
+    assert!(matches!(err, LlmError::HttpStatus(500)), "{err:?}");
+    assert_eq!(captured.lock().expect("captured").len(), 2);
+}
+
+#[tokio::test]
+async fn a_silent_endpoint_hits_the_idle_timeout() {
+    let (base, _captured) = scripted_server(vec!["HANG".to_string()]).await;
+    let started = Instant::now();
+    let err = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 0)
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect_err("silent endpoint");
+    assert!(matches!(err, LlmError::IdleTimeout(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn probes_read_the_protocols_own_model_listing() {
+    let (base, captured) = scripted_server(vec![json_response(
+        &json!({"data":[{"id":"gpt-5"},{"id":"gpt-5-mini"}]}),
+    )])
+    .await;
+    let config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5");
+    let report = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect("probe");
+    assert_eq!(report.protocol, LlmProtocol::OpenAiChat);
+    assert!(report.key_found);
+    assert_eq!(report.model_listed, Some(true));
+    assert_eq!(report.models.len(), 2);
+    assert_eq!(captured.lock().expect("captured")[0].target(), "/v1/models");
+
+    let (base, captured) = scripted_server(vec![json_response(
+        &json!({"data":[{"id":"claude-sonnet-4"}],"has_more":false}),
+    )])
+    .await;
+    let config = LlmClientConfig::new(base.clone(), "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages);
+    let report = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect("probe");
+    assert_eq!(report.protocol, LlmProtocol::AnthropicMessages);
+    assert_eq!(report.model_listed, Some(true));
+    let request = captured.lock().expect("captured")[0].clone();
+    assert_eq!(request.target(), "/v1/models");
+    assert_eq!(request.header("x-api-key"), Some("k"));
+    assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+
+    let (base, _captured) = scripted_server(vec![json_response(
+        &json!({"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}),
+    )])
+    .await;
+    let config = LlmClientConfig::new(format!("{base}/v1beta"), "gemini-2.5-pro")
+        .with_protocol(LlmProtocol::GoogleGemini);
+    let report = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect("probe");
+    assert_eq!(report.protocol, LlmProtocol::GoogleGemini);
+    assert_eq!(report.model_listed, Some(true));
+    assert_eq!(report.models[0], "gemini-2.5-pro");
+}
+
+#[tokio::test]
+async fn an_empty_model_listing_reports_the_model_as_unlisted() {
+    let (base, _captured) = scripted_server(vec![json_response(&json!({"data": []}))]).await;
+    let config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5");
+    let report = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect("probe");
+    assert_eq!(report.models, Vec::<String>::new());
+    assert_eq!(report.model_listed, Some(false));
+}
+
+#[tokio::test]
+async fn a_protocol_without_a_model_listing_still_probes_as_reachable() {
+    let (base, _captured) = scripted_server(vec![status_only(404, "")]).await;
+    let config =
+        LlmClientConfig::new(base, "claude-sonnet-4").with_protocol(LlmProtocol::AnthropicMessages);
+    let report = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect("reachable");
+    assert_eq!(report.models, Vec::<String>::new());
+    assert_eq!(report.model_listed, None);
+    assert!(report.key_found);
+
+    let (base, _captured) = scripted_server(vec![status_only(401, "")]).await;
+    let config =
+        LlmClientConfig::new(base, "claude-sonnet-4").with_protocol(LlmProtocol::AnthropicMessages);
+    let err = LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .probe()
+        .await
+        .expect_err("401 is a real authentication failure");
+    assert!(matches!(err, LlmError::HttpStatus(401)), "{err:?}");
+}
+
+#[tokio::test]
+async fn key_sources_read_files_and_commands_without_storing_them_in_config() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let file = tmp.path().join("key");
+    std::fs::write(&file, "sk-file\nignored\n").expect("write");
+    let from_file = SourceApiKeyProvider::new(ApiKeySource::File { path: file });
+    assert_eq!(from_file.api_key().await.as_deref(), Some("sk-file"));
+
+    let from_command = SourceApiKeyProvider::new(ApiKeySource::Command {
+        argv: vec!["/bin/echo".to_string(), "sk-command".to_string()],
+    });
+    assert_eq!(from_command.api_key().await.as_deref(), Some("sk-command"));
+
+    let missing = SourceApiKeyProvider::new(ApiKeySource::File {
+        path: tmp.path().join("absent"),
+    });
+    assert_eq!(missing.api_key().await, None);
+    assert_eq!(
+        ApiKeySource::Command {
+            argv: vec!["security".to_string(), "secret".to_string()]
+        }
+        .describe(),
+        "command:security"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_hung_key_command_is_killed_without_blocking_the_runtime() {
+    let provider = SourceApiKeyProvider::new(ApiKeySource::Command {
+        argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+    })
+    .with_command_timeout(Duration::from_millis(200));
+    // On a single-threaded runtime a blocking lookup would starve this ticker.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let started = Instant::now();
+    assert_eq!(provider.api_key().await, None);
+    ticker.abort();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(ticks.load(Ordering::Relaxed) >= 3);
+}
+
+#[tokio::test]
+async fn concurrent_lookups_on_a_cold_cache_run_the_key_command_once() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let runs = tmp.path().join("runs");
+    let script = format!("echo run >> '{}'; sleep 0.2; echo sk-once", runs.display());
+    let provider = Arc::new(SourceApiKeyProvider::new(ApiKeySource::Command {
+        argv: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+    }));
+    let lookups = (0..8).map(|_| {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.api_key().await })
+    });
+    for lookup in lookups.collect::<Vec<_>>() {
+        assert_eq!(lookup.await.expect("join").as_deref(), Some("sk-once"));
+    }
+    let count = std::fs::read_to_string(&runs)
+        .expect("runs")
+        .lines()
+        .count();
+    assert_eq!(count, 1, "the command ran {count} times");
+}

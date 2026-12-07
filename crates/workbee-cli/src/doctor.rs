@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use serde::Serialize;
+use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
 use workbee_core::{
@@ -293,7 +294,7 @@ fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
         }];
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut seen: Vec<(String, String, String)> = Vec::new();
+    let mut seen: Vec<(LlmProtocol, String, String, String)> = Vec::new();
     let mut checks = Vec::new();
     for profile in [
         PolicyProfile::Scout,
@@ -310,6 +311,7 @@ fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
             continue;
         };
         let key = (
+            endpoint.protocol,
             endpoint.base_url.clone(),
             endpoint.model.clone(),
             endpoint.api_key.describe(),
@@ -319,8 +321,9 @@ fn llm_checks(probe: &dyn HostProbe, llm: &LlmConfig) -> Vec<Check> {
         }
         seen.push(key);
         let target = format!(
-            "{} @ {} (key {})",
+            "{} via {} @ {} (key {})",
             endpoint.model,
+            endpoint.protocol,
             endpoint.base_url,
             endpoint.api_key.describe()
         );
@@ -725,12 +728,105 @@ mod tests {
         assert_eq!(report.exit_code(), ExitCode::FAILURE);
     }
 
+    /// Reports the protocol of every endpoint it probes, so doctor output says what was tested.
+    #[derive(Debug)]
+    struct ProtocolProbe {
+        probed: std::sync::Mutex<Vec<LlmProtocol>>,
+    }
+
+    impl ProtocolProbe {
+        fn new() -> Self {
+            Self {
+                probed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn protocols(&self) -> Vec<LlmProtocol> {
+            self.probed.lock().expect("probed").clone()
+        }
+    }
+
+    impl HostProbe for ProtocolProbe {
+        fn sandbox_capabilities(&self) -> SandboxCapabilities {
+            FakeProbe::healthy().capabilities
+        }
+        fn command_version(&self, program: &str) -> Result<String, String> {
+            FakeProbe::healthy().command_version(program)
+        }
+        fn current_executable(&self) -> Result<PathBuf, String> {
+            Ok(PathBuf::from("/usr/local/bin/workbee"))
+        }
+        fn probe_llm(&self, endpoint: &ResolvedLlmEndpoint) -> Option<Result<ProbeReport, String>> {
+            self.probed.lock().expect("probed").push(endpoint.protocol);
+            Some(Ok(ProbeReport {
+                protocol: endpoint.protocol,
+                key_found: true,
+                models: vec![endpoint.model.clone()],
+                model_listed: Some(true),
+            }))
+        }
+    }
+
+    #[test]
+    fn each_profile_is_probed_with_its_own_protocol() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: "fast".to_string(),
+            protocol: LlmProtocol::OpenAiChat,
+            ..LlmConfig::default()
+        };
+        state.llm.profiles.editor = Some(workbee_core::LlmEndpointOverride {
+            protocol: Some(LlmProtocol::AnthropicMessages),
+            base_url: Some("https://api.anthropic.com".to_string()),
+            ..workbee_core::LlmEndpointOverride::default()
+        });
+        let probe = ProtocolProbe::new();
+        let report = diagnose(&probe, &Ok(state));
+        let details: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|check| check.name == "llm")
+            .map(|check| check.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("via anthropic_messages")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("via openai_chat")),
+            "{details:?}"
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .filter(|check| check.name == "llm")
+                .all(|check| check.level == Level::Ok),
+            "{:?}",
+            report.checks
+        );
+        let mut protocols = probe.protocols();
+        protocols.sort_by_key(|protocol| protocol.as_str());
+        protocols.dedup();
+        assert_eq!(
+            protocols,
+            vec![LlmProtocol::AnthropicMessages, LlmProtocol::OpenAiChat]
+        );
+    }
+
     #[test]
     fn the_llm_probe_and_broker_fingerprint_are_reported() {
         let tmp = tempfile::tempdir().expect("tmp");
         let state = || Ok(state_at(tmp.path().to_path_buf()));
         let reachable = EndpointProbe {
             llm: Ok(ProbeReport {
+                protocol: LlmProtocol::OpenAiChat,
                 key_found: true,
                 models: vec!["fast".to_string()],
                 model_listed: Some(true),
@@ -743,6 +839,7 @@ mod tests {
 
         let unknown_model = EndpointProbe {
             llm: Ok(ProbeReport {
+                protocol: LlmProtocol::OpenAiChat,
                 key_found: true,
                 models: vec!["other".to_string()],
                 model_listed: Some(false),
