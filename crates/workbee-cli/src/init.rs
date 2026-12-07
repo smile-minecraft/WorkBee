@@ -8,10 +8,20 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+use workbee_broker::{ChatMessage, LlmClient, LlmClientConfig, LlmError};
+use workbee_codemode::{
+    ApplyPatchRequest, CodeModeEngine, CodeModeError, EditFileRequest, ExecuteCodeRequest,
+    HostFuture, HostTools, ListFilesRequest, McpBridge, PublishPrRequest, ReadFileRequest,
+    ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+};
 use workbee_core::{
-    CoreError, EnvOverrides, MountChecker, StorageLayout, SystemMountChecker, WorkbeeConfig,
-    expand_tilde,
+    CoreError, EnvOverrides, LlmConfig, LlmEndpointOverride, MountChecker, PolicyConfig,
+    PolicyEngine, PolicyProfile, StorageLayout, SystemMountChecker, WorkbeeConfig, expand_tilde,
+    fixed_tool_schemas_json,
 };
 
 /// Outcome of a successful `workbee init` run.
@@ -27,6 +37,66 @@ pub struct InitOutcome {
     pub ephemeral_fallback: bool,
 }
 
+/// Preset families `workbee init --preset` can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitPreset {
+    /// A locally detected free endpoint (Ollama by default, LM Studio second).
+    Local,
+    /// One cloud endpoint named by `--llm-base-url` / `--llm-model`.
+    Cloud,
+    /// A different model per profile (`[llm.profiles.scout|editor|verifier]`).
+    PerRole,
+    /// Hand-specified endpoint via the `--llm-*` flags (the pre-preset behaviour).
+    Custom,
+}
+
+impl InitPreset {
+    /// Stable CLI spelling (`local`, `cloud`, `per-role`, `custom`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+            Self::PerRole => "per-role",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Per-profile model choices (`--llm-scout-model` and friends).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProfileModels {
+    /// `[llm.profiles.scout] model` (the cheap, read-only explorer).
+    pub scout: Option<String>,
+    /// `[llm.profiles.editor] model` (the mid-tier writer).
+    pub editor: Option<String>,
+    /// `[llm.profiles.verifier] model` (the strict reviewer).
+    pub verifier: Option<String>,
+}
+
+impl ProfileModels {
+    fn apply(&self, config: &mut WorkbeeConfig) {
+        let over = |model: &Option<String>| {
+            model.as_ref().map(|model| LlmEndpointOverride {
+                model: Some(model.trim().to_string()),
+                ..LlmEndpointOverride::default()
+            })
+        };
+        if let Some(scout) = over(&self.scout) {
+            config.llm.profiles.scout = Some(scout);
+        }
+        if let Some(editor) = over(&self.editor) {
+            config.llm.profiles.editor = Some(editor);
+        }
+        if let Some(verifier) = over(&self.verifier) {
+            config.llm.profiles.verifier = Some(verifier);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.scout.is_none() && self.editor.is_none() && self.verifier.is_none()
+    }
+}
+
 /// `[llm]` values given to `workbee init`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LlmSetup {
@@ -36,6 +106,12 @@ pub struct LlmSetup {
     pub model: Option<String>,
     /// `[llm] api_key_env`.
     pub api_key_env: Option<String>,
+    /// Preset family selected with `--preset` (`None` keeps the flag-driven behaviour).
+    pub preset: Option<InitPreset>,
+    /// Per-profile models (`[llm.profiles.*]`).
+    pub profiles: ProfileModels,
+    /// Skip the pre-write smoke test (`--skip-smoke-test`).
+    pub skip_smoke_test: bool,
 }
 
 impl LlmSetup {
@@ -113,6 +189,71 @@ impl LlmSetup {
         if let Some(name) = &self.api_key_env {
             config.llm.api_key_env = Some(name.trim().to_string());
         }
+        self.profiles.apply(config);
+    }
+
+    /// Fills still-missing values from the selected preset, the process environment and the
+    /// detected local endpoints. Explicit flags always win; the API key *value* is never
+    /// read here, only the presence of variable names.
+    fn resolve_preset(&mut self, env: &EnvOverrides, detected: &[DetectedEndpoint]) {
+        let detected_base = detected
+            .iter()
+            .find(|endpoint| endpoint.error.is_none())
+            .map(|endpoint| endpoint.base_url.clone());
+        let detected_model = detected
+            .iter()
+            .find_map(|endpoint| endpoint.models.first().cloned());
+        match self.preset {
+            Some(InitPreset::Local) | Some(InitPreset::PerRole) => {
+                if self.base_url.is_none() {
+                    self.base_url = env.llm_base_url.clone().or(detected_base);
+                }
+                if self.base_url.is_none() {
+                    self.base_url = Some(OLLAMA_BASE_URL.to_string());
+                }
+            }
+            Some(InitPreset::Cloud) => {
+                if self.base_url.is_none() {
+                    self.base_url = env.llm_base_url.clone();
+                }
+            }
+            Some(InitPreset::Custom) | None => {}
+        }
+        if self.model.is_none() {
+            self.model = env.llm_model.clone().or_else(|| match self.preset {
+                Some(InitPreset::Local) | Some(InitPreset::PerRole) => detected_model.clone(),
+                _ => None,
+            });
+        }
+        // A cloud-facing preset names the first common key variable that is set (name only);
+        // a local preset needs no key at all.
+        if self.api_key_env.is_none() && matches!(self.preset, Some(InitPreset::Cloud)) {
+            self.api_key_env = Some(
+                first_present_api_key_env_var()
+                    .unwrap_or(workbee_core::ENV_WORKBEE_LLM_API_KEY)
+                    .to_string(),
+            );
+        }
+        if matches!(self.preset, Some(InitPreset::PerRole)) || !self.profiles.is_empty() {
+            let fallback = self
+                .model
+                .clone()
+                .or_else(|| detected_model.clone())
+                .unwrap_or_else(|| workbee_core::DEFAULT_LLM_MODEL.to_string());
+            if self.profiles.scout.is_none() {
+                self.profiles.scout = Some(fallback.clone());
+            }
+            if self.profiles.editor.is_none() {
+                self.profiles.editor = Some(self.model.clone().unwrap_or_else(|| fallback.clone()));
+            }
+            if self.profiles.verifier.is_none() {
+                self.profiles.verifier = Some(fallback);
+            }
+            // `[llm].model` stays the editor default so profile-less sessions use it.
+            if let Some(editor) = &self.profiles.editor {
+                self.model = Some(editor.clone());
+            }
+        }
     }
 }
 
@@ -146,18 +287,44 @@ fn prompt_gate(base_url_missing: bool, interactive: bool, can_prompt: bool) -> P
 /// Runs `workbee init` against the process environment.
 ///
 /// `interactive` allows prompting for the LLM endpoint when stdin and stderr are terminals.
-pub fn run(data_dir: Option<PathBuf>, force: bool, llm: LlmSetup, interactive: bool) -> ExitCode {
+pub fn run(
+    data_dir: Option<PathBuf>,
+    force: bool,
+    mut llm: LlmSetup,
+    interactive: bool,
+) -> ExitCode {
     let env = EnvOverrides::from_process_env();
     let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let llm = match prompt_gate(llm.base_url.is_none(), interactive, can_prompt) {
-        PromptGate::Prompt => match llm.prompt_missing(&env) {
-            Ok(llm) => llm,
-            Err(err) => {
-                eprintln!("workbee: {err}");
-                return ExitCode::FAILURE;
+    let gate = prompt_gate(llm.base_url.is_none(), interactive, can_prompt);
+    let prompted = gate == PromptGate::Prompt;
+    // Detection runs for the terminal-auth prompt flow and whenever a preset was selected;
+    // plain flag-driven runs keep their historic, probe-free behaviour.
+    let detected = if prompted || llm.preset.is_some() {
+        let found = detect_local_endpoints_sync(OLLAMA_BASE_URL, LM_STUDIO_BASE_URL);
+        print_detection(&found);
+        found
+    } else {
+        Vec::new()
+    };
+    llm = match gate {
+        PromptGate::Prompt => {
+            llm.resolve_preset(&env, &detected);
+            if llm.preset.is_some() && llm.base_url.is_some() {
+                llm
+            } else {
+                match llm.prompt_missing(&env) {
+                    Ok(llm) => llm,
+                    Err(err) => {
+                        eprintln!("workbee: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
-        },
-        PromptGate::Proceed => llm,
+        }
+        PromptGate::Proceed => {
+            llm.resolve_preset(&env, &detected);
+            llm
+        }
         PromptGate::RefuseNonTerminal => {
             eprintln!(
                 "workbee: no LLM endpoint configured and stdin is not a terminal, so \
@@ -169,6 +336,46 @@ pub fn run(data_dir: Option<PathBuf>, force: bool, llm: LlmSetup, interactive: b
         }
     };
     let has_llm = llm.base_url.is_some();
+    if let Some(preset) = llm.preset {
+        println!("workbee: using the `{}` preset", preset.as_str());
+    }
+    // The smoke test guards the flows that chose the endpoint for the user (terminal-auth
+    // prompting or a preset). A purely flag-driven run keeps writing as given, and
+    // `--skip-smoke-test` is the explicit escape hatch in every flow.
+    let smoke_required = !llm.skip_smoke_test && has_llm && (prompted || llm.preset.is_some());
+    if smoke_required {
+        match run_smoke_sync(&env, &llm) {
+            SmokeVerdict::Passed { host_calls } => {
+                println!(
+                    "workbee: smoke test passed (execute_code completed a tools.* call, \
+                     {host_calls} host call(s))"
+                );
+            }
+            SmokeVerdict::Failed { reason } => {
+                eprintln!("workbee: smoke test failed: {reason}");
+                let write_anyway = if prompted && can_prompt {
+                    prompt_write_anyway()
+                } else {
+                    eprintln!(
+                        "workbee: configuration was not written; choose another model \
+                         (--llm-model / --preset) or re-run with --skip-smoke-test to \
+                         write it anyway"
+                    );
+                    false
+                };
+                if !write_anyway {
+                    if prompted && can_prompt {
+                        eprintln!(
+                            "workbee: configuration was not written; choose another model \
+                             or re-run with --skip-smoke-test to write it anyway"
+                        );
+                    }
+                    return ExitCode::FAILURE;
+                }
+                println!("workbee: writing the configuration anyway, as requested");
+            }
+        }
+    }
     match initialise_with_llm(&env, data_dir, force, &llm) {
         Ok(outcome) => {
             if outcome.replaced_existing {
@@ -346,6 +553,449 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
          # After editing, run `workbee broker restart` so the shared daemon picks the change up.\n\
          {body}"
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local endpoint detection (names and model ids only; key values are never read or printed)
+// ---------------------------------------------------------------------------------------------
+
+/// Default Ollama OpenAI-compatible base URL probed by `workbee init`.
+pub const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+/// Default LM Studio OpenAI-compatible base URL probed by `workbee init`.
+pub const LM_STUDIO_BASE_URL: &str = "http://127.0.0.1:1234/v1";
+
+/// Common environment variables that may hold an LLM API key.
+///
+/// `workbee init` only ever reports whether one of these names is *set*; the value behind the
+/// name is never read, printed, logged, or written to the configuration.
+pub const COMMON_API_KEY_ENV_VARS: &[&str] = &[
+    "WORKBEE_LLM_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
+    "KIMI_API_KEY",
+    "MINIMAX_API_KEY",
+    "ZHIPU_API_KEY",
+    "GLM_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+];
+
+/// One local endpoint found (or missed) by detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedEndpoint {
+    /// Human-readable endpoint name (`Ollama`, `LM Studio`).
+    pub name: &'static str,
+    /// OpenAI-compatible base URL that was probed.
+    pub base_url: String,
+    /// Model ids the endpoint listed (empty when unreachable or unlisted).
+    pub models: Vec<String>,
+    /// Secret-free reason the probe failed, when it did.
+    pub error: Option<String>,
+}
+
+/// `true` when the environment variable `name` is set. The value is never inspected.
+pub fn env_var_is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+/// Names of common API-key variables that are currently set (names only, never values).
+pub fn present_api_key_env_vars() -> Vec<&'static str> {
+    COMMON_API_KEY_ENV_VARS
+        .iter()
+        .copied()
+        .filter(|name| env_var_is_set(name))
+        .collect()
+}
+
+/// The first common API-key variable that is set (name only), when one is.
+pub fn first_present_api_key_env_var() -> Option<&'static str> {
+    present_api_key_env_vars().into_iter().next()
+}
+
+/// Lists the models one OpenAI-compatible endpoint advertises, through the same
+/// [`LlmClient::probe`] the doctor uses. Host and port are parameters so tests can point
+/// detection at a fake loopback server.
+pub async fn probe_endpoint_models(base_url: &str) -> Result<Vec<String>, String> {
+    let llm = LlmConfig {
+        base_url: Some(base_url.to_string()),
+        model: "workbee-probe".to_string(),
+        max_retries: 0,
+        ..LlmConfig::default()
+    };
+    let endpoint = llm
+        .resolve(PolicyProfile::Scout, None)
+        .ok_or_else(|| format!("no endpoint resolved for {base_url}"))?;
+    let mut config = LlmClientConfig::from_resolved(&endpoint);
+    config.connect_timeout = Duration::from_secs(2);
+    config.stream_idle_timeout = Duration::from_secs(3);
+    let client = LlmClient::new(config).map_err(|err| err.to_string())?;
+    let report = client.probe().await.map_err(|err| err.to_string())?;
+    Ok(report.models)
+}
+
+/// Probes the Ollama and LM Studio base URLs (injectable for tests) and lists their models.
+pub async fn detect_endpoints(ollama_base: &str, lm_studio_base: &str) -> Vec<DetectedEndpoint> {
+    let mut found = Vec::with_capacity(2);
+    for (name, base_url) in [("Ollama", ollama_base), ("LM Studio", lm_studio_base)] {
+        match probe_endpoint_models(base_url).await {
+            Ok(models) => found.push(DetectedEndpoint {
+                name,
+                base_url: base_url.to_string(),
+                models,
+                error: None,
+            }),
+            Err(error) => found.push(DetectedEndpoint {
+                name,
+                base_url: base_url.to_string(),
+                models: Vec::new(),
+                error: Some(error),
+            }),
+        }
+    }
+    found
+}
+
+/// Synchronous [`detect_endpoints`] for the operator command.
+fn detect_local_endpoints_sync(ollama_base: &str, lm_studio_base: &str) -> Vec<DetectedEndpoint> {
+    match crate::ops::block_on(detect_endpoints(ollama_base, lm_studio_base)) {
+        Ok(found) => found,
+        Err(err) => vec![DetectedEndpoint {
+            name: "local endpoint detection",
+            base_url: ollama_base.to_string(),
+            models: Vec::new(),
+            error: Some(err.to_string()),
+        }],
+    }
+}
+
+fn print_detection(detected: &[DetectedEndpoint]) {
+    for endpoint in detected {
+        match &endpoint.error {
+            None if !endpoint.models.is_empty() => {
+                let shown: Vec<&str> = endpoint.models.iter().take(5).map(String::as_str).collect();
+                let extra = endpoint.models.len().saturating_sub(shown.len());
+                let suffix = if extra > 0 {
+                    format!(" (+{extra} more)")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "workbee: detected {} at {}: models {}{suffix}",
+                    endpoint.name,
+                    endpoint.base_url,
+                    shown.join(", ")
+                );
+            }
+            None => println!(
+                "workbee: {} at {} is reachable but lists no models",
+                endpoint.name, endpoint.base_url
+            ),
+            Some(error) => println!(
+                "workbee: {} at {} was not reachable ({error})",
+                endpoint.name, endpoint.base_url
+            ),
+        }
+    }
+    let present = present_api_key_env_vars();
+    if !present.is_empty() {
+        println!(
+            "workbee: API key environment variables set (names only): {}",
+            present.join(", ")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pre-write smoke test: one minimal bee must complete a real execute_code (tools.*) call
+// ---------------------------------------------------------------------------------------------
+
+/// Wall-clock budget for the pre-write smoke test.
+pub const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Code the smoke prompt asks the model to run through `execute_code`.
+const SMOKE_CODE: &str = "return await tools.listFiles({ path: \".\", recursive: false });";
+
+/// Outcome of the pre-write smoke test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmokeVerdict {
+    /// The model called `execute_code` and the snippet completed a `tools.*` host call.
+    Passed {
+        /// Host calls the executed snippet performed.
+        host_calls: u32,
+    },
+    /// The endpoint did not prove it can run a bee; `reason` names the remedy.
+    Failed {
+        /// Human-readable failure reason (secret-free), including what to try instead.
+        reason: String,
+    },
+}
+
+impl SmokeVerdict {
+    fn failed(reason: impl Into<String>) -> Self {
+        Self::Failed {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// `tools.*` host for the smoke snippet: answers just enough for `listFiles` to complete
+/// without touching a real workspace.
+#[derive(Debug, Default)]
+struct SmokeHostTools;
+
+impl HostTools for SmokeHostTools {
+    fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Ok(serde_json::json!({ "path": req.path, "content": "", "notFound": true }))
+        })
+    }
+
+    fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move { Ok(serde_json::json!({ "query": req.query, "matches": [] })) })
+    }
+
+    fn list_files(&self, _req: ListFilesRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move { Ok(serde_json::json!({ "files": [] })) })
+    }
+
+    fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move { Ok(serde_json::json!({ "name": req.name, "body": "" })) })
+    }
+
+    fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move { Ok(serde_json::json!({ "id": req.id, "content": "" })) })
+    }
+
+    fn apply_patch(&self, _req: ApplyPatchRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.applyPatch".to_string(),
+                message: "the smoke host is read-only".to_string(),
+            })
+        })
+    }
+
+    fn edit_file(&self, _req: EditFileRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.editFile".to_string(),
+                message: "the smoke host is read-only".to_string(),
+            })
+        })
+    }
+
+    fn run_preset(&self, _req: RunPresetRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.runPreset".to_string(),
+                message: "the smoke host runs no presets".to_string(),
+            })
+        })
+    }
+
+    fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: "the smoke host cannot publish".to_string(),
+            })
+        })
+    }
+}
+
+/// Runs one minimal smoke exchange against `config` and requires a *successful* `execute_code`
+/// round-trip: the model must emit the tool call (plain text and `search_tools`-only answers
+/// fail), and the returned snippet must execute in the real Code Mode sandbox, calling
+/// `tools.*` at least once. Transport reuses [`LlmClient`] exactly as the agent loop does;
+/// no second LLM call path is introduced here.
+pub async fn smoke_test(
+    config: &LlmClientConfig,
+    workspace: &Path,
+    timeout: Duration,
+) -> SmokeVerdict {
+    let mut config = config.clone();
+    config.max_retries = 0;
+    config.connect_timeout = config.connect_timeout.min(timeout);
+    config.stream_idle_timeout = config.stream_idle_timeout.min(timeout);
+    let client = match LlmClient::new(config) {
+        Ok(client) => client,
+        Err(err) => {
+            return SmokeVerdict::failed(format!(
+                "the endpoint configuration is invalid ({err}); check --llm-base-url and \
+                 --llm-model, or re-run with --skip-smoke-test to write it anyway"
+            ));
+        }
+    };
+    let tools: Vec<serde_json::Value> =
+        serde_json::from_str(&fixed_tool_schemas_json()).unwrap_or_default();
+    let messages = vec![
+        ChatMessage::System {
+            content: "You are verifying a coding-agent endpoint. You must call the \
+                      execute_code tool exactly once, with code that calls a host tool \
+                      (for example tools.listFiles). Never answer this verification in \
+                      plain text."
+                .to_string(),
+        },
+        ChatMessage::User {
+            content: format!(
+                "Smoke test: call execute_code now with exactly this code: {SMOKE_CODE}"
+            ),
+        },
+    ];
+    let completion = match tokio::time::timeout(
+        timeout,
+        client.stream_chat(&messages, &tools, &CancellationToken::new()),
+    )
+    .await
+    {
+        Ok(Ok(completion)) => completion,
+        Ok(Err(LlmError::IdleTimeout(_))) => {
+            return SmokeVerdict::failed(format!(
+                "the endpoint did not answer within {timeout:?} (timed out); it may be slow, \
+                 busy loading a model, or unreachable — try again, choose another model, or \
+                 re-run with --skip-smoke-test to write anyway"
+            ));
+        }
+        Ok(Err(LlmError::HttpStatus(status))) => {
+            return SmokeVerdict::failed(format!(
+                "the endpoint returned HTTP {status}; check the base URL and model name, or \
+                 re-run with --skip-smoke-test to write anyway"
+            ));
+        }
+        Ok(Err(LlmError::MissingApiKey(source))) => {
+            return SmokeVerdict::failed(format!(
+                "no API key was found at {source}; set that environment variable (its value \
+                 is never written to the configuration) or point api_key_env elsewhere"
+            ));
+        }
+        Ok(Err(err)) => {
+            return SmokeVerdict::failed(format!(
+                "the endpoint request failed ({err}); check --llm-base-url, or re-run with \
+                 --skip-smoke-test to write anyway"
+            ));
+        }
+        Err(_) => {
+            return SmokeVerdict::failed(format!(
+                "the smoke test timed out after {timeout:?}; the endpoint may be slow or \
+                 unreachable — try another model or re-run with --skip-smoke-test"
+            ));
+        }
+    };
+    if completion.tool_calls.is_empty() {
+        return SmokeVerdict::failed(
+            "the model replied with plain text instead of calling execute_code; this \
+             endpoint/model does not appear to support tool calling — choose a \
+             tool-calling model or re-run with --skip-smoke-test to write anyway",
+        );
+    }
+    let Some(call) = completion
+        .tool_calls
+        .iter()
+        .find(|call| call.function.name == "execute_code")
+    else {
+        let names: Vec<&str> = completion
+            .tool_calls
+            .iter()
+            .map(|call| call.function.name.as_str())
+            .collect();
+        return SmokeVerdict::failed(format!(
+            "the model called {} but never execute_code; WorkBee bees only run through \
+             Code Mode — choose a model that writes execute_code calls, or re-run with \
+             --skip-smoke-test to write anyway",
+            names.join(", ")
+        ));
+    };
+    let code = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .ok()
+        .and_then(|args| {
+            args.get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|code| !code.trim().is_empty());
+    let Some(code) = code else {
+        return SmokeVerdict::failed(
+            "the model's execute_code call carried no usable `code`; it cannot write the \
+             Code Mode snippet WorkBee requires — choose another model or re-run with \
+             --skip-smoke-test to write anyway",
+        );
+    };
+    let policy = match PolicyEngine::new(PolicyConfig::scout(workspace.to_path_buf())) {
+        Ok(policy) => policy,
+        Err(err) => {
+            return SmokeVerdict::failed(format!(
+                "the smoke workspace {} is unusable ({err})",
+                workspace.display()
+            ));
+        }
+    };
+    let engine = CodeModeEngine::new(
+        Arc::new(policy),
+        Arc::new(SmokeHostTools),
+        Arc::new(McpBridge::empty()),
+    );
+    match engine
+        .execute_code(&ExecuteCodeRequest { code }, None, CancellationToken::new())
+        .await
+    {
+        Ok(response) if response.host_calls > 0 => SmokeVerdict::Passed {
+            host_calls: response.host_calls,
+        },
+        Ok(_) => SmokeVerdict::failed(
+            "execute_code ran but never called a tools.* host tool; WorkBee bees must act \
+             through tools.* calls inside Code Mode — choose another model or re-run with \
+             --skip-smoke-test to write anyway",
+        ),
+        Err(err) => SmokeVerdict::failed(format!(
+            "execute_code failed to complete ({err}); the model's Code Mode snippet was \
+             rejected or errored in the sandbox — choose another model or re-run with \
+             --skip-smoke-test to write anyway"
+        )),
+    }
+}
+
+fn run_smoke_sync(env: &EnvOverrides, llm: &LlmSetup) -> SmokeVerdict {
+    let mut config = WorkbeeConfig::default();
+    llm.apply(&mut config);
+    let Some(endpoint) = config
+        .llm
+        .resolve(PolicyProfile::Scout, env.home_dir.as_deref())
+    else {
+        return SmokeVerdict::failed("no LLM endpoint resolved for the smoke test");
+    };
+    let client_config = LlmClientConfig::from_resolved(&endpoint);
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match crate::ops::block_on(smoke_test(&client_config, &workspace, SMOKE_TEST_TIMEOUT)) {
+        Ok(verdict) => verdict,
+        Err(err) => SmokeVerdict::failed(format!("could not run the smoke test: {err}")),
+    }
+}
+
+/// Asks on the terminal whether to write the configuration despite a failed smoke test.
+fn prompt_write_anyway() -> bool {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut output = std::io::stderr().lock();
+    let _ = write!(output, "workbee: write the configuration anyway? [y/N]: ");
+    let _ = output.flush();
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(_) => write_anyway_answer(&line),
+        Err(_) => false,
+    }
+}
+
+fn write_anyway_answer(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes")
 }
 
 /// Failure modes of `workbee init`.
@@ -616,6 +1266,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:4000/v1".to_string()),
             model: Some("fast-coder".to_string()),
             api_key_env: Some("MY_GATEWAY_KEY".to_string()),
+            ..LlmSetup::default()
         };
         let outcome =
             initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
@@ -670,6 +1321,7 @@ mod tests {
             base_url: Some("https://api.anthropic.com".to_string()),
             model: Some("claude-sonnet-4".to_string()),
             api_key_env: Some("ANTHROPIC_KEY".to_string()),
+            ..LlmSetup::default()
         };
         let outcome =
             initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
@@ -698,5 +1350,237 @@ mod tests {
                 .protocol_for(workbee_core::PolicyProfile::Editor),
             workbee_core::llm_config::LlmProtocol::AnthropicMessages
         );
+    }
+
+    /// One-shot loopback HTTP server on a thread: answers each accepted connection with
+    /// `response`, after recording the request head. Stops after `requests` connections.
+    fn serve_canned(
+        response: String,
+        requests: usize,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut seen = Vec::new();
+                let mut head_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = socket.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    if head_end.is_none()
+                        && let Some(position) = seen.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        head_end = Some(position);
+                        let head = String::from_utf8_lossy(&seen[..position]).to_string();
+                        content_length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = head_end
+                        && seen.len() >= end + 4 + content_length
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = head_end {
+                    let _ = tx.send(String::from_utf8_lossy(&seen[..end]).to_string());
+                }
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    fn http_response(content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn detection_lists_models_from_fake_ollama_and_lm_studio_endpoints() {
+        let body = r#"{"data":[{"id":"llama3.1"},{"id":"qwen2.5-coder"}]}"#;
+        let (ollama_base, _rx) = serve_canned(http_response("application/json", body), 1);
+        let (lm_base, _rx2) = serve_canned(
+            http_response("application/json", r#"{"data":[{"id":"lm-model"}]}"#),
+            1,
+        );
+        let detected = crate::ops::block_on(detect_endpoints(
+            &format!("{ollama_base}/v1"),
+            &format!("{lm_base}/v1"),
+        ))
+        .expect("runtime");
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].name, "Ollama");
+        assert!(detected[0].error.is_none(), "{:?}", detected[0].error);
+        assert_eq!(detected[0].models, ["llama3.1", "qwen2.5-coder"]);
+        assert_eq!(detected[1].models, ["lm-model"]);
+    }
+
+    // Setting the variable is unsafe under edition 2024 rules; the allow is scoped to the
+    // single test and its variable name is unique to it (removed before return).
+    #[allow(unsafe_code)]
+    #[test]
+    fn env_key_presence_never_exposes_the_value() {
+        let name = "WORKBEE_SMOKE_TEST_KEY_9F3K";
+        let secret = "sk-smoke-secret-value-9f3k";
+        // SAFETY: the variable name is unique to this test and removed before returning, so
+        // no concurrent test can observe or race on it.
+        unsafe { std::env::set_var(name, secret) };
+        let present = env_var_is_set(name);
+        let listed = present_api_key_env_vars();
+        // SAFETY: same unique name as above; restoring the unset state.
+        unsafe { std::env::remove_var(name) };
+        assert!(present);
+        assert!(!listed.join(",").contains(secret));
+
+        // The written configuration names the variable; it never carries the value.
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let env = env_for(&home);
+        let llm = LlmSetup {
+            base_url: Some("https://api.example.com/v1".to_string()),
+            model: Some("some-model".to_string()),
+            api_key_env: Some(name.to_string()),
+            ..LlmSetup::default()
+        };
+        let outcome =
+            initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
+        let raw = std::fs::read_to_string(&outcome.config_path).expect("config");
+        assert!(raw.contains(name), "config names the variable: {raw}");
+        assert!(
+            !raw.contains(secret),
+            "config must never carry the key value"
+        );
+    }
+
+    #[test]
+    fn per_role_preset_writes_valid_profile_tables() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let env = env_for(&home);
+        let llm = LlmSetup {
+            base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+            api_key_env: None,
+            preset: Some(InitPreset::PerRole),
+            profiles: ProfileModels {
+                scout: Some("cheap-explorer".to_string()),
+                editor: Some("mid-coder".to_string()),
+                verifier: Some("strict-reviewer".to_string()),
+            },
+            ..LlmSetup::default()
+        };
+        let outcome =
+            initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
+        let raw = std::fs::read_to_string(&outcome.config_path).expect("config");
+        for section in [
+            "[llm.profiles.scout]",
+            "[llm.profiles.editor]",
+            "[llm.profiles.verifier]",
+        ] {
+            assert!(raw.contains(section), "{section} in:\n{raw}");
+        }
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("config validate on reload");
+        for (profile, expected) in [
+            (PolicyProfile::Scout, "cheap-explorer"),
+            (PolicyProfile::Editor, "mid-coder"),
+            (PolicyProfile::Verifier, "strict-reviewer"),
+        ] {
+            let endpoint = loaded
+                .config
+                .llm
+                .resolve(profile, Some(&home))
+                .expect("endpoint");
+            assert_eq!(endpoint.model, expected, "{profile:?}");
+            assert_eq!(endpoint.base_url, "http://127.0.0.1:11434/v1");
+        }
+    }
+
+    fn smoke_config(base_url: &str) -> LlmClientConfig {
+        let config = LlmConfig {
+            base_url: Some(base_url.to_string()),
+            model: "smoke-model".to_string(),
+            max_retries: 0,
+            ..LlmConfig::default()
+        };
+        let endpoint = config
+            .resolve(PolicyProfile::Scout, None)
+            .expect("endpoint");
+        LlmClientConfig::from_resolved(&endpoint)
+    }
+
+    #[test]
+    fn smoke_test_fails_a_plain_text_endpoint_with_a_reason() {
+        let chunk = serde_json::json!({
+            "choices":[{"index":0,"delta":{"content":"hello, no tools here"},"finish_reason":"stop"}]
+        });
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let (base, _rx) = serve_canned(http_response("text/event-stream", &body), 1);
+        let tmp = tempdir().expect("tmp");
+        let verdict = crate::ops::block_on(smoke_test(
+            &smoke_config(&format!("{base}/v1")),
+            tmp.path(),
+            Duration::from_secs(10),
+        ))
+        .expect("runtime");
+        match verdict {
+            SmokeVerdict::Failed { reason } => {
+                assert!(reason.contains("plain text"), "{reason}");
+                assert!(reason.contains("tool calling"), "{reason}");
+                assert!(reason.contains("--skip-smoke-test"), "{reason}");
+            }
+            SmokeVerdict::Passed { host_calls } => {
+                panic!("plain text must fail the smoke test, passed with {host_calls} calls")
+            }
+        }
+    }
+
+    #[test]
+    fn smoke_test_passes_a_correct_code_mode_call() {
+        let arguments = serde_json::json!({ "code": SMOKE_CODE }).to_string();
+        let chunk = serde_json::json!({
+            "choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_code","arguments":arguments}}]},"finish_reason":"tool_calls"}]
+        });
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let (base, rx) = serve_canned(http_response("text/event-stream", &body), 1);
+        let tmp = tempdir().expect("tmp");
+        let verdict = crate::ops::block_on(smoke_test(
+            &smoke_config(&format!("{base}/v1")),
+            tmp.path(),
+            Duration::from_secs(10),
+        ))
+        .expect("runtime");
+        match verdict {
+            SmokeVerdict::Passed { host_calls } => assert!(host_calls >= 1),
+            SmokeVerdict::Failed { reason } => panic!("correct Code Mode call must pass: {reason}"),
+        }
+        let head = rx.recv().expect("captured request");
+        assert!(head.contains("/v1/chat/completions"), "{head}");
+    }
+
+    #[test]
+    fn write_anyway_only_accepts_an_explicit_yes() {
+        assert!(write_anyway_answer("y\n"));
+        assert!(write_anyway_answer("YES"));
+        assert!(!write_anyway_answer("\n"));
+        assert!(!write_anyway_answer("no"));
+        assert!(!write_anyway_answer("yep, later"));
     }
 }
