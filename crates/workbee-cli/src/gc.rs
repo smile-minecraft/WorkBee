@@ -109,7 +109,9 @@ pub fn collect_with(
     dry_run: bool,
 ) -> Result<GcSummary, GcError> {
     // `share_build_caches` only shapes the environment injected into *new* worktrees, so it has no
-    // effect on reclamation; keep the broker default.
+    // effect on reclamation; keep the broker default. Pre-warmed dependency trees
+    // (`node_modules`/`.venv` clones) live inside the worktree, so reclaiming the worktree
+    // reclaims them too — `remove_path` also drops the `<sessionId>.dep-prewarm.json` sidecar.
     let manager = WorktreeManager::new(layout, true);
     let worktrees = if dry_run {
         let plan = manager
@@ -489,6 +491,51 @@ mod tests {
             layout.telemetry_path().exists(),
             "gc must never delete the live telemetry log"
         );
+    }
+
+    #[test]
+    fn gc_reclaims_prewarmed_dep_trees_with_their_worktree() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        std::fs::create_dir_all(repo.join("node_modules/foo")).expect("mkdir node_modules");
+        std::fs::write(
+            repo.join("node_modules/foo/index.js"),
+            "module.exports = 1;\n",
+        )
+        .expect("write module");
+        std::fs::create_dir_all(repo.join(".venv/lib")).expect("mkdir .venv");
+        std::fs::write(repo.join(".venv/pyvenv.cfg"), "home = /usr/local/bin\n")
+            .expect("write pyvenv.cfg");
+
+        let layout = layout_at(tmp.path());
+        let manager =
+            WorktreeManager::with_prewarm(&layout, true, workbee_core::WorktreeConfig::default());
+        let stale = manager
+            .create(&repo, "sess_01JGCPRE", "workbee/gc-pre")
+            .expect("create stale");
+        assert!(stale.path.join("node_modules/foo/index.js").exists());
+        assert!(stale.path.join(".venv/pyvenv.cfg").exists());
+
+        let old = (Utc::now() - chrono::Duration::hours(3)).format("%Y%m%d%H%M.%S");
+        assert!(
+            Command::new("touch")
+                .arg("-t")
+                .arg(old.to_string())
+                .arg(&stale.path)
+                .status()
+                .expect("touch")
+                .success()
+        );
+
+        let summary = collect(&layout, Utc::now()).expect("gc");
+        assert_eq!(summary.worktrees_removed, 1, "{summary:?}");
+        assert!(!stale.path.join("node_modules").exists());
+        assert!(!stale.path.join(".venv").exists());
+        // The source checkout keeps its own installed trees.
+        assert!(repo.join("node_modules/foo/index.js").exists());
+        assert!(repo.join(".venv/pyvenv.cfg").exists());
     }
 
     #[test]

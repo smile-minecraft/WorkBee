@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Editor worktrees pre-warm JS/Python dependencies.** New editor worktrees clone `node_modules` and `.venv` trees (checkout root plus subdirectories up to 3 levels deep, at most 32 trees) from the source checkout as independent copy-on-write copies (`cp -c` on macOS APFS, `cp --reflink=always` on Linux), never shared symlinks, so sandboxed tests run without network access. `[worktree] prewarm_deps` (default `true`) and `dep_prewarm_fallback = "skip" | "copy"` (default `"skip"`) control this; skipped trees are recorded in the hand-off, and lockfiles changed since creation are flagged `dependencies need reinstalling`. `workbee gc` and `worktrees drop` reclaim the clones with their worktrees.
+
 ### Changed
 
 - **`workbee status` draws the swarm as a diagram.** The interactive view now opens with the WorkBee mascot (colored half-block cells) beside the version and broker state, and shows callers, work items and bees as boxes joined by arrows, laid out left to right with a queued → running → done census on top. Each bee box shows its profile, state, steps, elapsed time and session id tail; the selected box is drawn heavy and the diagram scrolls to keep it in view.

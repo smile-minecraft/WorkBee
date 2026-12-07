@@ -67,6 +67,8 @@ pub struct BrokerConfig {
     pub permissions: PermissionsConfig,
     /// Whether worktrees share one build cache.
     pub share_build_caches: bool,
+    /// Dependency pre-warming for new worktrees (`[worktree]`).
+    pub worktree: workbee_core::WorktreeConfig,
     /// Idle timeout after which the daemon exits; `None` keeps it alive forever.
     pub idle_timeout: Option<Duration>,
     /// RAM sampling cadence.
@@ -98,6 +100,7 @@ impl BrokerConfig {
             presets: PresetsConfig::default(),
             permissions: PermissionsConfig::default(),
             share_build_caches: true,
+            worktree: workbee_core::WorktreeConfig::default(),
             idle_timeout: Some(Duration::from_secs(300)),
             ram_check_interval: DEFAULT_RAM_CHECK_INTERVAL,
             worktree_gc_interval: Some(DEFAULT_WORKTREE_GC_INTERVAL),
@@ -117,6 +120,7 @@ impl BrokerConfig {
         self.presets = config.presets.clone();
         self.permissions = config.permissions.clone();
         self.share_build_caches = config.storage.share_build_caches;
+        self.worktree = config.worktree.clone();
         self.idle_timeout = match config.broker.idle_timeout_secs {
             0 => None,
             secs => Some(Duration::from_secs(secs)),
@@ -1527,7 +1531,11 @@ impl BrokerBuilder {
         let cache = self
             .cache
             .unwrap_or_else(|| Arc::new(ReadCache::new(self.config.cache_bytes)));
-        let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
+        let worktrees = WorktreeManager::with_prewarm(
+            &self.config.layout,
+            self.config.share_build_caches,
+            self.config.worktree.clone(),
+        );
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
         let daily = DailyUsage::seed_from_telemetry(&self.config.layout.telemetry_files());
