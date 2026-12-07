@@ -45,11 +45,22 @@ impl From<McpServerError> for McpError {
             | McpServerError::CeilingViolation(msg)
             | McpServerError::UnknownTool(msg) => McpError::invalid_params(msg, None),
             McpServerError::Broker(broker_err) => {
-                let message = broker_err.to_string();
                 if is_caller_fault(&broker_err) {
-                    McpError::invalid_params(message, None)
+                    McpError::invalid_params(broker_err.to_string(), None)
+                } else if matches!(broker_err, BrokerError::NotRunning) {
+                    // The broker stopped while this call was in flight: the shared daemon exits on
+                    // idle timeout or on an operator signal, and the transport then closes. Saying
+                    // so is the difference between "the swarm is gone" and an unattributed
+                    // transport failure.
+                    McpError::internal_error(
+                        format!(
+                            "WorkBee broker stopped while this call was in flight ({broker_err}); \
+                             retry to let a client start it again, or run `workbee broker start`"
+                        ),
+                        None,
+                    )
                 } else {
-                    McpError::internal_error(message, None)
+                    McpError::internal_error(broker_err.to_string(), None)
                 }
             }
             McpServerError::Core(core_err) => McpError::internal_error(core_err.to_string(), None),
@@ -87,5 +98,34 @@ fn is_caller_fault(err: &BrokerError) -> bool {
             )
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_broker_names_the_reason_in_the_tool_error() {
+        let error = McpError::from(McpServerError::Broker(BrokerError::NotRunning));
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error.message.contains("WorkBee broker stopped"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("no workbee broker"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_caller_fault_stays_an_invalid_request_instead_of_a_broker_failure() {
+        let error = McpError::from(McpServerError::Broker(BrokerError::SessionNotFound(
+            "sess_1".to_string(),
+        )));
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     }
 }

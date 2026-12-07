@@ -155,7 +155,7 @@ async fn serve() -> Result<(), DaemonError> {
         .event_sender(events)
         .build()?;
     let stop = broker.shutdown_token();
-    spawn_signal_handler(stop.clone());
+    spawn_signal_handler(stop.clone(), Arc::clone(&broker));
 
     // Serve first: `Broker::run` owns the socket bind, and the socket is what a client can
     // actually observe. The lock is taken right after the socket is live, which is also the
@@ -224,32 +224,76 @@ fn build_runner(
     }
 }
 
-fn spawn_signal_handler(stop: CancellationToken) {
+/// Stops the daemon on `SIGTERM`/`SIGINT` and survives `SIGHUP`.
+///
+/// The broker is shared by every client on a runtime directory and outlives the client that
+/// happened to spawn it, so a hangup aimed at a terminal session is not an instruction to stop
+/// serving other clients. `SIGHUP` therefore gets a no-op handler instead of the default action,
+/// which would kill the daemon and every prompt running on it. The stop signals are recorded on the
+/// broker so the shutdown line names the signal, not just the fact that it stopped.
+fn spawn_signal_handler(stop: CancellationToken, broker: Arc<Broker>) {
     #[cfg(unix)]
     {
+        use tokio::signal::unix::{SignalKind, signal};
+
         tokio::spawn(async move {
-            let mut terminate =
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(signal) => signal,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "SIGTERM handler is unavailable");
-                        let _ = tokio::signal::ctrl_c().await;
-                        stop.cancel();
-                        return;
+            let mut terminate = match signal(SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(err) => {
+                    tracing::warn!(error = %err, "SIGTERM handler is unavailable");
+                    let _ = tokio::signal::ctrl_c().await;
+                    broker.record_shutdown_signal("SIGINT");
+                    stop.cancel();
+                    return;
+                }
+            };
+            // The default action for `SIGHUP` terminates the process; the channel exists only to
+            // install a handler that ignores it.
+            let mut hangup = match signal(SignalKind::hangup()) {
+                Ok(signal) => Some(signal),
+                Err(err) => {
+                    tracing::warn!(error = %err, "SIGHUP cannot be ignored by this process");
+                    None
+                }
+            };
+            // Registering `ctrl_c` up front keeps `SIGINT` and `SIGTERM` race-free: once both streams
+            // exist, whichever arrives first is observed instead of hitting the default action.
+            let interrupt = tokio::signal::ctrl_c();
+            tokio::pin!(interrupt);
+            let shutdown_signal = loop {
+                tokio::select! {
+                    _ = &mut interrupt => break "SIGINT",
+                    _ = terminate.recv() => break "SIGTERM",
+                    () = recv_hangup(&mut hangup) => {
+                        tracing::info!(
+                            "ignoring SIGHUP: this broker serves every client and must outlive the \
+                             terminal session that launched it"
+                        );
                     }
-                };
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
+                }
+            };
+            broker.record_shutdown_signal(shutdown_signal);
+            tracing::info!(signal = shutdown_signal, "broker shutdown requested");
             stop.cancel();
         });
     }
     #[cfg(not(unix))]
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
+        broker.record_shutdown_signal("SIGINT");
         stop.cancel();
     });
+}
+
+/// Waits for the next `SIGHUP`, or forever when the handler could not be installed.
+#[cfg(unix)]
+async fn recv_hangup(hangup: &mut Option<tokio::signal::unix::Signal>) {
+    match hangup {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]

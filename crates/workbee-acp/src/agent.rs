@@ -21,10 +21,10 @@ use agent_client_protocol::{
 };
 
 use workbee_broker::protocol::{
-    Event, GetStatusParams, SessionState, SessionStatus, SpawnSessionParams, SpawnTask,
-    SubscribeEventsParams, WaitMode,
+    Event, GetStatusParams, SessionState, SessionStatus, ShutdownReason, SpawnSessionParams,
+    SpawnTask, SubscribeEventsParams, WaitMode,
 };
-use workbee_broker::{BrokerClient, BrokerLauncher};
+use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
 use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
 
 use crate::config_options::{parse_config_change, session_config_options};
@@ -572,7 +572,15 @@ async fn stream_turn(
                 }
             }
             frame = events.next_event() => {
-                match frame?.event {
+                let frame = frame.map_err(|err| match err {
+                    // The socket closed before the shutdown event arrived: the broker is still gone,
+                    // and the client must be told so with the same readable wording.
+                    BrokerError::NotRunning => {
+                        AcpError::Link(broker_stopped_message("connection closed", broker_session))
+                    }
+                    other => AcpError::Broker(other),
+                })?;
+                match frame.event {
                     Event::SessionUpdate(status) => {
                         if status.session_id != broker_session {
                             continue;
@@ -618,9 +626,9 @@ async fn stream_turn(
                         }
                     }
                     Event::BrokerShutdown(shutdown) => {
-                        return Err(AcpError::Link(format!(
-                            "broker shut down ({:?}) while the session was running",
-                            shutdown.reason
+                        return Err(AcpError::Link(broker_stopped_message(
+                            shutdown_label(shutdown.reason),
+                            broker_session,
                         )));
                     }
                 }
@@ -782,6 +790,26 @@ fn reason_label(reason: BrokerStopReason) -> &'static str {
         BrokerStopReason::ContextExhausted => "context_exhausted",
         BrokerStopReason::Failed => "failed",
     }
+}
+
+/// Operator-facing label of why the broker stopped, used in the error a live prompt receives.
+fn shutdown_label(reason: ShutdownReason) -> &'static str {
+    match reason {
+        ShutdownReason::Idle => "idle timeout",
+        ShutdownReason::Signal => "signal",
+        ShutdownReason::Error => "fatal error",
+    }
+}
+
+/// Builds the error message a live prompt receives when its broker stops.
+///
+/// It names the reason and the interrupted broker session, because the operator has to be able to
+/// tell a shared daemon exiting from an LLM provider failure without reading the daemon log.
+fn broker_stopped_message(reason: &str, broker_session: &str) -> String {
+    format!(
+        "WorkBee broker stopped ({reason}) while {broker_session} was running; the session was \
+         interrupted (start it again with `workbee broker start`)"
+    )
 }
 
 #[cfg(test)]

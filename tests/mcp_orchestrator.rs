@@ -1171,3 +1171,68 @@ async fn assert_spawn_status_and_telemetry(home: PathBuf) {
         "the whole run neither needed nor wrote anything under HOME"
     );
 }
+
+/// A call in flight when the broker stops must name the stop in the MCP error message.
+///
+/// A dead daemon looks like this on the wire: the socket accepts the connection and then closes it
+/// mid-request. The tool error has to say the broker stopped and how to bring it back, instead of
+/// leaving an orchestrator with an unattributed transport failure.
+#[tokio::test]
+async fn a_call_in_flight_when_the_broker_stops_names_the_reason() {
+    let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+    let runtime = RuntimePaths::new(tmp.path().join("run"));
+    runtime.ensure_dir().expect("runtime dir");
+    let listener = tokio::net::UnixListener::bind(runtime.socket_path()).expect("bind");
+
+    // One connection is accepted and closed without a response: the broker died under the call.
+    let peer = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let spawner = Arc::new(CountingSpawner::default());
+    let launcher = BrokerLauncher::new(runtime)
+        .with_spawner(Arc::clone(&spawner) as _)
+        .with_startup_timeout(Duration::from_millis(200));
+    let server = OrchestratorMcpServer::new(launcher, strict_config());
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve_transport(server_io).await;
+    });
+    let client = timeout(STEP, ().serve(client_io))
+        .await
+        .expect("MCP initialize must finish")
+        .expect("MCP client handshake");
+
+    let mut params = CallToolRequestParams::new("bee_broker_info".to_string());
+    params.arguments = Some(Map::new());
+    let error = timeout(STEP, client.call_tool(params))
+        .await
+        .expect("the tool call must not hang")
+        .expect_err("a broker that vanished mid-call must fail the tool call");
+    let message = match error {
+        ServiceError::McpError(error) => error.message.to_string(),
+        other => panic!("expected an MCP error, got a transport error {other}"),
+    };
+    assert!(
+        message.contains("WorkBee broker stopped"),
+        "the tool error must say the broker stopped: {message}"
+    );
+    assert!(
+        message.contains("workbee broker start"),
+        "the tool error must say how to bring it back: {message}"
+    );
+    assert_eq!(
+        spawner.calls.load(Ordering::SeqCst),
+        0,
+        "an in-flight stop must not be reported by launching another daemon first"
+    );
+
+    client.cancel().await.expect("close MCP client");
+    timeout(STEP, server_task)
+        .await
+        .expect("MCP server must stop after disconnect")
+        .expect("MCP server task");
+    let _ = timeout(STEP, peer).await;
+}
