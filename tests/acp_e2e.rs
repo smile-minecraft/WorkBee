@@ -2024,3 +2024,94 @@ async fn graceful_max_steps_can_be_turned_off_for_strict_workflows() {
 
     harness.stop().await;
 }
+
+/// A broker that stops mid-turn must name the reason in the JSON-RPC `message`, not only in `data`.
+///
+/// A harness that renders just `message` showed every broker stop as a bare "Internal error", which
+/// made a shared daemon exiting look like an LLM provider fault. This asserts the error the client
+/// actually receives: internal error code, a message naming the stop and the reason, and the broker
+/// session that was interrupted.
+#[tokio::test]
+async fn a_broker_that_stops_mid_turn_names_the_reason_in_the_error_message() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let settles = Arc::clone(&sink);
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let broker = Arc::clone(
+        harness
+            .handle
+            .broker
+            .lock()
+            .expect("broker lock")
+            .as_ref()
+            .expect("the harness must own a live broker"),
+    );
+    let cwd = canonical_cwd;
+    let error = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            // `HOLD` blocks until cancelled, so the turn is streaming when the broker goes away.
+            let pending = cx.send_request(text_prompt(&session.session_id, HOLD));
+            runner.wait_started().await;
+            // Wait for the first streamed update: the turn is subscribed to broker events by then,
+            // so the shutdown lands while the prompt is streaming rather than before it.
+            settles.wait_first().await;
+            // The shared daemon exits under the running turn, exactly like an operator stop or an
+            // idle timeout that raced a client.
+            broker.shutdown();
+            let failed = pending
+                .block_task()
+                .await
+                .expect_err("a turn whose broker stopped must fail");
+            Ok::<_, acp::Error>(failed)
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    let _ = timeout(STEP, agent_task).await;
+
+    assert_eq!(
+        error.code,
+        ErrorCode::INTERNAL_ERROR,
+        "the stop must keep the internal error code: {error:?}"
+    );
+    assert!(
+        error.message.contains("WorkBee broker stopped"),
+        "the message itself must say the broker stopped: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("signal"),
+        "the message must carry the stop reason: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("sess_"),
+        "the message must name the interrupted broker session: {}",
+        error.message
+    );
+
+    harness.stop().await;
+}

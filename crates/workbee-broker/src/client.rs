@@ -79,17 +79,26 @@ impl Default for ProcessSpawner {
 
 impl BrokerSpawner for ProcessSpawner {
     fn spawn(&self, runtime: &RuntimePaths) -> Result<(), BrokerError> {
-        let child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(&self.args)
             .env(ENV_WORKBEE_RUNTIME_DIR, runtime.dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|source| {
-                BrokerError::SpawnFailed(format!("{}: {source}", self.program.display()))
-            })?;
-        // Dropping `Child` detaches it: the daemon owns its own lifetime and exits on idle.
+            .stderr(Stdio::null());
+        // The broker outlives the client that happened to start it. A harness that spawns the ACP
+        // shim detached (PGID = PID) tears its scope down with `kill(-pgid, SIGTERM)`, so a broker
+        // left in the client's process group dies with an unrelated client's session and every
+        // other client on the same broker fails. `process_group(0)` starts the daemon in its own
+        // process group, which keeps that signal group-scoped to the client alone.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let child = command.spawn().map_err(|source| {
+            BrokerError::SpawnFailed(format!("{}: {source}", self.program.display()))
+        })?;
+        // Dropping `Child` does not detach anything: the daemon owns its own lifetime (it exits on
+        // idle or on an explicit shutdown), and this handle is dropped only so the launcher never
+        // blocks on a process that is supposed to outlive it.
         drop(child);
         Ok(())
     }
@@ -320,14 +329,8 @@ impl BrokerClient {
 
         {
             let mut writer = self.writer.lock().await;
-            writer
-                .write_all(&frame)
-                .await
-                .map_err(|source| BrokerError::io("<broker socket>", source))?;
-            writer
-                .flush()
-                .await
-                .map_err(|source| BrokerError::io("<broker socket>", source))?;
+            writer.write_all(&frame).await.map_err(broker_gone)?;
+            writer.flush().await.map_err(broker_gone)?;
         }
 
         rx.await.map_err(|_| BrokerError::NotRunning)
@@ -399,6 +402,22 @@ impl Drop for BrokerClient {
     fn drop(&mut self) {
         // Without this the reader task would keep the socket half alive after the client is gone.
         self.reader.abort();
+    }
+}
+
+/// Maps a write failure on an established connection to "the broker is gone".
+///
+/// A daemon that exited mid-request leaves a half-closed socket: the write then fails with `EPIPE`
+/// or `ECONNRESET`, which is not a filesystem fault and must not be reported as `I/O error at
+/// <broker socket>`. Clients report this as [`BrokerError::NotRunning`] so every face (ACP, MCP,
+/// CLI) can say the broker stopped instead of surfacing an opaque transport error.
+fn broker_gone(source: std::io::Error) -> BrokerError {
+    match source.kind() {
+        std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::NotConnected => BrokerError::NotRunning,
+        _ => BrokerError::io("<broker socket>", source),
     }
 }
 
