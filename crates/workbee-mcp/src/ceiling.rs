@@ -193,6 +193,7 @@ pub fn validate_and_clamp_spawn_task(
         max_context_tokens: Some(max_context_tokens),
         branch_name,
         tags: input.tags,
+        batch_id: input.batch_id,
         caller: None,
         system_prompt_append: None,
         additional_directories: Vec::new(),
@@ -279,9 +280,19 @@ pub fn validate_and_clamp_status(
 
 /// Validates `bee_cancel` parameters.
 pub fn validate_cancel(input: BeeCancelInput) -> Result<CancelSessionParams, McpServerError> {
+    if input.session_ids.is_empty() && input.batch_ids.is_empty() {
+        return Err(McpServerError::InvalidInput(
+            "bee_cancel needs at least one sessionId or batchId".to_string(),
+        ));
+    }
     validate_session_ids(&input.session_ids)?;
+    for batch_id in &input.batch_ids {
+        workbee_core::validate_batch_id(batch_id)
+            .map_err(|err| McpServerError::InvalidInput(err.to_string()))?;
+    }
     Ok(CancelSessionParams {
         session_ids: input.session_ids,
+        batch_ids: input.batch_ids,
         cleanup_worktrees: input.cleanup_worktrees,
     })
 }

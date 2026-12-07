@@ -19,6 +19,7 @@ use workbee_core::{
 };
 
 use crate::cache::ReadCache;
+use crate::cost::{Admission, CostCaps, CostLedger};
 use crate::error::BrokerError;
 use crate::protocol::{
     self, BrokerInfoResult, BrokerShutdown, CacheStatus, CancelSessionParams, CancelSessionResult,
@@ -217,106 +218,7 @@ pub struct Broker {
     shutdown: CancellationToken,
     started_at: chrono::DateTime<Utc>,
     last_activity: Mutex<Instant>,
-    daily: Mutex<DailyUsage>,
-}
-
-/// Tokens spent by finished sessions on one UTC day.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DailyUsage {
-    day: chrono::NaiveDate,
-    used: u64,
-    /// Sessions that finished today, for the per-bee estimate.
-    finished: u64,
-}
-
-/// Outcome of [`DailyUsage::admit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Admission {
-    Admit,
-    Refuse { used: u64, reserved: u64 },
-}
-
-impl DailyUsage {
-    fn today() -> Self {
-        Self {
-            day: Utc::now().date_naive(),
-            used: 0,
-            finished: 0,
-        }
-    }
-
-    /// Rolls over to a fresh counter when the UTC date changed.
-    fn current(&mut self) -> u64 {
-        let today = Utc::now().date_naive();
-        if self.day != today {
-            *self = Self {
-                day: today,
-                used: 0,
-                finished: 0,
-            };
-        }
-        self.used
-    }
-
-    /// Adds one finished session's tokens.
-    fn record(&mut self, tokens: u64) {
-        self.current();
-        self.used = self.used.saturating_add(tokens);
-        self.finished = self.finished.saturating_add(1);
-    }
-
-    /// Decides whether one more bee fits in `budget` while `running` bees are still spending.
-    ///
-    /// Tokens are only known once a bee finishes, so each running bee and the new one are charged
-    /// the average of today's finished bees. Before any bee finished the estimate is zero, so the
-    /// first wave is admitted on the finished total alone; the budget is a ceiling on admission,
-    /// not a kill switch for bees already running.
-    fn admit(&mut self, budget: u64, running: usize) -> Admission {
-        let used = self.current();
-        let average = self.used.checked_div(self.finished).unwrap_or(0);
-        let reserved = average.saturating_mul(running as u64 + 1);
-        if used >= budget || used.saturating_add(reserved) > budget {
-            Admission::Refuse { used, reserved }
-        } else {
-            Admission::Admit
-        }
-    }
-
-    /// Seeds today's counter from `telemetry.jsonl` and its rotated backups, so a restarted daemon
-    /// keeps enforcing the budget. Unreadable files and malformed lines are skipped; they only make
-    /// the seed smaller.
-    fn seed_from_telemetry(files: &[std::path::PathBuf]) -> Self {
-        use std::io::BufRead;
-
-        let mut usage = Self::today();
-        let today = usage.day.to_string();
-        for path in files {
-            let Ok(file) = std::fs::File::open(path) else {
-                continue;
-            };
-            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                let ended_today = value
-                    .get("endedAt")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|ended| ended.starts_with(&today));
-                if !ended_today {
-                    continue;
-                }
-                let tokens = value.get("tokens");
-                let field = |name: &str| {
-                    tokens
-                        .and_then(|tokens| tokens.get(name))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                };
-                usage.record(field("input") + field("output"));
-            }
-        }
-        usage
-    }
+    cost: Arc<CostLedger>,
 }
 
 impl Broker {
@@ -736,7 +638,7 @@ impl Broker {
                 .values()
                 .filter(|entry| !entry.record.is_finished())
                 .count();
-            if let Admission::Refuse { used, reserved } = self.daily_usage().admit(budget, running)
+            if let Admission::Refuse { used, reserved } = self.cost().admit(budget, running)
             {
                 return Err(BrokerError::BudgetExhausted {
                     used,
@@ -747,6 +649,14 @@ impl Broker {
             }
         }
         let session_id = workbee_core::generate_session_id();
+        let batch_id = match task.batch_id.as_deref().map(str::trim) {
+            None | Some("") => workbee_core::generate_batch_id(),
+            Some(batch_id) => {
+                workbee_core::validate_batch_id(batch_id)
+                    .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+                batch_id.to_string()
+            }
+        };
 
         let mut scope_paths = task.scope_paths.clone();
         let mut external_branch: Option<String> = None;
@@ -881,6 +791,7 @@ impl Broker {
         record.cancel = cancel.clone();
         record.meter = Arc::clone(&meter);
         record.caller = task.caller.clone();
+        record.batch_id = Some(batch_id.clone());
         record.prompt_preview = crate::session::prompt_preview(&task.prompt, 120);
         record.model = task
             .model
@@ -922,6 +833,8 @@ impl Broker {
                 .or(external_base),
             system_prompt_append: task.system_prompt_append.clone(),
             additional_directories: task.additional_directories.clone(),
+            batch_id: Some(batch_id.clone()),
+            cost: Arc::clone(&self.cost),
             cancel: cancel.clone(),
         };
 
@@ -956,6 +869,7 @@ impl Broker {
         Ok(SpawnSessionResult {
             session_id,
             work_id: task.work_id,
+            batch_id: Some(batch_id),
             worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
             branch_name: bound_branch,
             state,
@@ -1050,7 +964,11 @@ impl Broker {
             }
             entry.record.finish(outcome);
             let tokens = entry.record.tokens;
-            self.daily_usage().record(tokens.input + tokens.output);
+            self.cost.settle(
+                session_id,
+                tokens.input.saturating_add(tokens.output),
+                entry.record.meter.cost_usd(),
+            );
             let worktree = if entry.keep_worktree {
                 None
             } else {
@@ -1105,10 +1023,8 @@ impl Broker {
         })
     }
 
-    fn daily_usage(&self) -> MutexGuard<'_, DailyUsage> {
-        self.daily
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn cost(&self) -> &CostLedger {
+        &self.cost
     }
 
     /// Every retained session in admission order, optionally without finished ones.
@@ -1348,10 +1264,13 @@ impl Broker {
             llm: self.config.llm.clone(),
             log_file: self.config.log_file.clone(),
             daily_tokens: DailyTokens {
-                used: self.daily_usage().current(),
+                used: self.cost.daily_tokens(),
                 budget: self.config.limits.daily_token_budget,
+                usd_used: self.cost.daily_usd(),
+                usd_budget: self.config.limits.daily_usd_budget,
             },
             aimd_buckets: self.scheduler.aimd_status(),
+            batches: self.cost.batch_status(),
         }
     }
 
@@ -1532,7 +1451,11 @@ impl BrokerBuilder {
         let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
-        let daily = DailyUsage::seed_from_telemetry(&self.config.layout.telemetry_files());
+        let cost = Arc::new(CostLedger::seed_from_telemetry(
+            &self.config.layout.telemetry_files(),
+            CostCaps::from_limits(&self.config.limits),
+            self.config.limits.daily_token_budget,
+        ));
 
         let broker = Arc::new(Broker {
             config: self.config,
@@ -1547,7 +1470,7 @@ impl BrokerBuilder {
             shutdown: CancellationToken::new(),
             started_at: Utc::now(),
             last_activity: Mutex::new(Instant::now()),
-            daily: Mutex::new(daily),
+            cost,
         });
         Ok(broker)
     }
@@ -1725,6 +1648,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: workbee_core::Tags::new(),
+            batch_id: None,
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),
@@ -1860,6 +1784,7 @@ mod tests {
             .cancel_session(CancelSessionParams {
                 session_ids: vec![held.session_id.clone()],
                 cleanup_worktrees: false,
+                batch_ids: Vec::new(),
             })
             .await
             .expect("cancel held session");
@@ -1896,6 +1821,7 @@ mod tests {
                 test.client.cancel_session(CancelSessionParams {
                     session_ids: vec![held.session_id.clone()],
                     cleanup_worktrees: false,
+                    batch_ids: Vec::new(),
                 }),
             )
             .await
@@ -1975,6 +1901,7 @@ mod tests {
             .cancel_session(CancelSessionParams {
                 session_ids: vec![session.session_id.clone()],
                 cleanup_worktrees: true,
+                batch_ids: Vec::new(),
             })
             .await
             .expect("cancel with cleanup");

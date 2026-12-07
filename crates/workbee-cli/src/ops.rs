@@ -411,6 +411,7 @@ pub fn run(options: RunOptions) -> ExitCode {
         max_context_tokens: None,
         branch_name: None,
         tags: workbee_core::Tags::new(),
+        batch_id: None,
         caller: Some(local_caller(
             CallerKind::Cli,
             Some("workbee run".to_string()),
@@ -494,6 +495,7 @@ async fn run_async(
                 let cancel = control.cancel_session(CancelSessionParams {
                     session_ids: vec![session_id.clone()],
                     cleanup_worktrees: false,
+                    batch_ids: Vec::new(),
                 });
                 tokio::select! {
                     acked = tokio::time::timeout(CANCEL_ACK_TIMEOUT, cancel) => match acked {

@@ -125,6 +125,7 @@ impl OrchestratorMcpServer {
                     work_id: receipt.work_id,
                     project_id,
                     tags,
+                    batch_id: receipt.batch_id,
                     worktree_path: receipt.worktree_path,
                     branch_name: receipt.branch_name,
                     state: receipt.state,
@@ -173,6 +174,7 @@ impl OrchestratorMcpServer {
                         work_id: receipt.work_id,
                         project_id,
                         tags,
+                        batch_id: receipt.batch_id,
                         worktree_path: receipt.worktree_path,
                         branch_name: receipt.branch_name,
                         state: receipt.state,
@@ -297,6 +299,7 @@ async fn rollback_spawned(client: &mut BrokerClient, admitted: &[BeeSpawnItem]) 
             .iter()
             .map(|item| item.session_id.clone())
             .collect(),
+        batch_ids: Vec::new(),
         cleanup_worktrees: true,
     };
     if let Err(err) = client.cancel_session(params).await {

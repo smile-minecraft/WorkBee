@@ -27,6 +27,29 @@ pub fn generate_session_id() -> String {
     format!("sess_{}", Ulid::generate())
 }
 
+/// Generates a batch id in `batch_<ULID>` format, grouping related sessions.
+pub fn generate_batch_id() -> String {
+    format!("batch_{}", Ulid::generate())
+}
+
+/// Validates a caller-supplied batch id.
+///
+/// Batch ids end up in status output, JSON and logs, so they are restricted to the same opaque
+/// alphabet as tags: `[A-Za-z0-9_.:-]`, 1 to 64 characters.
+pub fn validate_batch_id(batch_id: &str) -> Result<(), CoreError> {
+    let valid_len = (1..=64).contains(&batch_id.len());
+    let valid_chars = batch_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'));
+    if valid_len && valid_chars {
+        Ok(())
+    } else {
+        Err(CoreError::Config(format!(
+            "batchId '{batch_id}' must be 1-64 characters of [A-Za-z0-9_.:-]"
+        )))
+    }
+}
+
 /// Validates that `run_id` conforms to `wb_<ULID>` (26-character Crockford Base32 ULID).
 pub fn is_valid_run_id(run_id: &str) -> bool {
     let Some(rest) = run_id.strip_prefix("wb_") else {

@@ -176,6 +176,114 @@ pub struct LlmPricing {
     pub cache_write_per_mtok: Option<f64>,
 }
 
+/// Date the built-in price table was last checked against published rates.
+pub const BUILTIN_PRICING_AS_OF: &str = "2025-08-01";
+
+/// One row of the built-in, dated model price table.
+struct BuiltinPrice {
+    model: &'static str,
+    input_per_mtok: f64,
+    output_per_mtok: f64,
+    cache_read_per_mtok: Option<f64>,
+    cache_write_per_mtok: Option<f64>,
+}
+
+/// Prices of well-known models, in USD per million tokens.
+///
+/// This table is an approximation that ages: it exists so a broker with no `[llm.pricing]`
+/// still knows roughly what a turn costs, and every entry can be overridden by configuration.
+/// Unknown models get no price at all, which leaves USD budgets unevaluated for them.
+const BUILTIN_PRICES: &[BuiltinPrice] = &[
+    BuiltinPrice {
+        model: "claude-opus-4-1",
+        input_per_mtok: 15.0,
+        output_per_mtok: 75.0,
+        cache_read_per_mtok: Some(1.5),
+        cache_write_per_mtok: Some(18.75),
+    },
+    BuiltinPrice {
+        model: "claude-opus-4",
+        input_per_mtok: 15.0,
+        output_per_mtok: 75.0,
+        cache_read_per_mtok: Some(1.5),
+        cache_write_per_mtok: Some(18.75),
+    },
+    BuiltinPrice {
+        model: "claude-sonnet-4-5",
+        input_per_mtok: 3.0,
+        output_per_mtok: 15.0,
+        cache_read_per_mtok: Some(0.3),
+        cache_write_per_mtok: Some(3.75),
+    },
+    BuiltinPrice {
+        model: "claude-sonnet-4",
+        input_per_mtok: 3.0,
+        output_per_mtok: 15.0,
+        cache_read_per_mtok: Some(0.3),
+        cache_write_per_mtok: Some(3.75),
+    },
+    BuiltinPrice {
+        model: "claude-haiku-4-5",
+        input_per_mtok: 1.0,
+        output_per_mtok: 5.0,
+        cache_read_per_mtok: Some(0.1),
+        cache_write_per_mtok: Some(1.25),
+    },
+    BuiltinPrice {
+        model: "gpt-5",
+        input_per_mtok: 1.25,
+        output_per_mtok: 10.0,
+        cache_read_per_mtok: Some(0.125),
+        cache_write_per_mtok: None,
+    },
+    BuiltinPrice {
+        model: "gpt-5-mini",
+        input_per_mtok: 0.25,
+        output_per_mtok: 2.0,
+        cache_read_per_mtok: Some(0.025),
+        cache_write_per_mtok: None,
+    },
+    BuiltinPrice {
+        model: "gpt-5-nano",
+        input_per_mtok: 0.05,
+        output_per_mtok: 0.4,
+        cache_read_per_mtok: Some(0.005),
+        cache_write_per_mtok: None,
+    },
+    BuiltinPrice {
+        model: "gemini-2.5-pro",
+        input_per_mtok: 1.25,
+        output_per_mtok: 10.0,
+        cache_read_per_mtok: Some(0.31),
+        cache_write_per_mtok: None,
+    },
+    BuiltinPrice {
+        model: "gemini-2.5-flash",
+        input_per_mtok: 0.3,
+        output_per_mtok: 2.5,
+        cache_read_per_mtok: Some(0.075),
+        cache_write_per_mtok: None,
+    },
+];
+
+/// Built-in, dated price for `model`, or `None` when the table has no entry.
+///
+/// The model id is matched case-insensitively, first exactly and then after the last `/`, so
+/// `anthropic/claude-sonnet-4-5` and `claude-sonnet-4-5` resolve to the same row.
+pub fn builtin_pricing(model: &str) -> Option<LlmPricing> {
+    let model = model.trim().to_ascii_lowercase();
+    let short = model.rsplit('/').next().unwrap_or(&model);
+    BUILTIN_PRICES
+        .iter()
+        .find(|entry| entry.model == model || entry.model == short)
+        .map(|entry| LlmPricing {
+            input_per_mtok: entry.input_per_mtok,
+            output_per_mtok: entry.output_per_mtok,
+            cache_read_per_mtok: entry.cache_read_per_mtok,
+            cache_write_per_mtok: entry.cache_write_per_mtok,
+        })
+}
+
 impl LlmPricing {
     /// Estimated USD cost of one usage record.
     ///
@@ -278,6 +386,10 @@ pub struct LlmConfig {
     pub retry_backoff_ms: u64,
     /// Optional prices used for cost estimates in `workbee usage` and `workbee status`.
     pub pricing: Option<LlmPricing>,
+    /// Whether a model missing from `[llm.pricing]` falls back to the built-in dated table
+    /// ([`builtin_pricing`]). Defaults to `true`; set it to `false` to require explicit prices.
+    #[serde(default = "default_builtin_pricing")]
+    pub builtin_pricing: bool,
     /// `reasoning_effort` hint for OpenAI Chat (`reasoning_effort`) and Responses
     /// (`reasoning.effort`): `none`, `minimal`, `low`, `medium`, or `high`.
     pub reasoning_effort: Option<String>,
@@ -300,6 +412,10 @@ pub struct LlmConfig {
     pub profiles: LlmProfiles,
 }
 
+fn default_builtin_pricing() -> bool {
+    true
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -316,6 +432,7 @@ impl Default for LlmConfig {
             max_retries: 2,
             retry_backoff_ms: 500,
             pricing: None,
+            builtin_pricing: true,
             reasoning_effort: None,
             thinking_budget_tokens: None,
             anthropic_version: None,
@@ -415,6 +532,10 @@ impl LlmConfig {
             .unwrap_or_else(|| ApiKeySource::Env {
                 name: ENV_WORKBEE_LLM_API_KEY.to_string(),
             });
+        let pricing = over
+            .and_then(|o| o.pricing)
+            .or(self.pricing)
+            .or_else(|| self.builtin_pricing.then(|| builtin_pricing(&model)).flatten());
         Some(ResolvedLlmEndpoint {
             protocol: self.protocol_for(profile),
             base_url,
@@ -426,7 +547,7 @@ impl LlmConfig {
             stream_idle_timeout_secs: self.stream_idle_timeout_secs.max(1),
             max_retries: self.max_retries,
             retry_backoff_ms: self.retry_backoff_ms,
-            pricing: over.and_then(|o| o.pricing).or(self.pricing),
+            pricing,
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_budget_tokens: self.thinking_budget_tokens,
             anthropic_version: self

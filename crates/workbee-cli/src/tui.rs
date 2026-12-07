@@ -243,6 +243,7 @@ impl App {
             .block_on(client.cancel_session(CancelSessionParams {
                 session_ids: vec![session_id.clone()],
                 cleanup_worktrees: false,
+                batch_ids: Vec::new(),
             }));
         match result {
             Ok(_) => self.flash(format!("cancel requested for {session_id}")),

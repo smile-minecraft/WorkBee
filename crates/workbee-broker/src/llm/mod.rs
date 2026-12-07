@@ -44,7 +44,7 @@ pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Fail-closed client configuration. The key itself is never part of this struct.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlmClientConfig {
     /// Wire protocol this endpoint speaks.
     pub protocol: LlmProtocol,
@@ -82,6 +82,8 @@ pub struct LlmClientConfig {
     pub prompt_cache_key_mode: PromptCacheKeyMode,
     /// Which explicit prompt-cache breakpoints the transport attaches.
     pub cache_control_mode: CacheControlMode,
+    /// Resolved price of this endpoint, used to account the cost of every turn in real time.
+    pub pricing: Option<workbee_core::llm_config::LlmPricing>,
 }
 
 impl Default for LlmClientConfig {
@@ -107,6 +109,7 @@ impl Default for LlmClientConfig {
             prompt_cache_retention: None,
             prompt_cache_key_mode: PromptCacheKeyMode::default(),
             cache_control_mode: CacheControlMode::default(),
+            pricing: None,
         }
     }
 }
@@ -142,6 +145,7 @@ impl LlmClientConfig {
             prompt_cache_retention: endpoint.prompt_cache_retention.clone(),
             prompt_cache_key_mode: endpoint.prompt_cache_key_mode,
             cache_control_mode: endpoint.cache_control_mode,
+            pricing: endpoint.pricing,
         }
     }
 
