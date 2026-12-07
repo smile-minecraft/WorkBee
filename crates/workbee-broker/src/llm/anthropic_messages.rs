@@ -8,7 +8,8 @@
 //!
 //! This transport keeps the three breakpoints WorkBee benefits from: the system prefix, the last
 //! tool definition, and the turn before the newest one — the boundary that stops moving as the
-//! conversation grows.
+//! conversation grows. `[llm].cache_control_mode = "off"` removes all three; the default `"auto"`
+//! and `"anthropic_ephemeral"` both keep them.
 
 use serde_json::{Value, json};
 
@@ -97,7 +98,8 @@ pub(crate) fn prepare(
 
     // The turn before the newest one is the last stable prefix: everything before it is identical
     // to the previous request, so it earns the third breakpoint.
-    if turns.len() >= 2 {
+    let cache_control = config.cache_control_mode.injects_breakpoints();
+    if cache_control && turns.len() >= 2 {
         let index = turns.len() - 2;
         if let Some(block) = turns[index].blocks.last_mut()
             && block.get("cache_control").is_none()
@@ -112,7 +114,9 @@ pub(crate) fn prepare(
     body.insert("stream".to_string(), Value::Bool(true));
     if !system.is_empty() {
         let mut block = text_block(&system);
-        block["cache_control"] = ephemeral_cache();
+        if cache_control {
+            block["cache_control"] = ephemeral_cache();
+        }
         body.insert("system".to_string(), Value::Array(vec![block]));
     }
     body.insert(
@@ -137,7 +141,7 @@ pub(crate) fn prepare(
                     if let Some(parameters) = object.remove("parameters") {
                         object.insert("input_schema".to_string(), parameters);
                     }
-                    if index == last {
+                    if cache_control && index == last {
                         object.insert("cache_control".to_string(), ephemeral_cache());
                     }
                 }

@@ -1899,9 +1899,12 @@ async fn prompt_directives_set_tracking_narrow_scope_and_never_reach_the_model()
     assert_eq!(ignored, ["maxSteps", "timeoutSecs"]);
 
     // Tracking persists; the per-turn scope narrowing and skills do not. The follow-up replays
-    // the first turn (`[acp] carry_turns`) without its directive.
+    // the first turn (`[acp] carry_turns`) without its directive, and the new request comes last
+    // so the carried history stays a stable prefix for the provider cache.
     assert!(
-        turn2.prompt.starts_with("Now add a test.\n\n---\n"),
+        turn2
+            .prompt
+            .ends_with("---\nCurrent request:\nNow add a test."),
         "{}",
         turn2.prompt
     );

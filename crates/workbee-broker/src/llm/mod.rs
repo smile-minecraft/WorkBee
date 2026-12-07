@@ -32,7 +32,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use workbee_core::{ApiKeySource, ResolvedLlmEndpoint};
 
-pub use workbee_core::llm_config::LlmProtocol;
+pub use workbee_core::llm_config::{CacheControlMode, LlmProtocol, PromptCacheKeyMode};
 pub use workbee_core::{DEFAULT_LLM_MODEL, ENV_WORKBEE_LLM_API_KEY as WORKBEE_LLM_API_KEY_ENV};
 
 /// Base URL used by [`LlmClientConfig::default`] (a local OpenAI-compatible endpoint).
@@ -76,6 +76,10 @@ pub struct LlmClientConfig {
     pub prompt_cache_key: Option<String>,
     /// `prompt_cache_retention` (`in_memory` or `24h`) for OpenAI-style endpoints.
     pub prompt_cache_retention: Option<String>,
+    /// Whether [`Self::prompt_cache_key`] is derived from the frozen prefix when it is unset.
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
+    /// Which explicit prompt-cache breakpoints the transport attaches.
+    pub cache_control_mode: CacheControlMode,
 }
 
 impl Default for LlmClientConfig {
@@ -99,6 +103,8 @@ impl Default for LlmClientConfig {
             anthropic_beta: None,
             prompt_cache_key: None,
             prompt_cache_retention: None,
+            prompt_cache_key_mode: PromptCacheKeyMode::default(),
+            cache_control_mode: CacheControlMode::default(),
         }
     }
 }
@@ -132,6 +138,8 @@ impl LlmClientConfig {
             anthropic_beta: endpoint.anthropic_beta.clone(),
             prompt_cache_key: endpoint.prompt_cache_key.clone(),
             prompt_cache_retention: endpoint.prompt_cache_retention.clone(),
+            prompt_cache_key_mode: endpoint.prompt_cache_key_mode,
+            cache_control_mode: endpoint.cache_control_mode,
         }
     }
 

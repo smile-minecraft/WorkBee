@@ -8,7 +8,8 @@
 //! - Explicit skills (at most 2) are loaded from `skill_dirs` for the dynamic tail only.
 //! - Frozen prefix contains Block 1 (System Prompt), Block 2 (fixed 2-tool schema serialized via
 //!   `BTreeMap`), and Block 3 (`.workbee/RULES.md` + shared repo structure summary), strictly free
-//!   of timestamps, `sessionId`, or worktree paths.
+//!   of timestamps, `sessionId`, worktree paths, or the checked-out commit. The commit (`head_sha`)
+//!   travels in the dynamic task tail so the prefix survives every commit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,69 @@ pub fn truncate_to_tokens(text: &str, max_tokens: usize) -> (String, bool) {
 /// Formats a raw `blake3::Hash` into the canonical `blake3:<64-char-lowercase-hex>` string.
 pub fn format_blake3_hash(bytes: &[u8]) -> String {
     format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
+/// Returns `major.minor` of a semantic version, dropping the patch level.
+///
+/// The frozen prefix names the agent generation only: a patch release keeps every bee's prompt
+/// bytes identical, so a provider prompt cache survives the upgrade.
+pub fn workbee_major_minor(version: &str) -> String {
+    let mut parts = version.trim().split('.');
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) => format!("{major}.{minor}"),
+        (Some(major), None) => major.to_string(),
+        _ => version.trim().to_string(),
+    }
+}
+
+/// Builds Block 3's repository summary, which must stay identical across commits.
+///
+/// The checked-out commit is deliberately absent: it belongs to the dynamic task tail, because
+/// every commit would otherwise change the frozen prefix and evict the provider's prompt cache for
+/// the whole swarm. `repo_name` identifies the checkout in multi-repo fleets; the major/minor
+/// version identifies the prompt generation.
+pub fn frozen_repo_summary(repo_name: &str, package_version: &str) -> String {
+    format!(
+        "repo_name={}\nworkbee_version={}",
+        repo_name.trim(),
+        workbee_major_minor(package_version)
+    )
+}
+
+/// Serializes the exact request-prefix bytes a [`PrefixHashGuard`] fingerprints.
+///
+/// `first_message` is the frozen system turn as the transport encodes it and `tools` is the frozen
+/// tool schema handed to the transport, so the guard hashes the bytes that are actually sent
+/// instead of a parallel copy of the prompt that could drift unnoticed.
+pub fn prefix_wire_bytes<M: Serialize>(
+    first_message: &M,
+    tools: &[Value],
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = serde_json::to_vec(first_message)?;
+    out.push(b'\n');
+    out.extend_from_slice(&serde_json::to_vec(tools)?);
+    Ok(out)
+}
+
+/// Serializes the wire prefix a [`FrozenPrefix`] produces.
+///
+/// The first message is the system turn exactly as `ChatMessage::System` serializes it, which is
+/// the only message a frozen prefix contributes, followed by the fixed tool schema. Callers that
+/// fingerprint a live message list use [`prefix_wire_bytes`] on the real message instead.
+pub fn frozen_prefix_wire_bytes(prefix: &FrozenPrefix) -> Vec<u8> {
+    /// Mirrors `ChatMessage::System`'s serialized shape field for field.
+    #[derive(Serialize)]
+    struct SystemMessage<'a> {
+        role: &'static str,
+        content: &'a str,
+    }
+    let system = prefix.render_system_message();
+    let first_message = SystemMessage {
+        role: "system",
+        content: &system,
+    };
+    let tools = serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json).unwrap_or_default();
+    prefix_wire_bytes(&first_message, &tools).unwrap_or_else(|_| prefix.canonical_bytes())
 }
 
 /// Recursively converts any `serde_json::Value` into a deterministic canonical JSON string
@@ -460,6 +524,11 @@ pub struct DynamicTaskPrompt {
     /// Optional per-session system instructions supplied by an ACP client (e.g. `systemPrompt`),
     /// placed in the dynamic tail so the shared KV-cache prefix stays frozen.
     pub extra_instructions: Option<String>,
+    /// Commit the session started from, rendered last in this dynamic tail.
+    ///
+    /// It moves here precisely because it changes on every commit: the frozen prefix must stay
+    /// byte-identical across commits, so the snapshot belongs to the per-session tail.
+    pub head_sha: Option<String>,
     pub objective: String,
     pub acceptance: Vec<String>,
 }
@@ -502,6 +571,14 @@ impl DynamicTaskPrompt {
                 buf.push_str(&format!("- {item}\n"));
             }
         }
+        if let Some(head_sha) = self
+            .head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            buf.push_str(&format!("\n[REPO_HEAD]\nhead_sha: {head_sha}\n"));
+        }
         buf
     }
 }
@@ -520,6 +597,11 @@ pub enum PrefixCheckResult {
 }
 
 /// Detects silent KV-cache prefix drift across turns in a session.
+///
+/// The baseline is the serialized first chat message plus the frozen tool schema — the bytes the
+/// transport actually sends — so any accidental mutation of the shared prefix (a rewritten system
+/// message, a swapped tool schema) shows up as real drift instead of comparing a value with
+/// itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixHashGuard {
     expected_hash: String,
@@ -527,10 +609,15 @@ pub struct PrefixHashGuard {
 }
 
 impl PrefixHashGuard {
-    /// Initializes the guard from the initial [`FrozenPrefix`].
+    /// Initializes the guard from the wire bytes a [`FrozenPrefix`] produces.
     pub fn new(prefix: &FrozenPrefix) -> Self {
+        Self::from_wire_bytes(frozen_prefix_wire_bytes(prefix))
+    }
+
+    /// Initializes the guard from the exact request-prefix bytes built with [`prefix_wire_bytes`].
+    pub fn from_wire_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            expected_hash: format_blake3_hash(&prefix.canonical_bytes()),
+            expected_hash: format_blake3_hash(&bytes),
             drift_count: 0,
         }
     }
@@ -545,9 +632,9 @@ impl PrefixHashGuard {
         self.drift_count
     }
 
-    /// Verifies `prefix` against the baseline hash, incrementing `drift_count` on mismatch.
+    /// Verifies that `prefix` still serializes to the baseline bytes.
     pub fn check(&mut self, prefix: &FrozenPrefix) -> PrefixCheckResult {
-        self.check_bytes(&prefix.canonical_bytes())
+        self.check_bytes(&frozen_prefix_wire_bytes(prefix))
     }
 
     /// Verifies raw frozen prefix bytes against the baseline hash.
@@ -650,6 +737,7 @@ mod tests {
                 worktree_path: PathBuf::from(format!("/tmp/wt-{i}")),
                 skills,
                 extra_instructions: None,
+                head_sha: Some(format!("{:040x}", i)),
                 objective: format!("Task {i}"),
                 acceptance: vec!["passes tests".to_string()],
             };
@@ -722,8 +810,9 @@ mod tests {
         .expect("write rules");
 
         let rules = load_project_rules(repo.path(), &RulesConfig::default()).expect("load rules");
-        let p1 = FrozenPrefix::assemble_default(&rules, "head_sha=abc123\nworkbee_version=0.1.4");
-        let p2 = FrozenPrefix::assemble_default(&rules, "head_sha=abc123\nworkbee_version=0.1.4");
+        let summary = frozen_repo_summary("workbee", "0.1.9");
+        let p1 = FrozenPrefix::assemble_default(&rules, &summary);
+        let p2 = FrozenPrefix::assemble_default(&rules, &summary);
 
         let rendered1 = p1.render_system_message();
         let rendered2 = p2.render_system_message();
@@ -731,6 +820,127 @@ mod tests {
         assert!(rendered1.starts_with(DEFAULT_SYSTEM_PROMPT));
         assert!(rendered1.contains("[RULES hash="));
         assert!(rendered1.contains("Never call unwrap() in production code."));
-        assert!(rendered1.contains("[REPO_SUMMARY]\nhead_sha=abc123"));
+        assert!(rendered1.contains("[REPO_SUMMARY]\nrepo_name=workbee"));
+        assert!(rendered1.contains("workbee_version=0.1"));
+        assert!(
+            !rendered1.contains("head_sha"),
+            "the checked-out commit belongs to the dynamic tail: {rendered1}"
+        );
+    }
+
+    #[test]
+    fn frozen_prefix_wire_bytes_match_the_system_message_shape() {
+        let rules = LoadedRules {
+            source: RulesSource::None,
+            path: None,
+            content: String::new(),
+            content_hash: format_blake3_hash(b""),
+            estimated_tokens: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+        let prefix = FrozenPrefix::assemble_default(&rules, "repo");
+        let bytes = frozen_prefix_wire_bytes(&prefix);
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(
+            text.starts_with("{\"role\":\"system\",\"content\":"),
+            "field order must match ChatMessage::System: {text}"
+        );
+        let (message, tools) = text.split_once('\n').expect("separator");
+        assert_eq!(
+            serde_json::from_str::<Value>(message).expect("message"),
+            serde_json::json!({
+                "role": "system",
+                "content": prefix.render_system_message(),
+            })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(tools).expect("tools"),
+            serde_json::from_str::<Value>(&prefix.tools_schema_json).expect("schema")
+        );
+    }
+
+    #[test]
+    fn frozen_prefix_hash_is_identical_across_commits() {
+        let repo = tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join(".workbee")).expect("mkdir .workbee");
+        std::fs::write(repo.path().join(".workbee/RULES.md"), "cargo test\n").expect("write rules");
+
+        let rules = load_project_rules(repo.path(), &RulesConfig::default()).expect("load rules");
+        let summary = frozen_repo_summary("workbee", env!("CARGO_PKG_VERSION"));
+
+        let tail = |head_sha: &str| DynamicTaskPrompt {
+            session_id: "sess_01J0000000000000000000001".to_string(),
+            work_id: Some("W-1".to_string()),
+            profile: PolicyProfile::Editor,
+            scope_paths: vec!["src/**".to_string()],
+            allowed_presets: vec!["cargo test".to_string()],
+            worktree_path: PathBuf::from("/tmp/wt"),
+            skills: Vec::new(),
+            extra_instructions: None,
+            head_sha: Some(head_sha.to_string()),
+            objective: "fix the failing test".to_string(),
+            acceptance: vec!["cargo test passes".to_string()],
+        };
+
+        let before_commit = tail(&"a".repeat(40));
+        let after_commit = tail(&"b".repeat(40));
+
+        // The commit changes the dynamic tail only; the frozen prefix (and its hash) is untouched.
+        let prefix_before = FrozenPrefix::assemble_default(&rules, &summary);
+        let prefix_after = FrozenPrefix::assemble_default(&rules, &summary);
+        assert_eq!(prefix_before.prefix_hash(), prefix_after.prefix_hash());
+        assert!(
+            !prefix_before
+                .render_system_message()
+                .contains(&"a".repeat(40))
+        );
+        assert_ne!(before_commit.render(), after_commit.render());
+        assert!(
+            before_commit
+                .render()
+                .ends_with(&format!("head_sha: {}\n", "a".repeat(40)))
+        );
+        assert!(
+            after_commit
+                .render()
+                .ends_with(&format!("head_sha: {}\n", "b".repeat(40)))
+        );
+    }
+
+    #[test]
+    fn prefix_hash_guard_hashes_the_serialized_request_prefix_and_reports_tampering() {
+        let tools = serde_json::from_str::<Vec<Value>>(&fixed_tool_schemas_json()).expect("tools");
+        let system = serde_json::json!({ "role": "system", "content": "frozen prefix" });
+
+        let baseline = prefix_wire_bytes(&system, &tools).expect("bytes");
+        let mut guard = PrefixHashGuard::from_wire_bytes(baseline);
+
+        let sent = prefix_wire_bytes(&system, &tools).expect("bytes");
+        assert_eq!(
+            guard.check_bytes(&sent),
+            PrefixCheckResult::Stable {
+                hash: guard.expected_hash().to_string()
+            }
+        );
+        assert_eq!(guard.drift_count(), 0);
+
+        // Any change to the bytes on the wire — here an injected system-message edit — is drift.
+        let tampered_system = serde_json::json!({ "role": "system", "content": "frozen prefix " });
+        let tampered = prefix_wire_bytes(&tampered_system, &tools).expect("bytes");
+        assert!(matches!(
+            guard.check_bytes(&tampered),
+            PrefixCheckResult::Drifted { drift_count: 1, .. }
+        ));
+        assert_eq!(guard.drift_count(), 1);
+
+        // A tool-schema change is drift as well.
+        let mut changed_tools = tools.clone();
+        changed_tools[0]["description"] = Value::String("tampered".to_string());
+        let tampered = prefix_wire_bytes(&system, &changed_tools).expect("bytes");
+        assert!(matches!(
+            guard.check_bytes(&tampered),
+            PrefixCheckResult::Drifted { drift_count: 2, .. }
+        ));
     }
 }

@@ -970,3 +970,192 @@ async fn concurrent_lookups_on_a_cold_cache_run_the_key_command_once() {
         .count();
     assert_eq!(count, 1, "the command ran {count} times");
 }
+
+/// One system turn plus one user turn, the shape the Agent Loop sends.
+fn system_and_user(system: &str, user: &str) -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::System {
+            content: system.to_string(),
+        },
+        ChatMessage::User {
+            content: user.to_string(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn chat_requests_keep_the_legacy_body_without_explicit_cache_control() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5")
+        .with_retries(0, Duration::from_millis(10));
+    LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat_with(
+            &system_and_user("frozen prefix", "do the task"),
+            &tool_schema(),
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    let requests = captured.lock().expect("captured").clone();
+    let body = &requests[0].body;
+    assert!(body["messages"][0]["content"].is_string());
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert!(!body.to_string().contains("cache_control"));
+}
+
+#[tokio::test]
+async fn anthropic_ephemeral_marks_the_system_prefix_and_last_tool_on_chat_requests() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1"), "gpt-5")
+        .with_retries(0, Duration::from_millis(10));
+    config.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let mut tools = tool_schema();
+    tools.push(json!({
+        "name": "search_tools",
+        "description": "Search tools",
+        "parameters": { "type": "object", "properties": {} },
+    }));
+    LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat_with(
+            &system_and_user("frozen prefix", "do the task"),
+            &tools,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    let requests = captured.lock().expect("captured").clone();
+    let body = &requests[0].body;
+    assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+    assert_eq!(body["messages"][0]["content"][0]["text"], "frozen prefix");
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(body["messages"][1]["content"], "do the task");
+    assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+    assert!(body["tools"][0].get("cache_control").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_cache_control_off_omits_every_breakpoint() {
+    let body = format!("{}data: [DONE]\n\n", event(json!({"type":"message_stop"})));
+    let (base, captured) = scripted_server(vec![sse(&body)]).await;
+    let mut config = LlmClientConfig::new(format!("{base}/v1"), "claude-sonnet-4")
+        .with_protocol(LlmProtocol::AnthropicMessages)
+        .with_retries(0, Duration::from_millis(10));
+    config.cache_control_mode = CacheControlMode::Off;
+    LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k"))))
+        .expect("client")
+        .stream_chat_with(
+            &[
+                ChatMessage::System {
+                    content: "frozen prefix".to_string(),
+                },
+                ChatMessage::User {
+                    content: "read".to_string(),
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "call_0".to_string(),
+                    content: "output".to_string(),
+                },
+                ChatMessage::User {
+                    content: "summarize".to_string(),
+                },
+            ],
+            &tool_schema(),
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    let requests = captured.lock().expect("captured").clone();
+    let body = &requests[0].body;
+    assert!(body["system"][0].get("cache_control").is_none());
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert!(
+        !body["messages"].to_string().contains("cache_control"),
+        "{}",
+        body["messages"]
+    );
+}
+
+#[test]
+fn prefix_guard_new_matches_the_serialized_system_message_and_tools() {
+    use workbee_core::prompt::{frozen_prefix_wire_bytes, prefix_wire_bytes};
+    use workbee_core::{
+        FrozenPrefix, LoadedRules, PrefixHashGuard, RulesSource, format_blake3_hash,
+    };
+
+    let rules = LoadedRules {
+        source: RulesSource::None,
+        path: None,
+        content: String::new(),
+        content_hash: format_blake3_hash(b""),
+        estimated_tokens: 0,
+        truncated: false,
+        warnings: Vec::new(),
+    };
+    let prefix = FrozenPrefix::assemble_default(&rules, "workbee");
+    let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json).expect("tools");
+    let message = ChatMessage::System {
+        content: prefix.render_system_message(),
+    };
+    let direct = prefix_wire_bytes(&message, &tools).expect("bytes");
+    assert_eq!(frozen_prefix_wire_bytes(&prefix), direct);
+    assert_eq!(
+        PrefixHashGuard::new(&prefix).expected_hash(),
+        format_blake3_hash(&direct)
+    );
+}
+
+#[test]
+fn prefix_guard_hashes_the_serialized_system_turn_and_tool_schema() {
+    use workbee_core::prompt::prefix_wire_bytes;
+    use workbee_core::{PrefixCheckResult, PrefixHashGuard};
+
+    let tools = tool_schema();
+    let system = ChatMessage::System {
+        content: "frozen prefix".to_string(),
+    };
+    let baseline = prefix_wire_bytes(&system, &tools).expect("bytes");
+    let mut guard = PrefixHashGuard::from_wire_bytes(baseline);
+
+    let sent = prefix_wire_bytes(&system, &tools).expect("bytes");
+    assert_eq!(
+        guard.check_bytes(&sent),
+        PrefixCheckResult::Stable {
+            hash: guard.expected_hash().to_string()
+        }
+    );
+    assert_eq!(guard.drift_count(), 0);
+
+    // Injecting a change into the system turn — the first message actually serialized onto the
+    // wire — must be reported as real drift.
+    let tampered = ChatMessage::System {
+        content: "frozen prefix (rewritten)".to_string(),
+    };
+    let tampered_bytes = prefix_wire_bytes(&tampered, &tools).expect("bytes");
+    assert!(matches!(
+        guard.check_bytes(&tampered_bytes),
+        PrefixCheckResult::Drifted { drift_count: 1, .. }
+    ));
+    assert_eq!(guard.drift_count(), 1);
+}

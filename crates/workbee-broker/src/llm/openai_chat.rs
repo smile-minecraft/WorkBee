@@ -5,13 +5,16 @@
 //! asks providers to report token usage on the final chunk. The optional fields
 //! (`reasoning_effort`, `prompt_cache_key`, `prompt_cache_retention`) are only added when the
 //! operator configured them, so an unmodified `[llm]` keeps producing byte-identical requests.
+//! `cache_control_mode = "anthropic_ephemeral"` opts into Anthropic-style cache breakpoints for
+//! gateways that proxy them: the system prefix becomes a cache-controlled text block and the last
+//! tool definition carries `cache_control`.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
-    Assembler, ChatMessage, EventOutcome, LlmClientConfig, LlmError, LlmUsage, PreparedRequest,
-    ToolChoice, normalize_stop_reason, parse_event, slice_is_empty,
+    Assembler, CacheControlMode, ChatMessage, EventOutcome, LlmClientConfig, LlmError, LlmUsage,
+    PreparedRequest, ToolChoice, normalize_stop_reason, parse_event, slice_is_empty,
 };
 
 /// Path appended to `base_url`.
@@ -24,16 +27,30 @@ pub(crate) fn prepare(
     tools: &[Value],
     tool_choice: Option<ToolChoice>,
 ) -> Result<PreparedRequest, LlmError> {
+    // `anthropic_ephemeral` turns on the breakpoints Anthropic-style gateways understand: a text
+    // block covering the system prefix and a marker on the last tool definition. The default
+    // path serializes the message structs unchanged, so an unmodified config stays byte-identical.
+    let cached = config.cache_control_mode == CacheControlMode::AnthropicEphemeral;
+    let last_tool = tools.len().saturating_sub(1);
     let tools: Vec<Value> = tools
         .iter()
-        .map(|tool| {
+        .enumerate()
+        .map(|(index, tool)| {
             let mut value = tool.clone();
             if let Some(object) = value.as_object_mut() {
                 object.insert("type".to_string(), Value::String("function".to_string()));
+                if cached && index == last_tool {
+                    object.insert("cache_control".to_string(), ephemeral_cache());
+                }
             }
             value
         })
         .collect();
+    let messages = if cached {
+        ChatMessages::CacheControlled(cache_controlled_messages(messages)?)
+    } else {
+        ChatMessages::Plain(messages)
+    };
 
     let body = ChatRequest {
         model: &config.model,
@@ -56,6 +73,33 @@ pub(crate) fn prepare(
         headers: Vec::new(),
         body,
     })
+}
+
+/// Marks one content block as a prompt-cache boundary for Anthropic-compatible gateways.
+fn ephemeral_cache() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
+/// Serializes the conversation with the system prefix as a cache-controlled text block.
+fn cache_controlled_messages(messages: &[ChatMessage]) -> Result<Vec<Value>, LlmError> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = serde_json::to_value(message).map_err(|err| {
+                LlmError::InvalidConfig(format!("cannot encode chat message: {err}"))
+            })?;
+            if value.get("role").and_then(Value::as_str) == Some("system")
+                && let Some(text) = value.get("content").and_then(Value::as_str)
+            {
+                value["content"] = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": ephemeral_cache(),
+                }]);
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 /// Applies one `data:` payload of the Chat Completions stream.
@@ -118,7 +162,7 @@ pub(crate) fn parse_models(body: &Value) -> Option<Vec<String>> {
 #[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: &'a [ChatMessage],
+    messages: ChatMessages<'a>,
     /// Omitted entirely when empty: an empty array is rejected by several gateways.
     #[serde(skip_serializing_if = "slice_is_empty")]
     tools: &'a [Value],
@@ -134,6 +178,16 @@ struct ChatRequest<'a> {
     prompt_cache_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_retention: Option<&'a str>,
+}
+
+/// Message encoding: the unchanged struct encoding, or cache-controlled content blocks.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ChatMessages<'a> {
+    /// The legacy shape every request has always used.
+    Plain(&'a [ChatMessage]),
+    /// OpenAI-compatible gateways that proxy Anthropic caching take cache-controlled blocks.
+    CacheControlled(Vec<Value>),
 }
 
 #[derive(Debug, Serialize)]
