@@ -634,6 +634,7 @@ async fn one_connection_serves_a_cancel_while_a_status_wait_is_pending() {
         client.cancel_session(CancelSessionParams {
             session_ids: vec![held],
             cleanup_worktrees: false,
+            batch_ids: Vec::new(),
         }),
     )
     .await
@@ -729,6 +730,7 @@ async fn acp_and_mcp_share_one_broker_without_interfering() {
         .cancel_session(CancelSessionParams {
             session_ids: vec![mcp_session.clone()],
             cleanup_worktrees: false,
+            batch_ids: Vec::new(),
         })
         .await
         .expect("control-side cancel");
@@ -893,6 +895,7 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         max_context_tokens: None,
         branch_name: None,
         tags: workbee_core::Tags::new(),
+        batch_id: None,
         caller: None,
         system_prompt_append: None,
         additional_directories: Vec::new(),

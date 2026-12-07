@@ -59,6 +59,10 @@ pub struct SessionTask {
     pub system_prompt_append: Option<String>,
     /// Additional read-only workspace roots granted to this session.
     pub additional_directories: Vec<std::path::PathBuf>,
+    /// Batch this session belongs to; every bee spawned under one `bee_spawn` call shares it.
+    pub batch_id: Option<String>,
+    /// Broker-wide spending ledger shared by every session.
+    pub cost: Arc<crate::cost::CostLedger>,
     /// Cooperative cancellation signal.
     pub cancel: CancellationToken,
 }
@@ -71,6 +75,8 @@ pub struct SessionMeter {
     ram_throttle_ms: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    /// Estimated LLM cost of this session, in micro-USD, so status views can read it atomically.
+    cost_micro_usd: AtomicU64,
 }
 
 impl SessionMeter {
@@ -85,6 +91,7 @@ impl SessionMeter {
             ram_throttle_ms: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            cost_micro_usd: AtomicU64::new(0),
         }
     }
 
@@ -111,6 +118,17 @@ impl SessionMeter {
     /// Records a read cache miss.
     pub fn record_cache_miss(&self) {
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds one turn's estimated cost, in USD, to this session's running total.
+    pub fn add_cost_usd(&self, usd: f64) {
+        let micros = (usd.max(0.0) * 1_000_000.0).round() as u64;
+        self.cost_micro_usd.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    /// Estimated LLM cost of this session so far, in USD.
+    pub fn cost_usd(&self) -> f64 {
+        self.cost_micro_usd.load(Ordering::Relaxed) as f64 / 1_000_000.0
     }
 
     /// Returns the current step count.
@@ -206,6 +224,7 @@ pub(crate) struct SessionRecord {
     pub(crate) caller: Option<crate::protocol::CallerInfo>,
     pub(crate) prompt_preview: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) batch_id: Option<String>,
 }
 
 impl SessionRecord {
@@ -248,6 +267,7 @@ impl SessionRecord {
             caller: None,
             prompt_preview: None,
             model: None,
+            batch_id: None,
         }
     }
 
@@ -301,6 +321,8 @@ impl SessionRecord {
             repo_root: Some(self.repo_root.clone()),
             prompt_preview: self.prompt_preview.clone(),
             model: self.model.clone(),
+            batch_id: self.batch_id.clone(),
+            cost_usd: Some(self.meter.cost_usd()).filter(|cost| *cost > 0.0),
             telemetry_summary: self.is_finished().then(|| self.telemetry_summary()),
             cancel_requested: self.cancel_requested,
         }
@@ -435,6 +457,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: Tags::new(),
+            batch_id: None,
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),

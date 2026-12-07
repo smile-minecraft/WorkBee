@@ -232,6 +232,28 @@ pub fn human_tokens(tokens: u64) -> String {
     }
 }
 
+/// Formats an estimated USD amount; sub-dollar values keep four decimals so one cheap turn shows.
+pub fn human_usd(usd: f64) -> String {
+    if usd.abs() >= 1.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
+/// `batch_01JABCDEF…` shortened to the last 8 characters.
+pub fn short_batch(batch_id: &str) -> String {
+    let tail: String = batch_id
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("batch_…{tail}")
+}
+
 /// Tokens of a session (only known once it finished).
 pub fn session_tokens(session: &SessionStatus) -> Option<u64> {
     session
@@ -261,6 +283,12 @@ pub fn bee_line(session: &SessionStatus) -> String {
     if let Some(tokens) = session_tokens(session) {
         let _ = write!(line, " · {} tok", human_tokens(tokens));
     }
+    if let Some(cost) = session.cost_usd {
+        let _ = write!(line, " · {}", human_usd(cost));
+    }
+    if let Some(batch) = &session.batch_id {
+        let _ = write!(line, " · {}", short_batch(batch));
+    }
     line
 }
 
@@ -288,14 +316,15 @@ fn broker_headline(snapshot: &Snapshot) -> String {
                 .map(|endpoint| endpoint.model.clone())
                 .unwrap_or_else(|| "no llm".to_string());
             format!(
-                "WorkBee broker · pid {} · v{} · {} · {} active · exec {}/{} · ram free {:.0}%",
+                "WorkBee broker · pid {} · v{} · {} · {} active · exec {}/{} · ram free {:.0}% · {} today",
                 info.pid,
                 info.version,
                 model,
                 info.active_sessions,
                 info.queue.exec.in_use,
                 info.queue.exec.limit,
-                info.ram_free_ratio * 100.0
+                info.ram_free_ratio * 100.0,
+                human_usd(info.daily_tokens.usd_used),
             )
         }
     }
@@ -352,7 +381,53 @@ pub fn render_text(snapshot: &Snapshot) -> String {
             }
         }
     }
+    if let Some(info) = &snapshot.broker {
+        for line in fleet_lines(info) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
     out
+}
+
+/// Batch spending and AIMD window lines shared by `status --text` and `ps`.
+pub fn fleet_lines(info: &BrokerInfoResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !info.batches.is_empty() {
+        lines.push("batches:".to_string());
+        for batch in &info.batches {
+            lines.push(format!(
+                "  {} · {} bees ({} running) · {} tok · {}",
+                short_batch(&batch.batch_id),
+                batch.sessions,
+                batch.running,
+                human_tokens(batch.tokens),
+                human_usd(batch.usd),
+            ));
+        }
+    }
+    if !info.aimd_buckets.is_empty() {
+        lines.push("aimd buckets:".to_string());
+        for bucket in &info.aimd_buckets {
+            let cooldown = if bucket.cooldown_ms_remaining > 0 {
+                format!(
+                    " · cooling {:.1}s",
+                    bucket.cooldown_ms_remaining as f64 / 1_000.0
+                )
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  {} · {} · {} · cwnd {}/{}{}",
+                bucket.endpoint,
+                bucket.model,
+                bucket.key_fingerprint,
+                bucket.cwnd,
+                bucket.max_cwnd,
+                cooldown,
+            ));
+        }
+    }
+    lines
 }
 
 /// Escapes text for a Mermaid `["..."]` label.
@@ -441,7 +516,7 @@ pub fn render_html(snapshot: &Snapshot) -> String {
                 let _ = write!(
                     rows,
                     "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td>\
-                     <td>{}</td><td>{}</td><td>{}</td></tr>",
+                     <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                     html_escape(&caller.title()),
                     html_escape(&work.title()),
                     html_escape(&session.session_id),
@@ -451,13 +526,19 @@ pub fn render_html(snapshot: &Snapshot) -> String {
                     session_tokens(session)
                         .map(human_tokens)
                         .unwrap_or_default(),
+                    session.cost_usd.map(human_usd).unwrap_or_default(),
+                    session
+                        .batch_id
+                        .as_deref()
+                        .map(short_batch)
+                        .unwrap_or_default(),
                     html_escape(session.prompt_preview.as_deref().unwrap_or("")),
                 );
             }
         }
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"8\">no bees</td></tr>");
+        rows.push_str("<tr><td colspan=\"10\">no bees</td></tr>");
     }
     format!(
         r#"<!doctype html>
@@ -489,7 +570,7 @@ pub fn render_html(snapshot: &Snapshot) -> String {
 <div class="diagram"><pre class="mermaid">
 {mermaid}</pre></div>
 <div class="wrap"><table>
-<thead><tr><th>Caller</th><th>Work</th><th>Session</th><th>Profile</th><th>State</th><th>Steps</th><th>Tokens</th><th>Prompt</th></tr></thead>
+<thead><tr><th>Caller</th><th>Work</th><th>Session</th><th>Profile</th><th>State</th><th>Steps</th><th>Tokens</th><th>Cost</th><th>Batch</th><th>Prompt</th></tr></thead>
 <tbody>{rows}</tbody>
 </table></div>
 </main>
@@ -632,6 +713,8 @@ pub(crate) mod fixtures {
             repo_root: None,
             prompt_preview: Some("Fix the \"parser\" <now>".to_string()),
             model: Some("fast".to_string()),
+            batch_id: None,
+            cost_usd: None,
             telemetry_summary: state.is_finished().then(|| SessionTelemetrySummary {
                 tokens: TokenMetrics {
                     input: 1_000,

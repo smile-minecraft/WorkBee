@@ -53,9 +53,25 @@ struct View {
     /// First diagram line shown; follows the selection.
     scroll: usize,
     include_finished: bool,
-    confirm_cancel: Option<String>,
+    confirm_cancel: Option<CancelTarget>,
     message: Option<(String, Instant)>,
     error: Option<String>,
+}
+
+/// What a pending `y` confirmation will cancel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CancelTarget {
+    Session(String),
+    Batch(String),
+}
+
+impl CancelTarget {
+    fn label(&self) -> String {
+        match self {
+            Self::Session(id) => id.clone(),
+            Self::Batch(id) => format!("batch {id}"),
+        }
+    }
 }
 
 impl View {
@@ -164,9 +180,9 @@ impl App {
 
     /// Returns `true` when the operator asked to quit.
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
-        if let Some(session_id) = self.view.confirm_cancel.take() {
+        if let Some(target) = self.view.confirm_cancel.take() {
             if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                self.cancel(session_id);
+                self.cancel(target);
             } else {
                 self.flash("cancel aborted");
             }
@@ -186,10 +202,20 @@ impl App {
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('c') => match self.view.selected_bee() {
                 Some(bee) if !bee.state.is_finished() => {
-                    self.view.confirm_cancel = Some(bee.session_id.clone());
+                    self.view.confirm_cancel = Some(CancelTarget::Session(bee.session_id.clone()));
                 }
                 Some(_) => self.flash("that bee already finished"),
                 None => self.flash("select a bee to cancel"),
+            },
+            KeyCode::Char('b') => match self.view.selected_bee() {
+                Some(bee) if !bee.state.is_finished() => match &bee.batch_id {
+                    Some(batch) => {
+                        self.view.confirm_cancel = Some(CancelTarget::Batch(batch.clone()));
+                    }
+                    None => self.flash("that bee has no batch id"),
+                },
+                Some(_) => self.flash("that bee already finished"),
+                None => self.flash("select a bee to cancel its batch"),
             },
             KeyCode::Char('m') => self.export_html(),
             _ => {}
@@ -233,19 +259,24 @@ impl App {
         self.view.regroup(selected_id.as_deref());
     }
 
-    fn cancel(&mut self, session_id: String) {
+    fn cancel(&mut self, target: CancelTarget) {
         let Some(client) = self.client.as_mut() else {
             self.flash("broker not running");
             return;
         };
+        let (session_ids, batch_ids) = match &target {
+            CancelTarget::Session(id) => (vec![id.clone()], Vec::new()),
+            CancelTarget::Batch(id) => (Vec::new(), vec![id.clone()]),
+        };
         let result = self
             .runtime
             .block_on(client.cancel_session(CancelSessionParams {
-                session_ids: vec![session_id.clone()],
+                session_ids,
                 cleanup_worktrees: false,
+                batch_ids,
             }));
         match result {
-            Ok(_) => self.flash(format!("cancel requested for {session_id}")),
+            Ok(_) => self.flash(format!("cancel requested for {}", target.label())),
             Err(err) => self.flash(format!("cancel failed: {err}")),
         }
         self.refresh();
@@ -507,9 +538,12 @@ impl View {
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let text = if let Some(id) = &self.confirm_cancel {
+        let text = if let Some(target) = &self.confirm_cancel {
             Line::from(Span::styled(
-                format!("cancel {id}? press y to confirm, any other key to keep it"),
+                format!(
+                    "cancel {}? press y to confirm, any other key to keep it",
+                    target.label()
+                ),
                 Style::new().fg(Color::Yellow).bold(),
             ))
         } else if let Some((message, at)) = &self.message
@@ -518,7 +552,7 @@ impl View {
             Line::from(message.clone())
         } else {
             Line::from(Span::styled(
-                "↑↓ move · a all/active · c cancel bee · m mermaid page · r refresh · q quit",
+                "↑↓ move · a all/active · c cancel bee · b cancel batch · m mermaid page · r refresh · q quit",
                 Style::new().fg(Color::DarkGray),
             ))
         };
@@ -571,6 +605,12 @@ fn bee_details(session: &SessionStatus) -> Vec<Line<'static>> {
     }
     if let Some(tokens) = session_tokens(session) {
         lines.push(field("tokens", human_tokens(tokens)));
+    }
+    if let Some(cost) = session.cost_usd {
+        lines.push(field("cost", crate::status::human_usd(cost)));
+    }
+    if let Some(batch) = &session.batch_id {
+        lines.push(field("batch", batch.clone()));
     }
     if let Some(repo) = &session.repo_root {
         lines.push(field("repo", repo.display().to_string()));
@@ -724,7 +764,9 @@ mod tests {
         assert!(text.contains("caller    claude-code"), "{text}");
         assert!(text.contains("q quit"), "{text}");
 
-        view.confirm_cancel = Some("sess_01AAAAAAAAAAAAAAAAAAAAAAAA".to_string());
+        view.confirm_cancel = Some(CancelTarget::Session(
+            "sess_01AAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        ));
         let text = frame_text(&mut view, 140, 34);
         assert!(text.contains("press y to confirm"), "{text}");
     }

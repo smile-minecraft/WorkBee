@@ -370,6 +370,8 @@ mod tests {
             repo_root: None,
             prompt_preview: None,
             model: None,
+            batch_id: None,
+            cost_usd: None,
             telemetry_summary: Some(SessionTelemetrySummary {
                 steps: 6,
                 max_steps: 6,
