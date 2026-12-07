@@ -533,13 +533,9 @@ fn windows_mount_check(wsl: WslKind, data_dir: &Path, cwd: Option<&Path>) -> Opt
     if wsl == WslKind::None {
         return None;
     }
-    let drive = windows_drive_mount(data_dir).or_else(|| cwd.and_then(windows_drive_mount));
-    let drive = drive?;
-    let path = if windows_drive_mount(data_dir) == Some(drive) {
-        data_dir
-    } else {
-        cwd.expect("drive came from cwd")
-    };
+    let (path, drive) = std::iter::once(data_dir)
+        .chain(cwd)
+        .find_map(|path| windows_drive_mount(path).map(|drive| (path, drive)))?;
     Some(Check {
         name: "windows_mount",
         level: Level::Warn,
@@ -553,6 +549,7 @@ fn windows_mount_check(wsl: WslKind, data_dir: &Path, cwd: Option<&Path>) -> Opt
         ),
     })
 }
+
 fn sandbox_check(capabilities: SandboxCapabilities) -> Check {
     let network = match &capabilities.network_isolation {
         NetworkIsolationStatus::Enforced => "OS network isolation is enforced".to_string(),

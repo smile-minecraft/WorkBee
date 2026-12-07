@@ -54,7 +54,9 @@ pub fn classify_wsl(
     if !in_wsl {
         return WslKind::None;
     }
-    if lowered.contains("wsl2") {
+    // Early WSL2 kernels report `-microsoft-standard` without the `-WSL2` suffix;
+    // WSL1 never ships a `standard` kernel, so either marker means WSL2.
+    if lowered.contains("wsl2") || lowered.contains("microsoft-standard") {
         return WslKind::Wsl2;
     }
     if lowered.trim_end().ends_with("-microsoft") {
@@ -121,10 +123,10 @@ mod tests {
     }
 
     #[test]
-    fn a_microsoft_kernel_without_generation_marker_is_unknown() {
+    fn an_early_wsl2_kernel_without_the_suffix_is_wsl2() {
         assert_eq!(
-            classify_wsl(Some("6.6.87.2-microsoft-standard"), None, None),
-            WslKind::Unknown
+            classify_wsl(Some("4.19.128-microsoft-standard"), None, None),
+            WslKind::Wsl2
         );
     }
 
