@@ -1,13 +1,16 @@
 //! OS sandbox escape, path traversal, network deny, and process-group cleanup test suite.
 
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use tempfile::tempdir;
+use tempfile::{tempdir, tempdir_in};
 use tokio_util::sync::CancellationToken;
+use workbee_broker::BrokerClient;
 use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
 use workbee_sandbox::{
     LinuxResourceLimits, NetworkIsolationStatus, PresetRequest, SandboxConfig, SandboxError,
@@ -357,6 +360,336 @@ async fn scout_runs_real_git_presets_inside_os_sandbox() {
         String::from_utf8_lossy(&log_out.stderr)
     );
     assert!(String::from_utf8_lossy(&log_out.stdout).contains("initial commit"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Broker process group: a client's teardown must not kill the shared daemon
+// ---------------------------------------------------------------------------------------------
+
+/// Marker line the helper half prints once its broker accepts connections.
+const BROKER_GROUP_HELPER_READY: &str = "WORKBEE_BROKER_GROUP_HELPER_READY";
+/// Environment marker that turns this test binary into the helper half.
+const BROKER_GROUP_HELPER_ENV: &str = "WORKBEE_BROKER_GROUP_HELPER";
+/// Test name the parent re-executes; the helper half is marked ignored so plain runs skip it.
+const BROKER_GROUP_HELPER_TEST: &str = "broker_group_helper_child";
+
+/// Helper half of the broker process-group tests.
+///
+/// Re-executed by the parent tests below. It spawns the daemon through
+/// [`workbee_broker::ProcessSpawner`] — the same spawn every client mode shares — prints the broker
+/// pid, then blocks so the parent can signal this process group. Without the marker env (a plain
+/// `cargo test` run) it returns immediately.
+#[tokio::test]
+#[ignore = "broker process-group helper; the parent tests re-execute it"]
+async fn broker_group_helper_child() {
+    if std::env::var_os(BROKER_GROUP_HELPER_ENV).is_none() {
+        return;
+    }
+    use std::io::Write as _;
+
+    let runtime_dir =
+        std::env::var("WORKBEE_RUNTIME_DIR").expect("the helper needs WORKBEE_RUNTIME_DIR");
+    let runtime = workbee_broker::RuntimePaths::new(std::path::PathBuf::from(runtime_dir));
+    runtime.ensure_dir().expect("runtime dir");
+    let spawner = workbee_broker::ProcessSpawner::new(
+        env!("CARGO_BIN_EXE_workbee"),
+        ["--broker".to_string()],
+    );
+    let launcher = workbee_broker::BrokerLauncher::new(runtime.clone())
+        .with_spawner(std::sync::Arc::new(spawner))
+        .with_startup_timeout(Duration::from_secs(30));
+    let client = launcher
+        .connect_or_spawn()
+        .await
+        .expect("the helper must reach the broker it spawned");
+    let info = client.broker_info().await.expect("broker_info from helper");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
+        "{BROKER_GROUP_HELPER_READY} broker_pid={} helper_pid={}",
+        info.pid,
+        std::process::id()
+    )
+    .expect("write the ready line");
+    stdout.flush().expect("flush the ready line");
+    // Hold this process group alive until the parent signals it.
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+}
+
+/// `SIGTERM` to the spawning client's process group must not kill the shared broker.
+///
+/// The helper runs in its own process group (`process_group(0)`) and spawns the broker through
+/// [`workbee_broker::ProcessSpawner`]. The parent then sends `SIGTERM` to that group — the exact
+/// `"-pgid"` kill a harness issues when a client scope ends — and asserts the broker is still alive,
+/// sits in a different process group, and accepts new connections.
+#[tokio::test]
+async fn spawned_broker_survives_sigterm_to_the_client_process_group() {
+    let fixture = BrokerGroupFixture::start();
+    let (broker_pid, helper_pid, helper_pgid) = fixture.launch_helper().await;
+    fixture.stop_helper(helper_pid).await;
+
+    assert!(
+        process_exists(broker_pid),
+        "broker pid {broker_pid} must survive SIGTERM to its client's process group ({helper_pgid})"
+    );
+    let broker_pgid = process_group_id(broker_pid).expect("broker process group");
+    assert_ne!(
+        broker_pgid, helper_pgid,
+        "the broker must not share the process group of the client that spawned it"
+    );
+    let client = workbee_broker::BrokerClient::connect(&fixture.runtime)
+        .await
+        .expect("the broker must still accept new connections after its client died");
+    assert_eq!(
+        client
+            .broker_info()
+            .await
+            .expect("broker_info after its client died")
+            .pid,
+        broker_pid
+    );
+    fixture.stop_broker().await;
+}
+
+/// A hangup must not take the shared broker down either.
+///
+/// Closing a terminal sends `SIGHUP` to the foreground process group, and a client that inherited
+/// its terminal's disposition could pass it on. The daemon therefore ignores `SIGHUP` outright: this
+/// asserts the broker is still serving after a hangup aimed directly at it.
+#[tokio::test]
+async fn a_broker_in_its_own_process_group_ignores_sighup() {
+    let fixture = BrokerGroupFixture::start();
+    let (broker_pid, helper_pid, _) = fixture.launch_helper().await;
+    let broker_pgid = process_group_id(broker_pid).expect("broker process group");
+    signal_process_group(broker_pgid, "HUP");
+
+    assert!(
+        process_exists(broker_pid),
+        "broker pid {broker_pid} must survive SIGHUP aimed at its own process group ({broker_pgid})"
+    );
+    let client = workbee_broker::BrokerClient::connect(&fixture.runtime)
+        .await
+        .expect("the broker must still accept new connections after a hangup");
+    assert_eq!(
+        client
+            .broker_info()
+            .await
+            .expect("broker_info after a hangup")
+            .pid,
+        broker_pid
+    );
+    fixture.stop_helper(helper_pid).await;
+    fixture.stop_broker().await;
+}
+
+/// A signal shutdown names the signal plus the live session and connection counts in the log.
+#[tokio::test]
+async fn signal_shutdown_logs_the_signal_and_live_counts() {
+    let data_dir = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+    let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+    let runtime = workbee_broker::RuntimePaths::new(tmp.path().join("run"));
+    std::fs::create_dir_all(runtime.dir()).expect("runtime dir");
+    let log_path = data_dir.path().join("logs").join("broker.log");
+    let mut broker = StdCommand::new(env!("CARGO_BIN_EXE_workbee"))
+        .arg("--broker")
+        .env("WORKBEE_RUNTIME_DIR", runtime.dir())
+        .env("WORKBEE_DATA_DIR", data_dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn the broker");
+    let broker_pid = broker.id();
+    let client = wait_for_broker_client(&runtime).await;
+    // Hold the connection so the shutdown line reports a live connection, not zero.
+    let _ = client.broker_info().await.expect("broker_info");
+    signal_process_group(
+        i32::try_from(broker_pid).expect("broker pid fits i32"),
+        "TERM",
+    );
+    let _ = broker.wait();
+    wait_until_gone(broker_pid, Duration::from_secs(10)).await;
+    let log = wait_until_log_contains(&log_path, "stopped", Duration::from_secs(10)).await;
+    for expected in ["SIGTERM", "active_sessions", "connections"] {
+        assert!(
+            log.contains(expected),
+            "the shutdown line must record `{expected}`:\n{log}"
+        );
+    }
+}
+
+/// Private runtime directory plus the process-group bookkeeping the broker tests need.
+struct BrokerGroupFixture {
+    runtime: workbee_broker::RuntimePaths,
+    _tmp: tempfile::TempDir,
+}
+
+impl BrokerGroupFixture {
+    fn start() -> Self {
+        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let runtime = workbee_broker::RuntimePaths::new(tmp.path().join("run"));
+        std::fs::create_dir_all(runtime.dir()).expect("runtime dir");
+        Self { runtime, _tmp: tmp }
+    }
+
+    /// Runs the helper half in its own process group and waits for its ready line.
+    async fn launch_helper(&self) -> (u32, u32, i32) {
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut helper = StdCommand::new(&exe)
+            .args(["--exact", BROKER_GROUP_HELPER_TEST, "--ignored"])
+            .env(BROKER_GROUP_HELPER_ENV, "1")
+            .env("WORKBEE_RUNTIME_DIR", self.runtime.dir())
+            .env("WORKBEE_DATA_DIR", self._tmp.path().join("data"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn the broker group helper");
+        let helper_pid = helper.id();
+        let stdout = helper.stdout.take().expect("helper stdout");
+        let stderr = helper.stderr.take().expect("helper stderr");
+        let broker_pid = read_helper_ready(stdout, stderr).await;
+        let helper_pgid = process_group_id(helper_pid).expect("helper process group");
+        assert_eq!(
+            helper_pgid,
+            i32::try_from(helper_pid).expect("helper pid fits i32"),
+            "the helper must lead its own process group, like a detached harness child"
+        );
+        // The helper is killed by `stop_helper`; this handle only reaps it so no zombie is left.
+        std::mem::drop(helper);
+        (broker_pid, helper_pid, helper_pgid)
+    }
+
+    /// `SIGTERM`s the helper's whole process group and waits for it to disappear.
+    async fn stop_helper(&self, helper_pid: u32) {
+        let pgid = process_group_id(helper_pid).expect("helper process group");
+        signal_process_group(pgid, "TERM");
+        wait_until_gone(helper_pid, Duration::from_secs(5)).await;
+    }
+
+    /// Stops a broker the test started directly, so no daemon survives the test binary.
+    async fn stop_broker(&self) {
+        if let Ok(client) = BrokerClient::connect(&self.runtime).await {
+            let _ = client
+                .shutdown(workbee_broker::protocol::ShutdownParams { force: true })
+                .await;
+        }
+    }
+}
+
+/// Reads the helper's stdout until its ready line arrives, carrying stderr along for diagnostics.
+async fn read_helper_ready(
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+) -> u32 {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let _ = err_tx.send(std::mem::take(&mut line));
+        }
+    });
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let _ = tx.send(std::mem::take(&mut line));
+        }
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                if let Some(broker_pid) = parse_helper_ready(&line) {
+                    return broker_pid;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if std::time::Instant::now() >= deadline {
+                    let mut diagnostics = String::new();
+                    while let Ok(line) = err_rx.try_recv() {
+                        diagnostics.push_str(&line);
+                    }
+                    panic!("the broker group helper never became ready; stderr:\n{diagnostics}");
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the broker group helper exited before becoming ready");
+            }
+        }
+    }
+}
+
+/// Extracts `broker_pid=` from the helper's ready line.
+fn parse_helper_ready(line: &str) -> Option<u32> {
+    line.split("broker_pid=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Process group id of `pid`, read from `ps` so the assertion does not need `unsafe`.
+fn process_group_id(pid: u32) -> Option<i32> {
+    let output = StdCommand::new("/bin/ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// Sends `signal` to the whole process group `pgid`.
+fn signal_process_group(pgid: i32, signal: &str) {
+    assert!(pgid > 0, "refusing to signal the test's own process group");
+    let status = StdCommand::new("/bin/kill")
+        .args([&format!("-{signal}"), &format!("-{pgid}")])
+        .status()
+        .unwrap_or_else(|err| panic!("kill -{signal} -{pgid}: {err}"));
+    assert!(status.success(), "kill -{signal} -{pgid} failed: {status}");
+}
+
+/// Connects to a broker that was just spawned, polling until its socket is live.
+async fn wait_for_broker_client(runtime: &workbee_broker::RuntimePaths) -> BrokerClient {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match BrokerClient::connect(runtime).await {
+            Ok(client) => return client,
+            Err(workbee_broker::BrokerError::NotRunning) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the broker never started listening on {}",
+                    runtime.socket_path().display()
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => panic!("unexpected broker connection failure: {err}"),
+        }
+    }
+}
+
+/// Reads `path` until it contains `needle`, returning whatever it holds at the deadline.
+async fn wait_until_log_contains(path: &Path, needle: &str, max_wait: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if let Ok(log) = std::fs::read_to_string(path)
+            && log.contains(needle)
+        {
+            return log;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return std::fs::read_to_string(path).unwrap_or_default();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn wait_until_gone(pid: u32, max_wait: Duration) {
