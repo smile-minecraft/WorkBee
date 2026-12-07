@@ -205,6 +205,7 @@ pub fn state_label(session: &SessionStatus) -> String {
             Some(StopReason::LoopBreaker) => "loop_break".to_string(),
             Some(StopReason::Cancelled) => "cancelled".to_string(),
             Some(StopReason::PolicyDenied) => "denied".to_string(),
+            Some(StopReason::ContextExhausted) => "exhausted".to_string(),
             Some(StopReason::Failed) | None => "failed".to_string(),
         },
     }

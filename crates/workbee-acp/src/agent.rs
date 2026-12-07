@@ -779,6 +779,7 @@ fn reason_label(reason: BrokerStopReason) -> &'static str {
         BrokerStopReason::LoopBreaker => "loop_breaker",
         BrokerStopReason::Cancelled => "cancelled",
         BrokerStopReason::PolicyDenied => "policy_denied",
+        BrokerStopReason::ContextExhausted => "context_exhausted",
         BrokerStopReason::Failed => "failed",
     }
 }
@@ -859,6 +860,7 @@ mod tests {
             StopReason::LoopBreaker,
             StopReason::Cancelled,
             StopReason::PolicyDenied,
+            StopReason::ContextExhausted,
             StopReason::Failed,
         ] {
             assert_eq!(

@@ -61,6 +61,7 @@ pub struct WorkbeeConfig {
     pub permissions: PermissionsConfig,
     pub code_mode: CodeModeConfig,
     pub guardrails: GuardrailsConfig,
+    pub compaction: CompactionConfig,
     pub acp: AcpConfig,
     pub mcp: McpConfig,
     pub llm: LlmConfig,
@@ -502,6 +503,102 @@ impl Default for CodeModeConfig {
     }
 }
 
+/// Which layers the three-layer context compaction may use (`[compaction] mode`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMode {
+    /// Prune stale tool output, then hand the older turns to the model for a structured
+    /// summary and fall back to the deterministic summary when that request fails.
+    #[default]
+    Hybrid,
+    /// Skip pruning and go straight to the structured hand-off summary at the compaction
+    /// trigger, still falling back to the deterministic summary when the request fails.
+    LlmSummary,
+    /// Never ask the model: prune stale tool output, then fold the older turns into the
+    /// deterministic summary.
+    Heuristic,
+}
+
+/// Three-layer automatic context compaction (`[compaction]`).
+///
+/// Every ratio is a fraction of the session's effective `max_context_tokens`, so one block works
+/// for a 128K window and for a 300K or 1M one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// Layers enabled for this deployment.
+    pub mode: CompactionMode,
+    /// Context fill at which stale tool output is replaced by stubs (`0.65`), which delays the
+    /// full compaction and keeps the cacheable prefix alive longer.
+    pub prune_trigger_ratio: f64,
+    /// Context fill at which older turns are folded into a hand-off summary (`0.78`).
+    pub compact_trigger_ratio: f64,
+    /// Most recent turns kept verbatim as working memory across a prune or compaction.
+    pub keep_recent_turns: usize,
+    /// Share of the context ceiling the verbatim tail may occupy.
+    pub tail_budget_ratio: f64,
+    /// Hard compaction ceiling per session; `0` means unlimited, for long runs with unlimited
+    /// steps. A legacy non-zero `[guardrails].max_compactions` still caps the session.
+    pub max_compactions: u32,
+    /// A compaction that reclaims less than this share of the ceiling is ineffective. Two
+    /// consecutive ineffective compactions still over the trigger end the session with
+    /// [`crate::StopReason::ContextExhausted`].
+    pub min_reclaim_ratio: f64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            mode: CompactionMode::Hybrid,
+            prune_trigger_ratio: 0.65,
+            compact_trigger_ratio: 0.78,
+            keep_recent_turns: 3,
+            tail_budget_ratio: 0.30,
+            max_compactions: 0,
+            min_reclaim_ratio: 0.15,
+        }
+    }
+}
+
+impl CompactionConfig {
+    /// Turns a ratio into a token count of `ceiling`.
+    pub fn tokens_at(&self, ceiling: usize, ratio: f64) -> u64 {
+        let scaled = (ceiling as f64) * ratio;
+        if !scaled.is_finite() || scaled <= 0.0 {
+            return 0;
+        }
+        scaled.round().min(ceiling as f64) as u64
+    }
+
+    /// Fails closed on ratios and bounds that would make the three layers inconsistent.
+    fn validate(&self) -> Result<(), CoreError> {
+        for (name, value) in [
+            ("prune_trigger_ratio", self.prune_trigger_ratio),
+            ("compact_trigger_ratio", self.compact_trigger_ratio),
+            ("tail_budget_ratio", self.tail_budget_ratio),
+            ("min_reclaim_ratio", self.min_reclaim_ratio),
+        ] {
+            if !value.is_finite() || value <= 0.0 || value >= 1.0 {
+                return Err(CoreError::Config(format!(
+                    "[compaction].{name} must be a ratio strictly between 0 and 1"
+                )));
+            }
+        }
+        if self.prune_trigger_ratio > self.compact_trigger_ratio {
+            return Err(CoreError::Config(
+                "[compaction].prune_trigger_ratio must not exceed compact_trigger_ratio"
+                    .to_string(),
+            ));
+        }
+        if self.keep_recent_turns == 0 {
+            return Err(CoreError::Config(
+                "[compaction].keep_recent_turns must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Configurable runtime guardrails (`[guardrails]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -510,7 +607,9 @@ pub struct GuardrailsConfig {
     pub loop_breaker_threshold: u32,
     /// Consecutive identical tool calls before `NoOpGuard` blocks repeats.
     pub noop_threshold: u32,
-    /// Maximum context compactions allowed per session.
+    /// Legacy compaction ceiling (`0` = unlimited), kept so an existing configuration still
+    /// parses. [`WorkbeeConfig::max_compactions`] takes the tighter of this and
+    /// `[compaction].max_compactions`.
     pub max_compactions: u32,
     /// Consecutive unknown/disallowed preset calls before stopping with `policy_denied`.
     pub max_consecutive_preset_denies: u32,
@@ -521,7 +620,7 @@ impl Default for GuardrailsConfig {
         Self {
             loop_breaker_threshold: 4,
             noop_threshold: 3,
-            max_compactions: 16,
+            max_compactions: 0,
             max_consecutive_preset_denies: 5,
         }
     }
@@ -643,6 +742,22 @@ impl LoadedConfig {
 }
 
 impl WorkbeeConfig {
+    /// Effective compaction ceiling: unlimited only when both settings are unlimited.
+    ///
+    /// `[compaction].max_compactions` is the canonical key (`0` = unlimited); the legacy
+    /// `[guardrails].max_compactions` still caps a session when set, so an operator's existing
+    /// bound keeps working and the tighter of the two wins.
+    pub fn max_compactions(&self) -> u32 {
+        match (
+            self.compaction.max_compactions,
+            self.guardrails.max_compactions,
+        ) {
+            (0, legacy) => legacy,
+            (canonical, 0) => canonical,
+            (canonical, legacy) => canonical.min(legacy),
+        }
+    }
+
     /// Effective context token ceiling for `profile`.
     ///
     /// `[llm.profiles.<profile>].max_context_tokens` (the model's real window) wins over
@@ -722,6 +837,7 @@ impl WorkbeeConfig {
                 "[broker].log_level must not be empty".to_string(),
             ));
         }
+        self.compaction.validate()?;
         if self.limits.preset_timeout_secs == 0 {
             return Err(CoreError::Config(
                 "[limits].preset_timeout_secs must be greater than 0".to_string(),
@@ -952,8 +1068,15 @@ mod tests {
 
         assert_eq!(cfg.guardrails.loop_breaker_threshold, 4);
         assert_eq!(cfg.guardrails.noop_threshold, 3);
-        assert_eq!(cfg.guardrails.max_compactions, 16);
+        assert_eq!(cfg.guardrails.max_compactions, 0);
         assert_eq!(cfg.guardrails.max_consecutive_preset_denies, 5);
+        assert_eq!(cfg.compaction, CompactionConfig::default());
+        assert_eq!(cfg.compaction.mode, CompactionMode::Hybrid);
+        assert_eq!(
+            cfg.max_compactions(),
+            0,
+            "compaction is unlimited by default"
+        );
 
         assert_eq!(cfg.storage.on_missing_data_dir, MissingDataDirPolicy::Fail);
         assert!(cfg.storage.share_build_caches);
@@ -1124,6 +1247,79 @@ on_missing_data_dir = "fallback_tmp"
             toml::from_str::<WorkbeeConfig>("[limits]\ndefault_max_steps = \"many\"\n").is_err(),
             "unknown words are rejected"
         );
+    }
+
+    #[test]
+    fn compaction_defaults_are_a_hybrid_three_layer_flow_with_an_unlimited_ceiling() {
+        let compaction = CompactionConfig::default();
+        assert_eq!(compaction.mode, CompactionMode::Hybrid);
+        assert!((compaction.prune_trigger_ratio - 0.65).abs() < f64::EPSILON);
+        assert!((compaction.compact_trigger_ratio - 0.78).abs() < f64::EPSILON);
+        assert_eq!(compaction.keep_recent_turns, 3);
+        assert!((compaction.tail_budget_ratio - 0.30).abs() < f64::EPSILON);
+        assert_eq!(compaction.max_compactions, 0, "0 compactions is unlimited");
+        assert!((compaction.min_reclaim_ratio - 0.15).abs() < f64::EPSILON);
+        assert_eq!(WorkbeeConfig::default().max_compactions(), 0);
+    }
+
+    #[test]
+    fn compaction_thresholds_scale_with_128k_300k_and_1m_context_windows() {
+        let compaction = CompactionConfig::default();
+        let cases = [
+            (128_000, 83_200, 99_840),
+            (300_000, 195_000, 234_000),
+            (1_000_000, 650_000, 780_000),
+        ];
+        for (ceiling, prune, compact) in cases {
+            assert_eq!(
+                compaction.tokens_at(ceiling, compaction.prune_trigger_ratio),
+                prune
+            );
+            assert_eq!(
+                compaction.tokens_at(ceiling, compaction.compact_trigger_ratio),
+                compact
+            );
+            assert!(prune < compact && compact < ceiling as u64, "{ceiling}");
+        }
+    }
+
+    #[test]
+    fn compaction_modes_parse_and_invalid_ratios_fail_closed() {
+        for (text, mode) in [
+            ("hybrid", CompactionMode::Hybrid),
+            ("llm_summary", CompactionMode::LlmSummary),
+            ("heuristic", CompactionMode::Heuristic),
+        ] {
+            let cfg: WorkbeeConfig =
+                toml::from_str(&format!("[compaction]\nmode = \"{text}\"\n")).expect("parse mode");
+            assert_eq!(cfg.compaction.mode, mode);
+            cfg.validate().expect("mode is valid");
+        }
+
+        for bad in [
+            "[compaction]\nprune_trigger_ratio = 1.0\n",
+            "[compaction]\ncompact_trigger_ratio = 0.0\n",
+            "[compaction]\nmin_reclaim_ratio = 1.5\n",
+            "[compaction]\nprune_trigger_ratio = 0.80\n",
+            "[compaction]\nkeep_recent_turns = 0\n",
+        ] {
+            let cfg: WorkbeeConfig = toml::from_str(bad).expect("parses as a number");
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn compaction_ceiling_is_the_tighter_of_the_canonical_and_legacy_keys() {
+        let both = |compaction: u32, legacy: u32| {
+            let mut cfg = WorkbeeConfig::default();
+            cfg.compaction.max_compactions = compaction;
+            cfg.guardrails.max_compactions = legacy;
+            cfg.max_compactions()
+        };
+        assert_eq!(both(0, 0), 0, "unlimited only when neither bounds it");
+        assert_eq!(both(4, 0), 4);
+        assert_eq!(both(0, 16), 16, "a legacy bound keeps working");
+        assert_eq!(both(4, 16), 4, "the tighter bound wins");
     }
 
     #[test]

@@ -1057,9 +1057,9 @@ async fn two_sessions_across_a_commit_share_the_frozen_prefix_and_move_head_into
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn context_above_seventy_five_percent_compacts_exactly_once() {
+async fn context_above_the_compaction_trigger_compacts_once_with_a_model_handoff() {
     let harness = Harness::new(TranscriptsMode::All);
-    // ~120 KiB of assistant text exceeds the 24k-token (96 KiB) threshold for a 32k budget.
+    // ~120 KiB of assistant text exceeds the 78% trigger of a 32k window.
     let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
     let call = json!({"query": "file"});
     let server = MockLlmServer::start(vec![
@@ -1068,6 +1068,11 @@ async fn context_above_seventy_five_percent_compacts_exactly_once() {
             &call,
             &bulky,
             usage(500, 0, 0, 300),
+        )),
+        // The hand-off summary the compaction asks the model for.
+        MockResponse::Chunks(text_chunks(
+            "objective: read src/lib.rs\nread_files: src/lib.rs:1-3",
+            usage(400, 300, 20, 40),
         )),
         MockResponse::Chunks(text_chunks("compacted summary", usage(50, 0, 0, 5))),
     ])
@@ -1090,23 +1095,34 @@ async fn context_above_seventy_five_percent_compacts_exactly_once() {
 
     let records = harness.telemetry_records();
     assert_eq!(records[0].guardrails.compaction_count, 1);
+    // The hand-off request is real spend and joins the session totals.
+    assert_eq!(records[0].tokens.input, 500 + 400 + 50);
+    assert_eq!(records[0].tokens.output, 300 + 40 + 5);
 
     let requests = server.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3, "tool turn, hand-off turn, agent turn");
     assert!(
         !requests[0]["messages"]
             .to_string()
-            .contains("DETERMINISTIC_COMPACTION")
+            .contains("[CONTEXT_HANDOFF]")
     );
-    let second = requests[1]["messages"].to_string();
     assert!(
-        second.contains("DETERMINISTIC_COMPACTION"),
-        "second request must carry the single deterministic compaction marker"
+        requests[1].get("tools").is_none(),
+        "the hand-off request is a plain text request"
+    );
+    let second = requests[2]["messages"].to_string();
+    assert!(
+        second.contains("[CONTEXT_HANDOFF] source=llm"),
+        "second request must carry the model hand-off"
     );
     assert_eq!(
-        second.matches("DETERMINISTIC_COMPACTION").count(),
+        second.matches("[CONTEXT_HANDOFF]").count(),
         1,
         "compaction must happen only once"
+    );
+    assert!(
+        second.contains("read_files: src/lib.rs:1-3"),
+        "the model hand-off must survive into the conversation"
     );
     assert!(
         second.contains("work_id: W-1"),
@@ -1121,8 +1137,302 @@ async fn context_above_seventy_five_percent_compacts_exactly_once() {
     assert!(
         transcript
             .iter()
-            .any(|entry| entry.content.contains("DETERMINISTIC_COMPACTION")),
+            .any(|entry| entry.content.contains("[CONTEXT_HANDOFF]")),
         "compaction must be visible in the transcript"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_handoff_summary_falls_back_to_the_deterministic_summary() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(500, 0, 0, 300),
+        )),
+        // The hand-off request is rejected; the loop must keep the deterministic summary.
+        MockResponse::Status(400),
+        MockResponse::Chunks(text_chunks("final answer", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_handoff_fallback", CancellationToken::new());
+    task.limits.max_steps = 2;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let records = harness.telemetry_records();
+    assert_eq!(records[0].guardrails.compaction_count, 1);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let second = requests[2]["messages"].to_string();
+    assert!(
+        second.contains("[CONTEXT_HANDOFF] source=rules"),
+        "a failed hand-off request must fall back to the deterministic summary"
+    );
+    assert!(!second.contains("source=llm"));
+    assert!(
+        second.contains("recent_tool_calls:"),
+        "the deterministic summary keeps the tool history"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heuristic_mode_compacts_without_asking_the_model() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
+    let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(500, 0, 0, 300),
+        )),
+        MockResponse::Chunks(text_chunks("final answer", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_heuristic", CancellationToken::new());
+    task.limits.max_steps = 2;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "heuristic mode makes no extra summary request"
+    );
+    let second = requests[1]["messages"].to_string();
+    assert!(second.contains("[CONTEXT_HANDOFF] source=rules"));
+    assert!(!second.contains("source=llm"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_tool_output_is_pruned_before_a_full_compaction() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    // Keep big tool results inline, prune as soon as anything is in context, and never compact:
+    // the pruning layer alone must reclaim the old result.
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.prune_trigger_ratio = 0.01;
+    harness.workbee.compaction.compact_trigger_ratio = 0.99;
+    harness.workbee.compaction.keep_recent_turns = 1;
+
+    let old = json!({
+        "code": "return JSON.stringify({ path: 'src/old.rs', startLine: 1, endLine: 900, content: 'a'.repeat(20000) });"
+    });
+    let fresh = json!({
+        "code": "return JSON.stringify({ path: 'src/new.rs', startLine: 5, endLine: 50, content: 'b'.repeat(20000) });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &old, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &fresh, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_prune", CancellationToken::new());
+    task.limits.max_steps = 6;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let records = harness.telemetry_records();
+    assert_eq!(
+        records[0].guardrails.compaction_count, 0,
+        "pruning must postpone the full compaction"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let later = requests[2]["messages"].to_string();
+    assert!(
+        later.contains("[pruned tool output] tool=execute_code"),
+        "the old tool result must be a stub"
+    );
+    assert!(
+        later.contains("paths: src/old.rs:1-900"),
+        "the stub must keep the file and line index"
+    );
+    assert!(
+        !later.contains(&"a".repeat(1_000)),
+        "the bulky old tool output must be gone"
+    );
+    assert!(
+        later.contains(&"b".repeat(1_000)),
+        "the recent tool output must stay verbatim"
+    );
+    assert!(
+        !later.contains("[CONTEXT_HANDOFF]"),
+        "pruning alone must not compact"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_input_tokens_calibrate_the_compaction_trigger() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.compaction.prune_trigger_ratio = 0.5;
+    harness.workbee.compaction.compact_trigger_ratio = 0.5;
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        // The provider reports 9k prompt tokens for a request whose text is tiny: only the
+        // reported count crosses the 5k trigger of a 10k window.
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            "",
+            usage(9_000, 0, 0, 10),
+        )),
+        MockResponse::Chunks(text_chunks(
+            "objective: x\nnext_steps: y",
+            usage(0, 0, 0, 5),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_calibrated", CancellationToken::new());
+    task.limits.max_context_tokens = 10_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let first_text = requests[0]["messages"].to_string();
+    assert!(
+        first_text.len() / 4 < 5_000,
+        "the byte estimate alone stays below the trigger"
+    );
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("[CONTEXT_HANDOFF]"),
+        "the provider's own count must have triggered the compaction"
+    );
+    assert_eq!(
+        harness.telemetry_records()[0].guardrails.compaction_count,
+        1
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reaching_max_compactions_ends_with_context_exhausted() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.compaction.prune_trigger_ratio = 0.01;
+    harness.workbee.compaction.compact_trigger_ratio = 0.02;
+    harness.workbee.compaction.max_compactions = 1;
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("search_tools", &call, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            "objective: x\nnext_steps: y",
+            usage(0, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks("search_tools", &call, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("final report", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_exhausted", CancellationToken::new());
+    task.limits.max_context_tokens = 4_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::ContextExhausted);
+    assert_eq!(outcome.summary.as_deref(), Some("final report"));
+
+    let records = harness.telemetry_records();
+    assert_eq!(records[0].stop_reason, StopReason::ContextExhausted);
+    assert_eq!(records[0].guardrails.compaction_count, 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[3]["tool_choice"],
+        json!("none"),
+        "the last turn is a report-only summary turn"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consecutive_ineffective_compactions_end_with_context_exhausted() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
+    harness.workbee.compaction.prune_trigger_ratio = 0.01;
+    harness.workbee.compaction.compact_trigger_ratio = 0.02;
+    harness.workbee.compaction.max_compactions = 0;
+    let call = json!({"query": "file"});
+    let bulky = "lorem ipsum dolor sit amet ".repeat(2_000);
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(0, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks("search_tools", &call, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("search_tools", &call, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("final report", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_ineffective", CancellationToken::new());
+    task.limits.max_context_tokens = 4_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::ContextExhausted);
+
+    let records = harness.telemetry_records();
+    assert_eq!(records[0].stop_reason, StopReason::ContextExhausted);
+    assert_eq!(
+        records[0].guardrails.compaction_count, 3,
+        "one effective compaction, then two that reclaimed nothing"
     );
 
     server.stop().await;

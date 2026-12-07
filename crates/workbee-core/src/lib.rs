@@ -24,10 +24,10 @@ pub use branch::{
 };
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
-    AcpConfig, CodeModeConfig, ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR,
-    ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides, GuardrailsConfig, LimitsConfig, LoadedConfig,
-    MissingDataDirPolicy, PermissionsConfig, PresetsConfig, RetentionConfig, RulesConfig,
-    StorageConfig, TranscriptsMode, WorkbeeConfig, expand_tilde,
+    AcpConfig, CodeModeConfig, CompactionConfig, CompactionMode, ENV_WORKBEE_CONFIG,
+    ENV_WORKBEE_DATA_DIR, ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides, GuardrailsConfig,
+    LimitsConfig, LoadedConfig, MissingDataDirPolicy, PermissionsConfig, PresetsConfig,
+    RetentionConfig, RulesConfig, StorageConfig, TranscriptsMode, WorkbeeConfig, expand_tilde,
 };
 pub use error::CoreError;
 pub use guard::{
@@ -98,6 +98,11 @@ pub enum StopReason {
     LoopBreaker,
     Cancelled,
     PolicyDenied,
+    /// The context window could not be freed: consecutive compactions reclaimed less than
+    /// `[compaction].min_reclaim_ratio`, or a non-zero `max_compactions` was reached while the
+    /// context stayed over the compaction trigger. The session wraps up gracefully instead of
+    /// letting the provider reject the next request with HTTP 400.
+    ContextExhausted,
     Failed,
 }
 
@@ -177,6 +182,7 @@ mod tests {
             (StopReason::LoopBreaker, "\"loop_breaker\""),
             (StopReason::Cancelled, "\"cancelled\""),
             (StopReason::PolicyDenied, "\"policy_denied\""),
+            (StopReason::ContextExhausted, "\"context_exhausted\""),
             (StopReason::Failed, "\"failed\""),
         ];
 

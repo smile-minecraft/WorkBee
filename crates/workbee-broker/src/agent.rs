@@ -27,12 +27,13 @@ use workbee_codemode::{
 use workbee_core::llm_config::auto_prompt_cache_key;
 use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
 use workbee_core::{
-    CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
-    MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
-    PrefixCheckResult, PrefixHashGuard, PresetAllowlist, PresetsConfig, RulesSource, RunTelemetry,
-    SessionSpillGuard, SpillOutcome, StepLimit, StopReason, TelemetryWriter, TokenMetrics,
-    TranscriptEntry, TranscriptRole, TranscriptWriter, WorkbeeConfig, error_fingerprint,
-    estimate_tokens, format_blake3_hash, generate_run_id, load_explicit_skills, load_project_rules,
+    CacheMetrics, CodeModeMetrics, CompactionConfig, CompactionMode, DynamicTaskPrompt,
+    FrozenPrefix, GuardrailMetrics, LoadedRules, MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard,
+    PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult, PrefixHashGuard, PresetAllowlist,
+    PresetsConfig, RulesSource, RunTelemetry, SessionSpillGuard, SpillOutcome, StepLimit,
+    StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry, TranscriptRole, TranscriptWriter,
+    WorkbeeConfig, error_fingerprint, estimate_tokens, format_blake3_hash, generate_run_id,
+    load_explicit_skills, load_project_rules, truncate_to_tokens,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
@@ -757,7 +758,15 @@ impl AgentLoopRunner {
                 .max_consecutive_preset_denies
                 .max(1),
             compaction_count: 0,
-            max_compactions: self.config.workbee.guardrails.max_compactions,
+            max_compactions: self.config.workbee.max_compactions(),
+            compaction: CompactionCeilings::new(
+                &self.config.workbee.compaction,
+                task.limits.max_context_tokens,
+            ),
+            calibration: None,
+            ineffective_compactions: 0,
+            context_exhausted: None,
+            cache_breakpoint: None,
             free_search_tools_left: if self.config.workbee.permissions.search_tools_consumes_step {
                 0
             } else {
@@ -840,6 +849,16 @@ struct AgentSession {
     max_consecutive_preset_denies: u32,
     compaction_count: u32,
     max_compactions: u32,
+    /// Resolved three-layer compaction policy for this session.
+    compaction: CompactionCeilings,
+    /// Provider-anchored context measurement, refreshed after every successful turn.
+    calibration: Option<ContextCalibration>,
+    /// Consecutive compactions that reclaimed less than `min_reclaim_ratio`.
+    ineffective_compactions: u32,
+    /// Why the context can no longer fit, once the loop decided to wrap up.
+    context_exhausted: Option<String>,
+    /// Rebuilt cacheable prefix left behind by the last compaction.
+    cache_breakpoint: Option<CacheBreakpoint>,
     /// `search_tools` calls that may still run without consuming a step.
     free_search_tools_left: u32,
     /// Why the current turn is a text-only summary turn, once the loop reached a ceiling.
@@ -898,6 +917,88 @@ impl WrapupSignal {
     }
 }
 
+/// Marker prefix of a tool result the pruning layer replaced with a stub.
+const PRUNED_TOOL_MARKER: &str = "[pruned tool output]";
+/// Tool results below this estimated size are never pruned.
+const PRUNE_MIN_TOKENS: usize = 256;
+/// Marker prefix of the hand-off summary a compaction leaves in the conversation.
+const HANDOFF_MARKER: &str = "[CONTEXT_HANDOFF]";
+/// Consecutive compactions that each reclaimed less than `min_reclaim_ratio` before the session
+/// gives the context up as exhausted.
+const INEFFECTIVE_COMPACTION_LIMIT: u32 = 2;
+/// Budget for one model-written hand-off summary.
+const HANDOFF_SUMMARY_TIMEOUT_SECS: u64 = 60;
+/// Most characters of the deterministic summary sent to the model as source material.
+const HANDOFF_SOURCE_MAX_CHARS: usize = 24_000;
+/// Longest hand-off summary kept in the conversation.
+const HANDOFF_MAX_TOKENS: usize = 2_400;
+/// Final report turn requested once the context can no longer be compacted safely.
+const CONTEXT_EXHAUSTED_PROMPT: &str = "The context window is exhausted and can no longer be \
+     compacted safely. Do not call tools; output a concise hand-off report of what was done, what \
+     is verified, and what remains.";
+
+/// Three-layer compaction thresholds resolved for one context ceiling.
+#[derive(Debug, Clone, Copy)]
+struct CompactionCeilings {
+    /// Layers enabled for this session.
+    mode: CompactionMode,
+    /// Fill at which stale tool output is pruned.
+    prune_at: u64,
+    /// Fill at which older turns are folded into a hand-off summary.
+    compact_at: u64,
+    /// Most recent turns kept verbatim.
+    keep_recent_turns: usize,
+    /// Token budget of the verbatim tail.
+    tail_budget: u64,
+    /// Reclaim below which one compaction counts as ineffective.
+    min_reclaim_tokens: u64,
+}
+
+impl CompactionCeilings {
+    /// Resolves the configured ratios against the session's effective context ceiling.
+    fn new(config: &CompactionConfig, ceiling: usize) -> Self {
+        let tokens_at = |ratio: f64| config.tokens_at(ceiling, ratio);
+        Self {
+            mode: config.mode,
+            prune_at: tokens_at(config.prune_trigger_ratio),
+            compact_at: tokens_at(config.compact_trigger_ratio),
+            keep_recent_turns: config.keep_recent_turns.max(1),
+            tail_budget: tokens_at(config.tail_budget_ratio),
+            min_reclaim_tokens: tokens_at(config.min_reclaim_ratio),
+        }
+    }
+}
+
+/// Provider-anchored context measurement for one session.
+///
+/// `tokens` is the provider's own input count for the prompt of the last request; only messages
+/// appended after `verified_through` are estimated incrementally. A provider that reports no
+/// usage leaves the previous anchor in place.
+#[derive(Debug, Clone, Copy)]
+struct ContextCalibration {
+    /// Number of messages covered by `tokens` (the prompt of the last request).
+    verified_through: usize,
+    /// Provider-counted input tokens for that prompt.
+    tokens: u64,
+}
+
+/// Rebuilt cacheable prefix left behind by a compaction.
+#[derive(Debug, Clone)]
+struct CacheBreakpoint {
+    /// Messages before this index form the stable prefix shared with the next requests.
+    stable_through: usize,
+}
+
+/// What one pruning pass freed.
+#[derive(Debug, Default, Clone, Copy)]
+struct PruneOutcome {
+    /// Estimated tokens freed in total.
+    total: usize,
+    /// Part of `total` the last provider count already covers, so the calibration can be rebased
+    /// without double counting.
+    in_baseline: usize,
+}
+
 /// Session-scoped cancellation and liveness signals.
 ///
 /// Bundled so the agent loop, the host tools, the wall-clock timer and the stall watchdog can be
@@ -937,13 +1038,14 @@ impl AgentSession {
             }
 
             self.check_prefix();
-            self.maybe_compact()?;
+            self.compact_context().await?;
             self.request_summary_turn_if_needed(steps);
 
             let completion = match self.stream_turn(steps).await {
                 Ok(completion) => completion,
                 Err(err) => return self.decision_after_stream_error(err).await,
             };
+            self.record_calibration(&completion);
             self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
             self.tokens.cache_read = self
                 .tokens
@@ -1276,6 +1378,16 @@ impl AgentSession {
         err: AgentError,
     ) -> Result<LoopDecision, AgentError> {
         if !self.stalled.load(Ordering::SeqCst) {
+            // The report turn requested after context exhaustion is allowed to fail: the session
+            // still ends as `ContextExhausted` with the reason instead of a generic failure.
+            if let Some(reason) = self.context_exhausted.as_deref() {
+                return Ok(LoopDecision {
+                    stop_reason: StopReason::ContextExhausted,
+                    summary: format!(
+                        "context exhausted: {reason}; the final report request failed: {err}"
+                    ),
+                });
+            }
             return Err(err);
         }
         Ok(self.stalled_decision().await)
@@ -1348,18 +1460,57 @@ impl AgentSession {
         }
     }
 
-    fn maybe_compact(&mut self) -> Result<(), AgentError> {
-        if self.compaction_count >= self.max_compactions || self.messages.len() <= 3 {
+    /// Applies the three layers of context compaction before a turn is sent.
+    ///
+    /// Layer 1 (`prune_trigger_ratio`) replaces stale tool output with stubs, which frees the most
+    /// space per prefix invalidation and postpones the full compaction. Layer 2
+    /// (`compact_trigger_ratio`) folds the older turns into one structured hand-off summary -
+    /// written by the model when `[compaction].mode` allows it, and by the deterministic
+    /// summarizer otherwise or when that request fails. Layer 3 rebuilds the cacheable prefix with
+    /// the hand-off directly behind the frozen system turn and the task tail.
+    ///
+    /// Fill is measured from the provider's own count for the previous turn plus an incremental
+    /// estimate, so a conversation written in another script is not misjudged by `bytes / 4`.
+    async fn compact_context(&mut self) -> Result<(), AgentError> {
+        if self.summary_requested.is_some() || self.context_exhausted.is_some() {
             return Ok(());
         }
-        let threshold = self
-            .task
-            .limits
-            .max_context_tokens
-            .saturating_mul(3)
-            .div_euclid(4);
-        let used: usize = self.messages.iter().map(estimate_message_tokens).sum();
-        if used <= threshold {
+        let ceils = self.compaction;
+        if self.context_fill_tokens() < ceils.prune_at {
+            return Ok(());
+        }
+
+        // Layer 1: prune stale tool output first; it only touches the oldest messages, so the
+        // prefix up to the first pruned result stays cached. `llm_summary` deliberately skips it.
+        if ceils.mode != CompactionMode::LlmSummary {
+            let pruned = self.prune_stale_tool_results();
+            if pruned.total > 0 {
+                if let Some(calibration) = self.calibration.as_mut() {
+                    calibration.tokens =
+                        calibration.tokens.saturating_sub(pruned.in_baseline as u64);
+                }
+                self.emit(
+                    self.meter.steps(),
+                    "prune",
+                    &format!(
+                        "stale tool output pruned (~{} tokens); fill is ~{} of {}",
+                        pruned.total,
+                        self.context_fill_tokens(),
+                        self.task.limits.max_context_tokens
+                    ),
+                    None,
+                );
+            }
+        }
+        if self.context_fill_tokens() < ceils.compact_at {
+            return Ok(());
+        }
+
+        if self.max_compactions != 0 && self.compaction_count >= self.max_compactions {
+            self.mark_context_exhausted(format!(
+                "max_compactions = {} reached while the context stayed above the compaction trigger",
+                self.max_compactions
+            ));
             return Ok(());
         }
 
@@ -1370,48 +1521,68 @@ impl AgentSession {
         };
         let task_tail = self.messages.get(1).cloned();
 
-        // Group messages[2..] into atomic turn units so an Assistant message with tool_calls is
-        // never separated from its matching Tool responses.
-        let groups = group_conversation_turns(&self.messages[2..]);
-        if groups.is_empty() {
-            return Ok(());
-        }
+        // Everything that borrows the message list is resolved in this block, because the
+        // hand-off summary request below needs the session mutably.
+        let (digest, rules_summary, kept_tail) = {
+            // Group messages[2..] into atomic turn units so an Assistant message with tool_calls
+            // is never separated from its matching Tool responses.
+            let groups = group_conversation_turns(&self.messages[2..]);
+            if groups.is_empty() {
+                return Ok(());
+            }
 
-        // Keep up to the 2 most recent complete turn groups that fit within 35% of the context
-        // ceiling so the model retains active working memory instead of losing all state.
-        let tail_budget = self
-            .task
-            .limits
-            .max_context_tokens
-            .saturating_mul(35)
-            .div_euclid(100);
-        let mut keep_groups = 0usize;
-        let mut tail_tokens = 0usize;
-        for group in groups.iter().rev().take(2) {
-            let group_tokens: usize = group.iter().copied().map(estimate_message_tokens).sum();
-            if keep_groups < groups.len().saturating_sub(1)
-                && tail_tokens.saturating_add(group_tokens) <= tail_budget
-            {
+            // Keep the newest turns that fit the tail budget, bounded by `keep_recent_turns`, and
+            // always drop at least one group so a compaction always frees something.
+            let mut keep_groups = 0usize;
+            let mut tail_tokens = 0u64;
+            for group in groups.iter().rev() {
+                if keep_groups >= ceils.keep_recent_turns
+                    || keep_groups >= groups.len().saturating_sub(1)
+                {
+                    break;
+                }
+                let group_tokens: u64 = group
+                    .iter()
+                    .copied()
+                    .map(|message| estimate_message_tokens(message) as u64)
+                    .sum();
+                if keep_groups > 0 && tail_tokens.saturating_add(group_tokens) > ceils.tail_budget {
+                    break;
+                }
                 tail_tokens = tail_tokens.saturating_add(group_tokens);
                 keep_groups += 1;
-            } else {
-                break;
             }
-        }
 
-        let split_at = groups.len().saturating_sub(keep_groups);
-        let dropped_messages: Vec<&ChatMessage> = groups[..split_at]
-            .iter()
-            .flat_map(|g| g.iter())
-            .copied()
-            .collect();
-        if dropped_messages.is_empty() {
-            return Ok(());
-        }
+            let split_at = groups.len().saturating_sub(keep_groups);
+            let dropped: Vec<&ChatMessage> = groups[..split_at]
+                .iter()
+                .flat_map(|group| group.iter())
+                .copied()
+                .collect();
+            if dropped.is_empty() {
+                return Ok(());
+            }
+            let digest = format_blake3_hash(serde_json::to_string(&dropped)?.as_bytes());
+            let rules_summary = build_handoff_summary(&dropped, &digest, &self.task.prompt);
+            let kept_tail: Vec<ChatMessage> = groups[split_at..]
+                .iter()
+                .flat_map(|group| group.iter())
+                .map(|message| (*message).clone())
+                .collect();
+            (digest, rules_summary, kept_tail)
+        };
 
-        let digest = format_blake3_hash(serde_json::to_string(&dropped_messages)?.as_bytes());
-        let summary = build_compaction_summary(&dropped_messages, &digest);
+        let (summary, source) = match ceils.mode {
+            CompactionMode::Heuristic => (rules_summary, "rules"),
+            CompactionMode::Hybrid | CompactionMode::LlmSummary => {
+                match self.handoff_summary_from_llm(&rules_summary, &digest).await {
+                    Some(summary) => (summary, "llm"),
+                    None => (rules_summary, "rules"),
+                }
+            }
+        };
 
+        let before = self.raw_context_tokens();
         let mut compacted = vec![system];
         if let Some(task_tail) = task_tail {
             compacted.push(task_tail);
@@ -1419,14 +1590,31 @@ impl AgentSession {
         compacted.push(ChatMessage::User {
             content: summary.clone(),
         });
-        for group in &groups[split_at..] {
-            for msg in group {
-                compacted.push((*msg).clone());
+        compacted.extend(kept_tail);
+        self.messages = compacted;
+        // A rebuild reorders history, so the provider's next count becomes the new baseline.
+        self.calibration = None;
+        self.compaction_count = self.compaction_count.saturating_add(1);
+
+        let after = self.raw_context_tokens();
+        let reclaimed = before.saturating_sub(after);
+        if reclaimed < ceils.min_reclaim_tokens {
+            self.ineffective_compactions = self.ineffective_compactions.saturating_add(1);
+            if self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT {
+                self.mark_context_exhausted(format!(
+                    "{} consecutive compactions reclaimed less than {} tokens each",
+                    self.ineffective_compactions, ceils.min_reclaim_tokens
+                ));
             }
+        } else {
+            self.ineffective_compactions = 0;
         }
 
-        self.messages = compacted;
-        self.compaction_count = self.compaction_count.saturating_add(1);
+        // Layer 3: the frozen system turn and the task tail stay byte-identical and the hand-off
+        // sits right behind them, so the transports' cache breakpoints land on the rebuilt prefix
+        // instead of the dropped history.
+        self.mark_cache_breakpoint();
+
         self.transcript.push(transcript_entry(
             &self.task.session_id,
             &self.run_id,
@@ -1439,10 +1627,259 @@ impl AgentSession {
         self.emit(
             self.meter.steps(),
             "compaction",
-            &format!("context compacted ({})", self.compaction_count),
+            &format!(
+                "context compacted ({source} hand-off #{}, reclaimed ~{reclaimed} tokens)",
+                self.compaction_count
+            ),
             None,
         );
         Ok(())
+    }
+
+    /// Replaces stale, bulky tool results with compact stubs and reports the tokens freed.
+    ///
+    /// Only tool results older than the `keep_recent_turns` window (and outside the rebuilt cache
+    /// prefix) are touched. The stub keeps the facts the model needs to avoid re-reading: the tool
+    /// name, file paths with line ranges, and the spill id holding the full output.
+    fn prune_stale_tool_results(&mut self) -> PruneOutcome {
+        let keeps = self.compaction.keep_recent_turns;
+        let groups = group_conversation_turns(&self.messages[2..]);
+        let mut split_at = 2 + groups[..groups.len().saturating_sub(keeps)]
+            .iter()
+            .map(|group| group.len())
+            .sum::<usize>();
+        if let Some(breakpoint) = &self.cache_breakpoint {
+            split_at = split_at.max(breakpoint.stable_through.min(self.messages.len()));
+        }
+        let verified_through = self
+            .calibration
+            .map(|calibration| calibration.verified_through)
+            .unwrap_or_default();
+        let mut tool_names: BTreeMap<String, String> = BTreeMap::new();
+        for message in &self.messages[..split_at] {
+            if let ChatMessage::Assistant { tool_calls, .. } = message {
+                for call in tool_calls {
+                    tool_names.insert(call.id.clone(), call.function.name.clone());
+                }
+            }
+        }
+
+        let mut outcome = PruneOutcome::default();
+        for (index, message) in self.messages.iter_mut().enumerate().take(split_at).skip(2) {
+            let ChatMessage::Tool {
+                content,
+                tool_call_id,
+            } = message
+            else {
+                continue;
+            };
+            if content.starts_with(PRUNED_TOOL_MARKER) {
+                continue;
+            }
+            let tokens = estimate_tokens(content);
+            if tokens < PRUNE_MIN_TOKENS {
+                continue;
+            }
+            let stub = pruned_tool_stub(tool_names.get(tool_call_id).map(String::as_str), content);
+            let freed = tokens.saturating_sub(estimate_tokens(&stub));
+            outcome.total = outcome.total.saturating_add(freed);
+            if index < verified_through {
+                outcome.in_baseline = outcome.in_baseline.saturating_add(freed);
+            }
+            *content = stub;
+        }
+        outcome
+    }
+
+    /// Asks the model to rewrite the deterministic hand-off into its structured form.
+    ///
+    /// The request reuses the session's frozen system turn and sends only the bounded
+    /// deterministic summary as source material, so the compaction call itself cannot overflow the
+    /// window. Any failure, timeout, or empty answer returns `None` and the loop keeps the
+    /// deterministic summary.
+    async fn handoff_summary_from_llm(
+        &mut self,
+        rules_summary: &str,
+        digest: &str,
+    ) -> Option<String> {
+        let system = self.messages.first().cloned()?;
+        let request = vec![
+            system,
+            ChatMessage::User {
+                content: handoff_summary_prompt(rules_summary, digest),
+            },
+        ];
+        let _permit = self.scheduler_io_permit().await.ok()?;
+        let activity = Arc::clone(&self.activity);
+        let timeout = Duration::from_secs(HANDOFF_SUMMARY_TIMEOUT_SECS);
+        let outcome = tokio::time::timeout(
+            timeout,
+            self.llm.stream_chat_with(
+                &request,
+                &[],
+                None,
+                &self.io_cancel,
+                Some(&move || activity.touch()),
+            ),
+        )
+        .await;
+        let completion = match outcome {
+            Ok(Ok(completion)) => completion,
+            Ok(Err(err)) => {
+                self.emit(
+                    self.meter.steps(),
+                    "compaction",
+                    &format!("hand-off summary failed ({err}); using the deterministic summary"),
+                    None,
+                );
+                return None;
+            }
+            Err(_) => {
+                self.emit(
+                    self.meter.steps(),
+                    "compaction",
+                    &format!(
+                        "hand-off summary timed out after {}s; using the deterministic summary",
+                        timeout.as_secs()
+                    ),
+                    None,
+                );
+                return None;
+            }
+        };
+        self.activity.touch();
+        // The hand-off request is real spend, so its usage joins the session totals.
+        self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+        self.tokens.cache_read = self
+            .tokens
+            .cache_read
+            .saturating_add(completion.usage.cache_read);
+        self.tokens.cache_write = self
+            .tokens
+            .cache_write
+            .saturating_add(completion.usage.cache_write);
+        self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+
+        let text = completion.content.trim();
+        if text.is_empty() {
+            self.emit(
+                self.meter.steps(),
+                "compaction",
+                "hand-off summary came back empty; using the deterministic summary",
+                None,
+            );
+            return None;
+        }
+        let (capped, truncated) = truncate_to_tokens(text, HANDOFF_MAX_TOKENS);
+        if truncated {
+            self.emit(
+                self.meter.steps(),
+                "compaction",
+                "hand-off summary truncated to its token budget",
+                None,
+            );
+        }
+        Some(format!(
+            "{HANDOFF_MARKER} source=llm digest={digest}\n{capped}"
+        ))
+    }
+
+    /// Records the compacted prefix as the cacheable boundary the next requests continue from.
+    ///
+    /// The hand-off summary sits directly behind the frozen system turn and the task tail, so the
+    /// longest common prefix of every later request covers it and the transports that inject
+    /// `cache_control` breakpoints keep that rebuilt prefix warm instead of the dropped history.
+    /// The boundary also shields the prefix from the pruning layer.
+    fn mark_cache_breakpoint(&mut self) {
+        let stable_through = self
+            .messages
+            .iter()
+            .position(|message| {
+                matches!(message, ChatMessage::User { content } if content.starts_with(HANDOFF_MARKER))
+            })
+            .map(|index| index + 1)
+            .unwrap_or(self.messages.len());
+        let digest = format_blake3_hash(
+            serde_json::to_string(&self.messages[..stable_through])
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        self.cache_breakpoint = Some(CacheBreakpoint { stable_through });
+        self.emit(
+            self.meter.steps(),
+            "cache_breakpoint",
+            &format!(
+                "compacted prefix marked as the cache breakpoint ({stable_through} messages, {digest})"
+            ),
+            None,
+        );
+    }
+
+    /// Closes the context question for this session: one final report turn is requested and the
+    /// loop then ends with [`StopReason::ContextExhausted`] instead of a provider HTTP 400.
+    fn mark_context_exhausted(&mut self, reason: String) {
+        if self.context_exhausted.is_some() {
+            return;
+        }
+        self.emit(
+            self.meter.steps(),
+            "context_exhausted",
+            &reason,
+            Some(StopReason::ContextExhausted),
+        );
+        self.context_exhausted = Some(reason);
+        if self.summary_requested.is_none() {
+            self.summary_requested = Some(StopReason::ContextExhausted);
+            self.messages.push(ChatMessage::User {
+                content: CONTEXT_EXHAUSTED_PROMPT.to_string(),
+            });
+            self.transcript.push(transcript_entry(
+                &self.task.session_id,
+                &self.run_id,
+                self.task.work_id.as_deref(),
+                self.meter.steps(),
+                TranscriptRole::User,
+                None,
+                CONTEXT_EXHAUSTED_PROMPT.to_string(),
+            ));
+        }
+    }
+
+    /// Anchors the context measurement on the provider's own count for the request it just
+    /// answered. Only messages appended after this point are estimated incrementally.
+    fn record_calibration(&mut self, completion: &ChatCompletion) {
+        if completion.usage.input == 0 {
+            return;
+        }
+        self.calibration = Some(ContextCalibration {
+            verified_through: self.messages.len(),
+            tokens: completion.usage.input,
+        });
+    }
+
+    /// Current context fill: the provider's last count plus an estimate of what was appended
+    /// since, or a pure estimate before the first count.
+    fn context_fill_tokens(&self) -> u64 {
+        match &self.calibration {
+            Some(calibration) => {
+                let start = calibration.verified_through.min(self.messages.len());
+                calibration.tokens
+                    + self.messages[start..]
+                        .iter()
+                        .map(|message| estimate_message_tokens(message) as u64)
+                        .sum::<u64>()
+            }
+            None => self.raw_context_tokens(),
+        }
+    }
+
+    /// Estimate of the whole message list, used before the first provider count and to measure
+    /// what a compaction reclaimed with one consistent estimator.
+    fn raw_context_tokens(&self) -> u64 {
+        self.messages
+            .iter()
+            .map(|message| estimate_message_tokens(message) as u64)
+            .sum()
     }
 
     fn record_assistant(&mut self, completion: &ChatCompletion, step: u32) {
@@ -2056,23 +2493,34 @@ fn group_conversation_turns(messages: &[ChatMessage]) -> Vec<Vec<&ChatMessage>> 
     groups
 }
 
-/// Builds a deterministic, structured summary of compacted turns so the model retains awareness
-/// of prior tool actions, modified files, recent errors, and assistant observations.
-fn build_compaction_summary(dropped: &[&ChatMessage], digest: &str) -> String {
-    let mut actions: Vec<String> = Vec::new();
-    let mut touched_files: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+/// Builds the deterministic, structured hand-off that replaces the dropped turns.
+///
+/// It keeps the facts a resumed model needs: the objective, the files already read with their
+/// line windows (so nothing is read twice), the files written, the latest verification lines,
+/// open errors, recent tool calls, the last plan note, and the previous hand-off when one is
+/// folded into this one.
+fn build_handoff_summary(dropped: &[&ChatMessage], digest: &str, objective: &str) -> String {
+    const MAX_VERIFICATION: usize = 5;
+    const MAX_ERRORS: usize = 5;
+    const MAX_ACTIONS: usize = 8;
+    const MAX_NOTES: usize = 3;
 
-    for msg in dropped {
-        match msg {
+    let mut read_files: Vec<String> = Vec::new();
+    let mut modified_files: Vec<String> = Vec::new();
+    let mut verification: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut actions: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut prior: Option<String> = None;
+
+    for message in dropped {
+        match message {
             ChatMessage::Assistant {
                 content,
                 tool_calls,
             } => {
                 if let Some(text) = content.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let snippet = truncate_chars(text.lines().next().unwrap_or(text), 140);
-                    notes.push(snippet);
+                    notes.push(truncate_chars(text.lines().next().unwrap_or(text), 160));
                 }
                 for call in tool_calls {
                     let arg_preview =
@@ -2081,74 +2529,283 @@ fn build_compaction_summary(dropped: &[&ChatMessage], digest: &str) -> String {
                 }
             }
             ChatMessage::Tool { content, .. } => {
-                if let Ok(val) = serde_json::from_str::<Value>(content)
-                    && let Some(path) = val.get("path").and_then(Value::as_str)
-                    && (val.get("bytes").is_some() || val.get("replacements").is_some())
-                    && !touched_files.iter().any(|p| p == path)
-                {
-                    touched_files.push(path.to_string());
+                if content.starts_with(PRUNED_TOOL_MARKER) {
+                    collect_stub_index(content, &mut read_files);
+                    continue;
                 }
-                let trimmed = content.trim();
-                if trimmed.starts_with("tool failed")
-                    || trimmed.contains("error:")
-                    || trimmed.contains("Error:")
-                    || trimmed.contains("mismatch")
+                if let Ok(value) = serde_json::from_str::<Value>(content) {
+                    collect_read_index(&value, &mut read_files, 0);
+                    collect_modified_files(&value, &mut modified_files, 0);
+                }
+                for line in content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
                 {
-                    errors.push(truncate_chars(
-                        trimmed.lines().next().unwrap_or(trimmed),
-                        160,
-                    ));
+                    if is_error_line(line) {
+                        push_recent(&mut errors, truncate_chars(line, 200), MAX_ERRORS);
+                    } else if is_verification_line(line) {
+                        push_recent(
+                            &mut verification,
+                            truncate_chars(line, 200),
+                            MAX_VERIFICATION,
+                        );
+                    }
                 }
             }
-            ChatMessage::User { content } if content.starts_with("[DETERMINISTIC_COMPACTION]") => {
-                if let Some(first) = content.lines().next() {
-                    notes.push(truncate_chars(first, 140));
-                }
+            ChatMessage::User { content } if content.starts_with(HANDOFF_MARKER) => {
+                prior = Some(truncate_chars(content, 1_200));
             }
             ChatMessage::System { .. } | ChatMessage::User { .. } => {}
         }
     }
 
     let mut out = format!(
-        "[DETERMINISTIC_COMPACTION] prior_turns={} digest={digest}",
+        "{HANDOFF_MARKER} source=rules digest={digest} dropped={} messages",
         dropped.len()
     );
-    if !touched_files.is_empty() {
-        out.push_str(&format!("\nmodified_files: {}", touched_files.join(", ")));
+    out.push_str(&format!(
+        "\nobjective: {}",
+        truncate_chars(objective.lines().next().unwrap_or(objective), 200)
+    ));
+    if !read_files.is_empty() {
+        out.push_str(&format!("\nread_files: {}", read_files.join(", ")));
+    }
+    if !modified_files.is_empty() {
+        out.push_str(&format!("\nmodified_files: {}", modified_files.join(", ")));
+    }
+    for (name, items) in [("verification", &verification), ("open_errors", &errors)] {
+        if !items.is_empty() {
+            out.push_str(&format!("\n{name}:\n- {}", items.join("\n- ")));
+        }
     }
     if !actions.is_empty() {
         let recent: Vec<&str> = actions
             .iter()
             .rev()
-            .take(6)
+            .take(MAX_ACTIONS)
             .rev()
             .map(String::as_str)
             .collect();
         out.push_str(&format!("\nrecent_tool_calls: {}", recent.join("; ")));
     }
-    if !errors.is_empty() {
-        let recent: Vec<&str> = errors
-            .iter()
-            .rev()
-            .take(3)
-            .rev()
-            .map(String::as_str)
-            .collect();
-        out.push_str("\nrecent_errors:\n- ");
-        out.push_str(&recent.join("\n- "));
-    }
     if !notes.is_empty() {
         let recent: Vec<&str> = notes
             .iter()
             .rev()
-            .take(2)
+            .take(MAX_NOTES)
             .rev()
             .map(String::as_str)
             .collect();
-        out.push_str("\nprior_notes:\n- ");
-        out.push_str(&recent.join("\n- "));
+        out.push_str(&format!("\nlast_plan:\n- {}", recent.join("\n- ")));
+    }
+    if let Some(prior) = prior {
+        out.push_str(&format!("\nprior_handoff: {prior}"));
     }
     out
+}
+
+/// Instruction that turns the deterministic hand-off into the model-written structured one.
+fn handoff_summary_prompt(rules_summary: &str, digest: &str) -> String {
+    let source = truncate_chars(rules_summary, HANDOFF_SOURCE_MAX_CHARS);
+    format!(
+        "The conversation is being compacted to stay inside the context window. Rewrite the \
+         factual notes below as the hand-off that replaces the dropped turns.\n\
+         Rules:\n\
+         - Keep every file path together with its line range, every symbol location, modified \
+         file, verification result and open error exactly as recorded.\n\
+         - Do not invent facts, do not mention the compaction itself, and do not address the user.\n\
+         - Be terse; the whole answer must stay under {HANDOFF_MAX_TOKENS} tokens.\n\
+         - Use exactly these sections in this order, writing `none` for an empty one:\n\
+         objective: <one line>\n\
+         confirmed_facts: <facts with symbol locations, one per line>\n\
+         read_files: <path:startLine-endLine, ... so no file is read twice>\n\
+         modified_files: <path, ...>\n\
+         verification: <latest test or build result>\n\
+         open_errors: <unresolved errors>\n\
+         next_steps: <what remains>\n\
+         \n\
+         Notes (digest {digest}):\n{source}"
+    )
+}
+
+/// Collects a file window (`path:startLine-endLine`) from a JSON tool result into a bounded,
+/// deduplicated read index.
+fn collect_read_index(value: &Value, index: &mut Vec<String>, depth: usize) {
+    const MAX_READ_FILES: usize = 40;
+    if depth > 4 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(path) = map.get("path").and_then(Value::as_str) {
+                let start = map.get("startLine").and_then(Value::as_u64);
+                let end = map.get("endLine").and_then(Value::as_u64);
+                let entry = match (start, end) {
+                    (Some(start), Some(end)) => format!("{path}:{start}-{end}"),
+                    _ => path.to_string(),
+                };
+                push_index(index, entry, MAX_READ_FILES);
+            }
+            for nested in map.values() {
+                collect_read_index(nested, index, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_read_index(item, index, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects written files (a `path` next to a write marker) from a JSON tool result.
+fn collect_modified_files(value: &Value, files: &mut Vec<String>, depth: usize) {
+    const MAX_MODIFIED_FILES: usize = 20;
+    if depth > 4 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            let touched = map.contains_key("replacements")
+                || map.contains_key("bytes")
+                || map.get("created").is_some()
+                || map.get("deleted").is_some();
+            if touched && let Some(path) = map.get("path").and_then(Value::as_str) {
+                push_index(files, path.to_string(), MAX_MODIFIED_FILES);
+            }
+            for nested in map.values() {
+                collect_modified_files(nested, files, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_modified_files(item, files, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds an entry to a bounded, deduplicated index.
+fn push_index(index: &mut Vec<String>, entry: String, max: usize) {
+    if index.len() < max && !index.iter().any(|existing| existing == &entry) {
+        index.push(entry);
+    }
+}
+
+/// Adds an entry to a bounded list that keeps the most recent items.
+fn push_recent(items: &mut Vec<String>, entry: String, max: usize) {
+    if items.iter().any(|existing| existing == &entry) {
+        return;
+    }
+    items.push(entry);
+    if items.len() > max {
+        items.remove(0);
+    }
+}
+
+/// Returns `true` for a tool-output line that reports a verification outcome.
+fn is_verification_line(line: &str) -> bool {
+    line.starts_with("test result:")
+        || line.contains(" tests passed")
+        || line.contains(" tests failed")
+        || line.starts_with("FAILED ")
+        || line.contains("cargo test")
+        || line.contains("cargo clippy")
+        || line.contains("cargo fmt")
+        || line.contains("All tests passed")
+        || line.contains("checks passed")
+        || line.starts_with("ok:")
+        || line.starts_with("PASS ")
+        || line.starts_with("FAIL ")
+}
+
+/// Returns `true` for a tool-output line that reports a failure.
+fn is_error_line(line: &str) -> bool {
+    line.starts_with("tool failed")
+        || line.starts_with("error[E")
+        || line.starts_with("error:")
+        || line.starts_with("Error:")
+        || line.contains("panicked at")
+        || line.contains("mismatch")
+        || line.contains("FAILED")
+}
+
+/// Re-reads the path index a pruned stub kept, so a later hand-off still lists those files.
+fn collect_stub_index(stub: &str, index: &mut Vec<String>) {
+    for line in stub.lines() {
+        if let Some(paths) = line.strip_prefix("paths: ") {
+            for path in paths.split(", ") {
+                push_index(index, path.to_string(), 40);
+            }
+        }
+    }
+}
+
+/// Builds the stub that replaces one stale tool result, keeping its recoverable facts.
+fn pruned_tool_stub(tool: Option<&str>, content: &str) -> String {
+    let mut hints: Vec<String> = Vec::new();
+    let mut spill: Option<String> = None;
+    if let Ok(value) = serde_json::from_str::<Value>(content) {
+        collect_read_index(&value, &mut hints, 0);
+        collect_spill_ids(&value, &mut spill, 0);
+    }
+    if spill.is_none() {
+        spill = find_spill_id(content);
+    }
+    let mut stub = format!(
+        "{PRUNED_TOOL_MARKER} tool={} bytes={} est_tokens={}",
+        tool.unwrap_or("unknown"),
+        content.len(),
+        estimate_tokens(content),
+    );
+    if !hints.is_empty() {
+        stub.push_str(&format!("\npaths: {}", hints.join(", ")));
+    }
+    if let Some(id) = spill {
+        stub.push_str(&format!(
+            "\nspill: {id} (recover with tools.readSpill({{ id: \"{id}\" }}))"
+        ));
+    }
+    stub
+}
+
+/// Collects spill ids from a JSON tool result (`spillId`, `spill_id`, ...).
+fn collect_spill_ids(value: &Value, spill: &mut Option<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if key.to_ascii_lowercase().contains("spill")
+                    && let Some(id) = nested.as_str()
+                {
+                    spill.get_or_insert_with(|| id.to_string());
+                }
+                collect_spill_ids(nested, spill, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_spill_ids(item, spill, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts the spill id from a spilled-output preview (`output spilled (id=spill_...`).
+fn find_spill_id(content: &str) -> Option<String> {
+    let anchor = content.find("spill").unwrap_or(0);
+    let start = content[anchor..].find("id=")? + anchor + 3;
+    let id: String = content[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    (!id.is_empty()).then_some(id)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -4469,14 +5126,34 @@ mod tests {
         assert_eq!(groups[1].len(), 2);
 
         let all: Vec<&ChatMessage> = msgs.iter().collect();
-        let summary = build_compaction_summary(&all, "blake3:deadbeef");
-        assert!(
-            summary.contains("[DETERMINISTIC_COMPACTION] prior_turns=4 digest=blake3:deadbeef")
-        );
+        let summary = build_handoff_summary(&all, "blake3:deadbeef", "fix the parser");
+        assert!(summary.contains("[CONTEXT_HANDOFF] source=rules digest=blake3:deadbeef"));
+        assert!(summary.contains("objective: fix the parser"));
         assert!(summary.contains("modified_files: src/lib.rs"));
         assert!(summary.contains("recent_tool_calls:"));
-        assert!(summary.contains("recent_errors:"));
-        assert!(summary.contains("prior_notes:"));
+        assert!(summary.contains("open_errors:"));
+        assert!(summary.contains("last_plan:"));
+    }
+
+    #[test]
+    fn pruning_keeps_a_recoverable_index_of_the_dropped_tool_output() {
+        let bulky = format!(
+            r#"{{"path":"src/lib.rs","startLine":10,"endLine":40,"spillId":"spill_abc","content":"{}"}}"#,
+            "x".repeat(8_000)
+        );
+        let stub = pruned_tool_stub(Some("execute_code"), &bulky);
+        assert!(stub.starts_with(PRUNED_TOOL_MARKER));
+        assert!(stub.contains("tool=execute_code"));
+        assert!(stub.contains("paths: src/lib.rs:10-40"));
+        assert!(stub.contains("spill: spill_abc"));
+        assert!(stub.len() < bulky.len() / 4);
+        assert!(estimate_tokens(&stub) < estimate_tokens(&bulky) / 4);
+
+        let preview =
+            "output spilled (id=spill_xyz, 9000 bytes, 12 preview lines); call tools.readSpill";
+        let stub = pruned_tool_stub(Some("execute_code"), preview);
+        assert!(stub.contains("spill: spill_xyz"));
+        assert!(find_spill_id(preview).as_deref() == Some("spill_xyz"));
     }
 
     #[test]
