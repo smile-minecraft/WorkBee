@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`workbee status` draws the swarm as a diagram.** The interactive view now opens with the WorkBee mascot (colored half-block cells) beside the version and broker state, and shows callers, work items and bees as boxes joined by arrows, laid out left to right with a queued → running → done census on top. Each bee box shows its profile, state, steps, elapsed time and session id tail; the selected box is drawn heavy and the diagram scrolls to keep it in view.
+
+### Fixed
+
+- **Unlimited step ceilings no longer read as zero.** A bee with `max_steps = 0` showed `3/0` in `workbee status`, `workbee ps`, the HTML page and `workbee inspect`; it now shows `3/∞` (and `3/∞ (unlimited)` in the TUI details). The wire format is unchanged: `maxSteps` is still `0` for unlimited.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added

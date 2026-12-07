@@ -25,7 +25,7 @@ use workbee_broker::BrokerClient;
 use workbee_broker::protocol::{
     BrokerInfoResult, CallerInfo, CallerKind, ListSessionsParams, SessionState, SessionStatus,
 };
-use workbee_core::StopReason;
+use workbee_core::{StepLimit, StopReason};
 
 use crate::context::RuntimeContext;
 use crate::ops::{block_on, clip, connect_existing, fail, profile_name};
@@ -240,15 +240,22 @@ pub fn session_tokens(session: &SessionStatus) -> Option<u64> {
         .map(|t| t.tokens.input + t.tokens.output)
 }
 
+/// `3/16`, or `3/∞` when the bee has no step ceiling (`max_steps == 0`).
+pub fn steps_progress(steps: u32, max_steps: u32) -> String {
+    match StepLimit::from_raw(max_steps) {
+        StepLimit::Unlimited => format!("{steps}/∞"),
+        StepLimit::Bounded(bound) => format!("{steps}/{bound}"),
+    }
+}
+
 /// One-line description of a bee used by every renderer.
 pub fn bee_line(session: &SessionStatus) -> String {
     let mut line = format!(
-        "{} · {} · {} · {}/{} steps · {}",
+        "{} · {} · {} · {} steps · {}",
         short_id(&session.session_id),
         profile_name(session.profile),
         state_label(session),
-        session.steps,
-        session.max_steps,
+        steps_progress(session.steps, session.max_steps),
         human_duration(session.elapsed_ms)
     );
     if let Some(tokens) = session_tokens(session) {
@@ -434,14 +441,13 @@ pub fn render_html(snapshot: &Snapshot) -> String {
                 let _ = write!(
                     rows,
                     "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td>\
-                     <td>{}/{}</td><td>{}</td><td>{}</td></tr>",
+                     <td>{}</td><td>{}</td><td>{}</td></tr>",
                     html_escape(&caller.title()),
                     html_escape(&work.title()),
                     html_escape(&session.session_id),
                     profile_name(session.profile),
                     html_escape(&state_label(session)),
-                    session.steps,
-                    session.max_steps,
+                    steps_progress(session.steps, session.max_steps),
                     session_tokens(session)
                         .map(human_tokens)
                         .unwrap_or_default(),
@@ -726,6 +732,23 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("“Fix the \"parser\" <now>”"), "{text}");
+    }
+
+    #[test]
+    fn an_unlimited_step_ceiling_reads_as_infinity_everywhere() {
+        assert_eq!(steps_progress(3, 16), "3/16");
+        assert_eq!(steps_progress(3, 0), "3/∞");
+        let mut snapshot = snapshot();
+        for session in &mut snapshot.sessions {
+            session.max_steps = 0;
+        }
+        let text = render_text(&snapshot);
+        assert!(text.contains("· 3/∞ steps ·"), "{text}");
+        let html = render_html(&snapshot);
+        assert!(html.contains("<td>3/∞</td>"), "{html}");
+        for output in [text, html] {
+            assert!(!output.contains("3/0"), "{output}");
+        }
     }
 
     #[test]

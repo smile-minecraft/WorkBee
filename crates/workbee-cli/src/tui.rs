@@ -11,43 +11,27 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
-use workbee_broker::protocol::{CancelSessionParams, SessionState, SessionStatus};
+use workbee_broker::protocol::{CancelSessionParams, SessionStatus};
 use workbee_broker::{BrokerClient, BrokerError};
-use workbee_core::StopReason;
+use workbee_core::StepLimit;
 
 use crate::context::RuntimeContext;
-use crate::ops::{clip, connect_existing, profile_name};
+use crate::ops::{connect_existing, profile_name};
 use crate::status::{
-    Snapshot, bee_line, human_duration, human_tokens, session_tokens, state_label,
+    CallerGroup, Snapshot, bee_line, human_duration, human_tokens, session_tokens, state_label,
+    steps_progress,
 };
 
-const REFRESH: Duration = Duration::from_secs(1);
+mod diagram;
+mod logo;
 
-/// One selectable line of the tree.
-#[derive(Debug, Clone)]
-enum Row {
-    Broker,
-    Caller {
-        index: usize,
-        last: bool,
-    },
-    Work {
-        caller: usize,
-        index: usize,
-        last_caller: bool,
-        last: bool,
-    },
-    Bee {
-        session: Box<SessionStatus>,
-        last_caller: bool,
-        last_work: bool,
-        last: bool,
-    },
-}
+use diagram::{Census, Node, state_color};
+
+const REFRESH: Duration = Duration::from_secs(1);
 
 /// Broker connection and refresh plumbing around the drawable [`View`].
 struct App {
@@ -61,8 +45,13 @@ struct App {
 /// Everything one frame shows; drawing reads nothing else, so it can be rendered in tests.
 struct View {
     snapshot: Snapshot,
-    rows: Vec<Row>,
-    list: ListState,
+    /// `snapshot` grouped by caller and work item, rebuilt on every refresh.
+    tree: Vec<CallerGroup>,
+    /// Selectable nodes in depth-first order.
+    nodes: Vec<Node>,
+    selected: Option<usize>,
+    /// First diagram line shown; follows the selection.
+    scroll: usize,
     include_finished: bool,
     confirm_cancel: Option<String>,
     message: Option<(String, Instant)>,
@@ -71,18 +60,57 @@ struct View {
 
 impl View {
     fn new(snapshot: Snapshot, include_finished: bool) -> Self {
-        let rows = build_rows(&snapshot);
-        let mut list = ListState::default();
-        list.select(Some(0));
-        Self {
+        let mut view = Self {
             snapshot,
-            rows,
-            list,
+            tree: Vec::new(),
+            nodes: Vec::new(),
+            selected: None,
+            scroll: 0,
             include_finished,
             confirm_cancel: None,
             message: None,
             error: None,
+        };
+        view.regroup(None);
+        view
+    }
+
+    /// Rebuilds the tree from `snapshot`, keeping `keep` (a bee's session id) selected when it is
+    /// still listed, otherwise the same position.
+    fn regroup(&mut self, keep: Option<&str>) {
+        self.tree = self.snapshot.tree();
+        self.nodes = diagram::nodes(&self.tree);
+        let by_id = keep.and_then(|id| {
+            self.nodes
+                .iter()
+                .position(|node| self.bee(*node).is_some_and(|bee| bee.session_id == id))
+        });
+        self.selected = match (by_id, self.selected) {
+            (Some(index), _) => Some(index),
+            _ if self.nodes.is_empty() => None,
+            (None, Some(index)) => Some(index.min(self.nodes.len() - 1)),
+            (None, None) => Some(0),
+        };
+    }
+
+    fn bee(&self, node: Node) -> Option<&SessionStatus> {
+        match node {
+            Node::Bee(c, w, s) => self.tree.get(c)?.works.get(w)?.sessions.get(s),
+            _ => None,
         }
+    }
+
+    fn selected_bee(&self) -> Option<&SessionStatus> {
+        self.bee(*self.nodes.get(self.selected?)?)
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let current = self.selected.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, self.nodes.len() as isize - 1);
+        self.selected = Some(next as usize);
     }
 }
 
@@ -147,20 +175,16 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return true,
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Home | KeyCode::Char('g') => self.view.list.select(Some(0)),
-            KeyCode::End | KeyCode::Char('G') => {
-                self.view
-                    .list
-                    .select(Some(self.view.rows.len().saturating_sub(1)));
-            }
+            KeyCode::Down | KeyCode::Char('j') => self.view.move_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => self.view.move_selection(-1),
+            KeyCode::Home | KeyCode::Char('g') => self.view.move_selection(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.view.move_selection(isize::MAX / 2),
             KeyCode::Char('a') => {
                 self.view.include_finished = !self.view.include_finished;
                 self.refresh();
             }
             KeyCode::Char('r') => self.refresh(),
-            KeyCode::Char('c') => match self.selected_bee() {
+            KeyCode::Char('c') => match self.view.selected_bee() {
                 Some(bee) if !bee.state.is_finished() => {
                     self.view.confirm_cancel = Some(bee.session_id.clone());
                 }
@@ -177,24 +201,8 @@ impl App {
         self.view.message = Some((message.into(), Instant::now()));
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if self.view.rows.is_empty() {
-            return;
-        }
-        let current = self.view.list.selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, self.view.rows.len() as isize - 1);
-        self.view.list.select(Some(next as usize));
-    }
-
-    fn selected_bee(&self) -> Option<&SessionStatus> {
-        match self.view.rows.get(self.view.list.selected()?)? {
-            Row::Bee { session, .. } => Some(session),
-            _ => None,
-        }
-    }
-
     fn refresh(&mut self) {
-        let selected_id = self.selected_bee().map(|bee| bee.session_id.clone());
+        let selected_id = self.view.selected_bee().map(|bee| bee.session_id.clone());
         let result: Result<Snapshot, BrokerError> = self.runtime.block_on(async {
             if self.client.is_none() {
                 self.client = connect_existing(&self.context).await?;
@@ -222,18 +230,7 @@ impl App {
                 self.view.error = Some(err.to_string());
             }
         }
-        self.view.rows = build_rows(&self.view.snapshot);
-        // Keep the cursor on the same bee across refreshes.
-        let index = selected_id
-            .and_then(|id| {
-                self.view.rows.iter().position(
-                    |row| matches!(row, Row::Bee { session, .. } if session.session_id == id),
-                )
-            })
-            .or(self.view.list.selected())
-            .unwrap_or(0)
-            .min(self.view.rows.len().saturating_sub(1));
-        self.view.list.select(Some(index));
+        self.view.regroup(selected_id.as_deref());
     }
 
     fn cancel(&mut self, session_id: String) {
@@ -269,7 +266,7 @@ impl App {
 impl View {
     fn draw(&mut self, frame: &mut Frame) {
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(logo::HEIGHT + 1),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -282,21 +279,39 @@ impl View {
             Direction::Vertical
         };
         let constraints = if direction == Direction::Horizontal {
-            [Constraint::Percentage(58), Constraint::Percentage(42)]
+            [Constraint::Percentage(64), Constraint::Percentage(36)]
         } else {
-            [Constraint::Percentage(60), Constraint::Percentage(40)]
+            [Constraint::Percentage(62), Constraint::Percentage(38)]
         };
-        let [tree, details] = Layout::default()
+        let [swarm, details] = Layout::default()
             .direction(direction)
             .constraints(constraints)
             .areas(body);
-        self.draw_tree(frame, tree);
+        self.draw_swarm(frame, swarm);
         self.draw_details(frame, details);
         self.draw_footer(frame, footer);
     }
 
+    /// The mascot on the left and three lines about WorkBee and its broker on the right, like the
+    /// banner of Claude Code.
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
-        let mut lines = Vec::new();
+        let [mascot, _, text] = Layout::horizontal([
+            Constraint::Length(logo::WIDTH),
+            Constraint::Length(3),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(logo::lines()), mascot);
+
+        let dim = Style::new().fg(Color::DarkGray);
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("WorkBee", Style::new().bold()),
+                Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), dim),
+                Span::styled(" · swarm status", dim),
+            ]),
+        ];
         match &self.snapshot.broker {
             Some(info) => {
                 let model = info
@@ -322,74 +337,132 @@ impl View {
                     .budget
                     .map(|budget| format!(" of {}", human_tokens(budget)))
                     .unwrap_or_default();
-                let mut second = vec![Span::raw(format!(
-                    "io {}/{} · exec {}/{} · ram free {:.0}%{} · tokens today {}{}",
-                    info.queue.io.in_use,
-                    info.queue.io.limit,
-                    info.queue.exec.in_use,
-                    info.queue.exec.limit,
-                    info.ram_free_ratio * 100.0,
-                    if info.ram_throttled {
-                        " (throttled)"
-                    } else {
-                        ""
-                    },
-                    human_tokens(info.daily_tokens.used),
-                    budget
-                ))];
+                let mut queue = vec![Span::styled(
+                    format!(
+                        "io {}/{} · exec {}/{} · ram free {:.0}%{} · tokens today {}{}",
+                        info.queue.io.in_use,
+                        info.queue.io.limit,
+                        info.queue.exec.in_use,
+                        info.queue.exec.limit,
+                        info.ram_free_ratio * 100.0,
+                        if info.ram_throttled {
+                            " (throttled)"
+                        } else {
+                            ""
+                        },
+                        human_tokens(info.daily_tokens.used),
+                        budget
+                    ),
+                    dim,
+                )];
                 if self.snapshot.config_matches == Some(false) {
-                    second.push(Span::styled(
+                    queue.push(Span::styled(
                         "  config differs: run `workbee broker restart`",
                         Style::new().fg(Color::Yellow),
                     ));
                 }
-                lines.push(Line::from(second));
+                lines.push(Line::from(queue));
             }
             None => {
                 lines.push(Line::from(Span::styled(
                     "○ broker not running",
                     Style::new().fg(Color::DarkGray).bold(),
                 )));
-                lines.push(Line::from(self.error.clone().unwrap_or_else(|| {
-                    "clients start it on demand; waiting…".to_string()
-                })));
+                lines.push(Line::from(Span::styled(
+                    self.error
+                        .clone()
+                        .unwrap_or_else(|| "clients start it on demand; waiting…".to_string()),
+                    dim,
+                )));
             }
         }
-        frame.render_widget(
-            Paragraph::new(lines).block(
-                Block::new()
-                    .borders(Borders::BOTTOM)
-                    .title(" WorkBee swarm "),
-            ),
-            area,
-        );
+        frame.render_widget(Paragraph::new(lines), text);
     }
 
-    fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
-        let tree = self.snapshot.tree();
-        let items: Vec<ListItem> = self
-            .rows
-            .iter()
-            .map(|row| ListItem::new(row_line(row, &tree)))
-            .collect();
+    /// The census strip and the caller → work → bee diagram.
+    fn draw_swarm(&mut self, frame: &mut Frame, area: Rect) {
         let title = if self.include_finished {
-            " callers · work · bees (all) "
+            " swarm · all bees "
         } else {
-            " callers · work · bees (active) "
+            " swarm · active bees "
         };
-        let list = List::new(items)
-            .block(Block::bordered().title(title))
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-            .highlight_symbol("› ");
-        frame.render_stateful_widget(list, area, &mut self.list);
+        let block = Block::bordered()
+            .title(title)
+            .border_style(Style::new().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [strip, _, canvas] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(inner.inner(ratatui::layout::Margin::new(1, 0)));
+
+        let census = Census::of(&self.snapshot.sessions);
+        let arrow = || Span::styled("  ─▶  ", Style::new().fg(Color::DarkGray));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("○ ", Style::new().fg(Color::DarkGray)),
+                Span::raw(format!("queued {}", census.queued)),
+                arrow(),
+                Span::styled("● ", Style::new().fg(Color::Green)),
+                Span::raw(format!("running {}", census.running)),
+                arrow(),
+                Span::styled("✓ ", Style::new().fg(Color::Cyan)),
+                Span::raw(format!("done {}", census.done)),
+                Span::styled("  ·  ", Style::new().fg(Color::DarkGray)),
+                Span::styled("✗ ", Style::new().fg(Color::Red)),
+                Span::raw(format!("stopped {}", census.stopped)),
+            ])),
+            strip,
+        );
+
+        if self.tree.is_empty() {
+            let hint = if self.include_finished {
+                "no bees yet: spawn one with bee_spawn or `workbee run`"
+            } else {
+                "no active bees: press a to include finished ones"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    hint,
+                    Style::new().fg(Color::DarkGray),
+                )))
+                .wrap(Wrap { trim: true }),
+                canvas,
+            );
+            return;
+        }
+
+        let layout = diagram::Layout::new(&self.tree, canvas.width as usize);
+        self.scroll = diagram::follow(&layout, self.selected, self.scroll, canvas.height as usize);
+        diagram::render(
+            &self.tree,
+            &layout,
+            self.selected,
+            self.scroll,
+            canvas,
+            frame.buffer_mut(),
+        );
+        if self.scroll + (canvas.height as usize) < layout.height {
+            // On the bottom border, so it never covers a box.
+            let more = " ▼ more ";
+            let x = area.right().saturating_sub(more.chars().count() as u16 + 2);
+            frame.buffer_mut().set_string(
+                x,
+                area.bottom().saturating_sub(1),
+                more,
+                Style::new().fg(Color::DarkGray),
+            );
+        }
     }
 
     fn draw_details(&self, frame: &mut Frame, area: Rect) {
-        let tree = self.snapshot.tree();
-        let lines: Vec<Line> = match self.list.selected().and_then(|i| self.rows.get(i)) {
-            Some(Row::Bee { session, .. }) => bee_details(session),
-            Some(Row::Caller { index, .. }) => {
-                let caller = &tree[*index];
+        let selected = self.selected.and_then(|index| self.nodes.get(index));
+        let lines: Vec<Line> = match selected {
+            Some(Node::Bee(..)) => self.selected_bee().map(bee_details).unwrap_or_default(),
+            Some(Node::Caller(c)) => {
+                let caller = &self.tree[*c];
                 let mut lines = vec![
                     Line::from(Span::styled(caller.title(), Style::new().bold())),
                     Line::from(caller.subtitle()),
@@ -404,18 +477,18 @@ impl View {
                 }
                 lines
             }
-            Some(Row::Work { caller, index, .. }) => {
-                let work = &tree[*caller].works[*index];
+            Some(Node::Work(c, w)) => {
+                let work = &self.tree[*c].works[*w];
                 let mut lines = vec![
                     Line::from(Span::styled(work.title(), Style::new().bold())),
-                    Line::from(format!("for {}", tree[*caller].title())),
+                    Line::from(format!("for {}", self.tree[*c].title())),
                 ];
                 for session in &work.sessions {
                     lines.push(Line::from(format!("  {}", bee_line(session))));
                 }
                 lines
             }
-            _ => vec![
+            None => vec![
                 Line::from("Select a caller, work item or bee."),
                 Line::from(""),
                 Line::from("Callers are the orchestrators that summoned bees: the client name"),
@@ -424,9 +497,11 @@ impl View {
             ],
         };
         frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(" details ")),
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::bordered()
+                    .title(" details ")
+                    .border_style(Style::new().fg(Color::DarkGray)),
+            ),
             area,
         );
     }
@@ -451,111 +526,19 @@ impl View {
     }
 }
 
-fn build_rows(snapshot: &Snapshot) -> Vec<Row> {
-    let mut rows = vec![Row::Broker];
-    let tree = snapshot.tree();
-    for (ci, caller) in tree.iter().enumerate() {
-        let last_caller = ci + 1 == tree.len();
-        rows.push(Row::Caller {
-            index: ci,
-            last: last_caller,
-        });
-        for (wi, work) in caller.works.iter().enumerate() {
-            let last_work = wi + 1 == caller.works.len();
-            rows.push(Row::Work {
-                caller: ci,
-                index: wi,
-                last_caller,
-                last: last_work,
-            });
-            for (si, session) in work.sessions.iter().enumerate() {
-                rows.push(Row::Bee {
-                    session: Box::new(session.clone()),
-                    last_caller,
-                    last_work,
-                    last: si + 1 == work.sessions.len(),
-                });
-            }
-        }
-    }
-    rows
-}
-
-fn state_color(session: &SessionStatus) -> Color {
-    match session.state {
-        SessionState::Queued => Color::DarkGray,
-        SessionState::Running => Color::Green,
-        SessionState::Finished if session.stop_reason == Some(StopReason::Completed) => Color::Cyan,
-        SessionState::Finished => Color::Red,
-    }
-}
-
-fn row_line(row: &Row, tree: &[crate::status::CallerGroup]) -> Line<'static> {
-    let branch = |last: bool| if last { "└─ " } else { "├─ " };
-    let pad = |last: bool| if last { "   " } else { "│  " };
-    match row {
-        Row::Broker => Line::from(Span::styled("WorkBee broker", Style::new().bold())),
-        Row::Caller { index, last } => {
-            let caller = &tree[*index];
-            Line::from(vec![
-                Span::raw(branch(*last).to_string()),
-                Span::styled(caller.title(), Style::new().fg(Color::Yellow).bold()),
-                Span::styled(
-                    format!("  {} active", caller.active()),
-                    Style::new().fg(Color::DarkGray),
-                ),
-            ])
-        }
-        Row::Work {
-            caller,
-            index,
-            last_caller,
-            last,
-        } => Line::from(vec![
-            Span::raw(format!("{}{}", pad(*last_caller), branch(*last))),
-            Span::styled(
-                tree[*caller].works[*index].title(),
-                Style::new().fg(Color::Magenta),
-            ),
-        ]),
-        Row::Bee {
-            session,
-            last_caller,
-            last_work,
-            last,
-        } => {
-            let prompt = session
-                .prompt_preview
-                .as_deref()
-                .map(|prompt| format!("  {}", clip(prompt, 48)))
-                .unwrap_or_default();
-            Line::from(vec![
-                Span::raw(format!(
-                    "{}{}{}",
-                    pad(*last_caller),
-                    pad(*last_work),
-                    branch(*last)
-                )),
-                Span::styled("● ", Style::new().fg(state_color(session))),
-                Span::raw(format!(
-                    "{} {} {}/{}",
-                    profile_name(session.profile),
-                    state_label(session),
-                    session.steps,
-                    session.max_steps
-                )),
-                Span::styled(prompt, Style::new().fg(Color::DarkGray)),
-            ])
-        }
-    }
-}
-
 fn bee_details(session: &SessionStatus) -> Vec<Line<'static>> {
     let field = |name: &str, value: String| {
         Line::from(vec![
             Span::styled(format!("{name:<10}"), Style::new().fg(Color::DarkGray)),
             Span::raw(value),
         ])
+    };
+    let steps = match StepLimit::from_raw(session.max_steps) {
+        StepLimit::Unlimited => format!(
+            "{} (unlimited)",
+            steps_progress(session.steps, session.max_steps)
+        ),
+        StepLimit::Bounded(_) => steps_progress(session.steps, session.max_steps),
     };
     let mut lines = vec![
         Line::from(Span::styled(
@@ -564,7 +547,7 @@ fn bee_details(session: &SessionStatus) -> Vec<Line<'static>> {
         )),
         field("state", state_label(session)),
         field("profile", profile_name(session.profile).to_string()),
-        field("steps", format!("{}/{}", session.steps, session.max_steps)),
+        field("steps", steps),
         field(
             "elapsed",
             format!(
@@ -633,44 +616,107 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use workbee_broker::protocol::SessionState;
 
-    fn frame_text(view: &mut View, width: u16, height: u16) -> String {
+    fn render(view: &mut View, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal.draw(|frame| view.draw(frame)).expect("draw");
-        let buffer = terminal.backend().buffer();
-        (0..height)
+        terminal.backend().buffer().clone()
+    }
+
+    /// The frame as the terminal shows it: a cell covered by the wide symbol before it is skipped.
+    fn text(buffer: &Buffer) -> String {
+        let area = buffer.area;
+        (0..area.height)
             .map(|y| {
-                (0..width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
+                let mut line = String::new();
+                let mut hidden = 0;
+                for x in 0..area.width {
+                    if hidden > 0 {
+                        hidden -= 1;
+                        continue;
+                    }
+                    let symbol = buffer[(x, y)].symbol();
+                    hidden = display_width(symbol).saturating_sub(1);
+                    line.push_str(symbol);
+                }
+                line.trim_end().to_string()
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    #[test]
-    fn the_frame_shows_callers_work_items_bees_and_the_selected_bee() {
-        let mut view = View::new(crate::status::fixtures::snapshot(), false);
-        // Rows: broker, unknown caller, its work, its bee, claude-code, W-1, bee (running), ...
-        let bee_row = view
-            .rows
-            .iter()
-            .position(|row| {
-                matches!(row, Row::Bee { session, .. } if session.session_id.ends_with("AAAAAAAA"))
-            })
-            .expect("claude bee row");
-        view.list.select(Some(bee_row));
-        let text = frame_text(&mut view, 140, 30);
+    fn display_width(text: &str) -> usize {
+        ratatui::text::Span::raw(text).width()
+    }
+
+    fn frame_text(view: &mut View, width: u16, height: u16) -> String {
+        let text = text(&render(view, width, height));
         if std::env::var_os("WORKBEE_PRINT_FRAME").is_some() {
             println!("{text}");
         }
-        assert!(text.contains("broker not running"), "{text}");
-        assert!(text.contains("├─ claude-code"), "{text}");
-        assert!(text.contains("└─ t3code"), "{text}");
+        text
+    }
+
+    fn select_bee(view: &mut View, suffix: &str) {
+        let index = view
+            .nodes
+            .iter()
+            .position(|node| {
+                view.bee(*node)
+                    .is_some_and(|bee| bee.session_id.ends_with(suffix))
+            })
+            .expect("bee node");
+        view.selected = Some(index);
+    }
+
+    #[test]
+    fn the_header_shows_the_colored_mascot_beside_the_version_and_broker_state() {
+        let mut view = View::new(crate::status::fixtures::snapshot(), false);
+        let buffer = render(&mut view, 140, 34);
+        let body = Color::Rgb(0xED, 0xB3, 0x47);
+        let wing = Color::Rgb(0xBE, 0xDF, 0xE8);
+        let mascot: Vec<(Color, Color)> = (0..logo::HEIGHT)
+            .flat_map(|y| (0..logo::WIDTH).map(move |x| (x, y)))
+            .map(|(x, y)| (buffer[(x, y)].fg, buffer[(x, y)].bg))
+            .collect();
+        assert!(mascot.iter().any(|(fg, bg)| *fg == body || *bg == body));
+        assert!(mascot.iter().any(|(fg, bg)| *fg == wing || *bg == wing));
+        let text = text(&buffer);
+        let header: Vec<&str> = text.lines().take(logo::HEIGHT as usize).collect();
+        assert!(
+            header
+                .iter()
+                .any(|line| line.contains(&format!("WorkBee v{}", env!("CARGO_PKG_VERSION")))),
+            "{text}"
+        );
+        assert!(header.iter().any(|line| line.contains("▀")), "{text}");
+        assert!(text.contains("○ broker not running"), "{text}");
+    }
+
+    #[test]
+    fn the_swarm_is_a_box_diagram_with_arrows_and_a_highlighted_selection() {
+        let mut view = View::new(crate::status::fixtures::snapshot(), false);
+        select_bee(&mut view, "AAAAAAAA");
+        let text = frame_text(&mut view, 140, 34);
+        assert!(text.contains("┌"), "{text}");
+        assert!(text.contains("claude-code"), "{text}");
+        assert!(text.contains("MCP · 1 active"), "{text}");
         assert!(text.contains("work W-1"), "{text}");
-        assert!(text.contains("editor running 3/16"), "{text}");
+        assert!(text.contains("1/2 active"), "{text}");
+        assert!(text.contains("● editor · running"), "{text}");
+        assert!(text.contains("3/16 · 12.5s · …AAAAAA"), "{text}");
+        assert!(text.contains("────▶│ work W-1"), "{text}");
+        // W-1 has two bees, so its trunk forks up and down into two arrows.
+        assert!(text.contains("┌─▶┃ ● editor · running"), "{text}");
+        assert!(text.contains("└─▶│ ● editor · done"), "{text}");
+        // Only the selected box is drawn heavy.
+        assert_eq!(text.matches('┏').count(), 1, "{text}");
+        assert!(
+            text.contains("queued 1  ─▶  ● running 2  ─▶  ✓ done 1"),
+            "{text}"
+        );
         assert!(
             text.contains("sess_01AAAAAAAAAAAAAAAAAAAAAAAA"),
             "details pane: {text}"
@@ -679,19 +725,126 @@ mod tests {
         assert!(text.contains("q quit"), "{text}");
 
         view.confirm_cancel = Some("sess_01AAAAAAAAAAAAAAAAAAAAAAAA".to_string());
-        let text = frame_text(&mut view, 140, 30);
+        let text = frame_text(&mut view, 140, 34);
         assert!(text.contains("press y to confirm"), "{text}");
     }
 
     #[test]
-    fn a_narrow_terminal_stacks_the_details_under_the_tree() {
+    fn moving_the_selection_scrolls_the_diagram_and_updates_the_details() {
         let mut view = View::new(crate::status::fixtures::snapshot(), true);
-        let text = frame_text(&mut view, 80, 40);
-        let tree = text
-            .find("callers · work · bees (all)")
-            .expect("tree title");
-        let details = text.find(" details ").expect("details title");
-        assert!(details > tree);
-        assert!(!text.lines().any(|line| line.chars().count() > 80));
+        let first = frame_text(&mut view, 90, 26);
+        assert!(first.contains("unknown caller"), "{first}");
+        view.move_selection(isize::MAX / 2);
+        let last = frame_text(&mut view, 90, 26);
+        let last_bee = view.selected_bee().expect("last node is a bee");
+        assert!(last.contains(&last_bee.session_id), "{last}");
+        assert!(view.scroll > 0, "the last bee is below the fold: {last}");
+        assert!(
+            !last.contains("unknown caller"),
+            "scrolled past the top: {last}"
+        );
+        assert_eq!(last.matches('┏').count(), 1, "{last}");
+        view.move_selection(isize::MIN / 2);
+        let back = frame_text(&mut view, 90, 26);
+        assert_eq!(view.scroll, 0);
+        assert!(back.contains("unknown caller"), "{back}");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selected_bee_and_cancel_targets_it() {
+        let mut view = View::new(crate::status::fixtures::snapshot(), false);
+        select_bee(&mut view, "AAAAAAAA");
+        view.regroup(Some("sess_01AAAAAAAAAAAAAAAAAAAAAAAA"));
+        let bee = view.selected_bee().expect("still selected");
+        assert_eq!(bee.session_id, "sess_01AAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(bee.state, SessionState::Running);
+    }
+
+    #[test]
+    fn an_unlimited_bee_shows_infinity_instead_of_zero() {
+        let mut snapshot = crate::status::fixtures::snapshot();
+        for session in &mut snapshot.sessions {
+            session.max_steps = 0;
+        }
+        let mut view = View::new(snapshot, false);
+        select_bee(&mut view, "AAAAAAAA");
+        let text = frame_text(&mut view, 140, 34);
+        assert!(text.contains("3/∞ · 12.5s"), "{text}");
+        assert!(text.contains("steps     3/∞ (unlimited)"), "{text}");
+        assert!(!text.contains("3/0"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_swarm_explains_how_to_see_bees() {
+        let mut snapshot = crate::status::fixtures::snapshot();
+        snapshot.sessions.clear();
+        let mut view = View::new(snapshot, false);
+        assert_eq!(view.selected, None);
+        let text = frame_text(&mut view, 100, 30);
+        assert!(text.contains("press a to include finished ones"), "{text}");
+        assert!(
+            text.contains("Select a caller, work item or bee."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_terminal_stacks_the_details_under_the_diagram() {
+        for (width, height) in [(80, 40), (60, 30), (140, 34)] {
+            let mut view = View::new(crate::status::fixtures::snapshot(), true);
+            let text = frame_text(&mut view, width, height);
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| display_width(line) > width as usize),
+                "{width}x{height}: {text}"
+            );
+            if width < 110 {
+                let swarm = text.find("swarm · all bees").expect("swarm title");
+                let details = text.find(" details ").expect("details title");
+                assert!(details > swarm);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_characters_and_emoji_sequences_keep_every_glyph_and_the_box_border() {
+        use crate::status::fixtures::{caller, session};
+        use workbee_broker::protocol::CallerKind;
+
+        let mut snapshot = crate::status::fixtures::snapshot();
+        let client = caller("❤️用戶端", 700, CallerKind::Mcp);
+        snapshot.sessions = vec![
+            session(
+                "sess_01EEEEEEEEEEEEEEEEEEEEEEEE",
+                Some(client.clone()),
+                Some("工作項目"),
+                SessionState::Running,
+            ),
+            session(
+                "sess_01FFFFFFFFFFFFFFFFFFFFFFFF",
+                Some(client),
+                Some(&format!("👨‍👩‍👧{}", "工作項目".repeat(5))),
+                SessionState::Running,
+            ),
+        ];
+        for (width, height) in [(80, 34), (140, 34)] {
+            let mut view = View::new(snapshot.clone(), true);
+            let text = frame_text(&mut view, width, height);
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| display_width(line) > width as usize),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("┃ ❤️用戶端 "), "selected caller box: {text}");
+            assert!(text.contains("│ work 工作項目 "), "{text}");
+            // The long id is clipped by display width and the right border stays in place.
+            let long = text
+                .lines()
+                .find(|line| line.contains("│ work 👨‍👩‍👧工作項") && line.contains('…'))
+                .expect("clipped long work id");
+            assert!(long.contains("…│") || long.contains("… │"), "{long}");
+        }
     }
 }

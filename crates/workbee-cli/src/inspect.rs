@@ -220,13 +220,12 @@ impl InspectReport {
         println!("session {}", self.session_id);
         for run in &self.runs {
             println!(
-                "run {} · {} · {} · {} · steps {}/{} · {}",
+                "run {} · {} · {} · {} · steps {} · {}",
                 run.run_id,
                 run.model,
                 run.profile,
                 run.stop_reason,
-                run.steps,
-                run.max_steps,
+                crate::status::steps_progress(run.steps, run.max_steps),
                 format_ms(run.duration_ms)
             );
         }
