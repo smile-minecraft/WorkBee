@@ -3130,6 +3130,11 @@ impl BrokerHostTools {
     }
 
     fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
+        // `rg` accepts a file as its search root; mirror that instead of failing with
+        // "Not a directory" when the caller targets a single file.
+        if root.is_file() {
+            return Ok(vec![root.to_path_buf()]);
+        }
         let mut stack = vec![root.to_path_buf()];
         let mut files = Vec::new();
         while let Some(dir) = stack.pop() {
@@ -3484,31 +3489,44 @@ impl BrokerHostTools {
             }
             let lines: Vec<&str> = text.lines().collect();
             if options.multiline {
+                // Match on a lowercased copy when case-insensitive, but keep every offset in
+                // haystack coordinates: newlines survive lowercasing, so line numbers counted
+                // on the haystack are exactly the original text's line numbers.
                 let (haystack, needle) = if options.case_sensitive {
                     (text.clone(), options.query.to_string())
                 } else {
                     (text.to_lowercase(), query_lower.clone())
                 };
                 let mut offset = 0usize;
-                while let Some(position) = haystack[offset..].find(&needle) {
+                while !needle.is_empty()
+                    && let Some(position) = haystack[offset..].find(&needle)
+                {
                     let start = offset + position;
-                    let end = (start + needle.len()).min(text.len());
+                    let end = (start + needle.len()).min(haystack.len());
                     let line_at = |offset: usize| {
-                        text.get(..offset.min(text.len()))
+                        haystack
+                            .get(..offset.min(haystack.len()))
                             .map_or(lines.len(), |prefix| prefix.matches('\n').count())
                             + 1
                     };
                     let start_line = line_at(start);
-                    let end_line = line_at(end).max(start_line);
+                    // The last matched byte decides the final line, so a match ending on a
+                    // newline does not pull in the next line.
+                    let end_line = line_at(end.saturating_sub(1).max(start)).max(start_line);
                     if hits.len() >= options.max_results {
                         truncated = true;
                         break 'files;
                     }
+                    // Like ripgrep, report the complete lines the match spans rather than just
+                    // the matched bytes, so both search paths return the same shape.
+                    let hit_text = lines
+                        .get(start_line.saturating_sub(1)..end_line)
+                        .map(|slice| slice.join("\n"))
+                        .unwrap_or_default();
                     let mut hit = json!({
                         "path": rel,
                         "line": start_line,
-                        "endLine": end_line,
-                        "text": truncate_chars(text.get(start..end).unwrap_or_default(), MAX_SEARCH_LINE_CHARS),
+                        "text": truncate_chars(&hit_text, MAX_SEARCH_LINE_CHARS),
                     });
                     if options.context_lines > 0 {
                         let before = context_items(
@@ -6768,6 +6786,97 @@ mod tests {
         let hit = &multiline["hits"][0];
         assert_eq!(hit["line"], 2);
         assert_eq!(hit["text"], "fn needle() {}\nfn third() {}");
+    }
+
+    #[tokio::test]
+    async fn search_text_fallback_matches_ripgrep_result_shapes() {
+        // The Rust walker only runs when `rg` is missing (or rejects the query), so this test
+        // calls it directly: CI runners without ripgrep must see exactly what the rg path returns.
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn first() {}\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write main.rs");
+        let host = test_host_tools(ws.path(), spills.path());
+        let options = SearchOptions {
+            query: "fn needle() {}\nfn third",
+            glob: None,
+            max_results: 20,
+            context_lines: 1,
+            files_only: false,
+            case_sensitive: false,
+            multiline: true,
+        };
+
+        let value = host
+            .search_text_fallback(&host.workspace.clone(), &options)
+            .await
+            .expect("fallback multiline search");
+        let hits = value["hits"].as_array().expect("hits");
+        assert_eq!(hits.len(), 1, "{value}");
+        assert_eq!(hits[0]["line"], 2);
+        // Full lines, not just the matched substring, and no rg-specific extra fields.
+        assert_eq!(hits[0]["text"], "fn needle() {}\nfn third() {}");
+        assert!(hits[0].get("endLine").is_none(), "{value}");
+        assert_eq!(hits[0]["contextBefore"][0]["text"], "fn first() {}");
+
+        // A multi-byte character whose lowercase form is longer must not shift line numbers.
+        std::fs::write(
+            ws.path().join("src/unicode.rs"),
+            "\u{130} prefix\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write unicode.rs");
+        let unicode = host
+            .search_text_fallback(
+                &host.workspace.clone(),
+                &SearchOptions {
+                    glob: Some("unicode.rs"),
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback unicode multiline search");
+        let hits = unicode["hits"].as_array().expect("unicode hits");
+        assert_eq!(hits.len(), 1, "{unicode}");
+        assert_eq!(hits[0]["line"], 2, "{unicode}");
+        assert_eq!(
+            hits[0]["text"], "fn needle() {}\nfn third() {}",
+            "{unicode}"
+        );
+
+        let files = host
+            .search_text_fallback(
+                &host.workspace.clone(),
+                &SearchOptions {
+                    files_only: true,
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback files-only search");
+        assert_eq!(
+            files["files"],
+            json!(["src/main.rs", "src/unicode.rs"]),
+            "{files}"
+        );
+
+        // A single file works as the search root, exactly like `rg <file>`.
+        let single = host
+            .search_text_fallback(
+                &host.workspace.join("src/main.rs"),
+                &SearchOptions {
+                    query: "third",
+                    multiline: false,
+                    ..options
+                },
+            )
+            .await
+            .expect("fallback single-file search");
+        assert_eq!(single["total"], 1, "{single}");
+        assert_eq!(single["hits"][0]["line"], 3, "{single}");
     }
 
     #[tokio::test]

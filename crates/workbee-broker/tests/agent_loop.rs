@@ -3617,7 +3617,8 @@ async fn scout_gets_outlines_symbols_and_advanced_text_search() {
     assert_eq!(reason, StopReason::Completed);
 
     let outputs = tool_outputs(&harness, "sess_symbol_nav");
-    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    let report: Value = serde_json::from_str(&outputs[0])
+        .unwrap_or_else(|err| panic!("script returned JSON: {err}\noutput: {}", outputs[0]));
     assert_eq!(report["language"], "rust");
     assert_eq!(
         report["outline"],
