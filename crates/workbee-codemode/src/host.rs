@@ -50,6 +50,39 @@ pub struct SearchTextRequest {
     pub glob: Option<String>,
     #[serde(default)]
     pub max_results: Option<usize>,
+    /// Lines of context kept before and after every hit.
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    /// Return only the paths that contain at least one match.
+    #[serde(default)]
+    pub files_only: bool,
+    /// Match case-sensitively; the default is case-insensitive.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Let the pattern span line breaks.
+    #[serde(default)]
+    pub multiline: bool,
+}
+
+/// Arguments for `tools.getOutline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetOutlineRequest {
+    pub path: String,
+}
+
+/// Arguments for `tools.findSymbols`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindSymbolsRequest {
+    pub query: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    /// Restrict hits to one normalized kind (`function`, `method`, `struct`, `class`, ...).
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 /// Arguments for `tools.listFiles`.
@@ -482,6 +515,1225 @@ pub fn patch_target_paths(patch: &str) -> Vec<String> {
     targets
 }
 
+/// Language whose declarations [`parse_outline`] understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutlineLanguage {
+    Rust,
+    TypeScript,
+    JavaScript,
+    Python,
+    Go,
+    Swift,
+}
+
+impl OutlineLanguage {
+    /// Detects the language from a file path's extension.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "rs" => Some(Self::Rust),
+            "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "swift" => Some(Self::Swift),
+            _ => None,
+        }
+    }
+
+    /// Stable lowercase name reported in tool results.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Swift => "swift",
+        }
+    }
+}
+
+/// One entry of a structured file outline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineSymbol {
+    /// Declared identifier (`impl` uses its target type name).
+    pub name: String,
+    /// Normalized declaration kind (`function`, `method`, `struct`, `class`, ...).
+    pub kind: String,
+    /// 1-based line the declaration starts on.
+    pub line: usize,
+    /// 1-based line the declaration's body ends on (equal to `line` for bodyless declarations).
+    pub end_line: usize,
+    /// Innermost enclosing declaration, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+/// Kind of a declaration that can contain methods/properties.
+fn is_type_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "impl"
+            | "trait"
+            | "class"
+            | "struct"
+            | "enum"
+            | "interface"
+            | "protocol"
+            | "extension"
+            | "object"
+            | "union"
+    )
+}
+
+/// One declaration found on a line, before its extent and container are resolved.
+#[derive(Debug, Clone)]
+struct RawDecl {
+    name: String,
+    kind: &'static str,
+    /// Container established by syntax alone (a Go receiver type), not by nesting.
+    container: Option<String>,
+}
+
+impl RawDecl {
+    fn new(name: &str, kind: &'static str) -> Self {
+        Self {
+            name: name.to_string(),
+            kind,
+            container: None,
+        }
+    }
+}
+
+/// One declaration with its resolved line range.
+#[derive(Debug, Clone)]
+struct RawSymbol {
+    name: String,
+    kind: &'static str,
+    line: usize,
+    end_line: usize,
+    /// Brace depth of the symbol's body, when it has one.
+    body_depth: Option<usize>,
+    container_hint: Option<String>,
+}
+
+/// Parses a structured outline out of `text`.
+///
+/// The parser is deliberately lightweight: it masks comments and string contents, then follows
+/// each language's declaration keywords and brace (or indentation) structure. It never executes
+/// or fully parses the file, so it stays fast on large sources while still giving exact line
+/// ranges for every declaration it reports.
+pub fn parse_outline(text: &str, language: OutlineLanguage) -> Vec<OutlineSymbol> {
+    let masked = mask_source(text, language);
+    let masked_lines: Vec<&str> = masked.lines().collect();
+    let raw = match language {
+        OutlineLanguage::Python => python_symbols(&masked_lines),
+        _ => {
+            let index = BraceIndex::new(&masked);
+            brace_symbols(&masked_lines, &index, language)
+        }
+    };
+    finalize_outline(raw)
+}
+
+/// Returns a copy of `text` with comments and string contents replaced by spaces.
+///
+/// Line breaks are preserved, so the masked text has exactly the same lines as the original. The
+/// mask is what keeps the outline scanner from mistaking a `{` inside a string, or a commented-out
+/// `fn`, for real structure.
+fn mask_source(text: &str, language: OutlineLanguage) -> String {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        LineComment,
+        BlockComment { depth: usize },
+        Str { quote: char, escapes: bool },
+        TripleStr { quote: char },
+        RawStr { hashes: usize },
+        Backtick,
+    }
+
+    let rust = language == OutlineLanguage::Rust;
+    let python = language == OutlineLanguage::Python;
+    let nested_comments = matches!(language, OutlineLanguage::Rust | OutlineLanguage::Swift);
+    let backtick_strings = matches!(
+        language,
+        OutlineLanguage::Go | OutlineLanguage::JavaScript | OutlineLanguage::TypeScript
+    );
+    let single_quote_string = matches!(
+        language,
+        OutlineLanguage::Python
+            | OutlineLanguage::Go
+            | OutlineLanguage::JavaScript
+            | OutlineLanguage::TypeScript
+    );
+
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut state = State::Normal;
+    while let Some(ch) = chars.next() {
+        match state {
+            State::Normal => {
+                if python && ch == '#' {
+                    out.push(' ');
+                    state = State::LineComment;
+                } else if ch == '/' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    out.push_str("  ");
+                    state = State::LineComment;
+                } else if ch == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    out.push_str("  ");
+                    state = State::BlockComment { depth: 1 };
+                } else if ch == '"' {
+                    if python && chars.peek() == Some(&'"') {
+                        let mut look = chars.clone();
+                        look.next();
+                        if look.peek() == Some(&'"') {
+                            chars.next();
+                            chars.next();
+                            out.push_str("   ");
+                            state = State::TripleStr { quote: '"' };
+                            continue;
+                        }
+                    }
+                    out.push(' ');
+                    state = State::Str {
+                        quote: '"',
+                        escapes: true,
+                    };
+                } else if ch == '\'' {
+                    if python {
+                        if chars.peek() == Some(&'\'') {
+                            let mut look = chars.clone();
+                            look.next();
+                            if look.peek() == Some(&'\'') {
+                                chars.next();
+                                chars.next();
+                                out.push_str("   ");
+                                state = State::TripleStr { quote: '\'' };
+                                continue;
+                            }
+                        }
+                        out.push(' ');
+                        state = State::Str {
+                            quote: '\'',
+                            escapes: true,
+                        };
+                    } else if rust {
+                        // `'a'` is a char literal, `'a` is a lifetime: only mask the former.
+                        if rust_char_literal(&mut chars) {
+                            out.push(' ');
+                            state = State::Str {
+                                quote: '\'',
+                                escapes: true,
+                            };
+                        } else {
+                            out.push('\'');
+                        }
+                    } else if single_quote_string {
+                        out.push(' ');
+                        state = State::Str {
+                            quote: '\'',
+                            escapes: true,
+                        };
+                    } else {
+                        out.push('\'');
+                    }
+                } else if ch == '`' && backtick_strings {
+                    out.push(' ');
+                    state = State::Backtick;
+                } else if rust && matches!(ch, 'r' | 'b' | 'c') {
+                    // Raw string prefix: `r"..."`, `r#"..."#`, `br#"..."#`, `cr"..."`.
+                    let mut look = chars.clone();
+                    let mut hashes = 0usize;
+                    while look.peek() == Some(&'#') {
+                        look.next();
+                        hashes += 1;
+                    }
+                    if look.peek() == Some(&'"') {
+                        for _ in 0..hashes {
+                            chars.next();
+                            out.push(' ');
+                        }
+                        chars.next();
+                        out.push(' ');
+                        if hashes == 0 {
+                            state = State::Str {
+                                quote: '"',
+                                escapes: true,
+                            };
+                        } else {
+                            state = State::RawStr { hashes };
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            State::LineComment => {
+                if ch == '\n' {
+                    out.push('\n');
+                    state = State::Normal;
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::BlockComment { depth } => {
+                if ch == '\n' {
+                    out.push('\n');
+                } else if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    out.push_str("  ");
+                    state = if depth == 1 {
+                        State::Normal
+                    } else {
+                        State::BlockComment { depth: depth - 1 }
+                    };
+                } else if nested_comments && ch == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    out.push_str("  ");
+                    state = State::BlockComment { depth: depth + 1 };
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::Str { quote, escapes } => {
+                if ch == '\n' {
+                    // Unterminated string: recover at the line break instead of masking the file.
+                    out.push('\n');
+                    state = State::Normal;
+                } else if escapes && ch == '\\' {
+                    out.push(' ');
+                    if let Some(next) = chars.next() {
+                        out.push(if next == '\n' { '\n' } else { ' ' });
+                    }
+                } else if ch == quote {
+                    out.push(' ');
+                    state = State::Normal;
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::TripleStr { quote } => {
+                if ch == '\n' {
+                    out.push('\n');
+                } else if ch == quote && chars.peek() == Some(&quote) {
+                    let mut look = chars.clone();
+                    look.next();
+                    if look.peek() == Some(&quote) {
+                        chars.next();
+                        chars.next();
+                        out.push_str("   ");
+                        state = State::Normal;
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::RawStr { hashes } => {
+                if ch == '\n' {
+                    out.push('\n');
+                } else if ch == '"' {
+                    let mut look = chars.clone();
+                    let mut seen = 0usize;
+                    while seen < hashes && look.peek() == Some(&'#') {
+                        look.next();
+                        seen += 1;
+                    }
+                    if seen == hashes {
+                        for _ in 0..hashes {
+                            chars.next();
+                        }
+                        out.push(' ');
+                        for _ in 0..hashes {
+                            out.push(' ');
+                        }
+                        state = State::Normal;
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::Backtick => {
+                if ch == '\n' {
+                    out.push('\n');
+                } else if ch == '`' {
+                    out.push(' ');
+                    state = State::Normal;
+                } else {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns whether the `'` just consumed opens a Rust char literal rather than a lifetime.
+fn rust_char_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut look = chars.clone();
+    match look.next() {
+        // Escapes (`'\n'`, `'\''`) only occur in char literals.
+        Some('\\') => true,
+        Some(_) => look.next() == Some('\''),
+        None => false,
+    }
+}
+
+/// Returns the first whitespace-delimited identifier of `input` and the remaining text.
+fn take_ident(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim_start();
+    let mut chars = input.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (index, ch) in chars {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((&input[..end], &input[end..]))
+}
+
+/// Strips `keyword` from the start of `line` when it is a whole word.
+fn strip_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(ch) if ch.is_whitespace() || matches!(ch, '<' | '(' | '!' | ':' | '{' | '[') => {
+            Some(rest)
+        }
+        _ => None,
+    }
+}
+
+/// Width of the leading whitespace of `line` (a tab counts as four columns).
+fn indent_width(line: &str) -> usize {
+    let mut width = 0;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Brace pairing and per-line depths of a masked source text.
+struct BraceIndex<'a> {
+    masked: &'a str,
+    line_starts: Vec<usize>,
+    line_depths: Vec<usize>,
+    pairs: std::collections::HashMap<usize, usize>,
+}
+
+impl<'a> BraceIndex<'a> {
+    fn new(masked: &'a str) -> Self {
+        let bytes = masked.as_bytes();
+        let mut line_starts = vec![0usize];
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
+        let mut line_depths = vec![0usize; line_starts.len()];
+        let mut pairs = std::collections::HashMap::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut depth = 0usize;
+        let mut line = 0usize;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                line += 1;
+                if line < line_depths.len() {
+                    line_depths[line] = depth;
+                }
+                continue;
+            }
+            match byte {
+                b'{' => {
+                    stack.push(index);
+                    depth += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if let Some(open) = stack.pop() {
+                        pairs.insert(open, index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            masked,
+            line_starts,
+            line_depths,
+            pairs,
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        match self.line_starts.binary_search(&offset) {
+            Ok(line) => line,
+            Err(next) => next.saturating_sub(1),
+        }
+    }
+
+    /// Brace depth at `offset` (0 for offsets before any opening brace).
+    fn depth_at(&self, offset: usize) -> usize {
+        let line = self.line_of(offset);
+        let start = self.line_starts[line];
+        let mut depth = self.line_depths[line];
+        for byte in self.masked[start..offset].bytes() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth
+    }
+}
+
+/// Line range of a declaration that starts at `from_line`.
+struct DeclExtent {
+    end_line: usize,
+    body_depth: Option<usize>,
+}
+
+/// Finds where the declaration on `from_line` ends.
+///
+/// The declaration ends at its matching closing brace, at the first top-level semicolon, or at the
+/// last line before a fresh statement when it has neither (a bodyless protocol requirement). Lines
+/// are followed across a signature only while brackets are unbalanced or the text clearly
+/// continues (`where`, a trailing `=`, an opening brace on the next line).
+fn declaration_extent(
+    index: &BraceIndex<'_>,
+    masked_lines: &[&str],
+    from_line: usize,
+) -> DeclExtent {
+    let mut parens: i32 = 0;
+    let mut last_line = from_line;
+    for (line_idx, line) in masked_lines.iter().enumerate().skip(from_line) {
+        for (column, ch) in line.char_indices() {
+            match ch {
+                '(' | '[' => parens += 1,
+                ')' | ']' => parens = (parens - 1).max(0),
+                '{' if parens == 0 => {
+                    let offset = index.line_starts[line_idx] + column;
+                    let end_line = index
+                        .pairs
+                        .get(&offset)
+                        .map(|close| index.line_of(*close))
+                        .unwrap_or_else(|| index.line_count().saturating_sub(1));
+                    return DeclExtent {
+                        end_line: end_line.max(line_idx),
+                        body_depth: Some(index.depth_at(offset) + 1),
+                    };
+                }
+                ';' if parens == 0 => {
+                    return DeclExtent {
+                        end_line: line_idx,
+                        body_depth: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        last_line = line_idx;
+        if line_idx + 1 >= masked_lines.len() {
+            break;
+        }
+        if parens > 0 {
+            continue;
+        }
+        let trimmed_end = line.trim_end();
+        let trailing_continuation = matches!(
+            trimmed_end.chars().last(),
+            Some(',' | '(' | '[' | '<' | '=' | ':' | '|' | '&' | '+' | '\\')
+        ) || trimmed_end.ends_with("->")
+            || trimmed_end.ends_with("where");
+        let next = masked_lines[line_idx + 1].trim_start();
+        let leading_continuation = next.starts_with('{')
+            || next.starts_with("where")
+            || next.starts_with("->")
+            || next.starts_with("extends")
+            || next.starts_with("implements");
+        if !trailing_continuation && !leading_continuation {
+            break;
+        }
+        if line_idx - from_line >= 12 {
+            break;
+        }
+    }
+    DeclExtent {
+        end_line: last_line,
+        body_depth: None,
+    }
+}
+
+/// Scans a brace-structured source file for declarations.
+fn brace_symbols(
+    masked_lines: &[&str],
+    index: &BraceIndex<'_>,
+    language: OutlineLanguage,
+) -> Vec<RawSymbol> {
+    let mut symbols: Vec<RawSymbol> = Vec::new();
+    // Indices of symbols whose body still encloses the current line.
+    let mut open: Vec<usize> = Vec::new();
+    // Depth of an open Go `type (...)` group, if any.
+    let mut go_type_group: Option<usize> = None;
+
+    for (line_idx, masked_line) in masked_lines.iter().enumerate() {
+        let depth = index.line_depths[line_idx];
+        while let Some(&top) = open.last() {
+            if symbols[top].end_line < line_idx + 1 {
+                open.pop();
+            } else {
+                break;
+            }
+        }
+        let trimmed = masked_line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let mut in_go_type_group = false;
+        if language == OutlineLanguage::Go {
+            if trimmed.starts_with("type (") || trimmed == "type (" {
+                go_type_group = Some(depth);
+                continue;
+            }
+            if let Some(group_depth) = go_type_group {
+                if depth == group_depth && trimmed.starts_with(')') {
+                    go_type_group = None;
+                    continue;
+                }
+                in_go_type_group = depth == group_depth;
+            }
+        }
+
+        // Innermost open container when this line sits directly in its body.
+        let member_container: Option<(String, &'static str)> = open.last().and_then(|&entry| {
+            let symbol = &symbols[entry];
+            (symbol.body_depth == Some(depth) && is_type_container_kind(symbol.kind))
+                .then(|| (symbol.name.clone(), symbol.kind))
+        });
+
+        let declaration = if in_go_type_group {
+            go_group_declaration(trimmed)
+        } else {
+            match language {
+                OutlineLanguage::Rust => rust_declaration(trimmed),
+                OutlineLanguage::TypeScript | OutlineLanguage::JavaScript => {
+                    ts_declaration(trimmed, depth).or_else(|| {
+                        let (container, _) = member_container.as_ref()?;
+                        ts_member_declaration(trimmed).map(|(name, kind)| RawDecl {
+                            name,
+                            kind,
+                            container: Some(container.clone()),
+                        })
+                    })
+                }
+                OutlineLanguage::Go => go_declaration(trimmed),
+                OutlineLanguage::Swift => swift_declaration(trimmed),
+                OutlineLanguage::Python => None,
+            }
+        };
+
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        let extent = declaration_extent(index, masked_lines, line_idx);
+        symbols.push(RawSymbol {
+            name: declaration.name,
+            kind: declaration.kind,
+            line: line_idx + 1,
+            end_line: extent.end_line + 1,
+            body_depth: extent.body_depth,
+            container_hint: declaration.container,
+        });
+        open.push(symbols.len() - 1);
+    }
+    symbols
+}
+
+/// Strips Rust visibility and declaration modifiers, keeping `const` when it declares an item.
+fn strip_rust_modifiers(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = strip_keyword(trimmed, "pub") {
+            let rest = rest.trim_start();
+            if let Some(paren_rest) = rest.strip_prefix('(') {
+                if let Some(close) = paren_rest.find(')') {
+                    line = &paren_rest[close + 1..];
+                    continue;
+                }
+            } else {
+                line = rest;
+                continue;
+            }
+        }
+        if trimmed == "extern" || trimmed.starts_with("extern ") {
+            line = trimmed["extern".len()..].trim_start();
+            if line.starts_with('"')
+                && let Some(close) = line[1..].find('"')
+            {
+                line = &line[close + 2..];
+            }
+            continue;
+        }
+        let mut matched = false;
+        for modifier in ["async", "unsafe", "default", "auto"] {
+            if let Some(rest) = strip_keyword(trimmed, modifier) {
+                line = rest;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(rest) = strip_keyword(trimmed, "const") {
+            let after = rest.trim_start();
+            if after.starts_with("fn")
+                || after.starts_with("async")
+                || after.starts_with("unsafe")
+                || after.starts_with("extern")
+                || after.starts_with("impl")
+            {
+                line = rest;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+/// Parses one Rust declaration line.
+fn rust_declaration(line: &str) -> Option<RawDecl> {
+    let line = strip_rust_modifiers(line);
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = strip_keyword(line, "fn") {
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "function"));
+    }
+    for (keyword, kind) in [
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("union", "union"),
+        ("trait", "trait"),
+        ("mod", "module"),
+        ("type", "type"),
+        ("const", "const"),
+    ] {
+        if let Some(rest) = strip_keyword(line, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    if let Some(rest) = strip_keyword(line, "static") {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "static"));
+    }
+    if let Some(rest) = line.strip_prefix("macro_rules!") {
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "macro"));
+    }
+    if let Some(rest) = strip_keyword(line, "impl") {
+        let target = impl_target(rest)?;
+        return Some(RawDecl::new(&target, "impl"));
+    }
+    None
+}
+
+/// Returns the type an `impl` block is for (`impl Trait for Type` → `Type`).
+fn impl_target(rest: &str) -> Option<String> {
+    let mut rest = rest.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0usize;
+        for (index, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        rest = &rest[index + 1..];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let rest = rest.trim();
+    // ` for ` at angle-bracket depth 0 separates the trait from the implementing type.
+    let mut angle = 0i32;
+    let mut for_at = None;
+    for (index, ch) in rest.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            ' ' if angle == 0 && rest[index..].starts_with(" for ") => {
+                for_at = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let target = match for_at {
+        Some(index) => &rest[index + " for ".len()..],
+        None => rest,
+    };
+    type_name(target)
+}
+
+/// Reduces a type fragment to its bare name (`&'a mut Foo<T>` → `Foo`).
+fn type_name(fragment: &str) -> Option<String> {
+    let mut fragment = fragment.trim();
+    loop {
+        if let Some(rest) = fragment.strip_prefix('&') {
+            fragment = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = fragment.strip_prefix('*') {
+            fragment = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = fragment.strip_prefix("mut ") {
+            fragment = rest.trim_start();
+            continue;
+        }
+        if fragment.starts_with('\'') {
+            let position = fragment.find(char::is_whitespace)?;
+            fragment = fragment[position..].trim_start();
+            continue;
+        }
+        break;
+    }
+    let end = fragment
+        .find(|ch: char| matches!(ch, '<' | '{' | '(' | '[') || ch.is_whitespace())
+        .unwrap_or(fragment.len());
+    let path = &fragment[..end];
+    let last = path.rsplit("::").next()?.trim();
+    if last.is_empty() {
+        None
+    } else {
+        Some(last.to_string())
+    }
+}
+
+/// Strips TypeScript/JavaScript modifiers before a declaration.
+fn strip_ts_modifiers(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        let mut matched = false;
+        for modifier in [
+            "export",
+            "default",
+            "declare",
+            "abstract",
+            "async",
+            "public",
+            "private",
+            "protected",
+            "static",
+            "readonly",
+            "override",
+        ] {
+            if let Some(rest) = strip_keyword(trimmed, modifier) {
+                line = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return trimmed;
+        }
+    }
+}
+
+/// Parses one TypeScript/JavaScript declaration line.
+fn ts_declaration(line: &str, depth: usize) -> Option<RawDecl> {
+    let line = strip_ts_modifiers(line);
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_keyword(line, "function") {
+        let rest = rest.trim_start().trim_start_matches('*').trim_start();
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "function"));
+    }
+    // `const enum Foo` is still an enum.
+    let line = match strip_keyword(line, "const")
+        .map(str::trim_start)
+        .and_then(|rest| strip_keyword(rest, "enum").map(|_| rest))
+    {
+        Some(rest) => rest,
+        None => line,
+    };
+    for (keyword, kind) in [
+        ("class", "class"),
+        ("interface", "interface"),
+        ("enum", "enum"),
+        ("namespace", "namespace"),
+        ("module", "module"),
+    ] {
+        if let Some(rest) = strip_keyword(line, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    if let Some(rest) = strip_keyword(line, "type") {
+        let (name, after) = take_ident(rest)?;
+        if after.trim_start().starts_with(['=', '<']) {
+            return Some(RawDecl::new(name, "type"));
+        }
+    }
+    if let Some(rest) = strip_keyword(line, "const")
+        .or_else(|| strip_keyword(line, "let"))
+        .or_else(|| strip_keyword(line, "var"))
+    {
+        let (name, after) = take_ident(rest)?;
+        if let Some(rhs) = after.trim_start().strip_prefix('=') {
+            let rhs = rhs.trim_start();
+            if rhs.contains("=>") || rhs.starts_with("function") {
+                return Some(RawDecl::new(name, "function"));
+            }
+            if depth == 0 {
+                let upper = name
+                    .chars()
+                    .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+                return Some(RawDecl::new(name, if upper { "const" } else { "variable" }));
+            }
+        }
+    }
+    None
+}
+
+/// Parses one TypeScript/JavaScript class, interface or namespace member.
+fn ts_member_declaration(line: &str) -> Option<(String, &'static str)> {
+    let line = strip_ts_modifiers(line);
+    let line = strip_keyword(line, "get")
+        .or_else(|| strip_keyword(line, "set"))
+        .map(str::trim_start)
+        .unwrap_or(line);
+    let line = line.trim_start_matches('*').trim_start();
+    // `#private` members are identifiers too.
+    let (name, rest) = if let Some(private_rest) = line.strip_prefix('#') {
+        let (name, rest) = take_ident(private_rest)?;
+        (format!("#{name}"), rest)
+    } else {
+        let (name, rest) = take_ident(line)?;
+        (name.to_string(), rest)
+    };
+    let rest = rest.trim_start();
+    let rest = if rest.starts_with('<') {
+        let close = rest.find('>')?;
+        rest[close + 1..].trim_start()
+    } else {
+        rest
+    };
+    if rest.starts_with('(') {
+        return Some((name, "method"));
+    }
+    if let Some(rhs) = rest.strip_prefix('=') {
+        let rhs = rhs.trim_start();
+        let kind = if rhs.contains("=>") || rhs.starts_with("function") {
+            "method"
+        } else {
+            "property"
+        };
+        return Some((name, kind));
+    }
+    if rest.starts_with(':') || rest.starts_with('?') {
+        return Some((name, "property"));
+    }
+    None
+}
+
+/// Strips Swift modifiers and attributes before a declaration.
+fn strip_swift_modifiers(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('@') {
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || ch == '(')
+                .unwrap_or(rest.len());
+            let mut rest = &rest[end..];
+            if rest.starts_with('(')
+                && let Some(close) = rest.find(')')
+            {
+                rest = &rest[close + 1..];
+            }
+            line = rest;
+            continue;
+        }
+        let mut matched = false;
+        for modifier in [
+            "public",
+            "private",
+            "fileprivate",
+            "internal",
+            "open",
+            "final",
+            "static",
+            "override",
+            "mutating",
+            "nonmutating",
+            "convenience",
+            "required",
+            "lazy",
+            "weak",
+            "unowned",
+            "dynamic",
+            "indirect",
+            "async",
+        ] {
+            if let Some(rest) = strip_keyword(trimmed, modifier) {
+                line = rest;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        // `class func` / `class var`: `class` is a modifier, not a type declaration.
+        if let Some(rest) = strip_keyword(trimmed, "class") {
+            let after = rest.trim_start();
+            if ["func", "var", "let", "init", "subscript"]
+                .iter()
+                .any(|keyword| after.starts_with(keyword))
+            {
+                line = rest;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+/// Parses one Swift declaration line.
+fn swift_declaration(line: &str) -> Option<RawDecl> {
+    let line = strip_swift_modifiers(line);
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_keyword(line, "func") {
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "function"));
+    }
+    if line.starts_with("init")
+        && !line[4..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Some(RawDecl::new("init", "initializer"));
+    }
+    if line.starts_with("deinit") {
+        return Some(RawDecl::new("deinit", "initializer"));
+    }
+    if let Some(rest) = strip_keyword(line, "subscript") {
+        let _ = rest;
+        return Some(RawDecl::new("subscript", "function"));
+    }
+    for (keyword, kind) in [
+        ("class", "class"),
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("protocol", "protocol"),
+        ("extension", "extension"),
+        ("actor", "class"),
+        ("typealias", "type"),
+    ] {
+        if let Some(rest) = strip_keyword(line, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    for (keyword, kind) in [("var", "property"), ("let", "const")] {
+        if let Some(rest) = strip_keyword(line, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    None
+}
+
+/// Parses one Go declaration line.
+fn go_declaration(line: &str) -> Option<RawDecl> {
+    if let Some(rest) = strip_keyword(line, "func") {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            let close = rest.find(')')?;
+            let receiver = &rest[1..close];
+            let receiver_type = receiver.split_whitespace().last().unwrap_or(receiver);
+            let container = type_name(receiver_type);
+            let (name, _) = take_ident(&rest[close + 1..])?;
+            return Some(RawDecl {
+                name: name.to_string(),
+                kind: "method",
+                container,
+            });
+        }
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "function"));
+    }
+    if let Some(rest) = strip_keyword(line, "type") {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            return None;
+        }
+        return type_declaration(rest);
+    }
+    None
+}
+
+/// Parses one entry of a grouped Go `type (...)` block.
+fn go_group_declaration(line: &str) -> Option<RawDecl> {
+    type_declaration(line)
+}
+
+/// Parses `Name struct {...}`, `Name interface {...}` or `Name underlying`.
+fn type_declaration(line: &str) -> Option<RawDecl> {
+    let (name, after) = take_ident(line)?;
+    let after = after.trim_start();
+    let kind = if after.starts_with("struct") {
+        "struct"
+    } else if after.starts_with("interface") {
+        "interface"
+    } else {
+        "type"
+    };
+    Some(RawDecl::new(name, kind))
+}
+
+/// Parses Python `class`/`def` declarations from indentation.
+fn python_symbols(masked_lines: &[&str]) -> Vec<RawSymbol> {
+    let mut symbols = Vec::new();
+    for (line_idx, masked_line) in masked_lines.iter().enumerate() {
+        let trimmed = masked_line.trim_start();
+        let (rest, kind) = if let Some(rest) = trimmed.strip_prefix("async def ") {
+            (rest, "function")
+        } else if let Some(rest) = trimmed.strip_prefix("def ") {
+            (rest, "function")
+        } else if let Some(rest) = trimmed.strip_prefix("class ") {
+            (rest, "class")
+        } else {
+            continue;
+        };
+        let Some((name, _)) = take_ident(rest) else {
+            continue;
+        };
+        let indent = indent_width(masked_line);
+        let end_line = python_block_end(masked_lines, line_idx, indent);
+        symbols.push(RawSymbol {
+            name: name.to_string(),
+            kind,
+            line: line_idx + 1,
+            end_line: end_line + 1,
+            body_depth: None,
+            container_hint: None,
+        });
+    }
+    symbols
+}
+
+/// Returns the last line (0-based) of the indented block starting at `start`.
+fn python_block_end(masked_lines: &[&str], start: usize, indent: usize) -> usize {
+    let mut end = start;
+    for (line_idx, line) in masked_lines.iter().enumerate().skip(start + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_width(line) <= indent {
+            break;
+        }
+        end = line_idx;
+    }
+    end
+}
+
+/// Assigns containers, normalizes method kinds and drops locals.
+fn finalize_outline(mut raw: Vec<RawSymbol>) -> Vec<OutlineSymbol> {
+    raw.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then(b.end_line.cmp(&a.end_line))
+            .then(a.name.cmp(&b.name))
+            .then(a.kind.cmp(b.kind))
+    });
+    raw.dedup_by(|a, b| {
+        a.name == b.name && a.kind == b.kind && a.line == b.line && a.end_line == b.end_line
+    });
+
+    // Innermost enclosing declaration of each symbol, by line range nesting.
+    let mut containers: Vec<Option<usize>> = vec![None; raw.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for index in 0..raw.len() {
+        while let Some(&top) = stack.last() {
+            if raw[top].end_line < raw[index].line {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        containers[index] = stack.last().copied();
+        stack.push(index);
+    }
+
+    let mut outline = Vec::with_capacity(raw.len());
+    for (index, symbol) in raw.iter().enumerate() {
+        let container_index = containers[index];
+        let mut kind = symbol.kind;
+        if kind == "function"
+            && let Some(container) = container_index
+            && is_type_container_kind(raw[container].kind)
+        {
+            kind = "method";
+        }
+        // Locals inside a function body are noise, not outline entries.
+        if matches!(kind, "variable" | "property" | "const" | "function")
+            && let Some(container) = container_index
+            && matches!(raw[container].kind, "function" | "method" | "initializer")
+        {
+            continue;
+        }
+        let container = symbol
+            .container_hint
+            .clone()
+            .or_else(|| container_index.map(|container| raw[container].name.clone()));
+        outline.push(OutlineSymbol {
+            name: symbol.name.clone(),
+            kind: kind.to_string(),
+            line: symbol.line,
+            end_line: symbol.end_line.max(symbol.line),
+            container,
+        });
+    }
+    outline
+}
+
 /// Host-provided async callbacks backing the `tools.*` namespace inside QuickJS.
 ///
 /// All calls are first validated against [`PolicyEngine`] by `workbee-codemode` before
@@ -504,6 +1756,24 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
         })
     }
     fn search_text(&self, req: SearchTextRequest) -> HostFuture<'_, Value>;
+    /// Symbol outline of one source file.
+    fn get_outline(&self, _req: GetOutlineRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.getOutline".to_string(),
+                message: "getOutline is not implemented by this host".to_string(),
+            })
+        })
+    }
+    /// Cross-file symbol definition search.
+    fn find_symbols(&self, _req: FindSymbolsRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message: "findSymbols is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value>;
     fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value>;
     fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value>;
@@ -625,6 +1895,44 @@ pub(crate) fn enforce_builtin_policy(
                     message: format!("invalid arguments: {err}"),
                 }
             })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+        "getOutline" => {
+            let req: GetOutlineRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            policy
+                .check_read(Path::new(&req.path))
+                .map_err(|err| CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                })?;
+            Ok(())
+        }
+        "findSymbols" => {
+            let req: FindSymbolsRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if req.query.trim().is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "query must not be empty".to_string(),
+                });
+            }
             if let Some(path) = req.path.as_deref() {
                 policy
                     .check_read(Path::new(path))
@@ -953,6 +2261,22 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.search_text(req).await
         }
+        "getOutline" => {
+            let req: GetOutlineRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.get_outline(req).await
+        }
+        "findSymbols" => {
+            let req: FindSymbolsRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.find_symbols(req).await
+        }
         "listFiles" => {
             let req: ListFilesRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -1235,5 +2559,318 @@ mod tests {
         let err = enforce_builtin_policy(&policy, "gitStatus", &json!({ "path": "src/a.rs" }))
             .expect_err("status args");
         assert!(err.to_string().contains("takes no arguments"), "{err}");
+    }
+
+    fn outline_lines(text: &str, language: OutlineLanguage) -> Vec<String> {
+        parse_outline(text, language)
+            .into_iter()
+            .map(|symbol| match symbol.container {
+                Some(container) => format!(
+                    "{} {} {}-{} in {}",
+                    symbol.kind, symbol.name, symbol.line, symbol.end_line, container
+                ),
+                None => format!(
+                    "{} {} {}-{}",
+                    symbol.kind, symbol.name, symbol.line, symbol.end_line
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rust_outline_reports_items_methods_and_line_ranges() {
+        let source = r##"use std::fmt;
+
+/// Doc with a fake fn in it.
+pub struct Widget<T> {
+    value: T,
+}
+
+impl<T: Clone> Widget<T> {
+    pub fn new(value: T) -> Self {
+        Self { value }
+    }
+
+    fn render(&self) -> String {
+        let s = "brace { } and fn not_a_real_fn()";
+        let raw = r#"raw } { "quoted" fn fake()"#;
+        s.to_string()
+    }
+}
+
+pub trait Draw {
+    fn draw(&self);
+}
+
+mod inner {
+    pub(crate) async fn helper() {}
+}
+
+macro_rules! shout {
+    () => {};
+}
+"##;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Rust),
+            vec![
+                "struct Widget 4-6",
+                "impl Widget 8-18",
+                "method new 9-11 in Widget",
+                "method render 13-17 in Widget",
+                "trait Draw 20-22",
+                "method draw 21-21 in Draw",
+                "module inner 24-26",
+                "function helper 25-25 in inner",
+                "macro shout 28-30",
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_outline_reports_types_members_and_arrow_functions() {
+        let source = r#"export interface User {
+    id: number;
+    name(): string;
+}
+
+export type Id = string | number;
+
+export const enum Color {
+    Red,
+    Green,
+}
+
+export class Repo<User> {
+    private items: User[] = [];
+
+    constructor(items: User[]) {
+        this.items = items;
+    }
+
+    async find(id: number): Promise<User | undefined> {
+        const label = `user ${id} } {`;
+        return this.items.find((item) => item.id === id && label);
+    }
+
+    static create = (items: User[]) => new Repo(items);
+}
+
+export function helper(value: string): void {
+    const inner = () => value;
+    console.log(inner());
+}
+
+export const MAX_ITEMS = 100;
+export const load = async () => helper("x");
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::TypeScript),
+            vec![
+                "interface User 1-4",
+                "property id 2-2 in User",
+                "method name 3-3 in User",
+                "type Id 6-6",
+                "enum Color 8-11",
+                "class Repo 13-26",
+                "property items 14-14 in Repo",
+                "method constructor 16-18 in Repo",
+                "method find 20-23 in Repo",
+                "method create 25-25 in Repo",
+                "function helper 28-31",
+                "const MAX_ITEMS 33-33",
+                "function load 34-34",
+            ]
+        );
+    }
+
+    #[test]
+    fn javascript_outline_reports_functions_classes_and_members() {
+        let source = r#"const greet = (name) => {
+    return `hello ${name} { not a brace`;
+};
+
+class Counter {
+    #count = 0;
+
+    increment() {
+        this.#count += 1;
+        return this.#count;
+    }
+
+    get value() {
+        return this.#count;
+    }
+}
+
+function plain(a, b) {
+    return a + b;
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::JavaScript),
+            vec![
+                "function greet 1-3",
+                "class Counter 5-16",
+                "property #count 6-6 in Counter",
+                "method increment 8-11 in Counter",
+                "method value 13-15 in Counter",
+                "function plain 18-20",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_outline_uses_indentation_and_ignores_docstrings() {
+        let source = r#"import os
+
+class Greeter:
+    """Docstring with def fake(): pass"""
+
+    greeting = "hi"
+
+    def hello(self, name):
+        def shout():
+            return name.upper()
+        return shout()
+
+    async def bye(self):
+        pass
+
+
+def top_level():
+    return 1
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Python),
+            vec![
+                "class Greeter 3-14",
+                "method hello 8-11 in Greeter",
+                "method bye 13-14 in Greeter",
+                "function top_level 17-18",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_outline_reports_types_receivers_and_grouped_declarations() {
+        let source = r#"package main
+
+type Server struct {
+	name string
+}
+
+type Handler interface {
+	Serve()
+}
+
+type (
+	Alias int
+	Pair  struct {
+		A int
+	}
+)
+
+func NewServer(name string) *Server {
+	return &Server{name: name}
+}
+
+func (s *Server) Name() string {
+	return s.name
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Go),
+            vec![
+                "struct Server 3-5",
+                "interface Handler 7-9",
+                "type Alias 12-12",
+                "struct Pair 13-15",
+                "function NewServer 18-20",
+                "method Name 22-24 in Server",
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_outline_reports_types_extensions_and_members() {
+        let source = r#"import Foundation
+
+protocol Shape {
+    func area() -> Double
+}
+
+struct Circle: Shape {
+    let radius: Double
+
+    func area() -> Double {
+        return .pi * radius * radius
+    }
+}
+
+extension Circle {
+    var diameter: Double {
+        radius * 2
+    }
+}
+
+final class Drawing {
+    private var shapes: [Shape] = []
+
+    init(shapes: [Shape]) {
+        self.shapes = shapes
+    }
+
+    func totalArea() -> Double {
+        shapes.reduce(0) { $0 + $1.area() }
+    }
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Swift),
+            vec![
+                "protocol Shape 3-5",
+                "method area 4-4 in Shape",
+                "struct Circle 7-13",
+                "const radius 8-8 in Circle",
+                "method area 10-12 in Circle",
+                "extension Circle 15-19",
+                "property diameter 16-18 in Circle",
+                "class Drawing 21-31",
+                "property shapes 22-22 in Drawing",
+                "initializer init 24-26 in Drawing",
+                "method totalArea 28-30 in Drawing",
+            ]
+        );
+    }
+
+    #[test]
+    fn get_outline_and_find_symbols_check_readable_paths() {
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy(dir.path());
+
+        enforce_builtin_policy(&policy, "getOutline", &json!({ "path": "src/a.rs" }))
+            .expect("in-scope outline");
+        let err = enforce_builtin_policy(&policy, "getOutline", &json!({ "path": ".env" }))
+            .expect_err("sensitive outline target");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+
+        enforce_builtin_policy(&policy, "findSymbols", &json!({ "query": "Foo" }))
+            .expect("workspace-wide symbol search");
+        enforce_builtin_policy(
+            &policy,
+            "findSymbols",
+            &json!({ "query": "Foo", "path": "src", "kind": "struct" }),
+        )
+        .expect("in-scope symbol search");
+        let err = enforce_builtin_policy(
+            &policy,
+            "findSymbols",
+            &json!({ "query": "Foo", "path": ".env" }),
+        )
+        .expect_err("sensitive symbol search root");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+        let err = enforce_builtin_policy(&policy, "findSymbols", &json!({ "query": "  " }))
+            .expect_err("empty query");
+        assert!(err.to_string().contains("query"), "{err}");
     }
 }

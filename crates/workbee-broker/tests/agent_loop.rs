@@ -3552,6 +3552,95 @@ async fn apply_patch_updates_several_files_before_a_scope_denial() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scout_gets_outlines_symbols_and_advanced_text_search() {
+    let harness = Harness::new(TranscriptsMode::All);
+    std::fs::write(
+        harness.root.join("src/shapes.rs"),
+        "pub struct Circle {\n    pub radius: f64,\n}\n\nimpl Circle {\n    pub fn area(&self) -> f64 {\n        3.14 * self.radius * self.radius\n    }\n}\n",
+    )
+    .expect("shapes");
+    std::fs::write(
+        harness.root.join("src/app.ts"),
+        "export class App {\n  run() {}\n}\n",
+    )
+    .expect("app");
+    std::fs::write(
+        harness.root.join("src/needles.txt"),
+        "before\nneedle\nafter\n",
+    )
+    .expect("needles");
+    std::fs::write(
+        harness.root.join("src/multi.rs"),
+        "fn span_start() {}\nfn span_end() {}\n",
+    )
+    .expect("multi");
+
+    let code = json!({
+        "code": r#"
+            const outline = await tools.getOutline({ path: 'src/shapes.rs' });
+            const found = await tools.findSymbols({ query: 'Circle', path: 'src' });
+            const again = await tools.findSymbols({ query: 'Circle', path: 'src' });
+            const ctx = await tools.searchText({ query: 'needle', contextLines: 1, path: 'src/needles.txt' });
+            const only = await tools.searchText({ query: 'needle', filesOnly: true });
+            const exact = await tools.searchText({ query: 'Needle', caseSensitive: true });
+            const multi = await tools.searchText({ query: 'fn span_start() {}\nfn span_end', multiline: true });
+            return JSON.stringify({
+                language: outline.language,
+                outline: outline.symbols.map(s => `${s.kind} ${s.name} ${s.line}-${s.endLine}`),
+                found: found.symbols.map(s => `${s.name}@${s.path}:${s.line}`),
+                again: again.total,
+                before: ctx.hits[0].contextBefore,
+                after: ctx.hits[0].contextAfter,
+                only: only.files,
+                exact: exact.total,
+                multi: multi.total,
+            });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_symbol_nav",
+        CancellationToken::new(),
+        |task| {
+            task.limits.max_steps = 4;
+            task.limits.profile = PolicyProfile::Scout;
+        },
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_symbol_nav");
+    let report: Value = serde_json::from_str(&outputs[0])
+        .unwrap_or_else(|err| panic!("script returned JSON: {err}\noutput: {}", outputs[0]));
+    assert_eq!(report["language"], "rust");
+    assert_eq!(
+        report["outline"],
+        json!(["struct Circle 1-3", "impl Circle 5-9", "method area 6-8"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["found"],
+        json!(["Circle@src/shapes.rs:1", "Circle@src/shapes.rs:5"]),
+        "{report}"
+    );
+    assert_eq!(report["again"], 2);
+    assert_eq!(report["before"], json!([{ "line": 1, "text": "before" }]));
+    assert_eq!(report["after"], json!([{ "line": 3, "text": "after" }]));
+    assert_eq!(report["only"], json!(["src/needles.txt"]));
+    assert_eq!(report["exact"], 0);
+    assert_eq!(report["multi"], 1);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scout_may_batch_reads_but_not_edits() {
     let harness = Harness::new(TranscriptsMode::All);
     let denied = json!({
