@@ -625,18 +625,30 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
+    /// The frame as the terminal shows it: a cell covered by the wide symbol before it is skipped.
     fn text(buffer: &Buffer) -> String {
         let area = buffer.area;
         (0..area.height)
             .map(|y| {
-                (0..area.width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
+                let mut line = String::new();
+                let mut hidden = 0;
+                for x in 0..area.width {
+                    if hidden > 0 {
+                        hidden -= 1;
+                        continue;
+                    }
+                    let symbol = buffer[(x, y)].symbol();
+                    hidden = display_width(symbol).saturating_sub(1);
+                    line.push_str(symbol);
+                }
+                line.trim_end().to_string()
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn display_width(text: &str) -> usize {
+        ratatui::text::Span::raw(text).width()
     }
 
     fn frame_text(view: &mut View, width: u16, height: u16) -> String {
@@ -784,7 +796,7 @@ mod tests {
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.chars().count() > width as usize),
+                    .any(|line| display_width(line) > width as usize),
                 "{width}x{height}: {text}"
             );
             if width < 110 {
@@ -792,6 +804,47 @@ mod tests {
                 let details = text.find(" details ").expect("details title");
                 assert!(details > swarm);
             }
+        }
+    }
+
+    #[test]
+    fn wide_characters_in_names_keep_every_glyph_and_the_box_border() {
+        use crate::status::fixtures::{caller, session};
+        use workbee_broker::protocol::CallerKind;
+
+        let mut snapshot = crate::status::fixtures::snapshot();
+        let client = caller("用戶端", 700, CallerKind::Mcp);
+        snapshot.sessions = vec![
+            session(
+                "sess_01EEEEEEEEEEEEEEEEEEEEEEEE",
+                Some(client.clone()),
+                Some("工作項目"),
+                SessionState::Running,
+            ),
+            session(
+                "sess_01FFFFFFFFFFFFFFFFFFFFFFFF",
+                Some(client),
+                Some(&"工作項目".repeat(5)),
+                SessionState::Running,
+            ),
+        ];
+        for (width, height) in [(80, 34), (140, 34)] {
+            let mut view = View::new(snapshot.clone(), true);
+            let text = frame_text(&mut view, width, height);
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| display_width(line) > width as usize),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("┃ 用戶端 "), "selected caller box: {text}");
+            assert!(text.contains("│ work 工作項目 "), "{text}");
+            // The long id is clipped by display width and the right border stays in place.
+            let long = text
+                .lines()
+                .find(|line| line.contains("│ work 工作項目") && line.contains('…'))
+                .expect("clipped long work id");
+            assert!(long.contains("…│") || long.contains("… │"), "{long}");
         }
     }
 }

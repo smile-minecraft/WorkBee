@@ -14,6 +14,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 use workbee_broker::protocol::{CallerKind, SessionState, SessionStatus};
 use workbee_core::StopReason;
 
@@ -229,20 +230,42 @@ impl Canvas {
         }
     }
 
-    /// Writes `text` from `x`, clipped to `max` columns with a trailing `…`.
-    fn text(&mut self, x: usize, y: usize, text: &str, max: usize, style: Style) {
-        let count = text.chars().count();
-        let shown: Vec<char> = if count > max {
-            text.chars()
-                .take(max.saturating_sub(1))
-                .chain(std::iter::once('…'))
-                .collect()
-        } else {
-            text.chars().collect()
-        };
-        for (offset, ch) in shown.into_iter().enumerate() {
-            self.put(x + offset, y, &ch.to_string(), style);
+    /// Writes `text` from `x`, clipped to `max` display columns with a trailing `…`, and returns
+    /// the number of columns used.
+    ///
+    /// A wide character (CJK, most emoji) takes two cells: the symbol and a blank cell the terminal
+    /// draws over, as ratatui's own `Buffer::set_stringn` does. Zero-width characters such as
+    /// combining marks join the symbol before them.
+    fn text(&mut self, x: usize, y: usize, text: &str, max: usize, style: Style) -> usize {
+        let fits = display_width(text) <= max;
+        let budget = if fits { max } else { max.saturating_sub(1) };
+        let mut column = 0;
+        let mut last: Option<usize> = None;
+        for ch in text.chars() {
+            let mut utf8 = [0; 4];
+            let symbol = ch.encode_utf8(&mut utf8);
+            let width = display_width(symbol);
+            if width == 0 {
+                if let Some(i) = last {
+                    self.cells[i].0.push(ch);
+                }
+                continue;
+            }
+            if column + width > budget {
+                break;
+            }
+            self.put(x + column, y, symbol, style);
+            last = self.index(x + column, y);
+            for pad in 1..width {
+                self.put(x + column + pad, y, " ", style);
+            }
+            column += width;
         }
+        if !fits && max > 0 {
+            self.put(x + column, y, "…", style);
+            column += 1;
+        }
+        column
     }
 
     fn link(&mut self, x: usize, y: usize, bits: u8) {
@@ -272,6 +295,11 @@ impl Canvas {
         self.put(x, bottom, bl, style);
         self.put(right, bottom, br, style);
     }
+}
+
+/// Width of `text` in terminal columns.
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
 }
 
 /// Text and colors of one box.
@@ -391,11 +419,10 @@ pub(super) fn render(
         let mut column = x + 2;
         for (text, style) in &card.title {
             let room = (x + 2 + inner).saturating_sub(column);
-            canvas.text(column, y + 1, text, room, *style);
-            column += text.chars().count().min(room);
+            column += canvas.text(column, y + 1, text, room, *style);
         }
         let detail = match &card.suffix {
-            Some(suffix) if card.detail.chars().count() + 3 + suffix.chars().count() <= inner => {
+            Some(suffix) if display_width(&card.detail) + 3 + display_width(suffix) <= inner => {
                 format!("{} · {suffix}", card.detail)
             }
             _ => card.detail.clone(),
@@ -439,10 +466,16 @@ pub(super) fn render(
         if y >= layout.height {
             break;
         }
-        for column in 0..(area.width as usize).min(width) {
+        let visible = (area.width as usize).min(width);
+        for column in 0..visible {
             let (symbol, style) = &canvas.cells[y * width + column];
             let cell = &mut buf[(area.x + column as u16, area.y + line as u16)];
-            cell.set_symbol(symbol);
+            // A wide symbol cut by the right edge would spill past the panel.
+            if column + display_width(symbol) > visible {
+                cell.set_symbol(" ");
+            } else {
+                cell.set_symbol(symbol);
+            }
             cell.set_style(*style);
         }
     }
