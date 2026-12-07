@@ -196,14 +196,14 @@ impl OrchestratorMcpServer {
 
     async fn handle_status(&self, input: BeeStatusInput) -> Result<CallToolResult, McpServerError> {
         let params = validate_and_clamp_status(input, &self.config)?;
-        let mut client = self.connect_broker().await?;
+        let client = self.connect_broker().await?;
         let status = client.get_status(params).await?;
         json_result(&status)
     }
 
     async fn handle_cancel(&self, input: BeeCancelInput) -> Result<CallToolResult, McpServerError> {
         let params = validate_cancel(input)?;
-        let mut client = self.connect_broker().await?;
+        let client = self.connect_broker().await?;
         let result = client.cancel_session(params).await?;
         json_result(&result)
     }
@@ -212,7 +212,7 @@ impl OrchestratorMcpServer {
         &self,
         _input: BeeBrokerInfoInput,
     ) -> Result<CallToolResult, McpServerError> {
-        let mut client = self.connect_broker().await?;
+        let client = self.connect_broker().await?;
         let info = client.broker_info().await?;
         json_result(&info)
     }
@@ -445,7 +445,7 @@ mod tests {
             .expect_err("atomic mode rejects the whole batch");
         assert!(err.to_string().contains("tasks[1]"), "{err}");
 
-        if let Ok(mut client) = BrokerClient::connect(&runtime).await {
+        if let Ok(client) = BrokerClient::connect(&runtime).await {
             let _ = client.shutdown(ShutdownParams { force: true }).await;
         }
         let _ = handle.await;

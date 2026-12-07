@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use workbee_core::{
@@ -45,6 +46,9 @@ pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Environment variable overriding the runtime IPC directory (used by tests and alternate prefixes).
 pub const ENV_WORKBEE_RUNTIME_DIR: &str = "WORKBEE_RUNTIME_DIR";
+
+/// Requests one connection may have dispatched at the same time.
+const MAX_IN_FLIGHT_PER_CONNECTION: usize = 64;
 
 /// Static broker configuration resolved from `config.toml` + `StorageLayout`.
 #[derive(Debug, Clone)]
@@ -549,13 +553,21 @@ impl Broker {
         self.broadcast_event(Event::SessionUpdate(Box::new(record.status())));
     }
 
+    /// Serves one client connection until it closes.
+    ///
+    /// Requests are dispatched concurrently (bounded by [`MAX_IN_FLIGHT_PER_CONNECTION`]) so a
+    /// long `get_status(wait: true)` never blocks a cancel or event stream on the same socket.
+    /// One writer task owns the write half, keeping frames atomic and responses matched by id.
     async fn handle_connection(self: &Arc<Self>, stream: UnixStream) {
         let (read_half, write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
-        let mut writer = BufWriter::new(write_half);
-        let mut line = String::new();
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Outbound>(64);
+        let writer = tokio::spawn(write_loop(BufWriter::new(write_half), outbound_rx));
+
         let mut events = self.events.subscribe();
-        let mut filter: Option<BTreeSet<String>> = None;
+        let filter: Arc<Mutex<Option<BTreeSet<String>>>> = Arc::new(Mutex::new(None));
+        let mut in_flight = JoinSet::new();
+        let mut line = String::new();
 
         loop {
             line.clear();
@@ -569,39 +581,47 @@ impl Broker {
                                 error_code::INVALID_REQUEST,
                                 format!("frame of {bytes} bytes exceeds the limit"),
                             );
-                            if write_frame(&mut writer, &response).await.is_err() {
+                            if outbound_tx.send(Outbound::Response(response)).await.is_err() {
                                 break;
                             }
                         }
                         Ok(_) => {
-                            let response = self.dispatch_line(line.trim_end()).await;
-                            if write_frame(&mut writer, &response).await.is_err() {
+                            // Backpressure: never let one client queue unbounded work.
+                            if in_flight.len() >= MAX_IN_FLIGHT_PER_CONNECTION
+                                && in_flight.join_next().await.is_none()
+                            {
                                 break;
                             }
-                            if let Some(ids) = subscribed_ids(&response) {
-                                filter = Some(ids);
-                            }
-                            self.touch_activity();
+                            let broker = Arc::clone(self);
+                            let outbound = outbound_tx.clone();
+                            let filter = Arc::clone(&filter);
+                            let line = std::mem::take(&mut line);
+                            in_flight.spawn(async move {
+                                let response = broker.dispatch_line(line.trim_end()).await;
+                                if let Some(ids) = subscribed_ids(&response) {
+                                    *filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(ids);
+                                }
+                                let _ = outbound.send(Outbound::Response(response)).await;
+                                broker.touch_activity();
+                            });
                         }
                         Err(_) => break,
                     }
                 }
                 received = events.recv() => {
-                    let Some(filter) = filter.as_ref() else {
-                        if matches!(received, Err(broadcast::error::RecvError::Closed)) {
-                            break;
-                        }
-                        continue;
-                    };
                     match received {
                         Ok(frame) => {
-                            let matches = match frame.event.session_id() {
-                                Some(session_id) => {
-                                    filter.is_empty() || filter.contains(session_id)
-                                }
-                                None => true,
+                            let subscribed = {
+                                let filter = filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                filter.as_ref().is_some_and(|ids| match frame.event.session_id() {
+                                    Some(session_id) => ids.is_empty() || ids.contains(session_id),
+                                    None => true,
+                                })
                             };
-                            if matches && write_frame(&mut writer, &frame).await.is_err() {
+                            if subscribed
+                                && outbound_tx.send(Outbound::Event(frame)).await.is_err()
+                            {
                                 break;
                             }
                         }
@@ -609,9 +629,15 @@ impl Broker {
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                _ = in_flight.join_next(), if !in_flight.is_empty() => {}
             }
         }
-        let _ = writer.flush().await;
+
+        // Keep the contract of the old serial loop: a request that was already read finishes
+        // even when the peer hangs up; only then does the writer drain and the task end.
+        drop(outbound_tx);
+        while in_flight.join_next().await.is_some() {}
+        let _ = writer.await;
     }
 
     /// Decodes one request line and produces the response frame.
@@ -1394,6 +1420,30 @@ where
         .map_err(|source| BrokerError::io(PathBuf::from("<socket>"), source))
 }
 
+/// One frame queued for a connection's writer task.
+#[derive(Debug)]
+enum Outbound {
+    Response(Response),
+    Event(EventFrame),
+}
+
+/// Writes queued frames in order, so concurrent responses and events never interleave bytes.
+async fn write_loop<W>(mut writer: W, mut outbound: mpsc::Receiver<Outbound>)
+where
+    W: AsyncWriteExt + Unpin,
+{
+    while let Some(frame) = outbound.recv().await {
+        let written = match &frame {
+            Outbound::Response(response) => write_frame(&mut writer, response).await,
+            Outbound::Event(event) => write_frame(&mut writer, event).await,
+        };
+        if written.is_err() {
+            break;
+        }
+    }
+    let _ = writer.flush().await;
+}
+
 fn subscribed_ids(response: &Response) -> Option<BTreeSet<String>> {
     if !response.ok {
         return None;
@@ -1818,6 +1868,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_status_request_does_not_block_cancel_on_the_same_connection() {
+        let mut test = TestBroker::start().await;
+        let held = spawn(&mut test.client, "hold", Path::new("/repo"), None).await;
+
+        {
+            // One connection now has a request that stays pending until the held session settles.
+            let waiting = test.client.get_status(GetStatusParams {
+                session_ids: vec![held.session_id.clone()],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(30),
+            });
+            tokio::pin!(waiting);
+            assert!(
+                timeout(Duration::from_millis(100), &mut waiting)
+                    .await
+                    .is_err(),
+                "the held session cannot settle before the cancel"
+            );
+
+            // The cancel must be served on the same socket while the status request waits.
+            let cancelled = timeout(
+                Duration::from_secs(5),
+                test.client.cancel_session(CancelSessionParams {
+                    session_ids: vec![held.session_id.clone()],
+                    cleanup_worktrees: false,
+                }),
+            )
+            .await
+            .expect("cancel must not queue behind get_status")
+            .expect("cancel held session");
+            assert!(cancelled.cancellations[0].cancelled);
+
+            let settled = timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the waiting status must settle once the session is cancelled")
+                .expect("status");
+            assert_eq!(settled.sessions[0].state, SessionState::Finished);
+        }
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
     async fn subscribe_events_streams_running_and_finished_updates() {
         let mut test = TestBroker::start().await;
         test.client
@@ -1925,7 +2019,7 @@ mod tests {
         let sub = linked.join("packages/web");
         std::fs::create_dir_all(&sub).expect("mkdir sub");
 
-        let mut test = TestBroker::start().await;
+        let test = TestBroker::start().await;
         let mut task = spawn_task("probe-scope", &sub, Some(PolicyProfile::Editor));
         task.use_worktree = Some(false);
         let session = test
@@ -1975,7 +2069,7 @@ mod tests {
             .expect("run git");
         assert!(status.success(), "git worktree add failed");
 
-        let mut test = TestBroker::start().await;
+        let test = TestBroker::start().await;
         let mut task = spawn_task("fast", &linked, Some(PolicyProfile::Editor));
         task.use_worktree = Some(false);
         let session = test
@@ -2029,7 +2123,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_rejects_invalid_tags_before_admission() {
         let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
-        let mut test = TestBroker::start().await;
+        let test = TestBroker::start().await;
         let mut task = spawn_task("fast", tmp.path(), None);
         task.tags = workbee_core::Tags::from([("bad key".to_string(), "x".to_string())]);
         let err = test
@@ -2149,7 +2243,7 @@ mod tests {
 
     #[tokio::test]
     async fn broker_info_is_read_only_and_repeatable() {
-        let mut test = TestBroker::start().await;
+        let test = TestBroker::start().await;
         let before: Value =
             serde_json::to_value(test.client.broker_info().await.expect("broker info #1"))
                 .expect("json #1");
@@ -2172,7 +2266,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_sessions_shows_callers_and_shutdown_needs_force_while_bees_run() {
-        let mut harness = TestBroker::start().await;
+        let harness = TestBroker::start().await;
         let repo = tempdir_in("/tmp").expect("repo");
         let mut task = spawn_task("hold\nsecond line", repo.path(), None);
         task.work_id = Some("W-1".to_string());
@@ -2232,7 +2326,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_daily_token_budget_is_seeded_from_telemetry_and_refuses_new_bees() {
-        let mut harness = TestBroker::start_with(|mut config| {
+        let harness = TestBroker::start_with(|mut config| {
             config.limits.daily_token_budget = Some(100);
             let today = Utc::now().to_rfc3339();
             let yesterday = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
@@ -2302,7 +2396,7 @@ mod tests {
     async fn non_git_editor_runs_in_place_by_default_and_respects_permission_toggle() {
         let dir = tempdir_in("/tmp").expect("plain dir");
 
-        let mut harness = TestBroker::start().await;
+        let harness = TestBroker::start().await;
         let mut task = spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor));
         task.use_worktree = Some(true);
         let spawned = harness
@@ -2314,7 +2408,7 @@ mod tests {
         assert!(spawned.branch_name.is_none());
         harness.stop().await;
 
-        let mut strict = TestBroker::start_with(|mut config| {
+        let strict = TestBroker::start_with(|mut config| {
             config.permissions.allow_non_git_editor = false;
             config
         })

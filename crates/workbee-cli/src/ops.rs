@@ -81,7 +81,7 @@ pub fn broker(action: BrokerAction) -> ExitCode {
 async fn broker_async(context: &RuntimeContext, action: BrokerAction) -> ExitCode {
     match action {
         BrokerAction::Status { json } => match connect_existing(context).await {
-            Ok(Some(mut client)) => match client.broker_info().await {
+            Ok(Some(client)) => match client.broker_info().await {
                 Ok(info) if json => print_json(&info),
                 Ok(info) => {
                     print_broker_info(context, &info);
@@ -117,7 +117,7 @@ async fn start(context: &RuntimeContext) -> ExitCode {
         Err(err) => return fail(err),
     };
     match launcher.connect_or_spawn().await {
-        Ok(mut client) => match client.broker_info().await {
+        Ok(client) => match client.broker_info().await {
             Ok(info) => {
                 println!(
                     "workbee broker: running (pid {}, v{})",
@@ -139,7 +139,7 @@ async fn start(context: &RuntimeContext) -> ExitCode {
 
 /// Stops the running broker; returns whether one was running.
 async fn stop(context: &RuntimeContext, force: bool) -> Result<bool, BrokerError> {
-    let Some(mut client) = connect_existing(context).await? else {
+    let Some(client) = connect_existing(context).await? else {
         println!("workbee broker: not running");
         return Ok(false);
     };
@@ -240,7 +240,7 @@ pub fn ps(all: bool, json: bool) -> ExitCode {
     };
     let listed = block_on(async {
         match connect_existing(&context).await? {
-            Some(mut client) => client
+            Some(client) => client
                 .list_sessions(ListSessionsParams {
                     include_finished: all,
                 })
@@ -312,7 +312,7 @@ pub fn cancel(session_ids: Vec<String>, cleanup_worktrees: bool) -> ExitCode {
         Err(err) => return fail(format!("configuration error: {err}")),
     };
     let result = block_on(async {
-        let Some(mut client) = connect_existing(&context).await? else {
+        let Some(client) = connect_existing(&context).await? else {
             return Err(BrokerError::NotRunning);
         };
         client
@@ -453,11 +453,11 @@ async fn run_async(
     let launcher = context
         .launcher()
         .map_err(|err| BrokerError::SpawnFailed(err.to_string()))?;
-    let mut events = launcher.connect_or_spawn().await?;
+    let events = launcher.connect_or_spawn().await?;
     events
         .subscribe_events(SubscribeEventsParams::default())
         .await?;
-    let mut control = launcher.connect_or_spawn().await?;
+    let control = launcher.connect_or_spawn().await?;
     let spawned = control.spawn_session(SpawnSessionParams { task }).await?;
     let session_id = spawned.session_id.clone();
     let progress = std::io::stderr().is_terminal() || !json;

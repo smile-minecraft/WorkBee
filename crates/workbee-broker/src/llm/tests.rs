@@ -1159,3 +1159,100 @@ fn prefix_guard_hashes_the_serialized_system_turn_and_tool_schema() {
     ));
     assert_eq!(guard.drift_count(), 1);
 }
+
+/// Minimal HTTP/1.1 keeper: accepts one connection, answers `turns` requests on it, and counts
+/// accepted connections so a test can prove the pool was reused.
+async fn keep_alive_server(turns: usize) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        for _ in 0..turns {
+            let head_end = loop {
+                if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break position;
+                }
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            while buffer.len() < head_end + 4 + content_length {
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+            }
+            buffer.drain(..head_end + 4 + content_length);
+
+            let body = event(json!({
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+            }));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if socket.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = socket.flush().await;
+        }
+        // Keep the socket open so the client's pool still holds it when the test asserts.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    (format!("http://{addr}"), accepted)
+}
+
+#[tokio::test]
+async fn llm_clients_sharing_one_pooled_client_reuse_the_tcp_connection() {
+    let (base, accepted) = keep_alive_server(2).await;
+    let http = pooled_http_client(Duration::from_secs(5)).expect("pooled client");
+    let build = |http| {
+        LlmClient::with_api_key_provider_and_http(
+            LlmClientConfig::new(&base, "mock").with_stream_idle_timeout(Duration::from_secs(1)),
+            Arc::new(StaticKey(Some("k"))),
+            http,
+        )
+        .expect("client")
+    };
+    let first = build(http.clone());
+    let second = build(http);
+
+    for (client, text) in [(first, "one"), (second, "two")] {
+        client
+            .stream_chat(&user(text), &[], &CancellationToken::new())
+            .await
+            .expect("turn completes");
+    }
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "both turns must reuse one pooled TCP connection"
+    );
+}

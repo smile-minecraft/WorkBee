@@ -120,6 +120,8 @@ pub struct AgentLoopRunner {
     key_cache: std::sync::Mutex<
         std::collections::HashMap<workbee_core::ApiKeySource, Arc<SourceApiKeyProvider>>,
     >,
+    /// One HTTP connection pool shared by every session of this runner.
+    http: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl AgentLoopRunner {
@@ -137,6 +139,7 @@ impl AgentLoopRunner {
             events,
             keys: None,
             key_cache: std::sync::Mutex::default(),
+            http: std::sync::OnceLock::new(),
         }
     }
 
@@ -155,7 +158,25 @@ impl AgentLoopRunner {
             events,
             keys: Some(keys),
             key_cache: std::sync::Mutex::default(),
+            http: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Returns the runner-wide HTTP client, building the pool on first use.
+    ///
+    /// Every session clones this handle instead of building its own pool, so keep-alive
+    /// connections (and their TLS state) survive between sessions.
+    fn http_client(&self, connect_timeout: Duration) -> Result<reqwest::Client, LlmError> {
+        if let Some(client) = self.http.get() {
+            return Ok(client.clone());
+        }
+        let client = crate::llm::pooled_http_client(connect_timeout)?;
+        // A concurrent session may win the race; either client is valid, but the stored one
+        // is what every later session reuses.
+        let _ = self.http.set(client);
+        self.http.get().cloned().ok_or_else(|| {
+            LlmError::Transport("shared HTTP client failed to initialise".to_string())
+        })
     }
 
     fn keys_for(&self, endpoint: &LlmClientConfig) -> Arc<dyn ApiKeyProvider> {
@@ -609,7 +630,8 @@ impl AgentLoopRunner {
             spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
             spill_guard: spill_guard.clone(),
         });
-        let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
+        let tools: Arc<[Value]> =
+            serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json)?.into();
         let mut llm_config = self
             .config
             .endpoint_for(task.limits.profile, task.model.as_deref())
@@ -629,7 +651,8 @@ impl AgentLoopRunner {
                 Some(auto_prompt_cache_key(prefix.prefix_hash(), &repo_root));
         }
         let keys = self.keys_for(&llm_config);
-        let llm = LlmClient::with_api_key_provider(llm_config, keys)?;
+        let http = self.http_client(llm_config.connect_timeout)?;
+        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http)?;
 
         // Started last so a session that cannot run never spawns server processes.
         let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
@@ -773,7 +796,8 @@ struct AgentSession {
     run_id: String,
     prefix_guard: PrefixHashGuard,
     llm: LlmClient,
-    tools: Vec<Value>,
+    /// Frozen tool schema: parsed once per session and shared by every turn.
+    tools: Arc<[Value]>,
     engine: Arc<CodeModeEngine>,
     /// Downstream MCP connections owned by this session; shut down in `finish`, killed on drop.
     mcp_bridge: Arc<McpBridge>,
@@ -1157,11 +1181,8 @@ impl AgentSession {
         let summary = self.summary_requested.is_some();
         loop {
             let omit_tools = summary && self.summary_tools_omitted;
-            let tools: Vec<Value> = if omit_tools {
-                Vec::new()
-            } else {
-                self.tools.clone()
-            };
+            // The schema is frozen per session, so borrow it instead of cloning it every turn.
+            let tools: &[Value] = if omit_tools { &[] } else { &self.tools };
             let tool_choice = (summary && !omit_tools).then_some(ToolChoice::None);
             let activity = Arc::clone(&self.activity);
             let _permit = self.scheduler_io_permit().await?;
@@ -1169,7 +1190,7 @@ impl AgentSession {
                 .llm
                 .stream_chat_with(
                     &self.messages,
-                    &tools,
+                    tools,
                     tool_choice,
                     &self.io_cancel,
                     Some(&move || activity.touch()),

@@ -167,7 +167,7 @@ impl HostProbe for SystemProbe {
         let runtime = runtime.clone();
         crate::ops::block_on(async move {
             match workbee_broker::BrokerClient::connect(&runtime).await {
-                Ok(mut client) => client.broker_info().await.map(Some),
+                Ok(client) => client.broker_info().await.map(Some),
                 Err(workbee_broker::BrokerError::NotRunning) => Ok(None),
                 Err(err) => Err(err),
             }

@@ -423,7 +423,7 @@ impl Harness {
 
     /// Reads the broker's own view of one session, waiting for it to settle.
     async fn broker_status(&self, session_id: &str) -> SessionStatus {
-        let mut client = BrokerClient::connect(&self.runtime)
+        let client = BrokerClient::connect(&self.runtime)
             .await
             .expect("broker must be reachable");
         client
