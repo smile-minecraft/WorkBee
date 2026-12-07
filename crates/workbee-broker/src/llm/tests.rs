@@ -828,7 +828,13 @@ async fn retry_waits_release_the_io_slot_and_each_attempt_takes_a_fresh_one() {
     assert_eq!(
         *io.0.outcomes.lock().expect("outcomes"),
         vec![
-            (AttemptOutcome::Retryable { status: Some(500) }, 0),
+            (
+                AttemptOutcome::Retryable {
+                    status: Some(500),
+                    retry_after: None
+                },
+                0
+            ),
             (AttemptOutcome::Success, 1),
         ],
         "a retry is recorded after its slot is released; a success while it streams"
@@ -857,7 +863,11 @@ impl Drop for LiveSlot {
 }
 
 impl AttemptIo for RecordingIo {
-    fn acquire<'a>(&'a self, _cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+    fn acquire<'a>(
+        &'a self,
+        _key: &'a aimd::AttemptKey,
+        _cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             state.acquisitions.fetch_add(1, Ordering::SeqCst);
@@ -867,7 +877,7 @@ impl AttemptIo for RecordingIo {
         })
     }
 
-    fn record(&self, outcome: AttemptOutcome) {
+    fn record(&self, _key: &aimd::AttemptKey, outcome: AttemptOutcome) {
         let live = self.0.live.load(Ordering::SeqCst);
         self.0
             .outcomes
@@ -1335,5 +1345,91 @@ async fn llm_clients_sharing_one_pooled_client_reuse_the_tcp_connection() {
         accepted.load(Ordering::SeqCst),
         1,
         "both turns must reuse one pooled TCP connection"
+    );
+}
+
+/// [`AttemptIo`] backed by a real AIMD registry, like the broker's scheduler wiring.
+#[derive(Debug, Clone)]
+struct AimdIo(Arc<aimd::AimdBuckets>);
+
+impl AttemptIo for AimdIo {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a aimd::AttemptKey,
+        cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a> {
+        Box::pin(async move { self.0.acquire(key, cancel).await.map(AttemptSlot::new) })
+    }
+
+    fn record(&self, key: &aimd::AttemptKey, outcome: AttemptOutcome) {
+        self.0.record(key, outcome);
+    }
+
+    fn paces_rate_limits(&self) -> bool {
+        true
+    }
+}
+
+fn aimd_io(initial: usize, cooldown: Duration) -> AimdIo {
+    AimdIo(Arc::new(aimd::AimdBuckets::new(aimd::AimdConfig {
+        max_concurrency: 8,
+        initial_concurrency: initial,
+        cooldown,
+        jitter: Duration::ZERO,
+    })))
+}
+
+#[tokio::test]
+async fn a_429_waits_for_the_bucket_cooldown_instead_of_the_per_request_backoff() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, captured) =
+        scripted_server(vec![status_only(429, "retry-after: 1\r\n"), sse(&body)]).await;
+    let io = aimd_io(0, Duration::from_millis(50));
+    let buckets = Arc::clone(&io.0);
+    let mut client = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 1);
+    client.io = Arc::new(io);
+
+    let started = Instant::now();
+    let completion = client
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect("the retry succeeds");
+    assert_eq!(completion.content, "ok");
+    assert_eq!(captured.lock().expect("captured").len(), 2);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the 1s Retry-After cooldown governs, not the 10ms backoff: waited {:?}",
+        started.elapsed()
+    );
+    let key = aimd::AttemptKey::new(&format!("{base}/v1"), Some("test-key"), "mock");
+    let status = buckets.status_for(&key);
+    assert_eq!(status.cwnd, 4, "one 429 halves the initial window of 8");
+    assert_eq!(status.halvings, 1);
+}
+
+#[tokio::test]
+async fn a_5xx_still_uses_the_single_request_exponential_backoff() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, _captured) = scripted_server(vec![status_only(503, ""), sse(&body)]).await;
+    let config = LlmClientConfig::new(format!("{base}/v1"), "mock")
+        .with_retries(1, Duration::from_millis(300));
+    let client =
+        LlmClient::with_api_key_provider(config, Arc::new(StaticKey(Some("k")))).expect("client");
+
+    let started = Instant::now();
+    client
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect("the retry succeeds");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "the 300ms backoff must still apply to 5xx: waited {:?}",
+        started.elapsed()
     );
 }

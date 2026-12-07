@@ -99,6 +99,16 @@ pub struct LimitsConfig {
     /// average per finished session; running sessions are never stopped, so the first wave of a day
     /// can overshoot by what it spends.
     pub daily_token_budget: Option<u64>,
+    /// Ceiling of one AIMD endpoint bucket's concurrency window; `0` follows
+    /// `max_io_concurrency`. The window starts at [`Self::aimd_initial_concurrency`] and is
+    /// halved on rate limits, never below one.
+    pub aimd_max_concurrency: usize,
+    /// Window a bucket starts with; `0` starts at the bucket ceiling.
+    pub aimd_initial_concurrency: usize,
+    /// Cooldown after a rate-limit response without `Retry-After`.
+    pub aimd_cooldown_ms: u64,
+    /// Maximum random spread added to a bucket cooldown.
+    pub aimd_jitter_ms: u64,
 }
 
 impl Default for LimitsConfig {
@@ -115,6 +125,10 @@ impl Default for LimitsConfig {
             timeout_wrapup_reserve_secs: 30,
             max_context_tokens: 128_000,
             daily_token_budget: None,
+            aimd_max_concurrency: 0,
+            aimd_initial_concurrency: 0,
+            aimd_cooldown_ms: 2_000,
+            aimd_jitter_ms: 250,
         }
     }
 }

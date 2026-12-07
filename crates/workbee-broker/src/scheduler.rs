@@ -14,6 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::BrokerError;
+use crate::llm::aimd::{AimdBucketStatus, AimdBuckets, AimdConfig};
 use crate::protocol::PoolStatus;
 
 /// Default cadence of the background RAM monitor (`.project-doc/workbee-v1-spec.md` §7).
@@ -313,17 +314,35 @@ pub struct Scheduler {
     exec: Arc<Pool>,
     gate: Arc<RamGate>,
     exec_queue_wait_ms: AtomicU64,
+    /// Per-endpoint AIMD windows shared by every session of this broker.
+    aimd: Arc<AimdBuckets>,
 }
 
 impl Scheduler {
     /// Builds a scheduler with explicit pool sizes and RAM gate.
     pub fn new(max_io: usize, max_exec: usize, gate: Arc<RamGate>) -> Self {
+        Self::with_aimd(max_io, max_exec, gate, AimdConfig::default())
+    }
+
+    /// Builds a scheduler with an explicit AIMD tuning for the endpoint buckets.
+    pub fn with_aimd(max_io: usize, max_exec: usize, gate: Arc<RamGate>, aimd: AimdConfig) -> Self {
         Self {
             io: Arc::new(Pool::new(max_io)),
             exec: Arc::new(Pool::new(max_exec)),
             gate,
             exec_queue_wait_ms: AtomicU64::new(0),
+            aimd: Arc::new(AimdBuckets::new(aimd)),
         }
+    }
+
+    /// Returns the shared AIMD bucket registry.
+    pub fn aimd(&self) -> &Arc<AimdBuckets> {
+        &self.aimd
+    }
+
+    /// Snapshot of every AIMD bucket for operator views.
+    pub fn aimd_status(&self) -> Vec<AimdBucketStatus> {
+        self.aimd.status()
     }
 
     /// Returns the RAM gate.

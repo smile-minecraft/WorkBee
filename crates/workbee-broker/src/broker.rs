@@ -1351,6 +1351,7 @@ impl Broker {
                 used: self.daily_usage().current(),
                 budget: self.config.limits.daily_token_budget,
             },
+            aimd_buckets: self.scheduler.aimd_status(),
         }
     }
 
@@ -1518,10 +1519,11 @@ impl BrokerBuilder {
                 .probe
                 .unwrap_or_else(|| Arc::new(SysinfoProbe::default()));
             let gate = Arc::new(RamGate::new(probe, self.config.limits.min_free_ram_ratio));
-            Arc::new(Scheduler::new(
+            Arc::new(Scheduler::with_aimd(
                 self.config.limits.max_io_concurrency,
                 self.config.limits.max_exec_concurrency,
                 gate,
+                crate::llm::aimd::AimdConfig::from_limits(&self.config.limits),
             ))
         });
         let cache = self

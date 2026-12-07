@@ -25,6 +25,8 @@ use workbee_core::{PolicyProfile, StopReason, Tags, TokenMetrics, format_blake3_
 
 use crate::error::BrokerError;
 
+pub use crate::llm::aimd::AimdBucketStatus;
+
 /// Version of the broker IPC contract. Bumped on any breaking wire change.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -1022,6 +1024,9 @@ pub struct BrokerInfoResult {
     /// Tokens spent today (UTC) and the configured daily budget.
     #[serde(default)]
     pub daily_tokens: DailyTokens,
+    /// Live AIMD windows, one per endpoint/model/key bucket.
+    #[serde(default)]
+    pub aimd_buckets: Vec<AimdBucketStatus>,
 }
 
 /// Secret-free view of the configured endpoints.

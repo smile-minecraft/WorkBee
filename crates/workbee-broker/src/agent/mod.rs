@@ -44,9 +44,9 @@ use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
 use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
 use crate::error::BrokerError;
 use crate::llm::{
-    ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptSlot, ChatCompletion, ChatMessage,
-    LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode, SourceApiKeyProvider,
-    ToolCall, ToolChoice,
+    ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptOutcome, AttemptSlot, ChatCompletion,
+    ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode,
+    SourceApiKeyProvider, ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -883,15 +883,38 @@ impl SchedulerAttemptIo {
 }
 
 impl AttemptIo for SchedulerAttemptIo {
-    fn acquire<'a>(&'a self, cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a crate::llm::aimd::AttemptKey,
+        cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a> {
         Box::pin(async move {
+            // The bucket permit comes first: while the bucket cools down or its window is
+            // full, this attempt holds no I/O slot.
+            let bucket = self
+                .scheduler
+                .aimd()
+                .acquire(key, cancel)
+                .await
+                .map_err(|_| LlmError::Cancelled)?;
             let permit = self
                 .scheduler
                 .acquire_io_or_cancel(cancel)
                 .await
                 .map_err(|err| LlmError::Transport(err.to_string()))?;
-            permit.map(AttemptSlot::new).ok_or(LlmError::Cancelled)
+            match permit {
+                Some(permit) => Ok(AttemptSlot::new((bucket, permit))),
+                None => Err(LlmError::Cancelled),
+            }
         })
+    }
+
+    fn record(&self, key: &crate::llm::aimd::AttemptKey, outcome: AttemptOutcome) {
+        self.scheduler.aimd().record(key, outcome);
+    }
+
+    fn paces_rate_limits(&self) -> bool {
+        true
     }
 }
 
@@ -1822,5 +1845,92 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use crate::llm::aimd::AttemptKey;
+    use crate::scheduler::FixedMemoryProbe;
+    use crate::{RamGate, Scheduler};
+
+    fn scheduler(max_io: usize) -> Arc<Scheduler> {
+        let gate = Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2));
+        Arc::new(Scheduler::new(max_io, 2, gate))
+    }
+
+    fn rate_limited(retry_after: Duration) -> AttemptOutcome {
+        AttemptOutcome::Retryable {
+            status: Some(429),
+            retry_after: Some(retry_after),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cooling_bucket_waits_without_holding_an_io_slot() {
+        let scheduler = scheduler(1);
+        let key = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "model");
+        scheduler
+            .aimd()
+            .record(&key, rate_limited(Duration::from_millis(200)));
+
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let waiter = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { io.acquire(&key, &cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!waiter.is_finished(), "the cooldown must delay the attempt");
+        assert_eq!(
+            scheduler.io_status().in_use,
+            0,
+            "a bee waiting out a cooldown must not hold an I/O permit"
+        );
+        assert_eq!(scheduler.io_status().available, 1);
+
+        let slot = waiter.await.expect("join").expect("slot after cooldown");
+        assert!(started.elapsed() >= Duration::from_millis(180));
+        assert_eq!(scheduler.io_status().in_use, 1);
+        drop(slot);
+        assert_eq!(scheduler.io_status().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn another_model_or_endpoint_is_not_slowed_by_a_cooling_bucket() {
+        let scheduler = scheduler(2);
+        let cooling = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "slow");
+        scheduler
+            .aimd()
+            .record(&cooling, rate_limited(Duration::from_secs(5)));
+
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let cancel = CancellationToken::new();
+        for key in [
+            AttemptKey::new("http://endpoint/v1", Some("sk-test"), "fast"),
+            AttemptKey::new("http://other/v1", Some("sk-test"), "slow"),
+        ] {
+            let slot = tokio::time::timeout(Duration::from_millis(500), io.acquire(&key, &cancel))
+                .await
+                .expect("a different bucket must not inherit the cooldown")
+                .expect("slot");
+            drop(slot);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_reported_through_the_wiring_halves_the_bucket() {
+        let scheduler = scheduler(2);
+        let key = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "model");
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let before = scheduler.aimd().status_for(&key).cwnd;
+        io.record(&key, rate_limited(Duration::from_millis(10)));
+        let after = scheduler.aimd().status_for(&key).cwnd;
+        assert_eq!(after, (before / 2).max(1));
+        assert!(io.paces_rate_limits());
     }
 }
