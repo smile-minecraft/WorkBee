@@ -278,7 +278,7 @@ pub fn ps(all: bool, json: bool) -> ExitCode {
             session.session_id,
             crate::status::state_label(session),
             profile_name(session.profile),
-            format!("{}/{}", session.steps, session.max_steps),
+            crate::status::steps_progress(session.steps, session.max_steps),
             crate::status::human_duration(session.elapsed_ms),
             clip(
                 &session
