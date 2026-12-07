@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use workbee_codemode::host::{EditOperation, ReadFilesRequest, split_patch_sections};
+use workbee_codemode::host::{
+    EditOperation, GitDiffRequest, GitLogRequest, ReadFilesRequest, split_patch_sections,
+    validate_git_revision,
+};
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, DeleteFileRequest, EditFileRequest,
     ExecuteCodeRequest, HostFuture, HostTools, ListFilesRequest, McpBridge, McpServerStdioConfig,
@@ -631,6 +634,9 @@ impl AgentLoopRunner {
             published_pr: Arc::clone(&published_pr),
             spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
             spill_guard: spill_guard.clone(),
+            exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::new(
+                self.config.workbee.guardrails.noop_threshold,
+            ))),
         });
         let tools: Arc<[Value]> =
             serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json)?.into();
@@ -1101,6 +1107,9 @@ impl AgentSession {
                     .unwrap_or_else(|_| json!({ "raw": call.function.arguments }));
                 match self.noop.check_call(&call.function.name, &args) {
                     NoOpDecision::Allow => {}
+                    // Consecutive duplicates are the only thing `check_call` reports; the
+                    // cross-turn exploration guard lives in the host tools.
+                    NoOpDecision::Hint { .. } => {}
                     NoOpDecision::Blocked { hint, .. } => {
                         self.push_tool_result(&call, &hint);
                         self.emit(steps, "no_op", "duplicate call blocked", None);
@@ -2849,6 +2858,8 @@ struct BrokerHostTools {
     spill_read_max_lines: usize,
     /// Session spill directory shared with `execute_code`, so `runPreset` output is bounded too.
     spill_guard: SessionSpillGuard,
+    /// Cross-turn exploration guard shared by every host tool call of this session.
+    exploration: Arc<std::sync::Mutex<NoOpGuard>>,
 }
 
 /// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
@@ -2857,6 +2868,27 @@ enum RgSearchOutcome {
     Hits(Vec<Value>),
     NotFound,
     RegexError,
+}
+
+/// Hard cap on raw stdout of one read-only git invocation.
+///
+/// Status and path listings are parsed, so a truncated stream is an error there; the diff text
+/// is bounded again by [`GIT_TOOL_MAX_DIFF_BYTES`] before it reaches Code Mode.
+const GIT_TOOL_RAW_OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Display cap on the git diff text returned to Code Mode.
+const GIT_TOOL_MAX_DIFF_BYTES: usize = 256 * 1024;
+
+/// Default number of commits returned by `tools.gitLog`.
+const GIT_LOG_DEFAULT_LIMIT: usize = 20;
+
+/// Maximum number of commits one `tools.gitLog` call may return.
+const GIT_LOG_MAX_LIMIT: usize = 200;
+
+/// Byte-bounded stdout of one read-only git invocation.
+struct GitCommandOutput {
+    stdout: Vec<u8>,
+    truncated: bool,
 }
 
 impl BrokerHostTools {
@@ -2888,6 +2920,91 @@ impl BrokerHostTools {
         {
             self.cache_rejections.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Records one read-only call in the cross-turn exploration guard.
+    fn exploration_check(&self, target: &str, range: Option<(usize, usize)>) -> NoOpDecision {
+        let mut guard = self
+            .exploration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.check_exploration(target, range)
+    }
+
+    /// Forgets exploration history after a mutation, so re-reading a changed file is not a loop.
+    fn exploration_mutation(&self) {
+        let mut guard = self
+            .exploration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_mutation();
+    }
+
+    /// A `git` command pinned to this session's workspace with no pager, no terminal prompt and
+    /// no optional index locks, so inspection can never write to the repository.
+    fn git_command(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("--no-pager")
+            .arg("-C")
+            .arg(&self.workspace)
+            // A repository's own config must not run commands behind a read-only inspection.
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    /// Runs one read-only git command under the session timeout and cancellation.
+    ///
+    /// The raw stdout is returned byte-bounded by [`GIT_TOOL_RAW_OUTPUT_CAP`]; callers decide
+    /// whether a truncated stream is an error (metadata that must be parsed) or a display cap.
+    async fn run_git_readonly(
+        &self,
+        tool: &str,
+        args: &[&str],
+    ) -> Result<GitCommandOutput, CodeModeError> {
+        let mut cmd = self.git_command();
+        cmd.args(args);
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, cmd.output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!("failed to launch git: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!("git timed out after {}s", timeout.as_secs().max(1)),
+                    });
+                }
+            },
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: format!(
+                    "git {} failed ({}): {}",
+                    args.join(" "),
+                    output.status,
+                    stderr.trim()
+                ),
+            });
+        }
+        let truncated = output.stdout.len() > GIT_TOOL_RAW_OUTPUT_CAP;
+        let mut stdout = output.stdout;
+        stdout.truncate(GIT_TOOL_RAW_OUTPUT_CAP);
+        Ok(GitCommandOutput { stdout, truncated })
     }
 
     /// Drops one file's cached text after this session rewrote it.
@@ -3229,13 +3346,19 @@ impl HostTools for BrokerHostTools {
             let text = self.load_file_text(&path).await?;
             let (content, start, end, total_lines) =
                 slice_lines(&text, req.start_line, req.end_line);
-            Ok(json!({
+            let mut value = json!({
                 "path": req.path,
                 "startLine": start,
                 "endLine": end,
                 "totalLines": total_lines,
                 "content": content,
-            }))
+            });
+            let decision = self.exploration_check(
+                &format!("readFile:{}", req.path),
+                Some(read_range(req.start_line, req.end_line)),
+            );
+            apply_exploration_decision(&mut value, decision, "tools.readFile")?;
+            Ok(value)
         })
     }
 
@@ -3263,7 +3386,8 @@ impl HostTools for BrokerHostTools {
                 order.iter().map(PathBuf::as_path).zip(loaded).collect();
 
             let mut reads = Vec::with_capacity(planned.len());
-            for (range, path) in planned {
+            let mut decision = NoOpDecision::Allow;
+            for (range, path) in &planned {
                 let text = texts
                     .get(path.as_path())
                     .expect("every planned path was loaded");
@@ -3276,9 +3400,19 @@ impl HostTools for BrokerHostTools {
                     "totalLines": total_lines,
                     "content": content,
                 }));
+                // Every range of the batch loaded, so this call really explored them.
+                decision = combine_exploration(
+                    decision,
+                    self.exploration_check(
+                        &format!("readFile:{}", range.path),
+                        Some(read_range(range.start_line, range.end_line)),
+                    ),
+                );
             }
             let total = reads.len();
-            Ok(json!({ "reads": reads, "total": total }))
+            let mut value = json!({ "reads": reads, "total": total });
+            apply_exploration_decision(&mut value, decision, "tools.readFiles")?;
+            Ok(value)
         })
     }
 
@@ -3291,7 +3425,17 @@ impl HostTools for BrokerHostTools {
             let key = self
                 .cache_key("searchText", &args)
                 .map_err(CodeModeError::Core)?;
-            if let Some(value) = self.cached(&key) {
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(
+                    &format!(
+                        "searchText:{}|{}|{}",
+                        req.query,
+                        req.path.as_deref().unwrap_or(""),
+                        req.glob.as_deref().unwrap_or("")
+                    ),
+                    None,
+                );
+                apply_exploration_decision(&mut value, decision, "tools.searchText")?;
                 return Ok(value);
             }
             let root = req
@@ -3384,8 +3528,18 @@ impl HostTools for BrokerHostTools {
                 hits
             };
 
-            let value = json!({ "hits": hits, "total": hits.len() });
+            let mut value = json!({ "hits": hits, "total": hits.len() });
             self.remember(key, &value);
+            let decision = self.exploration_check(
+                &format!(
+                    "searchText:{}|{}|{}",
+                    req.query,
+                    req.path.as_deref().unwrap_or(""),
+                    req.glob.as_deref().unwrap_or("")
+                ),
+                None,
+            );
+            apply_exploration_decision(&mut value, decision, "tools.searchText")?;
             Ok(value)
         })
     }
@@ -3399,7 +3553,16 @@ impl HostTools for BrokerHostTools {
             let key = self
                 .cache_key("listFiles", &args)
                 .map_err(CodeModeError::Core)?;
-            if let Some(value) = self.cached(&key) {
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(
+                    &format!(
+                        "listFiles:{}|{}",
+                        req.path.as_deref().unwrap_or(""),
+                        req.glob.as_deref().unwrap_or("")
+                    ),
+                    None,
+                );
+                apply_exploration_decision(&mut value, decision, "tools.listFiles")?;
                 return Ok(value);
             }
             let root = req
@@ -3455,8 +3618,17 @@ impl HostTools for BrokerHostTools {
                 })
                 .take(max_results)
                 .collect();
-            let value = json!({ "files": names, "total": names.len() });
+            let mut value = json!({ "files": names, "total": names.len() });
             self.remember(key, &value);
+            let decision = self.exploration_check(
+                &format!(
+                    "listFiles:{}|{}",
+                    req.path.as_deref().unwrap_or(""),
+                    req.glob.as_deref().unwrap_or("")
+                ),
+                None,
+            );
+            apply_exploration_decision(&mut value, decision, "tools.listFiles")?;
             Ok(value)
         })
     }
@@ -3573,18 +3745,251 @@ impl HostTools for BrokerHostTools {
                 .filter(|(index, _)| index + 1 >= start && *index < end)
                 .map(|(_, line)| *line)
                 .collect();
-            Ok(json!({
+            let mut value = json!({
                 "id": id,
                 "startLine": start,
                 "endLine": end,
                 "totalLines": total_lines,
                 "content": selected.join("\n"),
-            }))
+            });
+            let decision = self.exploration_check(
+                &format!("readSpill:{id}"),
+                Some(read_range(req.start_line, req.end_line)),
+            );
+            apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+            Ok(value)
+        })
+    }
+
+    fn git_status(&self) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitStatus";
+            let args = Value::Object(serde_json::Map::new());
+            let key = self
+                .cache_key("gitStatus", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check("gitStatus", None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            let output = self
+                .run_git_readonly(
+                    tool,
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "-z",
+                        "--branch",
+                        "--untracked-files=normal",
+                    ],
+                )
+                .await?;
+            if output.truncated {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "git status output is too large to inspect safely".to_string(),
+                });
+            }
+            let raw = require_utf8(tool, &output.stdout)?;
+            let report =
+                parse_git_status_z(raw).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+
+            let mut entries = Vec::new();
+            let mut filtered_sensitive = 0usize;
+            for entry in report.entries {
+                if self.policy.is_sensitive(Path::new(&entry.path))
+                    || entry
+                        .orig_path
+                        .as_deref()
+                        .is_some_and(|orig| self.policy.is_sensitive(Path::new(orig)))
+                {
+                    filtered_sensitive += 1;
+                    continue;
+                }
+                let mut value = json!({ "status": entry.status, "path": entry.path });
+                if let Some(orig) = entry.orig_path {
+                    value["origPath"] = Value::String(orig);
+                }
+                entries.push(value);
+            }
+            let total = entries.len();
+            let mut value = json!({
+                "branch": report.branch,
+                "upstream": report.upstream,
+                "ahead": report.ahead,
+                "behind": report.behind,
+                "entries": entries,
+                "total": total,
+                "filteredSensitive": filtered_sensitive,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check("gitStatus", None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+
+    fn git_diff(&self, req: GitDiffRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitDiff";
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string);
+            if let Some(path) = path.as_deref() {
+                self.policy.check_read(Path::new(path))?;
+            }
+            let base = req
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|base| !base.is_empty())
+                .map(str::to_string);
+            if let Some(base) = base.as_deref() {
+                validate_git_revision(base).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+            }
+            let args = json!({ "path": path, "staged": req.staged, "base": base });
+            let key = self
+                .cache_key("gitDiff", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision =
+                    self.exploration_check(&git_diff_target(&path, req.staged, &base), None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            // Read-only revision arguments; `--` keeps a path that looks like an option from
+            // being parsed as one.
+            let mut diff_args: Vec<String> = vec![
+                "diff".to_string(),
+                "--no-color".to_string(),
+                "--no-ext-diff".to_string(),
+                "--no-textconv".to_string(),
+            ];
+            if req.staged {
+                diff_args.push("--cached".to_string());
+            }
+            if let Some(base) = &base {
+                diff_args.push(base.clone());
+            }
+            diff_args.push("--".to_string());
+            if let Some(path) = &path {
+                diff_args.push(path.clone());
+            }
+            let diff_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+            let diff = self.run_git_readonly(tool, &diff_refs).await?;
+            // Sections are filtered by their own header paths (both sides, so a rename or copy
+            // out of a sensitive path disappears entirely) instead of trusting a name listing.
+            let rendered = String::from_utf8_lossy(&diff.stdout);
+            let (kept, filtered_sensitive, files) = filter_diff_sections(&rendered, |entry| {
+                self.policy.is_sensitive(Path::new(entry))
+            });
+            let (diff_text, display_truncated) = bounded_text(&kept, GIT_TOOL_MAX_DIFF_BYTES);
+
+            let total = files.len();
+            let mut value = json!({
+                "path": path,
+                "staged": req.staged,
+                "base": base,
+                "files": files,
+                "total": total,
+                "filteredSensitive": filtered_sensitive,
+                "diff": diff_text,
+                "truncated": diff.truncated || display_truncated,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check(&git_diff_target(&path, req.staged, &base), None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+
+    fn git_log(&self, req: GitLogRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitLog";
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string);
+            if let Some(path) = path.as_deref() {
+                self.policy.check_read(Path::new(path))?;
+            }
+            let limit = req
+                .limit
+                .unwrap_or(GIT_LOG_DEFAULT_LIMIT)
+                .clamp(1, GIT_LOG_MAX_LIMIT);
+            let args = json!({ "limit": limit, "path": path });
+            let key = self
+                .cache_key("gitLog", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let decision = self.exploration_check(&git_log_target(limit, &path), None);
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            // One extra commit detects truncation without a second invocation.
+            let max_count = format!("-n{}", limit.saturating_add(1));
+            let mut log_args: Vec<String> = vec![
+                "log".to_string(),
+                "-z".to_string(),
+                "--no-color".to_string(),
+                "--no-show-signature".to_string(),
+                format!("--format={GIT_LOG_FORMAT}"),
+                max_count,
+            ];
+            if let Some(path) = &path {
+                log_args.push("--".to_string());
+                log_args.push(path.clone());
+            }
+            let log_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+            let output = self.run_git_readonly(tool, &log_refs).await?;
+            if output.truncated {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "git log output is too large to inspect safely".to_string(),
+                });
+            }
+            let raw = require_utf8(tool, &output.stdout)?;
+            let mut commits =
+                parse_git_log_z(raw).map_err(|message| CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message,
+                })?;
+            let truncated = commits.len() > limit;
+            commits.truncate(limit);
+
+            let total = commits.len();
+            let mut value = json!({
+                "commits": commits,
+                "total": total,
+                "limit": limit,
+                "path": path,
+                "truncated": truncated,
+            });
+            self.remember(key, &value);
+            let decision = self.exploration_check(&git_log_target(limit, &path), None);
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
         })
     }
 
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             let sections = split_patch_sections(&req.patch);
             if sections.is_empty() {
                 return Err(CodeModeError::HostToolError {
@@ -3738,6 +4143,7 @@ impl HostTools for BrokerHostTools {
 
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             let path = self.policy.check_read(Path::new(&req.path))?;
             self.policy.check_write(Path::new(&req.path))?;
             let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
@@ -3811,6 +4217,7 @@ impl HostTools for BrokerHostTools {
 
     fn write_file(&self, req: WriteFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             let path = self.policy.check_write(Path::new(&req.path))?;
             let existed = tokio::fs::metadata(&path).await.is_ok();
             self.write_file_atomic(&path, &req.content).await?;
@@ -3824,6 +4231,7 @@ impl HostTools for BrokerHostTools {
 
     fn delete_file(&self, req: DeleteFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             let path = self.policy.check_write(Path::new(&req.path))?;
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
@@ -3843,6 +4251,7 @@ impl HostTools for BrokerHostTools {
 
     fn move_file(&self, req: MoveFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             let from = self.policy.check_write(Path::new(&req.from))?;
             let to = self.policy.check_write(Path::new(&req.to))?;
             // Policy checks cover only the two paths, so a directory move would carry entries
@@ -3889,6 +4298,9 @@ impl HostTools for BrokerHostTools {
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             self.policy.check_run_preset(&req.preset)?;
+            if !PresetsConfig::is_readonly_preset(&req.preset) {
+                self.exploration_mutation();
+            }
             let permit = self.scheduler.acquire_exec().await.map_err(|err| {
                 CodeModeError::HostToolError {
                     tool: "tools.runPreset".to_string(),
@@ -3956,6 +4368,7 @@ impl HostTools for BrokerHostTools {
 
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
+            self.exploration_mutation();
             if self.policy.profile() != PolicyProfile::Editor || !self.can_publish_pr {
                 return Err(CodeModeError::PolicyDenied {
                     tool: "tools.publishPr".to_string(),
@@ -4041,6 +4454,338 @@ fn slice_lines(
         .map(|(_, line)| *line)
         .collect();
     (selected.join("\n"), start, end, lines.len())
+}
+
+/// NUL-separated `git log` record: full hash, short hash, author, author date, subject.
+const GIT_LOG_FORMAT: &str = "%H%x1f%h%x1f%an%x1f%aI%x1f%s";
+
+/// Exploration identity of one `tools.gitDiff` call.
+fn git_diff_target(path: &Option<String>, staged: bool, base: &Option<String>) -> String {
+    format!(
+        "gitDiff:{}|{staged}|{}",
+        path.as_deref().unwrap_or(""),
+        base.as_deref().unwrap_or("")
+    )
+}
+
+/// Exploration identity of one `tools.gitLog` call.
+fn git_log_target(limit: usize, path: &Option<String>) -> String {
+    format!("gitLog:{limit}|{}", path.as_deref().unwrap_or(""))
+}
+
+/// 1-based inclusive line range one read request covers.
+///
+/// A missing end line means "to the end of the file", which [`workbee_core::guard::WHOLE_FILE_RANGE`]
+/// represents as `usize::MAX` so overlap comparisons stay exact.
+fn read_range(start_line: Option<usize>, end_line: Option<usize>) -> (usize, usize) {
+    let start = start_line.unwrap_or(1).max(1);
+    (start, end_line.unwrap_or(usize::MAX).max(start))
+}
+
+/// Combines two exploration decisions, keeping the most severe one (and its hint).
+fn combine_exploration(current: NoOpDecision, next: NoOpDecision) -> NoOpDecision {
+    fn severity(decision: &NoOpDecision) -> u8 {
+        match decision {
+            NoOpDecision::Allow => 0,
+            NoOpDecision::Hint { .. } => 1,
+            NoOpDecision::Blocked { .. } => 2,
+        }
+    }
+    if severity(&next) >= severity(&current) {
+        next
+    } else {
+        current
+    }
+}
+
+/// Attaches a steering hint to a host tool result, or turns a block into its error.
+fn apply_exploration_decision(
+    value: &mut Value,
+    decision: NoOpDecision,
+    tool: &str,
+) -> Result<(), CodeModeError> {
+    match decision {
+        NoOpDecision::Allow => Ok(()),
+        NoOpDecision::Hint { hint, .. } => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("explorationHint".to_string(), Value::String(hint));
+            }
+            Ok(())
+        }
+        NoOpDecision::Blocked { hint, .. } => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: hint,
+        }),
+    }
+}
+
+/// Decodes git stdout strictly: metadata that is parsed must not be silently mangled.
+fn require_utf8<'a>(tool: &str, raw: &'a [u8]) -> Result<&'a str, CodeModeError> {
+    std::str::from_utf8(raw).map_err(|err| CodeModeError::HostToolError {
+        tool: tool.to_string(),
+        message: format!("git output is not valid UTF-8: {err}"),
+    })
+}
+
+/// Caps display text at `max_bytes`, keeping whole lines and character boundaries.
+fn bounded_text(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut kept = &text[..cut];
+    if let Some(position) = kept.rfind('\n') {
+        kept = &kept[..=position];
+    }
+    (kept.to_string(), true)
+}
+
+/// Keeps only the diff sections whose old and new paths are both allowed.
+///
+/// Returns the kept diff text, how many sections were dropped as sensitive, and the new path of
+/// every kept section. A header that cannot be parsed unambiguously drops its section: an
+/// unvetted path is never rendered.
+fn filter_diff_sections(
+    diff: &str,
+    is_sensitive: impl Fn(&str) -> bool,
+) -> (String, usize, Vec<String>) {
+    let mut kept = String::new();
+    let mut dropped = 0usize;
+    let mut files = Vec::new();
+    let mut saw_section = false;
+    let mut include_current = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            saw_section = true;
+            include_current = match parse_diff_git_header(rest) {
+                Some((old, new)) if !is_sensitive(&old) && !is_sensitive(&new) => {
+                    files.push(new);
+                    true
+                }
+                Some(_) => {
+                    dropped += 1;
+                    false
+                }
+                None => {
+                    dropped += 1;
+                    false
+                }
+            };
+        }
+        // Anything before the first section header is preamble, not file content.
+        if saw_section && include_current {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    (kept, dropped, files)
+}
+
+/// Splits `a/<old> b/<new>` (or its C-quoted form) from a `diff --git` header line.
+///
+/// Returns `None` when the paths are ambiguous or not valid UTF-8, so the caller drops the
+/// section instead of guessing which file it belongs to.
+fn parse_diff_git_header(rest: &str) -> Option<(String, String)> {
+    if rest.starts_with('"') {
+        let (old, rest) = parse_c_quoted_path(rest)?;
+        let (new, _) = parse_c_quoted_path(rest.trim_start())?;
+        return Some((
+            strip_diff_side(&old)?.to_string(),
+            strip_diff_side(&new)?.to_string(),
+        ));
+    }
+    // More than one ` b/` makes the split ambiguous (either path could contain it).
+    if rest.matches(" b/").count() != 1 {
+        return None;
+    }
+    let (old, new) = rest.rsplit_once(" b/")?;
+    let old = old.strip_prefix("a/")?;
+    Some((old.to_string(), new.to_string()))
+}
+
+/// Strips the `a/` or `b/` prefix git puts on header paths.
+fn strip_diff_side(path: &str) -> Option<&str> {
+    path.strip_prefix("a/").or_else(|| path.strip_prefix("b/"))
+}
+
+/// Parses one C-quoted path at the start of `rest`, returning the path and the remainder.
+fn parse_c_quoted_path(rest: &str) -> Option<(String, &str)> {
+    let mut chars = rest.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                let path = String::from_utf8(bytes).ok()?;
+                return Some((path, &rest[index + 1..]));
+            }
+            '\\' => {
+                let (_, escape) = chars.next()?;
+                match escape {
+                    'a' => bytes.push(0x07),
+                    'b' => bytes.push(0x08),
+                    'f' => bytes.push(0x0c),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    't' => bytes.push(b'\t'),
+                    'v' => bytes.push(0x0b),
+                    '\\' => bytes.push(b'\\'),
+                    '"' => bytes.push(b'"'),
+                    digit @ '0'..='7' => {
+                        let mut value = digit.to_digit(8)? as u8;
+                        for _ in 0..2 {
+                            match chars.clone().next() {
+                                Some((_, next @ '0'..='7')) => {
+                                    chars.next();
+                                    value = value
+                                        .checked_mul(8)?
+                                        .checked_add(next.to_digit(8)? as u8)?;
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(value);
+                    }
+                    _ => return None,
+                }
+            }
+            other => {
+                let mut buffer = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    None
+}
+
+/// One parsed `git status --porcelain=v1 -z` record.
+struct GitStatusEntry {
+    status: String,
+    path: String,
+    orig_path: Option<String>,
+}
+
+/// Parsed `git status --porcelain=v1 -z --branch` output.
+#[derive(Default)]
+struct GitStatusReport {
+    branch: Option<String>,
+    upstream: Option<String>,
+    ahead: u64,
+    behind: u64,
+    entries: Vec<GitStatusEntry>,
+}
+
+/// Parses `git status --porcelain=v1 -z --branch` output.
+fn parse_git_status_z(raw: &str) -> Result<GitStatusReport, String> {
+    let mut report = GitStatusReport::default();
+    let mut records = raw.split('\0');
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(header) = record.strip_prefix("## ") {
+            parse_git_branch_header(header, &mut report);
+            continue;
+        }
+        let bytes = record.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return Err(format!(
+                "unexpected git status entry '{}'",
+                record.escape_debug()
+            ));
+        }
+        let status = record
+            .get(..2)
+            .ok_or_else(|| "git status entry is not valid UTF-8".to_string())?
+            .trim()
+            .to_string();
+        let path = record
+            .get(3..)
+            .ok_or_else(|| "git status entry is not valid UTF-8".to_string())?
+            .to_string();
+        // Rename (`R`) and copy (`C`) records carry the original path as the next NUL field.
+        let orig_path = if status.contains('R') || status.contains('C') {
+            records
+                .next()
+                .filter(|orig| !orig.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        report.entries.push(GitStatusEntry {
+            status,
+            path,
+            orig_path,
+        });
+    }
+    Ok(report)
+}
+
+/// Parses the part of the `## ` header after the marker.
+fn parse_git_branch_header(header: &str, report: &mut GitStatusReport) {
+    if let Some(branch) = header.strip_prefix("No commits yet on ") {
+        report.branch = Some(branch.trim().to_string());
+        return;
+    }
+    if header.starts_with("HEAD (no branch)") {
+        return;
+    }
+    let (head, tail) = match header.split_once("...") {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (header, None),
+    };
+    let head = head.split(" [").next().unwrap_or(head).trim();
+    if !head.is_empty() {
+        report.branch = Some(head.to_string());
+    }
+    let Some(tail) = tail else {
+        return;
+    };
+    let (name, annotation) = match tail.split_once(" [") {
+        Some((name, annotation)) => (name.trim(), Some(annotation.trim_end_matches(']'))),
+        None => (tail.trim(), None),
+    };
+    if !name.is_empty() && name != "(gone)" {
+        report.upstream = Some(name.to_string());
+    }
+    if let Some(annotation) = annotation {
+        for part in annotation.split(',') {
+            let part = part.trim();
+            if let Some(count) = part.strip_prefix("ahead ") {
+                report.ahead = count.parse().unwrap_or(0);
+            } else if let Some(count) = part.strip_prefix("behind ") {
+                report.behind = count.parse().unwrap_or(0);
+            }
+        }
+    }
+}
+
+/// Parses NUL-separated `git log -z` records produced by [`GIT_LOG_FORMAT`].
+fn parse_git_log_z(raw: &str) -> Result<Vec<Value>, String> {
+    let mut commits = Vec::new();
+    for record in raw.split('\0').filter(|record| !record.is_empty()) {
+        let mut fields = record.split('\x1f');
+        let (Some(hash), Some(short), Some(author), Some(date)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("unexpected git log record".to_string());
+        };
+        // The subject is the rest of the record; a literal separator inside it stays intact.
+        let subject = fields.collect::<Vec<_>>().join("\x1f");
+        commits.push(json!({
+            "hash": hash,
+            "shortHash": short,
+            "author": author,
+            "date": date,
+            "subject": subject,
+        }));
+    }
+    Ok(commits)
 }
 
 fn validate_publish_text(field: &str, text: &str) -> Result<(), CodeModeError> {
@@ -4998,6 +5743,7 @@ mod tests {
                 workbee_core::DEFAULT_SPILL_THRESHOLD_BYTES,
                 workbee_core::DEFAULT_PREVIEW_LINES,
             ),
+            exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::default())),
         }
     }
 
@@ -5584,5 +6330,52 @@ diff --git a/src/b.rs b/src/b.rs
             std::fs::read_to_string(ws.path().join("src/b.rs")).expect("b"),
             "beta\n"
         );
+    }
+
+    #[test]
+    fn diff_sections_from_sensitive_paths_are_dropped_whole() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/.env b/public.txt
+similarity index 100%
+rename from .env
+rename to public.txt
+diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1 +1 @@
+-x
++y
+";
+        let (kept, dropped, files) = filter_diff_sections(diff, |path| path == ".env");
+        assert_eq!(dropped, 1, "the rename out of .env must be dropped whole");
+        assert_eq!(
+            files,
+            vec!["src/lib.rs".to_string(), "notes.md".to_string()]
+        );
+        assert!(kept.contains("src/lib.rs"), "{kept}");
+        assert!(kept.contains("notes.md"), "{kept}");
+        assert!(!kept.contains(".env"), "{kept}");
+        assert!(!kept.contains("public.txt"), "{kept}");
+    }
+
+    #[test]
+    fn ambiguous_diff_headers_are_dropped_instead_of_guessed() {
+        // Two ` b/` occurrences: either side could contain the separator.
+        let diff = "diff --git a/x b/y b/z\n--- a/x\n+++ b/y b/z\n@@ -1 +1 @@\n-a\n+b\n";
+        let (kept, dropped, files) = filter_diff_sections(diff, |_| false);
+        assert_eq!(dropped, 1);
+        assert!(kept.is_empty(), "{kept}");
+        assert!(files.is_empty());
+
+        // A C-quoted path is decoded before the sensitivity check.
+        let diff = "diff --git \"a/tab\\tname.rs\" \"b/tab\\tname.rs\"\n--- \"a/tab\\tname.rs\"\n+++ \"b/tab\\tname.rs\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let (_, dropped, _) = filter_diff_sections(diff, |path| path == "tab\tname.rs");
+        assert_eq!(dropped, 1, "the decoded quoted path must be checked");
     }
 }

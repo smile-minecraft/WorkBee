@@ -29,6 +29,9 @@ pub enum BuiltinTool {
     ListFiles,
     ReadSkill,
     ReadSpill,
+    GitStatus,
+    GitDiff,
+    GitLog,
     ApplyPatch,
     EditFile,
     WriteFile,
@@ -39,14 +42,17 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
-    /// All 13 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 13] = [
+    /// All 16 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 16] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
         BuiltinTool::ListFiles,
         BuiltinTool::ReadSkill,
         BuiltinTool::ReadSpill,
+        BuiltinTool::GitStatus,
+        BuiltinTool::GitDiff,
+        BuiltinTool::GitLog,
         BuiltinTool::ApplyPatch,
         BuiltinTool::EditFile,
         BuiltinTool::WriteFile,
@@ -65,6 +71,9 @@ impl BuiltinTool {
             Self::ListFiles => "listFiles",
             Self::ReadSkill => "readSkill",
             Self::ReadSpill => "readSpill",
+            Self::GitStatus => "gitStatus",
+            Self::GitDiff => "gitDiff",
+            Self::GitLog => "gitLog",
             Self::ApplyPatch => "applyPatch",
             Self::EditFile => "editFile",
             Self::WriteFile => "writeFile",
@@ -84,6 +93,9 @@ impl BuiltinTool {
             Self::ListFiles => "tools.listFiles",
             Self::ReadSkill => "tools.readSkill",
             Self::ReadSpill => "tools.readSpill",
+            Self::GitStatus => "tools.gitStatus",
+            Self::GitDiff => "tools.gitDiff",
+            Self::GitLog => "tools.gitLog",
             Self::ApplyPatch => "tools.applyPatch",
             Self::EditFile => "tools.editFile",
             Self::WriteFile => "tools.writeFile",
@@ -103,6 +115,9 @@ impl BuiltinTool {
             "listFiles" => Some(Self::ListFiles),
             "readSkill" => Some(Self::ReadSkill),
             "readSpill" => Some(Self::ReadSpill),
+            "gitStatus" => Some(Self::GitStatus),
+            "gitDiff" => Some(Self::GitDiff),
+            "gitLog" => Some(Self::GitLog),
             "applyPatch" => Some(Self::ApplyPatch),
             "editFile" => Some(Self::EditFile),
             "writeFile" => Some(Self::WriteFile),
@@ -133,6 +148,11 @@ impl BuiltinTool {
             Self::ReadSpill => {
                 "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<any>"
             }
+            Self::GitStatus => "tools.gitStatus(): Promise<any>",
+            Self::GitDiff => {
+                "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<any>"
+            }
+            Self::GitLog => "tools.gitLog(args?: { limit?: number, path?: string }): Promise<any>",
             Self::ApplyPatch => {
                 "tools.applyPatch(args: { path?: string, patch: string }): Promise<any>"
             }
@@ -164,6 +184,13 @@ impl BuiltinTool {
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
             Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
+            Self::GitStatus => {
+                "Show git working tree status (read-only, runs directly in the broker)"
+            }
+            Self::GitDiff => {
+                "Show git diff of the working tree or index (read-only, optional path, staged or base revision)"
+            }
+            Self::GitLog => "Show recent git commits (read-only, optional limit or path)",
             Self::ApplyPatch => {
                 "Apply a unified diff (single-file or multi-file) to update or create files within allowed scope paths"
             }
@@ -188,7 +215,8 @@ impl BuiltinTool {
     ///
     /// Fail-closed: file mutation and PR publishing tools are only exposed under
     /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
-    /// already call `readFile` may call it too.
+    /// already call `readFile` may call it too, and the read-only git inspection tools add no
+    /// write capability.
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -197,6 +225,9 @@ impl BuiltinTool {
             | Self::ListFiles
             | Self::ReadSkill
             | Self::ReadSpill
+            | Self::GitStatus
+            | Self::GitDiff
+            | Self::GitLog
             | Self::RunPreset => true,
             Self::ApplyPatch
             | Self::EditFile
@@ -554,5 +585,50 @@ mod tests {
             .find(|hit| hit.name == "tools.applyPatch")
             .expect("applyPatch is listed");
         assert!(hit.signature.contains("path?:"), "{}", hit.signature);
+    }
+
+    #[test]
+    fn readonly_git_tools_are_exposed_to_scout_and_editor_with_their_signatures() {
+        for profile in [PolicyProfile::Scout, PolicyProfile::Editor] {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            for name in ["tools.gitStatus", "tools.gitDiff", "tools.gitLog"] {
+                assert_eq!(
+                    registry.check_symbol(name),
+                    SymbolStatus::Allowed,
+                    "{name} must be a read primitive in {profile:?}"
+                );
+            }
+        }
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        let hits = search(&scout, "gitDiff");
+        let hit = hits
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.gitDiff")
+            .expect("gitDiff is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<any>"
+        );
+
+        let log = search(&scout, "gitLog");
+        let hit = log
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.gitLog")
+            .expect("gitLog is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitLog(args?: { limit?: number, path?: string }): Promise<any>"
+        );
+
+        let status = search(&scout, "gitStatus");
+        let hit = status
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.gitStatus")
+            .expect("gitStatus is listed");
+        assert_eq!(hit.signature, "tools.gitStatus(): Promise<any>");
     }
 }

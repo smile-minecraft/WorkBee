@@ -3599,3 +3599,268 @@ async fn scout_may_batch_reads_but_not_edits() {
 
     server.stop().await;
 }
+
+/// Initializes `root` as a git repository whose current contents form one commit.
+fn init_git_repo(root: &std::path::Path) {
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=WorkBee Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "initial"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readonly_git_tools_report_status_diff_and_log_from_the_broker_cache() {
+    let harness = Harness::new(TranscriptsMode::All);
+    init_git_repo(&harness.root);
+    std::fs::write(
+        harness.root.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 43 }\n",
+    )
+    .expect("edit lib");
+
+    let code = json!({
+        "code": r#"
+            const status = await tools.gitStatus();
+            const diff = await tools.gitDiff();
+            const log = await tools.gitLog({ limit: 5 });
+            const again = await tools.gitStatus();
+            return JSON.stringify({ status, diff, log, again });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_git",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_git");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(report["status"]["branch"], "main");
+    assert_eq!(report["status"]["total"], 1);
+    assert_eq!(report["status"]["entries"][0]["path"], "src/lib.rs");
+    assert_eq!(report["status"]["entries"][0]["status"], "M");
+    let diff = report["diff"]["diff"].as_str().expect("diff text");
+    assert!(diff.contains("-pub fn answer() -> u32 { 42 }"), "{diff}");
+    assert!(diff.contains("+pub fn answer() -> u32 { 43 }"), "{diff}");
+    assert_eq!(report["diff"]["files"], json!(["src/lib.rs"]));
+    assert_eq!(report["log"]["commits"][0]["subject"], "initial");
+    assert_eq!(report["log"]["total"], 1);
+    assert_eq!(report["again"]["entries"], report["status"]["entries"]);
+    assert!(
+        report["again"]["explorationHint"].is_string(),
+        "a repeated status call is nudged to change direction: {}",
+        report["again"]
+    );
+
+    // The fourth host call (a repeated gitStatus) was served from the read cache.
+    assert_eq!(record.cache.broker_read_cache_hits, 1);
+    assert_eq!(record.cache.broker_read_cache_misses, 3);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readonly_git_tools_hide_sensitive_paths_from_status_and_diff() {
+    let harness = Harness::new(TranscriptsMode::All);
+    std::fs::write(harness.root.join(".env"), "SECRET_TOKEN=placeholder\n").expect("env");
+    init_git_repo(&harness.root);
+    std::fs::write(
+        harness.root.join(".env"),
+        "SECRET_TOKEN=super-secret-value\n",
+    )
+    .expect("edit env");
+    std::fs::write(
+        harness.root.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 43 }\n",
+    )
+    .expect("edit lib");
+
+    let code = json!({
+        "code": r#"
+            const status = await tools.gitStatus();
+            const diff = await tools.gitDiff();
+            return JSON.stringify({ status, diff });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_git_sensitive",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_git_sensitive");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    let entries = report["status"]["entries"].as_array().expect("entries");
+    assert!(
+        entries.iter().all(|entry| entry["path"] != ".env"),
+        "git status must not name a sensitive path: {entries:?}"
+    );
+    assert_eq!(report["status"]["filteredSensitive"], 1);
+    assert!(
+        entries.iter().any(|entry| entry["path"] == "src/lib.rs"),
+        "{entries:?}"
+    );
+
+    let diff = report["diff"]["diff"].as_str().expect("diff text");
+    assert!(
+        !diff.contains("super-secret-value") && !diff.contains(".env"),
+        "git diff must not leak a sensitive path or its content: {diff}"
+    );
+    assert!(diff.contains("+pub fn answer() -> u32 { 43 }"), "{diff}");
+    assert_eq!(report["diff"]["filteredSensitive"], 1);
+    assert_eq!(report["diff"]["files"], json!(["src/lib.rs"]));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readonly_git_tools_never_invalidate_the_read_cache() {
+    let harness = Harness::new(TranscriptsMode::All);
+    init_git_repo(&harness.root);
+
+    let code = json!({
+        "code": r#"
+            const first = await tools.readFile({ path: 'src/lib.rs' });
+            const status = await tools.gitStatus();
+            const second = await tools.readFile({ path: 'src/lib.rs' });
+            return JSON.stringify({ same: first.content === second.content, entries: status.total });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_git_cache",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_git_cache");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(report["same"], true);
+    // A read, a git call, then a read that only hits if gitStatus kept the cache warm.
+    assert_eq!(record.cache.broker_read_cache_hits, 1);
+    assert_eq!(record.cache.broker_read_cache_misses, 2);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_rereads_are_hinted_then_blocked_across_turns() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let lines: String = (1..=100).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(harness.root.join("src/many.txt"), lines).expect("many lines");
+
+    let script = |end: usize| {
+        json!({
+            "code": format!(
+                "return JSON.stringify(await tools.readFile({{ path: 'src/many.txt', startLine: 1, endLine: {end} }}));"
+            )
+        })
+    };
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &script(40),
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &script(45),
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &script(50),
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &script(55),
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_explore",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_explore");
+    assert!(outputs[0].contains("line 40"), "{}", outputs[0]);
+    assert!(!outputs[0].contains("explorationHint"), "{}", outputs[0]);
+    assert!(
+        outputs[1].contains("explorationHint"),
+        "the 2nd overlapping read must be hinted: {}",
+        outputs[1]
+    );
+    assert!(
+        outputs[2].contains("explorationHint"),
+        "the 3rd overlapping read must be hinted: {}",
+        outputs[2]
+    );
+    assert!(
+        outputs[3].contains("Repeated exploration"),
+        "the 4th overlapping read must be blocked: {}",
+        outputs[3]
+    );
+
+    server.stop().await;
+}
