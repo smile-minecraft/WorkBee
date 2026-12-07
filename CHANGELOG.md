@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.7 - 2026-12-07
+
+### Added
+
+- **Structured broker IPC events for tool lifecycles, thoughts, and token usage.** `workbee-broker` emits additive `toolCallStarted`, `toolCallFinished`, `agentThought`, and `usageUpdate` events (camelCase, protocol version unchanged) with bounded argument/result previews (`MAX_PREVIEW_CHARS`) and provider reasoning extraction (`reasoning_content`, `reasoning`, `thinking`).
+- **Full ACP v1 structured session updates for T3 Code and ACP clients.** `workbee-acp` maps tool lifecycle events to `SessionUpdate::ToolCall` / `SessionUpdate::ToolCallUpdate`, status lines, step progress, compaction, policy/loop-breaker notices, and model reasoning to newline-terminated `SessionUpdate::AgentThoughtChunk`, and token/context usage to `SessionUpdate::UsageUpdate`.
+
+### Changed
+
+- **Clean assistant message stream in ACP.** `SessionUpdate::AgentMessageChunk` is now reserved for the final `status.summary` and `editor_delivery_report`, while information-free progress noise (such as `llm_response: stream completed`) and redundant `tool_result` / `tool_error` text lines are dropped.
+
 ## 0.1.6 - 2026-12-07
 
 ### Added
