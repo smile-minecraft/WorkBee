@@ -142,6 +142,16 @@ stale_worktree_ttl_mins = 60
 # removed. A kept worktree the session left unchanged is removed as soon as the session ends.
 kept_worktree_ttl_mins = 1440
 
+[worktree]
+# Clone already-installed dependency trees (node_modules, .venv) from the source checkout into
+# each new editor worktree, so sandboxed tests can run without network access. Clones are
+# copy-on-write (APFS clonefile via `cp -c` on macOS, reflink via `cp --reflink=always` on Linux)
+# and are independent copies — never shared symlinks.
+prewarm_deps = true
+# What to do when neither filesystem supports copy-on-write cloning: "skip" (default) leaves the
+# tree out and records a notice in the hand-off; "copy" copies the tree byte for byte.
+dep_prewarm_fallback = "skip"
+
 [presets]
 # All three profiles are configurable; practical defaults are pre-populated out of the box.
 scout = ["rg", "git status", "git diff", "git log", "ls", "cat", "head", "tail", "wc"]
@@ -214,6 +224,19 @@ Review, commit, or merge from that worktree; WorkBee reclaims it after 1440 minu
 The changed-file list covers commits the worker made, uncommitted edits, deletions, and untracked files (up to 50 lines). The same location is in `_meta.telemetry` (`worktreePath`, `branchName`, `baseCommit`, `completedCommit`). When the worktree is **not** kept, the message says so instead: the worktree was removed with the turn and its changes were discarded, with a pointer to `--keep-worktree` / `[acp] keep_worktree`.
 
 The branch of a broker-managed worktree is `workbee/<sessionId>`; it carries no external work or project id, because it is pushed to a remote.
+
+
+#### Pre-warming Dependency Trees
+
+Git never tracks `node_modules/` or `.venv/`, and the sandboxed preset runner has no network, so a freshly created worktree would otherwise be unable to run JS/Python tests. When `[worktree] prewarm_deps = true` (the default), creating an editor worktree clones those trees from the source checkout into the new worktree:
+
+- **What is cloned.** `node_modules` and `.venv` at the checkout root, plus the same directory names in subdirectories up to 3 levels deep (bounded scan; at most 32 trees). Symlinked trees are never candidates.
+- **How.** Copy-on-write only, via a `cp` subprocess (no unsafe FFI): `cp -c -R -P` on macOS (APFS `clonefile`) and `cp --reflink=always -R -P -a` on Linux (btrfs/xfs `FICLONE`). The trees are independent copies, never shared symlinks, so edits inside the worktree cannot leak into the source checkout or sibling worktrees.
+- **Fallback.** When copy-on-write cloning is unavailable on either filesystem, `[worktree] dep_prewarm_fallback` decides: `"skip"` (default) leaves the tree out and records a `- dependencies: ... were not pre-warmed` notice in the editor hand-off; `"copy"` copies the tree byte for byte. Skipped trees are never silently shared.
+- **Stale lockfiles.** If the session modifies a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, `bun.lock`, `uv.lock`, `poetry.lock`, `requirements*.txt`) relative to worktree creation, the hand-off adds `- dependencies: dependencies need reinstalling: lockfiles changed since the worktree was created (...)`. WorkBee never runs an install inside the sandbox; reinstall outside it.
+- **Where the notices surface.** Both notices are computed when the editor session settles, before its worktree is removed, and are published as `dependencyNotes` on the session status (`bee_status`, MCP/CLI status output) as well as appended to the ACP editor delivery message. The field is omitted when there is nothing to report, so older clients are unaffected.
+- **`.venv` absolute paths.** A cloned `.venv` keeps its original `pyvenv.cfg` (`home = ...`) and `bin/activate` shebangs pointing at the interpreter of the source checkout. That is usually still runnable because the interpreter path resolves to the same system Python, but console scripts and `sys.prefix`-sensitive tooling may keep referencing the source tree. Recreate the venv (`python3 -m venv .venv`) when exact isolation matters; WorkBee does not rewrite paths inside the clone.
+- **Cleanup.** Pre-warmed trees live inside the worktree, so `workbee gc`, `workbee worktrees drop <sessionId>`, and turn-end removal reclaim them together with the worktree. The `<sessionId>.dep-prewarm.json` sidecar next to the worktree records what was cloned or skipped and the creation-time lockfile snapshot, and is removed with it. The source checkout's own trees are never touched.
 
 #### Reusing a Linked Worktree
 
