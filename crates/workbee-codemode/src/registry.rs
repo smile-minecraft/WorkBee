@@ -159,7 +159,7 @@ impl BuiltinTool {
                 "tools.findSymbols(args: { query: string, path?: string, glob?: string, kind?: string }): Promise<{ symbols: { path, name, kind, line, endLine, container? }[], total, scannedFiles, truncated? } | { notFound, suggestions }>"
             }
             Self::ListFiles => {
-                "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<{ files: string[], total } | { notFound, suggestions }>"
+                "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number, includeIgnored?: boolean }): Promise<{ files: string[], total } | { notFound, suggestions }>"
             }
             Self::ReadSkill => {
                 "tools.readSkill(args: { name: string }): Promise<{ name, path, content }>"

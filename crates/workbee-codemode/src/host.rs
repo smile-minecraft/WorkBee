@@ -95,6 +95,10 @@ pub struct ListFilesRequest {
     pub glob: Option<String>,
     #[serde(default)]
     pub max_results: Option<usize>,
+    /// List files that ignore rules (`.gitignore`, `.ignore`, git exclude) would hide.
+    /// `.git/`, sensitive paths and symlinks stay excluded either way.
+    #[serde(default)]
+    pub include_ignored: bool,
 }
 
 /// Arguments for `tools.readSkill`.
