@@ -24,6 +24,7 @@ pub enum ToolNamespace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinTool {
     ReadFile,
+    ReadFiles,
     SearchText,
     ListFiles,
     ReadSkill,
@@ -38,9 +39,10 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
-    /// All 12 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 12] = [
+    /// All 13 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 13] = [
         BuiltinTool::ReadFile,
+        BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
         BuiltinTool::ListFiles,
         BuiltinTool::ReadSkill,
@@ -58,6 +60,7 @@ impl BuiltinTool {
     pub fn js_name(self) -> &'static str {
         match self {
             Self::ReadFile => "readFile",
+            Self::ReadFiles => "readFiles",
             Self::SearchText => "searchText",
             Self::ListFiles => "listFiles",
             Self::ReadSkill => "readSkill",
@@ -76,6 +79,7 @@ impl BuiltinTool {
     pub fn qualified_name(self) -> &'static str {
         match self {
             Self::ReadFile => "tools.readFile",
+            Self::ReadFiles => "tools.readFiles",
             Self::SearchText => "tools.searchText",
             Self::ListFiles => "tools.listFiles",
             Self::ReadSkill => "tools.readSkill",
@@ -94,6 +98,7 @@ impl BuiltinTool {
     pub fn from_js_name(name: &str) -> Option<Self> {
         match name {
             "readFile" => Some(Self::ReadFile),
+            "readFiles" => Some(Self::ReadFiles),
             "searchText" => Some(Self::SearchText),
             "listFiles" => Some(Self::ListFiles),
             "readSkill" => Some(Self::ReadSkill),
@@ -115,6 +120,9 @@ impl BuiltinTool {
             Self::ReadFile => {
                 "tools.readFile(args: { path: string, startLine?: number, endLine?: number }): Promise<any>"
             }
+            Self::ReadFiles => {
+                "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<any>"
+            }
             Self::SearchText => {
                 "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number }): Promise<any>"
             }
@@ -126,10 +134,10 @@ impl BuiltinTool {
                 "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<any>"
             }
             Self::ApplyPatch => {
-                "tools.applyPatch(args: { path: string, patch: string }): Promise<any>"
+                "tools.applyPatch(args: { path?: string, patch: string }): Promise<any>"
             }
             Self::EditFile => {
-                "tools.editFile(args: { path: string, oldText: string, newText: string, replaceAll?: boolean }): Promise<any>"
+                "tools.editFile(args: { path: string, oldText?: string, newText?: string, replaceAll?: boolean, expectedLine?: number, edits?: { oldText: string, newText: string, replaceAll?: boolean, expectedLine?: number }[] }): Promise<any>"
             }
             Self::WriteFile => {
                 "tools.writeFile(args: { path: string, content: string }): Promise<any>"
@@ -149,15 +157,18 @@ impl BuiltinTool {
     pub fn summary(self) -> &'static str {
         match self {
             Self::ReadFile => "Read UTF-8 file contents within the workspace",
+            Self::ReadFiles => {
+                "Read several files or line ranges in one call, served from the whole-file read cache"
+            }
             Self::SearchText => "Search text patterns across workspace files",
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
             Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
             Self::ApplyPatch => {
-                "Apply a unified diff patch to update or create a file within allowed scope paths"
+                "Apply a unified diff (single-file or multi-file) to update or create files within allowed scope paths"
             }
             Self::EditFile => {
-                "Replace exact text in a file (or create a new file) within allowed scope paths"
+                "Replace exact text in a file, or apply several atomic edits in one call (or create a new file) within allowed scope paths"
             }
             Self::WriteFile => {
                 "Create or overwrite a UTF-8 file atomically within allowed scope paths"
@@ -176,10 +187,12 @@ impl BuiltinTool {
     /// Returns whether this built-in tool is allowed to be exposed under `profile`.
     ///
     /// Fail-closed: file mutation and PR publishing tools are only exposed under
-    /// [`PolicyProfile::Editor`].
+    /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
+    /// already call `readFile` may call it too.
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
+            | Self::ReadFiles
             | Self::SearchText
             | Self::ListFiles
             | Self::ReadSkill
@@ -428,5 +441,118 @@ impl ToolRegistry {
             total_matches,
             truncated,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbee_core::{PolicyConfig, PresetsConfig};
+
+    fn policy(profile: PolicyProfile) -> PolicyEngine {
+        let dir = std::env::temp_dir();
+        PolicyEngine::new(PolicyConfig {
+            profile,
+            worktree_root: dir.clone(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: Some(dir),
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+        })
+        .expect("policy")
+    }
+
+    fn search(registry: &ToolRegistry, query: &str) -> SearchToolsResponse {
+        registry.search(&SearchToolsRequest {
+            query: query.to_string(),
+            namespace: None,
+        })
+    }
+
+    #[test]
+    fn read_files_is_exposed_to_every_profile_while_writers_stay_editor_only() {
+        for profile in PolicyProfile::ALL {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.readFiles"),
+                SymbolStatus::Allowed,
+                "readFiles must be a read primitive in {profile:?}"
+            );
+        }
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        assert_eq!(scout.check_symbol("tools.readFile"), SymbolStatus::Allowed);
+        assert_eq!(
+            scout.check_symbol("tools.editFile"),
+            SymbolStatus::DeniedByProfile
+        );
+        assert_eq!(
+            scout.check_symbol("tools.applyPatch"),
+            SymbolStatus::DeniedByProfile
+        );
+
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        assert_eq!(editor.check_symbol("tools.editFile"), SymbolStatus::Allowed);
+        assert_eq!(
+            editor.check_symbol("tools.applyPatch"),
+            SymbolStatus::Allowed
+        );
+    }
+
+    #[test]
+    fn search_tools_hides_editor_only_tools_from_scout() {
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        let hits = search(&scout, "readFiles");
+        assert!(
+            hits.tools.iter().any(|hit| hit.name == "tools.readFiles"),
+            "{hits:?}"
+        );
+        let edits = search(&scout, "edits");
+        assert!(
+            edits
+                .tools
+                .iter()
+                .all(|hit| hit.name != "tools.editFile" && hit.name != "tools.applyPatch"),
+            "scout must not discover editor-only tools: {edits:?}"
+        );
+    }
+
+    #[test]
+    fn search_tools_returns_the_new_signatures() {
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+
+        let read = search(&editor, "readFiles");
+        let hit = read
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.readFiles")
+            .expect("readFiles is listed");
+        assert!(hit.signature.contains("requests:"), "{}", hit.signature);
+
+        let edit = search(&editor, "editFile");
+        let hit = edit
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.editFile")
+            .expect("editFile is listed");
+        assert!(hit.signature.contains("edits?:"), "{}", hit.signature);
+        assert!(
+            hit.signature.contains("expectedLine?:"),
+            "{}",
+            hit.signature
+        );
+
+        let patch = search(&editor, "applyPatch");
+        let hit = patch
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.applyPatch")
+            .expect("applyPatch is listed");
+        assert!(hit.signature.contains("path?:"), "{}", hit.signature);
     }
 }
