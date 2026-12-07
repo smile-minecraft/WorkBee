@@ -26,6 +26,8 @@ pub enum BuiltinTool {
     ReadFile,
     ReadFiles,
     SearchText,
+    GetOutline,
+    FindSymbols,
     ListFiles,
     ReadSkill,
     ReadSpill,
@@ -42,11 +44,13 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
-    /// All 16 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 16] = [
+    /// All 18 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 18] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
+        BuiltinTool::GetOutline,
+        BuiltinTool::FindSymbols,
         BuiltinTool::ListFiles,
         BuiltinTool::ReadSkill,
         BuiltinTool::ReadSpill,
@@ -68,6 +72,8 @@ impl BuiltinTool {
             Self::ReadFile => "readFile",
             Self::ReadFiles => "readFiles",
             Self::SearchText => "searchText",
+            Self::GetOutline => "getOutline",
+            Self::FindSymbols => "findSymbols",
             Self::ListFiles => "listFiles",
             Self::ReadSkill => "readSkill",
             Self::ReadSpill => "readSpill",
@@ -90,6 +96,8 @@ impl BuiltinTool {
             Self::ReadFile => "tools.readFile",
             Self::ReadFiles => "tools.readFiles",
             Self::SearchText => "tools.searchText",
+            Self::GetOutline => "tools.getOutline",
+            Self::FindSymbols => "tools.findSymbols",
             Self::ListFiles => "tools.listFiles",
             Self::ReadSkill => "tools.readSkill",
             Self::ReadSpill => "tools.readSpill",
@@ -112,6 +120,8 @@ impl BuiltinTool {
             "readFile" => Some(Self::ReadFile),
             "readFiles" => Some(Self::ReadFiles),
             "searchText" => Some(Self::SearchText),
+            "getOutline" => Some(Self::GetOutline),
+            "findSymbols" => Some(Self::FindSymbols),
             "listFiles" => Some(Self::ListFiles),
             "readSkill" => Some(Self::ReadSkill),
             "readSpill" => Some(Self::ReadSpill),
@@ -139,7 +149,11 @@ impl BuiltinTool {
                 "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<any>"
             }
             Self::SearchText => {
-                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number }): Promise<any>"
+                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<any>"
+            }
+            Self::GetOutline => "tools.getOutline(args: { path: string }): Promise<any>",
+            Self::FindSymbols => {
+                "tools.findSymbols(args: { query: string, path?: string, glob?: string, kind?: string }): Promise<any>"
             }
             Self::ListFiles => {
                 "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<any>"
@@ -180,7 +194,15 @@ impl BuiltinTool {
             Self::ReadFiles => {
                 "Read several files or line ranges in one call, served from the whole-file read cache"
             }
-            Self::SearchText => "Search text patterns across workspace files",
+            Self::SearchText => {
+                "Search text patterns across workspace files, with context lines and file-only modes"
+            }
+            Self::GetOutline => {
+                "Outline a source file's symbols (functions, types, methods) with line ranges"
+            }
+            Self::FindSymbols => {
+                "Find symbol definitions by name across workspace files, served from the read cache"
+            }
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
             Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
@@ -222,6 +244,8 @@ impl BuiltinTool {
             Self::ReadFile
             | Self::ReadFiles
             | Self::SearchText
+            | Self::GetOutline
+            | Self::FindSymbols
             | Self::ListFiles
             | Self::ReadSkill
             | Self::ReadSpill
@@ -630,5 +654,59 @@ mod tests {
             .find(|hit| hit.name == "tools.gitStatus")
             .expect("gitStatus is listed");
         assert_eq!(hit.signature, "tools.gitStatus(): Promise<any>");
+    }
+
+    #[test]
+    fn symbol_navigation_tools_are_read_only_and_listed_with_full_signatures() {
+        for profile in PolicyProfile::ALL {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.getOutline"),
+                SymbolStatus::Allowed,
+                "getOutline must be a read primitive in {profile:?}"
+            );
+            assert_eq!(
+                registry.check_symbol("tools.findSymbols"),
+                SymbolStatus::Allowed,
+                "findSymbols must be a read primitive in {profile:?}"
+            );
+        }
+
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+
+        let outline = search(&editor, "getOutline");
+        let hit = outline
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.getOutline")
+            .expect("getOutline is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.getOutline(args: { path: string }): Promise<any>"
+        );
+
+        let symbols = search(&editor, "findSymbols");
+        let hit = symbols
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.findSymbols")
+            .expect("findSymbols is listed");
+        assert!(hit.signature.contains("kind?:"), "{}", hit.signature);
+        assert!(hit.signature.contains("glob?:"), "{}", hit.signature);
+
+        let text = search(&editor, "searchText");
+        let hit = text
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.searchText")
+            .expect("searchText is listed");
+        for expected in [
+            "contextLines?:",
+            "filesOnly?:",
+            "caseSensitive?:",
+            "multiline?:",
+        ] {
+            assert!(hit.signature.contains(expected), "{}", hit.signature);
+        }
     }
 }

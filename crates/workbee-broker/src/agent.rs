@@ -18,8 +18,8 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::host::{
-    EditOperation, GitDiffRequest, GitLogRequest, ReadFilesRequest, split_patch_sections,
-    validate_git_revision,
+    EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
+    OutlineLanguage, ReadFilesRequest, parse_outline, split_patch_sections, validate_git_revision,
 };
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, DeleteFileRequest, EditFileRequest,
@@ -2862,10 +2862,39 @@ struct BrokerHostTools {
     exploration: Arc<std::sync::Mutex<NoOpGuard>>,
 }
 
+/// Maximum symbols reported by one `tools.getOutline` call.
+const MAX_OUTLINE_SYMBOLS: usize = 1000;
+/// Maximum symbols reported by one `tools.findSymbols` call.
+const FIND_SYMBOLS_MAX_RESULTS: usize = 100;
+/// Matches kept while ranking one `tools.findSymbols` search.
+const FIND_SYMBOLS_MAX_MATCHES: usize = 2000;
+/// Files parsed by one `tools.findSymbols` search.
+const FIND_SYMBOLS_MAX_FILES: usize = 2000;
+/// Largest file `tools.findSymbols` reads (the same ceiling ripgrep searches with).
+const MAX_SYMBOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Context lines `tools.searchText` accepts before and after each hit.
+const MAX_SEARCH_CONTEXT_LINES: usize = 20;
+/// Longest single hit or context line `tools.searchText` returns.
+const MAX_SEARCH_LINE_CHARS: usize = 500;
+/// Byte budget of the hits one `tools.searchText` call may return.
+const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// One `tools.searchText` request, shared by the ripgrep and Rust fallback paths.
+struct SearchOptions<'a> {
+    query: &'a str,
+    glob: Option<&'a str>,
+    max_results: usize,
+    context_lines: usize,
+    files_only: bool,
+    case_sensitive: bool,
+    multiline: bool,
+}
+
 /// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
 /// fallback walker) from "the query is not a valid regex" (retry once with `--fixed-strings`).
-enum RgSearchOutcome {
-    Hits(Vec<Value>),
+enum RgRun {
+    Hits { hits: Vec<Value>, truncated: bool },
+    Files { files: Vec<String>, truncated: bool },
     NotFound,
     RegexError,
 }
@@ -2889,6 +2918,61 @@ const GIT_LOG_MAX_LIMIT: usize = 200;
 struct GitCommandOutput {
     stdout: Vec<u8>,
     truncated: bool,
+}
+
+impl RgRun {
+    /// Converts a completed run; `None` means the caller must retry or fall back.
+    fn into_value(self) -> Option<Value> {
+        match self {
+            Self::Hits { hits, truncated } => Some(search_hits_value(hits, truncated)),
+            Self::Files { files, truncated } => Some(search_files_value(files, truncated)),
+            Self::NotFound | Self::RegexError => None,
+        }
+    }
+}
+
+/// Result payload of a text search.
+fn search_hits_value(hits: Vec<Value>, truncated: bool) -> Value {
+    let mut value = json!({ "hits": hits, "total": hits.len() });
+    if truncated {
+        value["truncated"] = Value::Bool(true);
+    }
+    value
+}
+
+/// Result payload of a file-only text search.
+fn search_files_value(files: Vec<String>, truncated: bool) -> Value {
+    let mut value = json!({ "files": files, "total": files.len() });
+    if truncated {
+        value["truncated"] = Value::Bool(true);
+    }
+    value
+}
+
+/// Ranks a symbol name against the query: exact, case-insensitive exact, prefix, substring.
+fn symbol_rank(name: &str, query: &str, query_lower: &str) -> u8 {
+    if name == query {
+        0
+    } else if name.eq_ignore_ascii_case(query) {
+        1
+    } else if name.to_ascii_lowercase().starts_with(query_lower) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Returns whether `haystack` contains `needle`, folding ASCII case only.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 impl BrokerHostTools {
@@ -3078,29 +3162,41 @@ impl BrokerHostTools {
         Ok(files)
     }
 
-    async fn search_text_with_rg(
+    /// Runs ripgrep once for `tools.searchText`.
+    ///
+    /// Returns [`RgRun::NotFound`] when `rg` is not installed and [`RgRun::RegexError`] when the
+    /// query is not a valid regex, so the caller can retry with `--fixed-strings` or fall back to
+    /// the Rust walker.
+    async fn run_rg(
         &self,
         root: &Path,
-        query: &str,
-        glob: Option<&str>,
-        max_results: usize,
+        options: &SearchOptions<'_>,
         fixed_strings: bool,
-    ) -> Result<RgSearchOutcome, CodeModeError> {
+    ) -> Result<RgRun, CodeModeError> {
         let mut cmd = tokio::process::Command::new("rg");
-        cmd.arg("--json")
-            .arg("--ignore-case")
-            .arg("--no-heading")
-            .arg("--color=never")
-            .arg("--max-filesize")
-            .arg("2M");
+        if options.files_only {
+            cmd.arg("--files-with-matches");
+        } else {
+            cmd.arg("--json").arg("--no-heading");
+        }
+        cmd.arg("--color=never").arg("--max-filesize").arg("2M");
+        if !options.case_sensitive {
+            cmd.arg("--ignore-case");
+        }
+        if options.multiline {
+            cmd.arg("--multiline");
+        }
+        if options.context_lines > 0 && !options.files_only {
+            cmd.arg("--context").arg(options.context_lines.to_string());
+        }
         if fixed_strings {
             cmd.arg("--fixed-strings");
         }
-        if let Some(glob_pat) = glob {
+        if let Some(glob_pat) = options.glob {
             cmd.arg("--glob").arg(glob_pat);
         }
         cmd.arg("--")
-            .arg(query)
+            .arg(options.query)
             .arg(root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -3109,9 +3205,7 @@ impl BrokerHostTools {
 
         let child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(RgSearchOutcome::NotFound);
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RgRun::NotFound),
             Err(err) => {
                 return Err(CodeModeError::HostToolError {
                     tool: "tools.searchText".to_string(),
@@ -3146,7 +3240,7 @@ impl BrokerHostTools {
         // failure, reported explicitly instead of silently looking like "no matches".
         let exit = output.status.code();
         if exit == Some(2) && !fixed_strings {
-            return Ok(RgSearchOutcome::RegexError);
+            return Ok(RgRun::RegexError);
         }
         if !matches!(exit, Some(0) | Some(1)) {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3162,17 +3256,44 @@ impl BrokerHostTools {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut hits = Vec::new();
+        if options.files_only {
+            let mut files: Vec<String> = Vec::new();
+            let mut truncated = false;
+            for line in stdout.lines() {
+                let path = Path::new(line);
+                if line.is_empty() || self.policy.is_sensitive(path) {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&self.workspace)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned();
+                if files.contains(&rel) {
+                    continue;
+                }
+                if files.len() >= options.max_results {
+                    truncated = true;
+                    break;
+                }
+                files.push(rel);
+            }
+            files.sort();
+            return Ok(RgRun::Files { files, truncated });
+        }
+
+        // Group JSON events per file so a hit can carry the context lines around it.
+        let mut matches: Vec<(String, u64)> = Vec::new();
+        let mut lines: BTreeMap<String, BTreeMap<u64, (String, bool)>> = BTreeMap::new();
         for line in stdout.lines() {
-            if hits.len() >= max_results {
+            // One extra match keeps the trailing context of the last reported hit complete.
+            if matches.len() > options.max_results {
                 break;
             }
             let Ok(event) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if event.get("type").and_then(Value::as_str) != Some("match") {
-                continue;
-            }
+            let kind = event.get("type").and_then(Value::as_str);
             let Some(data) = event.get("data") else {
                 continue;
             };
@@ -3190,21 +3311,341 @@ impl BrokerHostTools {
             let rel = path
                 .strip_prefix(&self.workspace)
                 .unwrap_or(path)
-                .to_string_lossy();
-            let line_number = data.get("line_number").and_then(Value::as_u64).unwrap_or(0);
-            let text = data
-                .get("lines")
-                .and_then(|l| l.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_end_matches(['\r', '\n']);
-            hits.push(json!({
-                "path": rel,
-                "line": line_number,
-                "text": text,
-            }));
+                .to_string_lossy()
+                .into_owned();
+            let Some(line_number) = data.get("line_number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let text = truncate_chars(
+                data.get("lines")
+                    .and_then(|l| l.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n']),
+                MAX_SEARCH_LINE_CHARS,
+            );
+            match kind {
+                Some("match") => {
+                    matches.push((rel.clone(), line_number));
+                    lines
+                        .entry(rel)
+                        .or_default()
+                        .insert(line_number, (text, true));
+                }
+                Some("context") => {
+                    lines
+                        .entry(rel)
+                        .or_default()
+                        .entry(line_number)
+                        .or_insert((text, false));
+                }
+                _ => {}
+            }
         }
-        Ok(RgSearchOutcome::Hits(hits))
+
+        let mut hits = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        for (path, line_number) in matches {
+            if hits.len() >= options.max_results {
+                truncated = true;
+                break;
+            }
+            let Some(file_lines) = lines.get(&path) else {
+                continue;
+            };
+            let (text, _) = file_lines.get(&line_number).cloned().unwrap_or_default();
+            let mut hit = json!({
+                "path": path,
+                "line": line_number,
+                "text": truncate_chars(&text, MAX_SEARCH_LINE_CHARS),
+            });
+            if options.context_lines > 0 {
+                let context = |from: u64, to: u64| -> Vec<Value> {
+                    (from..to)
+                        .filter_map(|context_line| {
+                            file_lines.get(&context_line).map(|(text, _)| {
+                                json!({
+                                    "line": context_line,
+                                    "text": truncate_chars(text, MAX_SEARCH_LINE_CHARS),
+                                })
+                            })
+                        })
+                        .collect()
+                };
+                let before = context(
+                    line_number.saturating_sub(options.context_lines as u64),
+                    line_number,
+                );
+                let after = context(
+                    line_number + 1,
+                    line_number + 1 + options.context_lines as u64,
+                );
+                if !before.is_empty() {
+                    hit["contextBefore"] = Value::Array(before);
+                }
+                if !after.is_empty() {
+                    hit["contextAfter"] = Value::Array(after);
+                }
+            }
+            bytes += hit.to_string().len();
+            if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                truncated = true;
+                break;
+            }
+            hits.push(hit);
+        }
+        Ok(RgRun::Hits { hits, truncated })
+    }
+
+    /// Rust walker used by `tools.searchText` when ripgrep is unavailable.
+    async fn search_text_fallback(
+        &self,
+        root: &Path,
+        options: &SearchOptions<'_>,
+    ) -> Result<Value, CodeModeError> {
+        const FALLBACK_MAX_FILES: usize = 20_000;
+        let glob_matcher = options
+            .glob
+            .map(|pat| {
+                let normalized = if pat.contains('/') {
+                    pat.to_string()
+                } else {
+                    format!("**/{pat}")
+                };
+                globset::Glob::new(&normalized)
+                    .or_else(|_| globset::Glob::new(pat))
+                    .map(|g| g.compile_matcher())
+            })
+            .transpose()
+            .map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message: format!("invalid glob pattern: {err}"),
+            })?;
+        let files = self
+            .walk_files(root, FALLBACK_MAX_FILES)
+            .map_err(|message| CodeModeError::HostToolError {
+                tool: "tools.searchText".to_string(),
+                message,
+            })?;
+        let query_lower = options.query.to_lowercase();
+        let line_matches = |line: &str| {
+            if options.case_sensitive {
+                line.contains(options.query)
+            } else {
+                line.to_lowercase().contains(&query_lower)
+            }
+        };
+        let context_items = |lines: &[&str], from: usize, to: usize| -> Vec<Value> {
+            (from..to.min(lines.len()))
+                .map(|index| {
+                    json!({
+                        "line": index + 1,
+                        "text": truncate_chars(lines[index], MAX_SEARCH_LINE_CHARS),
+                    })
+                })
+                .collect()
+        };
+
+        let mut hits: Vec<Value> = Vec::new();
+        let mut matched_files: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        'files: for file in files {
+            let rel = file.strip_prefix(&self.workspace).unwrap_or(&file);
+            if let Some(matcher) = &glob_matcher
+                && !matcher.is_match(rel)
+                && !file.file_name().is_some_and(|name| matcher.is_match(name))
+            {
+                continue;
+            }
+            let Ok(text) = tokio::fs::read_to_string(&file).await else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().into_owned();
+            if options.files_only {
+                let found = if options.multiline {
+                    if options.case_sensitive {
+                        text.contains(options.query)
+                    } else {
+                        text.to_lowercase().contains(&query_lower)
+                    }
+                } else {
+                    text.lines().any(line_matches)
+                };
+                if found {
+                    if matched_files.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    matched_files.push(rel);
+                }
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            if options.multiline {
+                let (haystack, needle) = if options.case_sensitive {
+                    (text.clone(), options.query.to_string())
+                } else {
+                    (text.to_lowercase(), query_lower.clone())
+                };
+                let mut offset = 0usize;
+                while let Some(position) = haystack[offset..].find(&needle) {
+                    let start = offset + position;
+                    let end = (start + needle.len()).min(text.len());
+                    let line_at = |offset: usize| {
+                        text.get(..offset.min(text.len()))
+                            .map_or(lines.len(), |prefix| prefix.matches('\n').count())
+                            + 1
+                    };
+                    let start_line = line_at(start);
+                    let end_line = line_at(end).max(start_line);
+                    if hits.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    let mut hit = json!({
+                        "path": rel,
+                        "line": start_line,
+                        "endLine": end_line,
+                        "text": truncate_chars(text.get(start..end).unwrap_or_default(), MAX_SEARCH_LINE_CHARS),
+                    });
+                    if options.context_lines > 0 {
+                        let before = context_items(
+                            &lines,
+                            start_line.saturating_sub(options.context_lines + 1),
+                            start_line.saturating_sub(1),
+                        );
+                        let after =
+                            context_items(&lines, end_line, end_line + options.context_lines);
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    hits.push(hit);
+                    offset = end.max(start + 1);
+                }
+            } else {
+                for (index, line) in lines.iter().enumerate() {
+                    if !line_matches(line) {
+                        continue;
+                    }
+                    if hits.len() >= options.max_results {
+                        truncated = true;
+                        break 'files;
+                    }
+                    let mut hit = json!({
+                        "path": rel,
+                        "line": index + 1,
+                        "text": truncate_chars(line, MAX_SEARCH_LINE_CHARS),
+                    });
+                    if options.context_lines > 0 {
+                        let before = context_items(
+                            &lines,
+                            index.saturating_sub(options.context_lines),
+                            index,
+                        );
+                        let after =
+                            context_items(&lines, index + 1, index + 1 + options.context_lines);
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    hits.push(hit);
+                }
+            }
+        }
+        if options.files_only {
+            Ok(search_files_value(matched_files, truncated))
+        } else {
+            Ok(search_hits_value(hits, truncated))
+        }
+    }
+
+    /// Lists candidate files for `tools.findSymbols`.
+    ///
+    /// Prefers `rg --files`, which honours `.gitignore`, and returns `None` when ripgrep is
+    /// unavailable so the caller can walk the tree itself.
+    async fn rg_files(
+        &self,
+        root: &Path,
+        glob: Option<&str>,
+    ) -> Result<Option<Vec<PathBuf>>, CodeModeError> {
+        let mut cmd = tokio::process::Command::new("rg");
+        cmd.arg("--files").arg("--color=never");
+        if let Some(glob_pat) = glob {
+            cmd.arg("--glob").arg(glob_pat);
+        }
+        cmd.arg("--")
+            .arg(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: format!("failed to launch rg: {err}"),
+                });
+            }
+        };
+        let timeout = self.preset_timeout.min(Duration::from_secs(15));
+        let output = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CodeModeError::Cancelled),
+            res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.findSymbols".to_string(),
+                        message: format!("rg execution failed: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.findSymbols".to_string(),
+                        message: "rg timed out".to_string(),
+                    });
+                }
+            },
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message: format!(
+                    "rg --files failed with status {}: {}",
+                    output.status,
+                    stderr.trim()
+                ),
+            });
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        ))
     }
 
     /// Returns the resident whole-file text of `path`, reading it once on a cache miss.
@@ -3438,97 +3879,39 @@ impl HostTools for BrokerHostTools {
                 apply_exploration_decision(&mut value, decision, "tools.searchText")?;
                 return Ok(value);
             }
+            if req.query.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.searchText".to_string(),
+                    message: "query must not be empty".to_string(),
+                });
+            }
             let root = req
                 .path
                 .as_deref()
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
-            let max_results = req.max_results.unwrap_or(50).min(200);
+            let options = SearchOptions {
+                query: &req.query,
+                glob: req.glob.as_deref(),
+                max_results: req.max_results.unwrap_or(50).min(200),
+                context_lines: req.context_lines.unwrap_or(0).min(MAX_SEARCH_CONTEXT_LINES),
+                files_only: req.files_only,
+                case_sensitive: req.case_sensitive,
+                multiline: req.multiline,
+            };
 
             // Prefer ripgrep (`rg --json`) for speed, regex support, and `.gitignore` respect.
             // Retry with `--fixed-strings` when the query is not a valid regex, and fall back to
             // a full-repo Rust walker if `rg` is unavailable.
-            let rg_hits = match self
-                .search_text_with_rg(&root, &req.query, req.glob.as_deref(), max_results, false)
-                .await?
-            {
-                RgSearchOutcome::Hits(hits) => Some(hits),
-                // `rg` missing: skip the fixed-strings retry (it would spawn `rg` again only
-                // to fail identically) and go straight to the Rust fallback below.
-                RgSearchOutcome::NotFound => None,
-                RgSearchOutcome::RegexError => match self
-                    .search_text_with_rg(&root, &req.query, req.glob.as_deref(), max_results, true)
-                    .await?
-                {
-                    RgSearchOutcome::Hits(hits) => Some(hits),
-                    // Unreachable in practice (same binary just ran); fall back defensively.
-                    RgSearchOutcome::NotFound | RgSearchOutcome::RegexError => None,
-                },
+            let value = match self.run_rg(&root, &options, false).await? {
+                RgRun::RegexError => self.run_rg(&root, &options, true).await?.into_value(),
+                other => other.into_value(),
             };
-
-            let hits = if let Some(hits) = rg_hits {
-                hits
-            } else {
-                const FALLBACK_MAX_FILES: usize = 20_000;
-                let glob_matcher = req
-                    .glob
-                    .as_deref()
-                    .map(|pat| {
-                        let normalized = if pat.contains('/') {
-                            pat.to_string()
-                        } else {
-                            format!("**/{pat}")
-                        };
-                        globset::Glob::new(&normalized)
-                            .or_else(|_| globset::Glob::new(pat))
-                            .map(|g| g.compile_matcher())
-                    })
-                    .transpose()
-                    .map_err(|err| CodeModeError::HostToolError {
-                        tool: "tools.searchText".to_string(),
-                        message: format!("invalid glob pattern: {err}"),
-                    })?;
-
-                let files = self
-                    .walk_files(&root, FALLBACK_MAX_FILES)
-                    .map_err(|message| CodeModeError::HostToolError {
-                        tool: "tools.searchText".to_string(),
-                        message,
-                    })?;
-                let needle = req.query.to_ascii_lowercase();
-                let mut hits = Vec::new();
-                for file in files {
-                    if hits.len() >= max_results {
-                        break;
-                    }
-                    let rel = file.strip_prefix(&self.workspace).unwrap_or(&file);
-                    if let Some(matcher) = &glob_matcher
-                        && !matcher.is_match(rel)
-                        && !file.file_name().is_some_and(|name| matcher.is_match(name))
-                    {
-                        continue;
-                    }
-                    let Ok(text) = tokio::fs::read_to_string(&file).await else {
-                        continue;
-                    };
-                    for (index, line) in text.lines().enumerate() {
-                        if line.to_ascii_lowercase().contains(&needle) {
-                            hits.push(json!({
-                                "path": rel.to_string_lossy(),
-                                "line": index + 1,
-                                "text": line,
-                            }));
-                            if hits.len() >= max_results {
-                                break;
-                            }
-                        }
-                    }
-                }
-                hits
+            let mut value = match value {
+                Some(value) => value,
+                None => self.search_text_fallback(&root, &options).await?,
             };
-
-            let mut value = json!({ "hits": hits, "total": hits.len() });
             self.remember(key, &value);
             let decision = self.exploration_check(
                 &format!(
@@ -3540,6 +3923,217 @@ impl HostTools for BrokerHostTools {
                 None,
             );
             apply_exploration_decision(&mut value, decision, "tools.searchText")?;
+            Ok(value)
+        })
+    }
+
+    fn get_outline(&self, req: GetOutlineRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.getOutline".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("getOutline", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let path = self.policy.check_read(Path::new(&req.path))?;
+            let language =
+                OutlineLanguage::from_path(&path).ok_or_else(|| CodeModeError::HostToolError {
+                    tool: "tools.getOutline".to_string(),
+                    message: format!(
+                        "unsupported file type '{}'; supported: Rust, TypeScript, JavaScript, \
+                         Python, Go, Swift",
+                        req.path
+                    ),
+                })?;
+            // Whole-file text comes from the shared read cache, so outlining a file that was
+            // already read never touches the disk twice.
+            let text = self.load_file_text(&path).await?;
+            let symbols = parse_outline(&text, language);
+            let total = symbols.len();
+            let truncated = total > MAX_OUTLINE_SYMBOLS;
+            let symbols: Vec<_> = symbols.into_iter().take(MAX_OUTLINE_SYMBOLS).collect();
+            let mut value = json!({
+                "path": req.path,
+                "language": language.as_str(),
+                "symbols": symbols,
+                "total": total,
+            });
+            if truncated {
+                value["truncated"] = Value::Bool(true);
+            }
+            self.remember(key, &value);
+            Ok(value)
+        })
+    }
+
+    fn find_symbols(&self, req: FindSymbolsRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let query = req.query.trim().to_string();
+            if query.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: "query must not be empty".to_string(),
+                });
+            }
+            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message: err.to_string(),
+            })?;
+            let key = self
+                .cache_key("findSymbols", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(value) = self.cached(&key) {
+                return Ok(value);
+            }
+            let root = req
+                .path
+                .as_deref()
+                .map(|path| self.policy.check_read(Path::new(path)))
+                .transpose()?
+                .unwrap_or_else(|| self.workspace.clone());
+            let glob_matcher = req
+                .glob
+                .as_deref()
+                .map(|pat| {
+                    let trimmed = pat.trim();
+                    let normalized = if trimmed.contains('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("**/{trimmed}")
+                    };
+                    globset::Glob::new(&normalized)
+                        .or_else(|_| globset::Glob::new(trimmed))
+                        .map(|g| g.compile_matcher())
+                })
+                .transpose()
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: format!("invalid glob pattern: {err}"),
+                })?;
+            let kind_filter = req
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_ascii_lowercase);
+            let query_lower = query.to_ascii_lowercase();
+
+            let (mut files, rg_listed) = match self.rg_files(&root, req.glob.as_deref()).await? {
+                Some(files) => (files, true),
+                None => (
+                    self.walk_files(&root, FIND_SYMBOLS_MAX_FILES)
+                        .map_err(|message| CodeModeError::HostToolError {
+                            tool: "tools.findSymbols".to_string(),
+                            message,
+                        })?,
+                    false,
+                ),
+            };
+            files.sort();
+
+            let mut found: Vec<(u8, String, workbee_codemode::host::OutlineSymbol)> = Vec::new();
+            let mut scanned = 0usize;
+            let mut truncated = false;
+            'files: for path in files {
+                if scanned >= FIND_SYMBOLS_MAX_FILES {
+                    truncated = true;
+                    break;
+                }
+                if self.policy.is_sensitive(&path) {
+                    continue;
+                }
+                if !rg_listed {
+                    let rel = path.strip_prefix(&self.workspace).unwrap_or(&path);
+                    if let Some(matcher) = &glob_matcher
+                        && !matcher.is_match(rel)
+                        && !path.file_name().is_some_and(|name| matcher.is_match(name))
+                    {
+                        continue;
+                    }
+                }
+                let Some(language) = OutlineLanguage::from_path(&path) else {
+                    continue;
+                };
+                let Ok(metadata) = tokio::fs::metadata(&path).await else {
+                    continue;
+                };
+                if metadata.len() > MAX_SYMBOL_FILE_BYTES {
+                    continue;
+                }
+                let Ok(text) = self.load_file_text(&path).await else {
+                    continue;
+                };
+                scanned += 1;
+                // Cheap prefilter: a file without the query text cannot define a matching symbol.
+                if !contains_ignore_ascii_case(&text, &query) {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&self.workspace)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                for symbol in parse_outline(&text, language) {
+                    if !symbol.name.to_ascii_lowercase().contains(&query_lower) {
+                        continue;
+                    }
+                    if let Some(kind) = &kind_filter
+                        && symbol.kind.to_ascii_lowercase() != *kind
+                    {
+                        continue;
+                    }
+                    found.push((
+                        symbol_rank(&symbol.name, &query, &query_lower),
+                        rel.clone(),
+                        symbol,
+                    ));
+                    if found.len() >= FIND_SYMBOLS_MAX_MATCHES {
+                        truncated = true;
+                        break 'files;
+                    }
+                }
+            }
+
+            found.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.line.cmp(&b.2.line))
+                    .then_with(|| a.2.name.cmp(&b.2.name))
+            });
+            let total = found.len();
+            if total > FIND_SYMBOLS_MAX_RESULTS {
+                truncated = true;
+            }
+            let symbols: Vec<Value> = found
+                .into_iter()
+                .take(FIND_SYMBOLS_MAX_RESULTS)
+                .map(|(_, path, symbol)| {
+                    let mut value = json!({
+                        "path": path,
+                        "name": symbol.name,
+                        "kind": symbol.kind,
+                        "line": symbol.line,
+                        "endLine": symbol.end_line,
+                    });
+                    if let Some(container) = symbol.container {
+                        value["container"] = Value::String(container);
+                    }
+                    value
+                })
+                .collect();
+            let mut value = json!({
+                "symbols": symbols,
+                "total": total,
+                "scannedFiles": scanned,
+            });
+            if truncated {
+                value["truncated"] = Value::Bool(true);
+            }
+            self.remember(key, &value);
             Ok(value)
         })
     }
@@ -6065,6 +6659,10 @@ mod tests {
                 path: None,
                 glob: None,
                 max_results: Some(20),
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
             })
             .await
             .expect("search_text");
@@ -6079,12 +6677,231 @@ mod tests {
                 path: None,
                 glob: Some("*.rs".to_string()),
                 max_results: Some(20),
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
             })
             .await
             .expect("fixed-string fallback search_text");
         let fixed_hits = fixed["hits"].as_array().expect("fixed hits");
         assert_eq!(fixed_hits.len(), 1);
         assert_eq!(fixed_hits[0]["path"], "src/main.rs");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_search_text_supports_context_files_only_case_and_multiline() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn first() {}\nfn needle() {}\nfn third() {}\n",
+        )
+        .expect("write main.rs");
+        std::fs::write(ws.path().join("src/other.rs"), "// nothing here\n")
+            .expect("write other.rs");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let base = |query: &str| SearchTextRequest {
+            query: query.to_string(),
+            path: None,
+            glob: None,
+            max_results: Some(20),
+            context_lines: None,
+            files_only: false,
+            case_sensitive: false,
+            multiline: false,
+        };
+
+        // contextLines attaches the surrounding lines to each hit.
+        let res = host
+            .search_text(SearchTextRequest {
+                context_lines: Some(1),
+                ..base("needle")
+            })
+            .await
+            .expect("context search");
+        let hits = res["hits"].as_array().expect("hits");
+        assert_eq!(hits.len(), 1, "{res}");
+        assert_eq!(hits[0]["line"], 2);
+        assert_eq!(hits[0]["contextBefore"][0]["line"], 1);
+        assert_eq!(hits[0]["contextBefore"][0]["text"], "fn first() {}");
+        assert_eq!(hits[0]["contextAfter"][0]["line"], 3);
+        assert_eq!(hits[0]["contextAfter"][0]["text"], "fn third() {}");
+
+        // filesOnly returns each matching path once, without hits.
+        let files = host
+            .search_text(SearchTextRequest {
+                files_only: true,
+                ..base("fn")
+            })
+            .await
+            .expect("files-only search");
+        assert_eq!(files["files"], json!(["src/main.rs"]), "{files}");
+        assert_eq!(files["total"], 1);
+
+        // caseSensitive distinguishes `NEEDLE` from `needle`.
+        let insensitive = host
+            .search_text(base("NEEDLE"))
+            .await
+            .expect("case-insensitive search");
+        assert_eq!(insensitive["total"], 1, "{insensitive}");
+        let sensitive = host
+            .search_text(SearchTextRequest {
+                case_sensitive: true,
+                ..base("NEEDLE")
+            })
+            .await
+            .expect("case-sensitive search");
+        assert_eq!(sensitive["total"], 0, "{sensitive}");
+
+        // multiline matches across a line break.
+        let multiline = host
+            .search_text(SearchTextRequest {
+                multiline: true,
+                ..base("fn needle() {}\nfn third")
+            })
+            .await
+            .expect("multiline search");
+        assert_eq!(multiline["total"], 1, "{multiline}");
+        let hit = &multiline["hits"][0];
+        assert_eq!(hit["line"], 2);
+        assert_eq!(hit["text"], "fn needle() {}\nfn third() {}");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_outline_and_find_symbols_use_the_read_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub struct Widget;\n\nimpl Widget {\n    pub fn render(&self) -> u8 { 1 }\n}\n",
+        )
+        .expect("write lib.rs");
+        std::fs::write(
+            ws.path().join("src/app.ts"),
+            "export class App {\n  run() {}\n}\n",
+        )
+        .expect("write app.ts");
+        std::fs::write(ws.path().join(".env"), "SECRET=Widget\n").expect("write .env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let outline = host
+            .get_outline(GetOutlineRequest {
+                path: "src/lib.rs".to_string(),
+            })
+            .await
+            .expect("outline");
+        assert_eq!(outline["language"], "rust");
+        assert_eq!(outline["total"], 3, "{outline}");
+        assert_eq!(outline["symbols"][0]["kind"], "struct");
+        assert_eq!(outline["symbols"][0]["name"], "Widget");
+        assert_eq!(outline["symbols"][1]["kind"], "impl");
+        assert_eq!(outline["symbols"][2]["kind"], "method");
+        assert_eq!(outline["symbols"][2]["container"], "Widget");
+
+        // Re-outlining the same file answers from the query cache.
+        let (hits, misses) = host.meter.cache_counts();
+        host.get_outline(GetOutlineRequest {
+            path: "src/lib.rs".to_string(),
+        })
+        .await
+        .expect("cached outline");
+        assert_eq!(host.meter.cache_counts(), (hits + 1, misses));
+
+        // A sensitive target is denied before any read.
+        let err = host
+            .get_outline(GetOutlineRequest {
+                path: ".env".to_string(),
+            })
+            .await
+            .expect_err("sensitive outline target");
+        assert!(
+            matches!(
+                err,
+                CodeModeError::Core(workbee_core::CoreError::SensitivePathBlocked { .. })
+            ),
+            "{err:?}"
+        );
+
+        // An unsupported extension is reported instead of returning an empty outline.
+        let err = host
+            .get_outline(GetOutlineRequest {
+                path: "src/notes.txt".to_string(),
+            })
+            .await
+            .expect_err("unsupported language");
+        assert!(err.to_string().contains("unsupported file type"), "{err}");
+
+        let (hits, misses) = host.meter.cache_counts();
+        let symbols = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Widget".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find symbols");
+        assert_eq!(symbols["total"], 2, "{symbols}");
+        let names: Vec<&str> = symbols["symbols"]
+            .as_array()
+            .expect("symbols")
+            .iter()
+            .map(|symbol| symbol["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(names, vec!["Widget", "Widget"]);
+        // lib.rs was already resident from getOutline, app.ts is loaded once, and the query
+        // lookup itself is one miss.
+        let (after_hits, after_misses) = host.meter.cache_counts();
+        assert_eq!(after_hits, hits + 1);
+        assert_eq!(after_misses, misses + 2);
+
+        // A repeated lookup is a query-cache hit, and a kind filter narrows the answer.
+        host.find_symbols(FindSymbolsRequest {
+            query: "Widget".to_string(),
+            path: None,
+            glob: None,
+            kind: Some("struct".to_string()),
+        })
+        .await
+        .expect("filtered symbols");
+        let filtered = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Widget".to_string(),
+                path: None,
+                glob: None,
+                kind: Some("struct".to_string()),
+            })
+            .await
+            .expect("cached filtered symbols");
+        assert_eq!(filtered["total"], 1, "{filtered}");
+
+        let ts_only = host
+            .find_symbols(FindSymbolsRequest {
+                query: "App".to_string(),
+                path: None,
+                glob: Some("*.ts".to_string()),
+                kind: None,
+            })
+            .await
+            .expect("glob symbols");
+        assert_eq!(ts_only["total"], 1, "{ts_only}");
+        assert_eq!(ts_only["symbols"][0]["path"], "src/app.ts");
+
+        // The file text loaded by findSymbols stays resident for a later readFile.
+        let (hits, _) = host.meter.cache_counts();
+        host.read_file(ReadFileRequest {
+            path: "src/lib.rs".to_string(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .expect("read after find");
+        assert_eq!(host.meter.cache_counts().0, hits + 1);
     }
 
     #[test]
