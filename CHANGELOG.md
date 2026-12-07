@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **WSL2 support on Windows, guarded by doctor and CI.** Native Windows builds are not published yet; Windows users run WorkBee inside WSL2. `workbee doctor` now starts with a `platform` check: WSL1 is a blocking failure with `wsl --set-version <distro> 2` upgrade guidance (no namespaces, so Landlock cannot run), WSL2 passes, and a data directory or working directory under `/mnt/<drive>/` warns about slow 9P file I/O. CI gains a `windows-check` job that runs `cargo check` for the platform-independent crates (`workbee-core`, `workbee-codemode`) on `windows-latest` so new Unix-only assumptions fail review instead of landing silently.
+
+
 ### Changed
 
 - **Built-in tools are described before the first turn.** The frozen prompt prefix now carries a profile-filtered block of every permitted built-in signature, so the model calls `tools.readFile` and friends directly instead of spending a turn on `search_tools`, which is now documented as MCP-only discovery; signatures name the key result fields instead of `Promise<any>`, the search schema states the real 16-hit cap, and `search_tools` matching normalizes punctuation, stems English suffixes and falls back to ranked partial matches instead of returning nothing. `execute_code` also gains a `console` shim (`log`/`info`/`warn`/`error`/`debug`) whose output is appended to the result (unchanged when unused, logs alone when the script returned `undefined`, a `[console logs]` block otherwise) and readable errors for `require`, `process`, `fs`, `Deno` and `Bun` that name the `tools.*` replacement. Read tools answer a missing in-policy path with `{ notFound, suggestions }` from the nearest existing directory (never for a policy-denied or sensitive path, and suggestions skip sensitive entries and symlinks), `editFile`/`applyPatch`/`writeFile` return each change's `startLine`/`endLine` with bounded before/changed/after snippets, `readFiles` keeps at most 16 file reads in flight, and `runPreset` resolves the executable on `PATH` before sandboxing so a missing tool is one clear error naming the preset and program on every platform (`workbee doctor` warns about allowlisted presets whose executable is absent).
@@ -9,6 +14,7 @@
 
 ### Fixed
 
+- **Retry backoff no longer holds an I/O slot.** The broker takes its I/O permit per HTTP attempt and releases it before any retry wait, so a bee sleeping on `Retry-After` (or a 5xx backoff) no longer blocks the rest of the swarm from `max_io_concurrency`; the permit of a successful attempt is still held while its response streams. The stall wrap-up request now goes through the same pool instead of bypassing it, its wait is bounded by the wrap-up timeout and cancelled with the session, and the compaction hand-off request follows the same per-attempt rule.
 - **Unlimited step ceilings no longer read as zero.** A bee with `max_steps = 0` showed `3/0` in `workbee status`, `workbee ps`, the HTML page and `workbee inspect`; it now shows `3/∞` (and `3/∞ (unlimited)` in the TUI details). The wire format is unchanged: `maxSteps` is still `0` for unlimited.
 
 ## 0.2.0 - 2026-12-07

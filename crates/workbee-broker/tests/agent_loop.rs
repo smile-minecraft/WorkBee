@@ -35,6 +35,10 @@ enum MockResponse {
     Chunks(Vec<Value>),
     /// Reply with a bare HTTP status and close.
     Status(u16),
+    /// Reply with a bare HTTP status carrying `Retry-After: secs` and close.
+    StatusWithRetryAfter(u16, u64),
+    /// Stream these SSE chunks after a delay, then `data: [DONE]`.
+    SlowChunks(Vec<Value>, Duration),
     /// Send a 200 with a body that is not valid SSE JSON.
     InvalidSse,
     /// Send 200 headers and keep the body open until the server shuts down.
@@ -147,13 +151,15 @@ impl MockLlmServer {
 
                         match response {
                             MockResponse::Chunks(chunks) => {
-                                let mut payload = String::new();
-                                for chunk in chunks {
-                                    payload.push_str("data: ");
-                                    payload.push_str(&chunk.to_string());
-                                    payload.push_str("\n\n");
-                                }
-                                payload.push_str("data: [DONE]\n\n");
+                                let payload = chunks_payload(chunks);
+                                let _ = socket
+                                    .write_all(streaming_response(&payload).as_bytes())
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::SlowChunks(chunks, delay) => {
+                                tokio::time::sleep(delay).await;
+                                let payload = chunks_payload(chunks);
                                 let _ = socket
                                     .write_all(streaming_response(&payload).as_bytes())
                                     .await;
@@ -170,6 +176,17 @@ impl MockLlmServer {
                                     .write_all(
                                         format!(
                                             "HTTP/1.1 {status} error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::StatusWithRetryAfter(status, secs) => {
+                                let _ = socket
+                                    .write_all(
+                                        format!(
+                                            "HTTP/1.1 {status} error\r\nContent-Length: 0\r\nRetry-After: {secs}\r\nConnection: close\r\n\r\n"
                                         )
                                         .as_bytes(),
                                     )
@@ -246,6 +263,18 @@ fn streaming_response(payload: &str) -> String {
         payload.len(),
         payload
     )
+}
+
+/// Serializes scripted chunks as an SSE body terminated by `data: [DONE]`.
+fn chunks_payload(chunks: Vec<Value>) -> String {
+    let mut payload = String::new();
+    for chunk in chunks {
+        payload.push_str("data: ");
+        payload.push_str(&chunk.to_string());
+        payload.push_str("\n\n");
+    }
+    payload.push_str("data: [DONE]\n\n");
+    payload
 }
 
 /// Reads one HTTP request, returning its head and the exact `Content-Length` body.
@@ -423,6 +452,19 @@ impl Harness {
         .into()
     }
 
+    /// Builds a runner over an explicit scheduler, so a test can observe or saturate one pool.
+    fn runner_with_scheduler(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        scheduler: Arc<Scheduler>,
+    ) -> Arc<AgentLoopRunner> {
+        let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
+        let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone())
+            .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"));
+        Arc::new(AgentLoopRunner::new(config, scheduler, cache, events))
+    }
+
     fn task(&self, session_id: &str, cancel: CancellationToken) -> SessionTask {
         SessionTask {
             session_id: session_id.to_string(),
@@ -497,6 +539,27 @@ async fn run_once(
         .expect("telemetry record for the session")
         .clone();
     (outcome.stop_reason, outcome.steps, record)
+}
+
+/// Waits until the mock server has received `count` requests.
+async fn wait_for_requests(probe: &RequestProbe, count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while probe.requests().len() < count {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {count} request(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Scheduler with the given I/O ceiling and no RAM pressure.
+fn test_scheduler(max_io: usize) -> Arc<Scheduler> {
+    Arc::new(Scheduler::new(
+        max_io,
+        2,
+        Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2019,6 +2082,103 @@ async fn a_session_without_progress_is_closed_as_stalled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stall_wrap_up_request_holds_an_io_slot() {
+    let mut harness = Harness::new(TranscriptsMode::Off);
+    harness.workbee.limits.stall_timeout_secs = 1;
+    let server = MockLlmServer::start(vec![
+        MockResponse::Hang,
+        MockResponse::SlowChunks(
+            text_chunks("summary after the stall", usage(7, 0, 0, 2)),
+            Duration::from_millis(500),
+        ),
+    ])
+    .await;
+    let scheduler = test_scheduler(1);
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_scheduler(&server, events, Arc::clone(&scheduler));
+    let run = {
+        let runner = Arc::clone(&runner);
+        let task = harness.task("sess_wrapup_slot", CancellationToken::new());
+        tokio::spawn(async move { runner.run(task, Arc::new(SessionMeter::new())).await })
+    };
+
+    let probe = server.clone_for_probe();
+    wait_for_requests(&probe, 2).await;
+
+    // The wrap-up request is in flight and must own the only slot: a competing
+    // acquisition waits for its response instead of being handed the slot.
+    let started = std::time::Instant::now();
+    let permit = scheduler.acquire_io().await.expect("io permit");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(250),
+        "the wrap-up request must hold the I/O slot, but it was free after {waited:?}"
+    );
+    drop(permit);
+
+    let outcome = run.await.expect("join").expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Stalled);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_wrap_up_acquisition_stops_on_cancel() {
+    let mut harness = Harness::new(TranscriptsMode::Off);
+    harness.workbee.limits.stall_timeout_secs = 1;
+    let server = MockLlmServer::start(vec![
+        MockResponse::Hang,
+        MockResponse::Chunks(text_chunks("late summary", usage(1, 0, 0, 1))),
+    ])
+    .await;
+    let scheduler = test_scheduler(1);
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_scheduler(&server, events, Arc::clone(&scheduler));
+    let cancel = CancellationToken::new();
+    let run = {
+        let runner = Arc::clone(&runner);
+        let task = harness.task("sess_wrapup_blocked", cancel.clone());
+        tokio::spawn(async move { runner.run(task, Arc::new(SessionMeter::new())).await })
+    };
+    wait_for_requests(&server.clone_for_probe(), 1).await;
+
+    // Queue for the slot the hanging stream holds. The semaphore is fair, so this waiter
+    // is served first when the stall watchdog cancels the stream; the wrap-up then has to
+    // queue behind it.
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            let permit = scheduler.acquire_io().await.expect("test permit");
+            let _ = acquired_tx.send(());
+            let _ = release_rx.await;
+            drop(permit);
+        })
+    };
+    acquired_rx
+        .await
+        .expect("the queued waiter gets the freed slot");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "the wrap-up request must not bypass a saturated I/O pool"
+    );
+
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("cancellation must release the wrap-up wait")
+        .expect("join")
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Stalled);
+    let _ = release_tx.send(());
+    waiter.await.expect("join");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_tool_errors_trip_the_loop_breaker() {
     let harness = Harness::new(TranscriptsMode::All);
     // Different scripts defeat the No-op Guard while the underlying tool failure stays identical.
@@ -2383,6 +2543,47 @@ async fn wall_clock_timeout_aborts_an_open_stream() {
     assert_eq!(reason, StopReason::Timeout);
     assert_eq!(record.stop_reason, StopReason::Timeout);
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limited_bee_releases_the_io_slot_while_waiting() {
+    let harness = Harness::new(TranscriptsMode::Off);
+    // Bee A's first attempt is rate limited with a long Retry-After; everything after succeeds.
+    let server = MockLlmServer::start(vec![
+        MockResponse::StatusWithRetryAfter(429, 5),
+        MockResponse::Chunks(text_chunks("bee B finished", usage(1, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("bee A finished", usage(1, 0, 0, 1))),
+    ])
+    .await;
+    let scheduler = test_scheduler(1);
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_scheduler(&server, events, Arc::clone(&scheduler));
+
+    let cancel_a = CancellationToken::new();
+    let run_a = {
+        let runner = Arc::clone(&runner);
+        let task = harness.task("sess_retry_a", cancel_a.clone());
+        tokio::spawn(async move { runner.run(task, Arc::new(SessionMeter::new())).await })
+    };
+    let probe = server.clone_for_probe();
+    wait_for_requests(&probe, 1).await;
+
+    // While bee A backs off on Retry-After, bee B must get the only I/O slot and finish.
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        runner.run(
+            harness.task("sess_retry_b", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        ),
+    )
+    .await
+    .expect("bee B must not wait out bee A's Retry-After")
+    .expect("bee B runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    cancel_a.cancel();
+    let _ = run_a.await.expect("join");
     server.stop().await;
 }
 

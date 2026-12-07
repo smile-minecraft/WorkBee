@@ -44,8 +44,9 @@ use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
 use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
 use crate::error::BrokerError;
 use crate::llm::{
-    ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
-    PromptCacheKeyMode, SourceApiKeyProvider, ToolCall, ToolChoice,
+    ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptSlot, ChatCompletion, ChatMessage,
+    LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode, SourceApiKeyProvider,
+    ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -579,7 +580,8 @@ impl AgentLoopRunner {
         }
         let keys = self.keys_for(&llm_config);
         let http = self.http_client(llm_config.connect_timeout)?;
-        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http)?;
+        let io = Arc::new(SchedulerAttemptIo::new(Arc::clone(&self.scheduler)));
+        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http, io)?;
 
         // Started last so a session that cannot run never spawns server processes.
         let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
@@ -649,7 +651,6 @@ impl AgentLoopRunner {
             registry_fingerprint,
             cache: Arc::clone(&self.cache),
             cache_rejections,
-            scheduler: Arc::clone(&self.scheduler),
             storage: self.config.storage.clone(),
             workspace,
             repo_root,
@@ -744,7 +745,6 @@ struct AgentSession {
     /// Read-cache inserts this session attempted but the byte budget or per-file ceiling
     /// rejected.
     cache_rejections: Arc<AtomicU64>,
-    scheduler: Arc<Scheduler>,
     storage: workbee_core::StorageLayout,
     workspace: PathBuf,
     repo_root: PathBuf,
@@ -870,6 +870,36 @@ struct LoopDecision {
 #[derive(Debug)]
 struct SessionCompletion {
     outcome: SessionOutcome,
+}
+
+/// [`AttemptIo`] backed by the broker's shared I/O scheduler.
+///
+/// The LLM retry loop takes one slot per HTTP attempt and releases it before any retry
+/// wait, so a rate-limited bee never sleeps while holding I/O concurrency. The slot
+/// acquisition is cancel-aware: a stalled session's wrap-up request or a cancelled
+/// session gives up waiting instead of pinning the loop.
+#[derive(Debug)]
+struct SchedulerAttemptIo {
+    scheduler: Arc<Scheduler>,
+}
+
+impl SchedulerAttemptIo {
+    fn new(scheduler: Arc<Scheduler>) -> Self {
+        Self { scheduler }
+    }
+}
+
+impl AttemptIo for SchedulerAttemptIo {
+    fn acquire<'a>(&'a self, cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+        Box::pin(async move {
+            let permit = self
+                .scheduler
+                .acquire_io_or_cancel(cancel)
+                .await
+                .map_err(|err| LlmError::Transport(err.to_string()))?;
+            permit.map(AttemptSlot::new).ok_or(LlmError::Cancelled)
+        })
+    }
 }
 
 impl AgentSession {
@@ -1134,7 +1164,6 @@ impl AgentSession {
             let tools: &[Value] = if omit_tools { &[] } else { &self.tools };
             let tool_choice = (summary && !omit_tools).then_some(ToolChoice::None);
             let activity = Arc::clone(&self.activity);
-            let _permit = self.scheduler_io_permit().await?;
             let result = self
                 .llm
                 .stream_chat_with(
@@ -1288,10 +1317,6 @@ impl AgentSession {
             stop_reason: StopReason::Stalled,
             summary,
         }
-    }
-
-    async fn scheduler_io_permit(&self) -> Result<crate::scheduler::IoPermit, AgentError> {
-        Ok(self.scheduler.acquire_io().await?)
     }
 
     fn check_prefix(&mut self) {

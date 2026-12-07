@@ -350,7 +350,6 @@ impl AgentSession {
                 content: handoff_summary_prompt(rules_summary, digest),
             },
         ];
-        let _permit = self.scheduler_io_permit().await.ok()?;
         let activity = Arc::clone(&self.activity);
         let timeout = Duration::from_secs(HANDOFF_SUMMARY_TIMEOUT_SECS);
         let outcome = tokio::time::timeout(
