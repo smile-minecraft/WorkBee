@@ -18,6 +18,7 @@ pub mod openai_chat;
 pub mod openai_responses;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -770,12 +771,92 @@ pub(crate) fn pooled_http_client(connect_timeout: Duration) -> Result<reqwest::C
         .map_err(|err| LlmError::Transport(err.to_string()))
 }
 
+/// Outcome of one HTTP attempt, reported to [`AttemptIo::record`].
+///
+/// A future adaptive-concurrency layer keys its window per endpoint bucket and can
+/// shrink it when a rate-limited attempt is reported, without owning the retry loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// The endpoint accepted the request; its body is streamed.
+    Success,
+    /// The attempt failed with a retryable status or transport error; a retry follows.
+    Retryable {
+        /// HTTP status of the failed attempt, when it produced one.
+        status: Option<u16>,
+    },
+    /// The attempt failed and the request ends with that error.
+    Failed {
+        /// HTTP status of the failed attempt, when it produced one.
+        status: Option<u16>,
+    },
+}
+
+/// One I/O slot held for the duration of a single HTTP attempt.
+///
+/// Dropping it releases the slot. The retry loop drops it before waiting for the
+/// next attempt, so a rate-limited endpoint never sleeps while holding concurrency.
+pub struct AttemptSlot {
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl AttemptSlot {
+    /// Wraps an owning RAII guard; the slot is released when the guard drops.
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+
+    /// A slot that holds no resource, for endpoints without a concurrency limit.
+    pub fn unbounded() -> Self {
+        Self {
+            _guard: Box::new(()),
+        }
+    }
+}
+
+impl fmt::Debug for AttemptSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptSlot").finish_non_exhaustive()
+    }
+}
+
+/// Future returned by [`AttemptIo::acquire`].
+pub type AttemptIoFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<AttemptSlot, LlmError>> + Send + 'a>>;
+
+/// Supplies one I/O slot per HTTP attempt of a streamed request.
+///
+/// The retry loop calls [`AttemptIo::acquire`] immediately before every attempt and
+/// drops the returned [`AttemptSlot`] before sleeping, so retry waits never hold
+/// concurrency. [`AttemptIo::record`] reports each attempt's outcome so an adaptive
+/// limiter can adjust its window without owning the retry loop.
+pub trait AttemptIo: fmt::Debug + Send + Sync {
+    /// Acquires one slot, giving up when `cancel` fires first.
+    fn acquire<'a>(&'a self, cancel: &'a CancellationToken) -> AttemptIoFuture<'a>;
+
+    /// Reports the outcome of one finished attempt. The default ignores it.
+    fn record(&self, _outcome: AttemptOutcome) {}
+}
+
+/// [`AttemptIo`] that applies no limit; the default for clients outside the broker.
+#[derive(Debug, Default)]
+pub struct UnboundedAttemptIo;
+
+impl AttemptIo for UnboundedAttemptIo {
+    fn acquire<'a>(&'a self, _cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+        Box::pin(async { Ok(AttemptSlot::unbounded()) })
+    }
+}
+
 /// Client that streams completions from one endpoint.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
     config: LlmClientConfig,
     keys: Arc<dyn ApiKeyProvider>,
     http: reqwest::Client,
+    /// I/O slot taken per HTTP attempt; the broker plugs its scheduler in here.
+    io: Arc<dyn AttemptIo>,
 }
 
 impl LlmClient {
@@ -791,19 +872,26 @@ impl LlmClient {
         keys: Arc<dyn ApiKeyProvider>,
     ) -> Result<Self, LlmError> {
         let http = pooled_http_client(config.connect_timeout)?;
-        Self::with_api_key_provider_and_http(config, keys, http)
+        Self::with_api_key_provider_and_http(config, keys, http, Arc::new(UnboundedAttemptIo))
     }
 
     /// Builds a client that reuses an existing pooled HTTP client.
     ///
-    /// The broker passes one pool to every session so connections survive across sessions.
+    /// The broker passes one pool to every session so connections survive across sessions,
+    /// and an [`AttemptIo`] so every HTTP attempt runs under the I/O scheduler.
     pub(crate) fn with_api_key_provider_and_http(
         config: LlmClientConfig,
         keys: Arc<dyn ApiKeyProvider>,
         http: reqwest::Client,
+        io: Arc<dyn AttemptIo>,
     ) -> Result<Self, LlmError> {
         config.endpoint()?;
-        Ok(Self { config, keys, http })
+        Ok(Self {
+            config,
+            keys,
+            http,
+            io,
+        })
     }
 
     /// Returns the immutable client configuration.
@@ -884,7 +972,8 @@ impl LlmClient {
     /// An empty `tools` slice is omitted from the request instead of being sent as an empty array:
     /// several gateways and Anthropic's translation layers reject an empty list, and dropping the
     /// field without a tool hint is the portable way to ask for plain text. `on_activity` fires for
-    /// every received body chunk.
+    /// every received body chunk. Every HTTP attempt takes one [`AttemptIo`] slot, released before
+    /// any retry wait and kept while a successful response body streams.
     pub async fn stream_chat_with(
         &self,
         messages: &[ChatMessage],
@@ -911,7 +1000,11 @@ impl LlmClient {
         }
 
         let mut attempt = 0u32;
-        let response = loop {
+        // One I/O slot per HTTP attempt: it is dropped before any retry wait, so a
+        // rate-limited endpoint never holds concurrency while it sleeps. The slot of a
+        // successful attempt stays held while its body streams.
+        let (response, _slot) = loop {
+            let slot = self.io.acquire(cancel).await?;
             let mut request = self.http.post(&prepared.url);
             for (name, value) in &headers {
                 request = request.header(name, value);
@@ -923,10 +1016,17 @@ impl LlmClient {
                     request.json(&prepared.body).send(),
                 ) => sent,
             };
-            let (error, retry_after) = match sent {
-                Err(_) => (LlmError::IdleTimeout(self.config.stream_idle_timeout), None),
-                Ok(Err(err)) => (LlmError::Transport(transport_message(err)), None),
-                Ok(Ok(response)) if response.status().is_success() => break response,
+            let (error, retry_after, status) = match sent {
+                Err(_) => (
+                    LlmError::IdleTimeout(self.config.stream_idle_timeout),
+                    None,
+                    None,
+                ),
+                Ok(Err(err)) => (LlmError::Transport(transport_message(err)), None, None),
+                Ok(Ok(response)) if response.status().is_success() => {
+                    self.io.record(AttemptOutcome::Success);
+                    break (response, slot);
+                }
                 Ok(Ok(response)) => {
                     let status = response.status().as_u16();
                     let retry_after = response
@@ -936,14 +1036,22 @@ impl LlmClient {
                         .and_then(|value| value.trim().parse::<u64>().ok())
                         .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
                     if !is_retryable_status(status) {
+                        drop(slot);
+                        self.io.record(AttemptOutcome::Failed {
+                            status: Some(status),
+                        });
                         return Err(LlmError::HttpStatus(status));
                     }
-                    (LlmError::HttpStatus(status), retry_after)
+                    (LlmError::HttpStatus(status), retry_after, Some(status))
                 }
             };
+            // Release the slot before waiting: the next attempt takes a fresh one.
+            drop(slot);
             if attempt >= self.config.max_retries {
+                self.io.record(AttemptOutcome::Failed { status });
                 return Err(error);
             }
+            self.io.record(AttemptOutcome::Retryable { status });
             let delay = retry_after.unwrap_or_else(|| self.config.backoff(attempt));
             tracing::warn!(attempt = attempt + 1, ?delay, error = %error, "retrying LLM request");
             attempt += 1;

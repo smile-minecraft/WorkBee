@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- **Retry backoff no longer holds an I/O slot.** The broker takes its I/O permit per HTTP attempt and releases it before any retry wait, so a bee sleeping on `Retry-After` (or a 5xx backoff) no longer blocks the rest of the swarm from `max_io_concurrency`; the permit of a successful attempt is still held while its response streams. The stall wrap-up request now goes through the same pool instead of bypassing it, its wait is bounded by the wrap-up timeout and cancelled with the session, and the compaction hand-off request follows the same per-attempt rule.
 - **Unlimited step ceilings no longer read as zero.** A bee with `max_steps = 0` showed `3/0` in `workbee status`, `workbee ps`, the HTML page and `workbee inspect`; it now shows `3/∞` (and `3/∞ (unlimited)` in the TUI details). The wire format is unchanged: `maxSteps` is still `0` for unlimited.
 
 ## 0.2.0 - 2026-12-07
