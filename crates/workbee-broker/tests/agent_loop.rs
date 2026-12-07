@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use workbee_broker::llm::LlmProtocol;
-use workbee_broker::protocol::{Event, EventFrame};
+use workbee_broker::protocol::{Event, EventFrame, SandboxActionKind, SandboxActionPhase};
 use workbee_broker::{
     AgentLoopConfig, AgentLoopRunner, ApiKeyFuture, ApiKeyProvider, FixedMemoryProbe,
     LlmClientConfig, RamGate, ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
@@ -541,6 +541,40 @@ async fn run_once(
         .expect("telemetry record for the session")
         .clone();
     (outcome.stop_reason, outcome.steps, record)
+}
+
+/// Runs one session and returns its outcome plus every broker event it broadcast.
+async fn run_once_with_events(
+    harness: &Harness,
+    server: &MockLlmServer,
+    session_id: &str,
+    cancel: CancellationToken,
+    configure: impl FnOnce(&mut SessionTask),
+) -> (StopReason, Vec<Event>) {
+    let (events, mut rx) = broadcast::channel(1024);
+    let runner = harness.runner(server, events);
+    let mut task = harness.task(session_id, cancel);
+    configure(&mut task);
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    let mut collected = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        collected.push(frame.event);
+    }
+    (outcome.stop_reason, collected)
+}
+
+/// Every sandbox action event, in broadcast order.
+fn sandbox_actions(events: &[Event]) -> Vec<&workbee_broker::protocol::BrokerSandboxAction> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SandboxAction(action) => Some(action.as_ref()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Waits until the mock server has received `count` requests.
@@ -4280,4 +4314,292 @@ async fn a_session_over_its_usd_budget_wraps_up_then_is_cancelled_after_grace() 
     assert!(meter.cost_usd() > 0.0);
 
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_actions_broadcast_child_events_and_count_read_only_calls() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor.push("env".to_string());
+    let code = json!({
+        "code": "await tools.readFile({ path: 'src/lib.rs' });\n\
+                 await tools.editFile({ path: 'src/a.rs', oldText: '', newText: 'a\\n' });\n\
+                 await tools.editFile({ path: 'src/b.rs', oldText: '', newText: 'b\\n' });\n\
+                 return await tools.runPreset({ preset: 'env' });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, events) = run_once_with_events(
+        &harness,
+        &server,
+        "sess_actions",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outer_call_id = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolCallStarted(started) if started.tool_name == "execute_code" => {
+                Some(started.call_id.clone())
+            }
+            _ => None,
+        })
+        .expect("the outer execute_code card");
+    let actions = sandbox_actions(&events);
+    assert!(!actions.is_empty());
+    for action in &actions {
+        assert_eq!(action.parent_call_id, outer_call_id);
+        assert!(
+            action.action.paths.iter().all(|path| path.is_absolute()),
+            "the broker resolves action paths: {action:?}"
+        );
+    }
+
+    for (name, text) in [("a.rs", "a\n"), ("b.rs", "b\n")] {
+        let finished = actions
+            .iter()
+            .find(|action| {
+                action.action.phase == SandboxActionPhase::Finished
+                    && action
+                        .action
+                        .paths
+                        .first()
+                        .is_some_and(|path| path.ends_with(name))
+            })
+            .unwrap_or_else(|| panic!("no finished edit card for {name}: {actions:?}"));
+        assert_eq!(finished.action.kind, SandboxActionKind::Edit);
+        assert_eq!(finished.action.new_text.as_deref(), Some(text));
+        assert_eq!(finished.action.lines, vec![1]);
+        assert!(
+            actions.iter().any(|action| {
+                action.action.phase == SandboxActionPhase::Started
+                    && action.action.action_id == finished.action.action_id
+            }),
+            "every action opens before it settles"
+        );
+    }
+
+    let preset = actions
+        .iter()
+        .find(|action| {
+            action.action.phase == SandboxActionPhase::Finished
+                && action.action.kind == SandboxActionKind::Execute
+        })
+        .expect("the preset card");
+    assert!(
+        preset.action.title.contains("env"),
+        "{:?}",
+        preset.action.title
+    );
+    assert!(preset.action.output_preview.is_some());
+
+    // Read-only calls never open cards; the outer card reports their count instead.
+    assert!(
+        actions
+            .iter()
+            .all(|action| action.action.tool_name != "readFile")
+    );
+    let finished = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolCallFinished(finished) if finished.tool_name == "execute_code" => {
+                Some(finished)
+            }
+            _ => None,
+        })
+        .expect("the outer card settles");
+    assert_eq!(finished.read_only_calls, Some(1));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denied_writes_and_failed_patches_emit_failed_child_cards() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "try { await tools.writeFile({ path: '.env', content: 'SECRET=1' }); } catch (error) {}\n\
+                 try { await tools.applyPatch({ path: 'src/lib.rs', patch: '@@ -99,1 +99,1 @@\\n-nope\\n+yep' }); } catch (error) {}\n\
+                 return 'handled';"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, events) = run_once_with_events(
+        &harness,
+        &server,
+        "sess_failed",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let actions = sandbox_actions(&events);
+    let failed: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            action.action.phase == SandboxActionPhase::Finished && !action.action.success
+        })
+        .collect();
+    assert_eq!(failed.len(), 2, "one failed card each: {actions:?}");
+    assert!(
+        failed.iter().all(|action| action
+            .action
+            .error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())),
+        "a failed card carries the error: {failed:?}"
+    );
+    let denied = failed
+        .iter()
+        .find(|action| {
+            action
+                .action
+                .paths
+                .first()
+                .is_some_and(|path| path.ends_with(".env"))
+        })
+        .expect("the denied sensitive write");
+    assert_eq!(denied.action.old_text, None);
+    assert_eq!(denied.action.new_text, None);
+    assert!(
+        failed.iter().any(|action| {
+            action
+                .action
+                .paths
+                .first()
+                .is_some_and(|path| path.ends_with("lib.rs"))
+        }),
+        "the unappliable patch"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_diffs_and_action_floods_stay_bounded_on_the_side_channel() {
+    let harness = Harness::new(TranscriptsMode::All);
+    std::fs::write(
+        harness.root.join("src/big.txt"),
+        format!("marker\n{}", "x".repeat(70 * 1024)),
+    )
+    .expect("big file");
+    let code = json!({
+        "code": "await tools.editFile({ path: 'src/big.txt', oldText: 'marker', newText: 'y'.repeat(70000) });\n\
+                 for (let index = 0; index < 20; index += 1) { await tools.editFile({ path: `src/flood_${index}.txt`, oldText: '', newText: 'line\\n' }); }\n\
+                 return 'done';"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, events) = run_once_with_events(
+        &harness,
+        &server,
+        "sess_bounded",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let actions = sandbox_actions(&events);
+    let big = actions
+        .iter()
+        .find(|action| {
+            action.action.phase == SandboxActionPhase::Finished
+                && action
+                    .action
+                    .paths
+                    .first()
+                    .is_some_and(|path| path.ends_with("big.txt"))
+        })
+        .expect("the big edit card");
+    assert!(big.action.truncated, "the oversized diff is marked cut");
+    assert_eq!(big.action.new_text, None, "only locations plus a note");
+    assert!(!big.action.lines.is_empty());
+    assert!(
+        actions
+            .iter()
+            .filter_map(|action| action.action.new_text.as_ref())
+            .all(|text| text.len() <= workbee_codemode::action_observer::MAX_OBSERVED_DIFF_BYTES)
+    );
+    assert!(
+        actions.iter().any(|action| action.action.summary),
+        "a flood collapses into a summary card"
+    );
+    let summaries = actions
+        .iter()
+        .filter(|action| action.action.summary)
+        .count();
+    assert_eq!(summaries, 2, "one summary card pair, not one per action");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_side_channel_never_enters_the_llm_request() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "await tools.editFile({ path: 'src/a.rs', oldText: '', newText: 'a\\n' });\nreturn 'ok';"
+    });
+    let mut second_requests = Vec::new();
+    let mut token_counts = Vec::new();
+    for with_subscriber in [true, false] {
+        // Each run starts from the same worktree: the edit creates the same file.
+        let _ = std::fs::remove_file(harness.root.join("src/a.rs"));
+        let server = MockLlmServer::start(vec![
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+            MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+        ])
+        .await;
+        let (events, mut rx) = broadcast::channel(256);
+        let runner = harness.runner(&server, events);
+        let drain =
+            with_subscriber.then(|| tokio::spawn(async move { while rx.recv().await.is_ok() {} }));
+        runner
+            .run(
+                harness.task("sess_bypass", CancellationToken::new()),
+                Arc::new(SessionMeter::new()),
+            )
+            .await
+            .expect("session runs");
+        if let Some(drain) = drain {
+            drain.abort();
+            let _ = drain.await;
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        second_requests.push(requests[1].clone());
+        let record = harness
+            .telemetry_records()
+            .into_iter()
+            .rfind(|record| record.session_id == "sess_bypass")
+            .expect("telemetry for the run");
+        token_counts.push(serde_json::to_value(record.tokens).expect("tokens"));
+        server.stop().await;
+    }
+
+    assert_eq!(
+        second_requests[0], second_requests[1],
+        "the side channel must not change what the model sees"
+    );
+    assert_eq!(
+        token_counts[0], token_counts[1],
+        "the side channel must not change token accounting"
+    );
+    let serialized = second_requests[0].to_string();
+    assert!(!serialized.contains("parentToolCallId"));
+    assert!(!serialized.contains("sandbox-"));
 }
