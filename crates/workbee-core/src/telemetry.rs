@@ -122,13 +122,69 @@ pub struct TokenMetrics {
 }
 
 /// Cache effectiveness fields (`RunTelemetry.cache`).
+///
+/// Two different caches meet in one record, so the fields name the cache they describe:
+/// `hitRate`/`promptCacheReadRatio` are the provider's prompt cache (`cacheRead / input`), and
+/// `brokerReadCacheHitRate` is the broker's RAM LRU for read-only tool results.
+///
+/// Records written before this split stored the broker LRU rate in `hitRate`; a consumer that
+/// needs the broker rate for such a record recomputes it from the hit and miss counters instead
+/// of trusting the derived rates.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheMetrics {
+    /// Prompt-cache read ratio (`cacheRead / input`), kept as `hitRate` for spec §10.1.
     pub hit_rate: f64,
+    /// Prompt-cache read ratio (`cacheRead / input`); always equals [`Self::hit_rate`] in records
+    /// this version writes.
+    #[serde(default)]
+    pub prompt_cache_read_ratio: f64,
     pub prefix_drift_count: u32,
     pub broker_read_cache_hits: u64,
     pub broker_read_cache_misses: u64,
+    /// Broker RAM LRU hit rate (`hits / (hits + misses)`).
+    #[serde(default)]
+    pub broker_read_cache_hit_rate: f64,
+    /// Inserts the broker read cache rejected because one payload exceeded its byte budget.
+    #[serde(default)]
+    pub broker_read_cache_rejections: u64,
+}
+
+impl CacheMetrics {
+    /// Builds the cache metrics of one finished session.
+    ///
+    /// The provider prompt-cache ratio divides the reported `cacheRead` tokens by the reported
+    /// input tokens; a session that never called the model reports `0.0` instead of `NaN`. The
+    /// broker LRU rate divides its per-session hit and miss counters.
+    pub fn new(
+        input: u64,
+        cache_read: u64,
+        prefix_drift_count: u32,
+        broker_read_cache_hits: u64,
+        broker_read_cache_misses: u64,
+        broker_read_cache_rejections: u64,
+    ) -> Self {
+        let prompt_cache_read_ratio = if input == 0 {
+            0.0
+        } else {
+            cache_read as f64 / input as f64
+        };
+        let broker_requests = broker_read_cache_hits.saturating_add(broker_read_cache_misses);
+        let broker_read_cache_hit_rate = if broker_requests == 0 {
+            0.0
+        } else {
+            broker_read_cache_hits as f64 / broker_requests as f64
+        };
+        Self {
+            hit_rate: prompt_cache_read_ratio,
+            prompt_cache_read_ratio,
+            prefix_drift_count,
+            broker_read_cache_hits,
+            broker_read_cache_misses,
+            broker_read_cache_hit_rate,
+            broker_read_cache_rejections,
+        }
+    }
 }
 
 /// Code Mode sandbox counters (`RunTelemetry.codeMode`).
@@ -298,6 +354,8 @@ mod tests {
 
     #[test]
     fn spec_section_10_1_json_roundtrip_matches_exact_field_set() {
+        // The cache block keeps every spec §10.1 field and adds the v0.2 prompt-cache split
+        // (`promptCacheReadRatio`, `brokerReadCacheHitRate`, `brokerReadCacheRejections`).
         let spec_json = r#"{
   "schemaVersion": 1,
   "runId": "wb_01J00000000000000000000000",
@@ -326,9 +384,12 @@ mod tests {
   },
   "cache": {
     "hitRate": 0.9149,
+    "promptCacheReadRatio": 0.9149,
     "prefixDriftCount": 0,
     "brokerReadCacheHits": 14,
-    "brokerReadCacheMisses": 3
+    "brokerReadCacheMisses": 3,
+    "brokerReadCacheHitRate": 0.8235,
+    "brokerReadCacheRejections": 0
   },
   "codeMode": {
     "searchCalls": 1,
@@ -427,6 +488,11 @@ mod tests {
         assert!(parsed.tags.is_empty());
         assert_eq!(parsed.base_commit, None);
         assert_eq!(parsed.completed_commit, None);
+        // Records written before the prompt-cache split default the new counters to zero.
+        assert_eq!(parsed.cache.hit_rate, 0.0);
+        assert_eq!(parsed.cache.prompt_cache_read_ratio, 0.0);
+        assert_eq!(parsed.cache.broker_read_cache_hit_rate, 0.0);
+        assert_eq!(parsed.cache.broker_read_cache_rejections, 0);
 
         let reserialized = serde_json::to_value(&parsed).expect("serialize");
         let object = reserialized.as_object().expect("object");
@@ -494,6 +560,21 @@ mod tests {
         let mut invalid = record;
         invalid.tags.insert("bad key".to_string(), "v".to_string());
         assert!(invalid.validate().is_err(), "invalid tags fail validation");
+    }
+
+    #[test]
+    fn cache_metrics_split_prompt_ratio_from_broker_lru_rate() {
+        let metrics = CacheMetrics::new(120, 100, 2, 1, 3, 4);
+        assert!((metrics.hit_rate - 100.0 / 120.0).abs() < 1e-9);
+        assert!((metrics.prompt_cache_read_ratio - 100.0 / 120.0).abs() < 1e-9);
+        assert!((metrics.broker_read_cache_hit_rate - 0.25).abs() < 1e-9);
+        assert_eq!(metrics.broker_read_cache_rejections, 4);
+        assert_eq!(metrics.prefix_drift_count, 2);
+
+        // A session that never called the model reports zero instead of NaN.
+        let idle = CacheMetrics::new(0, 0, 0, 0, 0, 0);
+        assert_eq!(idle.hit_rate, 0.0);
+        assert_eq!(idle.broker_read_cache_hit_rate, 0.0);
     }
 
     #[test]

@@ -118,15 +118,25 @@ pub struct LlmPricing {
     /// USD per million cached input tokens; defaults to `input_per_mtok`.
     #[serde(default)]
     pub cache_read_per_mtok: Option<f64>,
+    /// USD per million input tokens written into the provider's prompt cache; defaults to
+    /// `input_per_mtok`.
+    #[serde(default)]
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 impl LlmPricing {
     /// Estimated USD cost of one usage record.
-    pub fn estimate_usd(&self, input: u64, cache_read: u64, output: u64) -> f64 {
-        let uncached = input.saturating_sub(cache_read) as f64;
+    ///
+    /// `input` is the provider's prompt token count, which already contains the `cache_read` and
+    /// `cache_write` tokens, so the three input buckets are billed separately instead of charging
+    /// cache traffic at the uncached rate.
+    pub fn estimate_usd(&self, input: u64, cache_read: u64, cache_write: u64, output: u64) -> f64 {
+        let uncached = input.saturating_sub(cache_read).saturating_sub(cache_write) as f64;
         let cached_rate = self.cache_read_per_mtok.unwrap_or(self.input_per_mtok);
+        let write_rate = self.cache_write_per_mtok.unwrap_or(self.input_per_mtok);
         (uncached * self.input_per_mtok
             + cache_read as f64 * cached_rate
+            + cache_write as f64 * write_rate
             + output as f64 * self.output_per_mtok)
             / 1_000_000.0
     }
@@ -415,6 +425,7 @@ impl LlmConfig {
                 pricing.input_per_mtok,
                 pricing.output_per_mtok,
                 pricing.cache_read_per_mtok.unwrap_or(0.0),
+                pricing.cache_write_per_mtok.unwrap_or(0.0),
             ];
             if rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0) {
                 return Err(CoreError::Config(
@@ -702,9 +713,23 @@ api_key_file = "~/.config/workbee/editor.key"
             input_per_mtok: 2.0,
             output_per_mtok: 8.0,
             cache_read_per_mtok: Some(0.5),
+            cache_write_per_mtok: Some(3.0),
         };
-        let usd = pricing.estimate_usd(1_000_000, 500_000, 250_000);
-        assert!((usd - (1.0 + 0.25 + 2.0)).abs() < 1e-9, "{usd}");
+        // 1M prompt tokens = 500K uncached + 250K cache reads + 250K cache writes.
+        let usd = pricing.estimate_usd(1_000_000, 250_000, 250_000, 250_000);
+        assert!((usd - (1.0 + 0.125 + 0.75 + 2.0)).abs() < 1e-9, "{usd}");
+    }
+
+    #[test]
+    fn missing_cache_write_price_falls_back_to_the_uncached_rate() {
+        let pricing = LlmPricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 8.0,
+            cache_read_per_mtok: Some(0.5),
+            cache_write_per_mtok: None,
+        };
+        let usd = pricing.estimate_usd(1_000_000, 0, 500_000, 0);
+        assert!((usd - 2.0).abs() < 1e-9, "{usd}");
     }
 
     #[test]

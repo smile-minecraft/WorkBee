@@ -378,12 +378,39 @@ impl Harness {
         keys: Option<Arc<dyn ApiKeyProvider>>,
         protocol: LlmProtocol,
     ) -> Arc<AgentLoopRunner> {
+        self.runner_with_protocol_and_cache(server, events, keys, protocol, 8 * 1024 * 1024)
+    }
+
+    fn runner_with_cache(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        keys: Option<Arc<dyn ApiKeyProvider>>,
+        cache_bytes: usize,
+    ) -> Arc<AgentLoopRunner> {
+        self.runner_with_protocol_and_cache(
+            server,
+            events,
+            keys,
+            LlmProtocol::OpenAiChat,
+            cache_bytes,
+        )
+    }
+
+    fn runner_with_protocol_and_cache(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        keys: Option<Arc<dyn ApiKeyProvider>>,
+        protocol: LlmProtocol,
+        cache_bytes: usize,
+    ) -> Arc<AgentLoopRunner> {
         let scheduler = Arc::new(Scheduler::new(
             4,
             2,
             Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
         ));
-        let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
+        let cache = Arc::new(ReadCache::new(cache_bytes));
         let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone()).with_llm(
             LlmClientConfig::new(server.base_url(), "mock-model").with_protocol(protocol),
         );
@@ -1602,7 +1629,52 @@ async fn readonly_tool_results_are_served_from_the_broker_cache() {
     assert_eq!(reason, StopReason::Completed);
     assert_eq!(record.cache.broker_read_cache_hits, 1);
     assert_eq!(record.cache.broker_read_cache_misses, 2);
-    assert!((record.cache.hit_rate - 1.0 / 3.0).abs() < 1e-9);
+    assert!((record.cache.broker_read_cache_hit_rate - 1.0 / 3.0).abs() < 1e-9);
+    // This session reported no cached prompt tokens, so the prompt-cache ratio stays at zero.
+    assert_eq!(record.cache.hit_rate, 0.0);
+    assert_eq!(record.cache.prompt_cache_read_ratio, 0.0);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_cache_inserts_rejected_by_the_byte_budget_are_counted_for_the_session() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let file_query = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &file_query,
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    // An eight-byte budget rejects every payload, so the session's cache inserts are all rejected.
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_cache(&server, events, None, 8);
+    let mut task = harness.task("sess_cache_reject", CancellationToken::new());
+    task.limits.max_steps = 8;
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let records = harness.telemetry_records();
+    let record = records
+        .iter()
+        .find(|record| record.session_id == "sess_cache_reject")
+        .expect("telemetry record for the session");
+    assert!(
+        record.cache.broker_read_cache_rejections >= 1,
+        "rejected inserts must be attributed to the session: {:?}",
+        record.cache
+    );
+    assert_eq!(record.cache.broker_read_cache_hits, 0);
+    assert_eq!(record.cache.broker_read_cache_misses, 1);
 
     server.stop().await;
 }
@@ -2654,5 +2726,64 @@ async fn a_gemini_session_runs_a_tool_call_and_summarizes() {
         .expect("telemetry");
     assert_eq!(record.tokens.cache_read, 220);
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_fails_mid_run_keeps_its_steps_tokens_and_prompt_cache_ratio() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    // The first turn runs one real tool step and consumes tokens; the second turn fails hard.
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &code,
+            "",
+            usage(120, 100, 10, 8),
+        )),
+        MockResponse::Status(500),
+    ])
+    .await;
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_failed_accounting",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 8,
+    )
+    .await;
+
+    assert_eq!(reason, StopReason::Failed);
+    assert_eq!(steps, 1, "the completed tool step must be reported");
+    assert_eq!(record.stop_reason, StopReason::Failed);
+    assert_eq!(record.steps, 1);
+    assert_eq!(record.tokens.input, 120);
+    assert_eq!(record.tokens.cache_read, 100);
+    assert_eq!(record.tokens.cache_write, 10);
+    assert_eq!(record.tokens.output, 8);
+
+    let transcript = harness
+        .transcript("sess_failed_accounting")
+        .expect("a failed session still writes its transcript");
+    assert!(
+        transcript
+            .iter()
+            .any(|entry| entry.role == workbee_core::TranscriptRole::Tool),
+        "the executed tool step must stay in the transcript"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|entry| entry.role == workbee_core::TranscriptRole::Assistant),
+        "the assistant turn that requested the tool must stay in the transcript"
+    );
+
+    // `hitRate` is the prompt-cache read ratio (`cacheRead / input`), not the broker LRU rate.
+    let prompt_ratio = record.tokens.cache_read as f64 / record.tokens.input as f64;
+    assert!(
+        (record.cache.hit_rate - prompt_ratio).abs() < 1e-9,
+        "hitRate must be the prompt-cache read ratio: {} != {prompt_ratio}",
+        record.cache.hit_rate
+    );
     server.stop().await;
 }
