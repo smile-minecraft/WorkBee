@@ -10,7 +10,7 @@ use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
 use workbee_core::{Budget, PolicyProfile, WorkbeeConfig};
 
 use crate::directive::{PromptDirective, narrow_scope, parse_prompt};
-use crate::error::AcpError;
+use crate::error::{AcpError, auth_required_message};
 use crate::options::{
     AcpDefaults, ResolvedSession, SessionOptions, SessionSettings, resolve_session, validate_skills,
 };
@@ -155,6 +155,20 @@ impl ConnectionState {
         &self.defaults
     }
 
+    /// Returns whether any LLM endpoint is configured at all.
+    pub fn llm_configured(&self) -> bool {
+        self.config.llm.is_enabled()
+    }
+
+    /// Returns whether `profile` resolves to a concrete LLM endpoint.
+    ///
+    /// A profile-only override (for example only `[llm.profiles.scout]` set) leaves the other
+    /// profiles without an endpoint even though the configuration is enabled overall, so the
+    /// session gate checks the resolved profile instead of the global flag.
+    pub fn llm_configured_for(&self, profile: PolicyProfile) -> bool {
+        self.config.llm.resolve(profile, None).is_some()
+    }
+
     /// Validates a `session/new` request and returns its resolved settings.
     pub fn resolve(
         &self,
@@ -245,6 +259,12 @@ impl ConnectionState {
         }
         let settings = SessionSettings::default();
         let resolved = self.resolve(&request, settings)?;
+        // Without an LLM endpoint no bee can run: refuse the session with `auth_required`
+        // (`-32000`) naming the terminal-auth setup instead of admitting a session that can
+        // only fail later inside the broker. Option validation above still runs first.
+        if !self.llm_configured_for(resolved.profile) {
+            return Err(AcpError::AuthRequired(auth_required_message()));
+        }
         let index = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
         let session_id = format!("acp-{index}");
         let mut sessions = self.sessions();
@@ -577,11 +597,17 @@ mod tests {
     use super::*;
 
     /// Returns the state plus the temp directory that keeps its runtime path valid.
+    ///
+    /// The configuration carries a (never contacted) LLM endpoint: the scripted runner
+    /// replaces the real one, but `session/new` still refuses to open a session for a profile
+    /// with no endpoint, exactly as a production connection would.
     fn state() -> (ConnectionState, TempDir) {
         let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let mut config = WorkbeeConfig::default();
+        config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
         (
-            ConnectionState::new(WorkbeeConfig::default(), BrokerLauncher::new(runtime)),
+            ConnectionState::new(config, BrokerLauncher::new(runtime)),
             tmp,
         )
     }
@@ -630,6 +656,38 @@ mod tests {
         assert!(matches!(
             state.open_session(request()),
             Err(AcpError::Closed)
+        ));
+    }
+
+    #[test]
+    fn session_new_without_an_llm_endpoint_is_auth_required() {
+        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let unconfigured = ConnectionState::new(
+            WorkbeeConfig::default(),
+            BrokerLauncher::new(runtime.clone()),
+        );
+        assert!(!unconfigured.llm_configured());
+        let err = unconfigured
+            .open_session(request())
+            .expect_err("no endpoint anywhere must refuse the session");
+        assert!(
+            matches!(err, AcpError::AuthRequired(ref message) if message.contains("workbee init")),
+            "expected AuthRequired naming the setup, got {err:?}"
+        );
+
+        // An endpoint for another profile only does not unlock this session's profile.
+        let mut scout_only = WorkbeeConfig::default();
+        scout_only.llm.profiles.scout = Some(workbee_core::LlmEndpointOverride {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            ..workbee_core::LlmEndpointOverride::default()
+        });
+        let scout_only = ConnectionState::new(scout_only, BrokerLauncher::new(runtime));
+        assert!(scout_only.llm_configured());
+        assert!(!scout_only.llm_configured_for(PolicyProfile::Editor));
+        assert!(matches!(
+            scout_only.open_session(request()),
+            Err(AcpError::AuthRequired(_))
         ));
     }
 
@@ -814,11 +872,9 @@ mod tests {
             ..workbee_core::AcpConfig::default()
         })
         .expect("defaults");
-        let state = ConnectionState::with_defaults(
-            WorkbeeConfig::default(),
-            BrokerLauncher::new(runtime),
-            defaults,
-        );
+        let mut config = WorkbeeConfig::default();
+        config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
+        let state = ConnectionState::with_defaults(config, BrokerLauncher::new(runtime), defaults);
         let (session, resolved) = state.open_session(request()).expect("open");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
 
@@ -890,6 +946,7 @@ mod tests {
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
         config.permissions.allow_non_git_editor = false;
+        config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
         let state = ConnectionState::new(config, BrokerLauncher::new(runtime));
 
         let plain = tmp.path().join("plain");

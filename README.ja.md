@@ -6,7 +6,7 @@
 [![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#ライセンス)
 
-WorkBee は、高並列なサブエージェント群（swarm）向けに設計された、単一バイナリの軽量な Rust 製 ACP エージェント兼 Orchestrator MCP サーバーです。フェイルクローズな OS サンドボックス内で高速モデルを実行し、決定的なコンテキスト統制、ホスト資源制限、システムディスクへの不要な書き込み防止を実現します。
+WorkBee はメインエージェント（ACP/MCP オーケストレーター）の配下で動く並列ワーカー層であり、単独で対話するチャットエージェントではありません。高並列なサブエージェント群（swarm）向けに設計された、単一バイナリの軽量な Rust 製 ACP エージェント兼 Orchestrator MCP サーバーです。フェイルクローズな OS サンドボックス内で高速モデルを実行し、決定的なコンテキスト統制、ホスト資源制限、システムディスクへの不要な書き込み防止を実現します。
 
 ## 主な特徴
 

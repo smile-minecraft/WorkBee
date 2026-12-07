@@ -6,7 +6,7 @@ English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [�
 [![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-WorkBee is a lightweight, single-binary Rust ACP agent and Orchestrator MCP server built for high-concurrency subagent swarms. It executes fast models inside fail-closed OS sandboxes with deterministic context governance, host resource limits, and zero system-disk buildup.
+WorkBee is the parallel worker-bee execution layer that runs under a main agent (an ACP/MCP orchestrator), not an interactive chat agent of its own: a lightweight, single-binary Rust ACP agent and Orchestrator MCP server built for high-concurrency subagent swarms. It executes fast models inside fail-closed OS sandboxes with deterministic context governance, host resource limits, and zero system-disk buildup.
 
 ## Features
 
@@ -42,7 +42,7 @@ workbee doctor
 workbee run "Summarise this repository"
 ```
 
-`workbee init` writes `~/.config/workbee/config.toml` (or the path in `WORKBEE_CONFIG`), including the `[llm]` endpoint bees talk to, and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`). On a terminal it asks for the endpoint when the `--llm-*` flags are omitted; `-y` never prompts. The API key itself is never written: `[llm]` names the environment variable, a `0600` file (`api_key_file`) or a command (`api_key_command`) that holds it. Pinning `--data-dir` to an external drive is recommended; on macOS, any `/Volumes/...` path is verified as a real mountpoint before anything is written, so an unmounted drive fails closed instead of writing to the system disk.
+`workbee init` writes `~/.config/workbee/config.toml` (or the path in `WORKBEE_CONFIG`), including the `[llm]` endpoint bees talk to, and prepares the data directory (`~/.workbee` by default, or `WORKBEE_DATA_DIR` / `--data-dir`). On a terminal it asks for the endpoint when the `--llm-*` flags are omitted; without a terminal it fails instead of writing an endpoint-less config, and `-y` never prompts (writes the configuration as given). The API key itself is never written: `[llm]` names the environment variable, a `0600` file (`api_key_file`) or a command (`api_key_command`) that holds it. Pinning `--data-dir` to an external drive is recommended; on macOS, any `/Volumes/...` path is verified as a real mountpoint before anything is written, so an unmounted drive fails closed instead of writing to the system disk.
 
 `workbee doctor` probes the sandbox backend, `git`, `rg`, the executable, `config.toml`, `data_dir`, the LLM endpoint (key found, reachable, model listed; `--offline` skips the network) and the running broker (version and whether it loaded the same configuration). It exits non-zero on blocking failures, and `--json` makes it script-friendly.
 
