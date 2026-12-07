@@ -57,6 +57,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: workbee_core::Tags::new(),
+            batch_id: None,
         }
     }
 

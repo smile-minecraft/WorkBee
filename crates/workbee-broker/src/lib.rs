@@ -8,6 +8,7 @@ pub mod agent;
 pub mod broker;
 pub mod cache;
 pub mod client;
+pub mod cost;
 pub mod error;
 pub mod llm;
 pub mod protocol;

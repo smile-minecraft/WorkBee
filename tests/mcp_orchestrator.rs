@@ -506,6 +506,7 @@ async fn tools_list_exposes_exactly_the_four_orchestrator_tools() {
         "maxContextTokens",
         "branchName",
         "tags",
+        "batchId",
     ]
     .into_iter()
     .collect();
@@ -905,7 +906,10 @@ async fn ceiling_violations_reject_the_whole_batch_without_orphan_sessions() {
     let message = harness
         .call_err("bee_cancel", json!({ "sessionIds": [] }))
         .await;
-    assert!(message.contains("at least one session id"), "{message}");
+    assert!(
+        message.contains("at least one sessionId or batchId"),
+        "{message}"
+    );
 
     // Every rejection happened before the broker admitted anything.
     let info = harness.broker_info().await;

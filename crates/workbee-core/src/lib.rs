@@ -69,8 +69,8 @@ pub use tags::{
 };
 pub use telemetry::{
     CacheMetrics, CodeModeMetrics, GuardrailMetrics, RunTelemetry, TelemetryAppendResult,
-    TelemetryWriter, TokenMetrics, generate_run_id, generate_session_id, is_valid_blake3_hash,
-    is_valid_run_id,
+    TelemetryWriter, TokenMetrics, generate_batch_id, generate_run_id, generate_session_id,
+    is_valid_blake3_hash, is_valid_run_id, validate_batch_id,
 };
 pub use transcript::{TranscriptEntry, TranscriptWriter, should_persist_transcript};
 

@@ -142,6 +142,10 @@ pub struct BeeSpawnTaskInput {
     /// omitted; a conflicting first-class value always wins.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
+    /// Optional batch id grouping related tasks. Omit it and the broker generates one,
+    /// returning it per spawned session so the whole batch can be braked with `bee_cancel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
 }
 
 /// Non-blocking admission receipt returned per task by `bee_spawn`.
@@ -159,6 +163,9 @@ pub struct BeeSpawnItem {
     /// Echoed opaque orchestration tags, when provided.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
+    /// Batch the session was admitted under (generated when the task omitted one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// Isolated worktree path when created for an `editor` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<PathBuf>,
@@ -222,7 +229,11 @@ pub struct BeeStatusInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeeCancelInput {
     /// Session identifiers to cancel immediately.
+    #[serde(default)]
     pub session_ids: Vec<String>,
+    /// Batch identifiers whose live sessions are all cancelled (whole-batch braking).
+    #[serde(default)]
+    pub batch_ids: Vec<String>,
     /// When `true`, synchronously remove the corresponding git worktrees.
     #[serde(default)]
     pub cleanup_worktrees: bool,

@@ -245,6 +245,7 @@ impl ResolvedSession {
             timeout_secs: Some(self.timeout_secs),
             max_context_tokens: Some(self.max_context_tokens),
             branch_name: self.branch_name.clone(),
+            batch_id: None,
             caller: None,
             system_prompt_append: self.system_prompt_append.clone(),
             additional_directories: self.additional_directories.clone(),

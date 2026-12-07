@@ -99,6 +99,25 @@ pub struct LimitsConfig {
     /// average per finished session; running sessions are never stopped, so the first wave of a day
     /// can overshoot by what it spends.
     pub daily_token_budget: Option<u64>,
+    /// Optional USD ceiling for one session. Per-turn cost is accounted in real time; when the
+    /// session crosses the ceiling it wraps up like a wall-clock timeout and is cancelled after a
+    /// grace period. `None` is unlimited.
+    pub session_usd_budget: Option<f64>,
+    /// Optional USD ceiling for one batch (every session spawned under the same batch id).
+    pub batch_usd_budget: Option<f64>,
+    /// Optional USD ceiling for the UTC day; admission also refuses new sessions once the day's
+    /// live total crosses it. `None` is unlimited.
+    pub daily_usd_budget: Option<f64>,
+    /// Ceiling of one AIMD endpoint bucket's concurrency window; `0` follows
+    /// `max_io_concurrency`. The window starts at [`Self::aimd_initial_concurrency`] and is
+    /// halved on rate limits, never below one.
+    pub aimd_max_concurrency: usize,
+    /// Window a bucket starts with; `0` starts at the bucket ceiling.
+    pub aimd_initial_concurrency: usize,
+    /// Cooldown after a rate-limit response without `Retry-After`.
+    pub aimd_cooldown_ms: u64,
+    /// Maximum random spread added to a bucket cooldown.
+    pub aimd_jitter_ms: u64,
 }
 
 impl Default for LimitsConfig {
@@ -115,6 +134,13 @@ impl Default for LimitsConfig {
             timeout_wrapup_reserve_secs: 30,
             max_context_tokens: 128_000,
             daily_token_budget: None,
+            session_usd_budget: None,
+            batch_usd_budget: None,
+            daily_usd_budget: None,
+            aimd_max_concurrency: 0,
+            aimd_initial_concurrency: 0,
+            aimd_cooldown_ms: 2_000,
+            aimd_jitter_ms: 250,
         }
     }
 }
@@ -853,6 +879,17 @@ impl WorkbeeConfig {
                 "[limits].daily_token_budget must be greater than 0 (omit it for no limit)"
                     .to_string(),
             ));
+        }
+        for (name, cap) in [
+            ("session_usd_budget", self.limits.session_usd_budget),
+            ("batch_usd_budget", self.limits.batch_usd_budget),
+            ("daily_usd_budget", self.limits.daily_usd_budget),
+        ] {
+            if cap.is_some_and(|cap| !cap.is_finite() || cap <= 0.0) {
+                return Err(CoreError::Config(format!(
+                    "[limits].{name} must be a finite number greater than 0 (omit it for no limit)"
+                )));
+            }
         }
         if self.permissions.max_consecutive_policy_denies == 0 {
             return Err(CoreError::Config(
