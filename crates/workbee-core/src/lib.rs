@@ -11,6 +11,7 @@ pub mod error;
 pub mod guard;
 pub mod llm_config;
 pub mod mcp_config;
+pub mod platform;
 pub mod policy;
 pub mod prompt;
 pub mod spill;
@@ -44,6 +45,7 @@ pub use mcp_config::{
     DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MCP_BASE_ENV, McpConfig,
     McpServerConfig,
 };
+pub use platform::{WslKind, classify_wsl, windows_drive_mount};
 pub use policy::{
     McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, SensitivePathPolicy,
     describe_presets, escape_glob_literal, is_sensitive_path, resolve_and_validate_path,

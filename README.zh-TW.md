@@ -165,6 +165,24 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `crates/workbee-mcp`：輕量 Orchestrator MCP 伺服器（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）。
 - `crates/workbee-cli`：單一執行檔入口（`workbee`、`workbee mcp`、`workbee --broker`、`workbee status`、`workbee run`、`workbee ps`、`workbee broker`、`workbee config`、`workbee init`、`workbee doctor`、`workbee gc`）。套件名稱為 `workbee`，讓 `cargo-dist` 能打包出名為 `workbee` 的執行檔，目錄則保留 `-cli` 後綴。
 
+### 在 Windows 上：使用 WSL2
+
+原生 Windows **尚未支援**：fail-closed 沙箱只有 macOS Seatbelt 與 Linux Landlock，沒有原生 Windows 建置。在 Windows 上，請在 **WSL2 內**安裝與執行 WorkBee（使用 Linux 預編譯執行檔，或在 WSL 檔案系統 checkout 後執行 `cargo install --path crates/workbee-cli`）。
+
+```powershell
+# 在 PowerShell 中以系統管理員身分執行一次：安裝 WSL2 並設為預設版本
+wsl --install
+wsl --set-default-version 2
+```
+
+`workbee doctor` 會先驗證平台：WSL1 是阻擋性失敗（沒有 namespaces，Landlock 無法運作）；請在 PowerShell 執行 `wsl --set-version <distro> 2` 升級。WSL2 通過檢查。
+
+WSL2 內的限制：
+
+- 工蜂只能透過 Linux 沙箱執行 presets，無法在 WSL2 內呼叫 Windows 執行檔（`.exe`）。
+- 資料目錄與 repo 請放在 WSL 原生檔案系統（例如 `~/` 下）。位於 `/mnt/<drive>/` 的 git worktree 與檔案 I/O 需跨 9P 橋接，非常緩慢；`workbee doctor` 會在偵測到資料目錄或目前 repo 位於該處時提出警告。
+- 原生 Windows 支援列入後續版本；在那之前，WSL2 是 Windows 上的正式支援路徑。
+
 ## 開發測試
 
 ```sh

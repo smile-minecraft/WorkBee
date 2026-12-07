@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::BrokerError;
 use crate::protocol::PoolStatus;
@@ -373,6 +374,20 @@ impl Scheduler {
         })
     }
 
+    /// Acquires one I/O permit, or returns `None` when `cancel` fires while waiting.
+    ///
+    /// A caller that can be cancelled (a stalled session's wrap-up request, a session
+    /// cancelled by the client) must never stay queued for a slot it no longer needs.
+    pub async fn acquire_io_or_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<IoPermit>, BrokerError> {
+        tokio::select! {
+            _ = cancel.cancelled() => Ok(None),
+            permit = self.acquire_io() => permit.map(Some),
+        }
+    }
+
     /// Acquires one exec permit, pausing while the RAM gate withholds permits.
     pub async fn acquire_exec(&self) -> Result<ExecPermit, BrokerError> {
         let started = Instant::now();
@@ -544,6 +559,39 @@ mod tests {
         }
 
         assert_eq!(peak.load(Ordering::SeqCst), 3, "io limit must be enforced");
+        assert_eq!(scheduler.io_status().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn io_acquisition_gives_up_when_the_caller_is_cancelled() {
+        let gate = Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2));
+        let scheduler = Arc::new(Scheduler::new(1, 1, gate));
+        let held = scheduler.acquire_io().await.expect("only permit");
+
+        let cancel = CancellationToken::new();
+        let waiting = {
+            let scheduler = Arc::clone(&scheduler);
+            let cancel = cancel.clone();
+            tokio::spawn(async move { scheduler.acquire_io_or_cancel(&cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            scheduler.io_status().in_use,
+            1,
+            "the waiter must still be queued behind the held permit"
+        );
+
+        cancel.cancel();
+        let acquired = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("cancellation must release the wait")
+            .expect("join")
+            .expect("scheduler stays open");
+        assert!(
+            acquired.is_none(),
+            "no permit may be handed to a cancelled waiter"
+        );
+        drop(held);
         assert_eq!(scheduler.io_status().in_use, 0);
     }
 

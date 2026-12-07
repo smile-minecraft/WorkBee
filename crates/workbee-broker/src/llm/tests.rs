@@ -798,6 +798,86 @@ async fn client_errors_fail_fast_and_retries_are_bounded() {
 }
 
 #[tokio::test]
+async fn retry_waits_release_the_io_slot_and_each_attempt_takes_a_fresh_one() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, captured) = scripted_server(vec![status_only(500, ""), sse(&body)]).await;
+    let io = RecordingIo::default();
+    let mut client = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 1);
+    client.io = Arc::new(io.clone());
+
+    let completion = client
+        .stream_chat(&user("hi"), &[], &CancellationToken::new())
+        .await
+        .expect("the retry succeeds");
+    assert_eq!(completion.content, "ok");
+    assert_eq!(captured.lock().expect("captured").len(), 2);
+
+    assert_eq!(
+        io.0.acquisitions.load(Ordering::SeqCst),
+        2,
+        "one slot per HTTP attempt"
+    );
+    assert_eq!(
+        io.0.peak.load(Ordering::SeqCst),
+        1,
+        "attempts never overlap"
+    );
+    assert_eq!(
+        *io.0.outcomes.lock().expect("outcomes"),
+        vec![
+            (AttemptOutcome::Retryable { status: Some(500) }, 0),
+            (AttemptOutcome::Success, 1),
+        ],
+        "a retry is recorded after its slot is released; a success while it streams"
+    );
+}
+
+/// [`AttemptIo`] that tracks live slots and what each recorded outcome observed.
+#[derive(Debug, Clone, Default)]
+struct RecordingIo(Arc<RecordingIoState>);
+
+#[derive(Debug, Default)]
+struct RecordingIoState {
+    live: AtomicUsize,
+    peak: AtomicUsize,
+    acquisitions: AtomicUsize,
+    outcomes: Mutex<Vec<(AttemptOutcome, usize)>>,
+}
+
+#[derive(Debug)]
+struct LiveSlot(Arc<RecordingIoState>);
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl AttemptIo for RecordingIo {
+    fn acquire<'a>(&'a self, _cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            state.acquisitions.fetch_add(1, Ordering::SeqCst);
+            let live = state.live.fetch_add(1, Ordering::SeqCst) + 1;
+            state.peak.fetch_max(live, Ordering::SeqCst);
+            Ok(AttemptSlot::new(LiveSlot(state)))
+        })
+    }
+
+    fn record(&self, outcome: AttemptOutcome) {
+        let live = self.0.live.load(Ordering::SeqCst);
+        self.0
+            .outcomes
+            .lock()
+            .expect("outcomes")
+            .push((outcome, live));
+    }
+}
+
+#[tokio::test]
 async fn a_silent_endpoint_hits_the_idle_timeout() {
     let (base, _captured) = scripted_server(vec!["HANG".to_string()]).await;
     let started = Instant::now();
@@ -1237,6 +1317,7 @@ async fn llm_clients_sharing_one_pooled_client_reuse_the_tcp_connection() {
             LlmClientConfig::new(&base, "mock").with_stream_idle_timeout(Duration::from_secs(1)),
             Arc::new(StaticKey(Some("k"))),
             http,
+            Arc::new(UnboundedAttemptIo),
         )
         .expect("client")
     };

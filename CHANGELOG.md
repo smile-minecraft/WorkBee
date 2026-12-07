@@ -5,6 +5,7 @@
 ### Added
 
 - **Editor worktrees pre-warm JS/Python dependencies.** New editor worktrees clone `node_modules` and `.venv` trees (checkout root plus subdirectories up to 3 levels deep, at most 32 trees) from the source checkout as independent copy-on-write copies (`cp -c` on macOS APFS, `cp --reflink=always` on Linux), never shared symlinks, so sandboxed tests run without network access. `[worktree] prewarm_deps` (default `true`) and `dep_prewarm_fallback = "skip" | "copy"` (default `"skip"`) control this; skipped trees are recorded in the hand-off, and lockfiles changed since creation are flagged `dependencies need reinstalling`. `workbee gc` and `worktrees drop` reclaim the clones with their worktrees.
+- **WSL2 support on Windows, guarded by doctor and CI.** Native Windows builds are not published yet; Windows users run WorkBee inside WSL2. `workbee doctor` now starts with a `platform` check: WSL1 is a blocking failure with `wsl --set-version <distro> 2` upgrade guidance (no namespaces, so Landlock cannot run), WSL2 passes, and a data directory or working directory under `/mnt/<drive>/` warns about slow 9P file I/O. CI gains a `windows-check` job that runs `cargo check` for the platform-independent crates (`workbee-core`, `workbee-codemode`) on `windows-latest` so new Unix-only assumptions fail review instead of landing silently.
 
 ### Changed
 
@@ -12,6 +13,7 @@
 
 ### Fixed
 
+- **Retry backoff no longer holds an I/O slot.** The broker takes its I/O permit per HTTP attempt and releases it before any retry wait, so a bee sleeping on `Retry-After` (or a 5xx backoff) no longer blocks the rest of the swarm from `max_io_concurrency`; the permit of a successful attempt is still held while its response streams. The stall wrap-up request now goes through the same pool instead of bypassing it, its wait is bounded by the wrap-up timeout and cancelled with the session, and the compaction hand-off request follows the same per-attempt rule.
 - **Unlimited step ceilings no longer read as zero.** A bee with `max_steps = 0` showed `3/0` in `workbee status`, `workbee ps`, the HTML page and `workbee inspect`; it now shows `3/∞` (and `3/∞ (unlimited)` in the TUI details). The wire format is unchanged: `maxSteps` is still `0` for unlimited.
 
 ## 0.2.0 - 2026-12-07

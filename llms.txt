@@ -43,6 +43,7 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 - [WorkBee v0.1.6 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.6): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
 - [Homebrew Tap](https://github.com/smile-minecraft/homebrew-tap): Manually maintained Homebrew tap serving `brew install smile-minecraft/tap/workbee`.
 
+- Windows: Native Windows is not supported yet (sandbox = macOS Seatbelt / Linux Landlock). Run WorkBee inside WSL2; `workbee doctor` blocks WSL1 with upgrade guidance, passes WSL2, and warns when the data directory or repository sits under `/mnt/<drive>/`. Bees cannot launch Windows executables from inside WSL2.
 ## Optional
 
 - [CLI Entrypoint](https://github.com/smile-minecraft/WorkBee/blob/main/crates/workbee-cli/src/main.rs): `clap` command definitions for `workbee`, `mcp`, `--broker`, and every operator command (`status`, `ps`, `run`, `broker`, `config`, `init`, `doctor`, `gc`, …).
