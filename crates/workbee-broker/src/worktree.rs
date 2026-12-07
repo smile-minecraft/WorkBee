@@ -22,11 +22,490 @@ use workbee_core::{GcReport, StorageLayout};
 
 use crate::error::BrokerError;
 
+pub mod delivery;
+
 /// Subdirectory of `data_dir` holding shared build caches.
 pub const BUILD_CACHE_DIR_NAME: &str = "build-caches";
 
 /// Prefix required for every session worktree directory name.
 pub const SESSION_DIR_PREFIX: &str = "sess_";
+
+/// Maximum depth below the checkout root scanned for dependency trees during pre-warming.
+pub const DEP_PREWARM_MAX_DEPTH: usize = 3;
+
+/// Maximum number of dependency trees cloned into one worktree during pre-warming.
+pub const DEP_PREWARM_MAX_TREES: usize = 32;
+
+/// Relative paths of dependency trees pre-warmed at the checkout root.
+pub const DEP_PREWARM_ROOT_TREES: [&str; 2] = ["node_modules", ".venv"];
+
+/// Directory names that are never descended into while scanning for dependency trees.
+const DEP_PREWARM_SKIP_DIRS: [&str; 6] =
+    [".git", "target", "node_modules", ".venv", ".next", "dist"];
+
+/// Lockfile names whose modification marks pre-warmed dependencies as stale.
+pub const DEP_LOCKFILE_NAMES: [&str; 9] = [
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
+    "uv.lock",
+    "poetry.lock",
+    "requirements.txt",
+    "requirements-dev.txt",
+];
+
+/// Outcome of cloning one dependency tree into a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepPrewarmOutcome {
+    /// The tree was cloned copy-on-write from the source checkout.
+    Cloned,
+    /// The tree was copied byte for byte because `dep_prewarm_fallback = "copy"`.
+    Copied,
+    /// The tree was skipped because copy-on-write cloning is unavailable and the fallback is
+    /// `skip`; `reason` says why cloning was unavailable.
+    Skipped { reason: String },
+    /// Cloning failed; the partial tree was removed and `reason` says why.
+    Failed { reason: String },
+}
+
+/// One dependency tree considered for pre-warming, relative to the checkout root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepPrewarmEntry {
+    /// Path relative to the checkout root, e.g. `packages/web/node_modules` or `.venv`.
+    pub rel_path: PathBuf,
+    /// What happened to this tree.
+    pub outcome: DepPrewarmOutcome,
+}
+
+/// Result of pre-warming one worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepPrewarmReport {
+    /// Every candidate tree and its outcome, sorted by relative path.
+    pub entries: Vec<DepPrewarmEntry>,
+}
+
+impl DepPrewarmReport {
+    /// `true` when no tree could be cloned or copied (every candidate was skipped or failed).
+    pub fn all_unavailable(&self) -> bool {
+        !self.entries.is_empty()
+            && self.entries.iter().all(|entry| {
+                matches!(
+                    entry.outcome,
+                    DepPrewarmOutcome::Skipped { .. } | DepPrewarmOutcome::Failed { .. }
+                )
+            })
+    }
+
+    /// One-line notice naming every tree the session cannot rely on, for hand-off reports.
+    pub fn unavailable_notice(&self) -> Option<String> {
+        let missing: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.outcome,
+                    DepPrewarmOutcome::Skipped { .. } | DepPrewarmOutcome::Failed { .. }
+                )
+            })
+            .map(|entry| entry.rel_path.to_string_lossy().into_owned())
+            .collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "dependencies for {} were not pre-warmed (no copy-on-write clone available); run the package manager install step outside the sandbox before running tests",
+                missing.join(", ")
+            )
+        })
+    }
+}
+
+/// Lockfile state recorded at worktree creation, used to flag stale dependencies at hand-off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepLockfileSnapshot {
+    /// Lockfiles present at creation: relative path to `(len, modified nanos since epoch)`.
+    pub present: BTreeMap<PathBuf, (u64, i128)>,
+}
+
+impl DepLockfileSnapshot {
+    /// Captures the current state of the well-known lockfiles under `root`.
+    pub fn capture(root: &Path) -> Self {
+        let mut present = BTreeMap::new();
+        for rel in find_lockfiles(root) {
+            if let Ok(metadata) = std::fs::metadata(root.join(&rel))
+                && metadata.is_file()
+            {
+                present.insert(rel, (metadata.len(), modified_nanos(&metadata)));
+            }
+        }
+        Self { present }
+    }
+
+    /// Relative paths of lockfiles added, removed, or resized/modified since this snapshot.
+    pub fn changed_since(&self, root: &Path) -> Vec<PathBuf> {
+        let now = Self::capture(root);
+        let mut changed: Vec<PathBuf> = self
+            .present
+            .keys()
+            .chain(now.present.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|rel| self.present.get(*rel) != now.present.get(*rel))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed
+    }
+
+    /// Hand-off note for lockfiles changed since this snapshot, or `None` when unchanged.
+    pub fn stale_notice(&self, root: &Path) -> Option<String> {
+        let changed = self.changed_since(root);
+        (!changed.is_empty()).then(|| {
+            format!(
+                "dependencies need reinstalling: lockfiles changed since the worktree was created ({})",
+                changed.iter().map(|rel| rel.to_string_lossy()).collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
+}
+
+fn modified_nanos(metadata: &std::fs::Metadata) -> i128 {
+    match metadata.modified() {
+        Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(dur) => dur.as_nanos() as i128,
+            Err(err) => -(err.duration().as_nanos() as i128),
+        },
+        Err(_) => 0,
+    }
+}
+
+fn is_lockfile_name(name: &str) -> bool {
+    DEP_LOCKFILE_NAMES.contains(&name)
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
+}
+
+fn find_lockfiles(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if depth < DEP_PREWARM_MAX_DEPTH && !DEP_PREWARM_SKIP_DIRS.contains(&name.as_str())
+                {
+                    stack.push((path, depth + 1));
+                }
+            } else if file_type.is_file()
+                && is_lockfile_name(&name)
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                found.push(rel.to_path_buf());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+}
+
+/// Finds dependency trees under `repo_root` worth pre-warming into a new worktree.
+///
+/// The checkout root plus subdirectories up to [`DEP_PREWARM_MAX_DEPTH`] are scanned; candidate
+/// names are `node_modules` and `.venv`. Symlinked trees are never candidates: a shared symlink
+/// would let work inside one worktree mutate the source checkout and sibling worktrees.
+pub fn find_dep_trees(repo_root: &Path) -> Vec<PathBuf> {
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    for name in DEP_PREWARM_ROOT_TREES {
+        let candidate = repo_root.join(name);
+        if is_real_dir(&candidate) {
+            found.insert(PathBuf::from(name));
+        }
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(repo_root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= DEP_PREWARM_MAX_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if DEP_PREWARM_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() || file_type.is_symlink() {
+                continue;
+            }
+            let sub = entry.path();
+            for tree in DEP_PREWARM_ROOT_TREES {
+                let candidate = sub.join(tree);
+                if is_real_dir(&candidate)
+                    && let Ok(rel) = candidate.strip_prefix(repo_root)
+                {
+                    found.insert(rel.to_path_buf());
+                }
+            }
+            stack.push((sub, depth + 1));
+        }
+    }
+    let mut trees: Vec<PathBuf> = found.into_iter().collect();
+    trees.truncate(DEP_PREWARM_MAX_TREES);
+    trees
+}
+
+/// Clone strategy reported for one tree: copy-on-write clone or unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CowClone {
+    Cloned,
+    Unavailable(String),
+}
+
+fn cow_clone_tree(src: &Path, dst: &Path) -> CowClone {
+    #[cfg(target_os = "macos")]
+    let cloned = Command::new("cp")
+        .args(["-c", "-R", "-P"])
+        .arg(src)
+        .arg(dst)
+        .status();
+    #[cfg(target_os = "linux")]
+    let cloned = Command::new("cp")
+        .args(["--reflink=always", "-R", "-P", "-a"])
+        .arg(src)
+        .arg(dst)
+        .status();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let cloned: Result<std::process::ExitStatus, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+    match cloned {
+        Ok(status) if status.success() => CowClone::Cloned,
+        Ok(status) => CowClone::Unavailable(format!("cp exited with {status}")),
+        Err(err) => CowClone::Unavailable(format!("could not run cp: {err}")),
+    }
+}
+
+fn plain_copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let status = Command::new("cp")
+        .args(["-R", "-P", "-a"])
+        .arg(src)
+        .arg(dst)
+        .status()
+        .map_err(|err| format!("could not run cp: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cp exited with {status}"))
+    }
+}
+
+/// Overridable clone seam for tests: `None` forces every tree through the configured fallback,
+/// as if copy-on-write cloning were unavailable on this filesystem pair.
+fn clone_dep_tree_with(
+    src: &Path,
+    dst: &Path,
+    fallback: workbee_core::DepPrewarmFallback,
+    force_unavailable: bool,
+) -> DepPrewarmOutcome {
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cloned = if force_unavailable {
+        CowClone::Unavailable("forced unavailable (test seam)".to_string())
+    } else {
+        cow_clone_tree(src, dst)
+    };
+    match cloned {
+        CowClone::Cloned => DepPrewarmOutcome::Cloned,
+        CowClone::Unavailable(reason) => {
+            let _ = std::fs::remove_dir_all(dst);
+            match fallback {
+                workbee_core::DepPrewarmFallback::Skip => DepPrewarmOutcome::Skipped { reason },
+                workbee_core::DepPrewarmFallback::Copy => match plain_copy_tree(src, dst) {
+                    Ok(()) => DepPrewarmOutcome::Copied,
+                    Err(reason) => {
+                        let _ = std::fs::remove_dir_all(dst);
+                        DepPrewarmOutcome::Failed { reason }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Pre-warms dependency trees from `repo_root` (the source checkout) into `worktree_path`.
+///
+/// Trees are independent copies, never symlinks: edits inside the worktree cannot leak back into
+/// the source checkout or sibling worktrees. Failures are reported per tree instead of failing
+/// worktree creation, because a checkout without installed dependencies must stay usable.
+pub fn prewarm_dep_trees(
+    repo_root: &Path,
+    worktree_path: &Path,
+    fallback: workbee_core::DepPrewarmFallback,
+) -> DepPrewarmReport {
+    prewarm_dep_trees_with(repo_root, worktree_path, fallback, false)
+}
+
+fn prewarm_dep_trees_with(
+    repo_root: &Path,
+    worktree_path: &Path,
+    fallback: workbee_core::DepPrewarmFallback,
+    force_unavailable: bool,
+) -> DepPrewarmReport {
+    let mut report = DepPrewarmReport::default();
+    for rel in find_dep_trees(repo_root) {
+        let src = repo_root.join(&rel);
+        if !is_real_dir(&src) {
+            continue;
+        }
+        let dst = worktree_path.join(&rel);
+        if is_real_dir(&dst) {
+            continue;
+        }
+        let outcome = clone_dep_tree_with(&src, &dst, fallback, force_unavailable);
+        report.entries.push(DepPrewarmEntry {
+            rel_path: rel,
+            outcome,
+        });
+    }
+    report.entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    report
+}
+
+/// Returns the path of the pre-warm sidecar recorded alongside `worktree_path`.
+pub fn dep_prewarm_marker(worktree_path: &Path) -> PathBuf {
+    let mut name = worktree_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".dep-prewarm.json");
+    worktree_path.with_file_name(name)
+}
+
+/// Pre-warm state read back from `<sessionId>.dep-prewarm.json` at hand-off time.
+///
+/// The sidecar is written when the worktree is created ([`WorktreeManager::record_prewarm`]) and
+/// is the only record of what was pre-warmed and which lockfiles existed, so it is read before
+/// the worktree is removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepPrewarmMarker {
+    /// Per-tree pre-warm outcomes recorded at creation.
+    pub report: DepPrewarmReport,
+    /// Lockfile state recorded at creation.
+    pub snapshot: DepLockfileSnapshot,
+}
+
+impl DepPrewarmMarker {
+    /// Reads the sidecar recorded for the worktree at `worktree_path`.
+    ///
+    /// Returns `None` when no sidecar exists or it cannot be parsed; unknown or missing fields
+    /// are tolerated so a sidecar written by an older build still yields its trees.
+    pub fn read(worktree_path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dep_prewarm_marker(worktree_path)).ok()?;
+        let payload: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+        let mut report = DepPrewarmReport::default();
+        for entry in payload
+            .get("trees")
+            .and_then(|trees| trees.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(rel_path) = entry.get("path").and_then(|path| path.as_str()) else {
+                continue;
+            };
+            let reason = entry
+                .get("reason")
+                .and_then(|reason| reason.as_str())
+                .map(str::to_string);
+            let outcome = match entry.get("outcome").and_then(|outcome| outcome.as_str()) {
+                Some("cloned") => DepPrewarmOutcome::Cloned,
+                Some("copied") => DepPrewarmOutcome::Copied,
+                Some("skipped") => DepPrewarmOutcome::Skipped {
+                    reason: reason.unwrap_or_default(),
+                },
+                Some("failed") => DepPrewarmOutcome::Failed {
+                    reason: reason.unwrap_or_default(),
+                },
+                _ => continue,
+            };
+            report.entries.push(DepPrewarmEntry {
+                rel_path: PathBuf::from(rel_path),
+                outcome,
+            });
+        }
+        report.entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut snapshot = DepLockfileSnapshot::default();
+        for entry in payload
+            .get("lockfiles")
+            .and_then(|lockfiles| lockfiles.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let (Some(rel_path), Some(len)) = (
+                entry.get("path").and_then(|path| path.as_str()),
+                entry.get("len").and_then(|len| len.as_u64()),
+            ) else {
+                continue;
+            };
+            let modified_nanos = entry
+                .get("modifiedNanos")
+                .and_then(|nanos| nanos.as_str())
+                .and_then(|nanos| nanos.parse::<i128>().ok())
+                .unwrap_or(0);
+            snapshot
+                .present
+                .insert(PathBuf::from(rel_path), (len, modified_nanos));
+        }
+
+        Some(Self { report, snapshot })
+    }
+
+    /// Hand-off notes for the session: trees that were not pre-warmed, then lockfiles that
+    /// changed since creation.
+    pub fn notes(&self, worktree_path: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(notice) = self.report.unavailable_notice() {
+            notes.push(notice);
+        }
+        if let Some(note) = self.snapshot.stale_notice(worktree_path) {
+            notes.push(note);
+        }
+        notes
+    }
+}
+
+/// Lockfiles whose content changed since worktree creation, for hand-off reporting.
+///
+/// Compares each recorded lockfile against the worktree copy; lockfiles present only in the
+/// worktree or only at creation count as changed.
+pub fn changed_lockfiles(snapshot: &DepLockfileSnapshot, worktree_path: &Path) -> Vec<PathBuf> {
+    snapshot.changed_since(worktree_path)
+}
+
+/// Hand-off note when lockfiles changed since worktree creation, or `None` when unchanged.
+pub fn lockfile_stale_notice(
+    snapshot: &DepLockfileSnapshot,
+    worktree_path: &Path,
+) -> Option<String> {
+    snapshot.stale_notice(worktree_path)
+}
 
 /// A worktree created and owned by the broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,25 +530,55 @@ pub struct WorktreeManager {
     worktrees_root: PathBuf,
     build_cache_root: PathBuf,
     share_build_caches: bool,
+    prewarm_deps: bool,
+    dep_prewarm_fallback: workbee_core::DepPrewarmFallback,
 }
 
 impl WorktreeManager {
     /// Builds a manager bound to `layout` and the `share_build_caches` setting.
     pub fn new(layout: &StorageLayout, share_build_caches: bool) -> Self {
+        Self::with_prewarm(
+            layout,
+            share_build_caches,
+            workbee_core::WorktreeConfig::default(),
+        )
+    }
+
+    /// Builds a manager with dependency pre-warming bound to `worktree` (`[worktree]`).
+    pub fn with_prewarm(
+        layout: &StorageLayout,
+        share_build_caches: bool,
+        worktree: workbee_core::WorktreeConfig,
+    ) -> Self {
         Self {
             worktrees_root: layout.worktrees_dir(),
             build_cache_root: layout.data_dir().join(BUILD_CACHE_DIR_NAME),
             share_build_caches,
+            prewarm_deps: worktree.prewarm_deps,
+            dep_prewarm_fallback: worktree.dep_prewarm_fallback,
         }
     }
 
     /// Builds a manager from explicit roots (useful for tests and alternate layouts).
     pub fn with_roots(worktrees_root: PathBuf, build_cache_root: PathBuf, share: bool) -> Self {
+        let config = workbee_core::WorktreeConfig::default();
         Self {
             worktrees_root,
             build_cache_root,
             share_build_caches: share,
+            prewarm_deps: config.prewarm_deps,
+            dep_prewarm_fallback: config.dep_prewarm_fallback,
         }
+    }
+
+    /// Returns `true` when dependency pre-warming is enabled for new worktrees.
+    pub fn prewarm_deps_enabled(&self) -> bool {
+        self.prewarm_deps
+    }
+
+    /// Returns the configured fallback used when copy-on-write cloning is unavailable.
+    pub fn dep_prewarm_fallback(&self) -> workbee_core::DepPrewarmFallback {
+        self.dep_prewarm_fallback
     }
 
     /// Returns `<data_dir>/worktrees`.
@@ -169,6 +678,11 @@ impl WorktreeManager {
             }
         }
 
+        if self.prewarm_deps {
+            let report = prewarm_dep_trees(&repo, &path, self.dep_prewarm_fallback);
+            self.record_prewarm(&path, &report);
+        }
+
         Ok(ManagedWorktree {
             session_id: session_id.to_string(),
             path,
@@ -179,6 +693,54 @@ impl WorktreeManager {
         })
     }
 
+    /// Records the pre-warm outcome report and the lockfile snapshot for the worktree at `path`
+    /// in the `<sessionId>.dep-prewarm.json` sidecar next to the worktree (best effort).
+    ///
+    /// The snapshot is taken from the worktree itself, so later lockfile edits inside the
+    /// session are detected against the installed state.
+    pub fn record_prewarm(&self, path: &Path, report: &DepPrewarmReport) {
+        let snapshot = DepLockfileSnapshot::capture(path);
+        let lockfiles: Vec<serde_json::Value> = snapshot
+            .present
+            .iter()
+            .map(|(rel, (len, modified_nanos))| {
+                serde_json::json!({
+                    "path": rel.to_string_lossy(),
+                    "len": len,
+                    "modifiedNanos": modified_nanos.to_string(),
+                })
+            })
+            .collect();
+        let trees: Vec<serde_json::Value> = report
+            .entries
+            .iter()
+            .map(|entry| {
+                let (outcome, reason) = match &entry.outcome {
+                    DepPrewarmOutcome::Cloned => ("cloned", None),
+                    DepPrewarmOutcome::Copied => ("copied", None),
+                    DepPrewarmOutcome::Skipped { reason } => ("skipped", Some(reason.clone())),
+                    DepPrewarmOutcome::Failed { reason } => ("failed", Some(reason.clone())),
+                };
+                serde_json::json!({
+                    "path": entry.rel_path.to_string_lossy(),
+                    "outcome": outcome,
+                    "reason": reason,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "trees": trees,
+            "lockfiles": lockfiles,
+        });
+        if let Ok(text) = serde_json::to_string(&payload) {
+            let _ = std::fs::write(dep_prewarm_marker(path), text);
+        }
+    }
+
+    /// Removes the pre-warm sidecar recorded for the worktree at `path` (best effort).
+    pub fn clear_prewarm_marker(&self, path: &Path) {
+        let _ = std::fs::remove_file(dep_prewarm_marker(path));
+    }
     /// Persists that the worktree at `path` must outlive its session (see
     /// [`workbee_core::worktree_keep_marker`]), so GC applies `kept_worktree_ttl_mins` even after a
     /// broker restart.
@@ -223,6 +785,9 @@ impl WorktreeManager {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(source) => Err(BrokerError::io(&marker, source)),
         }
+        .map(|()| {
+            self.clear_prewarm_marker(path);
+        })
     }
 
     /// Whether the worktree at `path` holds no session work: `HEAD` still equals `base_commit` and
@@ -994,6 +1559,201 @@ mod tests {
             completed_commit(tmp.path(), Some(&base)),
             None,
             "a non-git path never reports a completed commit"
+        );
+    }
+
+    fn seed_dep_trees(repo: &Path) {
+        std::fs::create_dir_all(repo.join("node_modules/foo")).expect("mkdir node_modules");
+        std::fs::write(
+            repo.join("node_modules/foo/index.js"),
+            "module.exports = 1;\n",
+        )
+        .expect("write module");
+        std::fs::create_dir_all(repo.join(".venv/lib")).expect("mkdir .venv");
+        std::fs::write(repo.join(".venv/pyvenv.cfg"), "home = /usr/local/bin\n")
+            .expect("write pyvenv.cfg");
+        std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\": 3}\n")
+            .expect("write lockfile");
+    }
+
+    #[test]
+    fn create_prewarms_independent_dep_copies() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        seed_dep_trees(&repo);
+
+        let (_manager, layout) = manager(tmp.path());
+        // The copy fallback keeps the trees present on filesystems without reflink support;
+        // this test proves independence of the copies, not the clone strategy.
+        let manager = WorktreeManager::with_prewarm(
+            &layout,
+            true,
+            workbee_core::WorktreeConfig {
+                dep_prewarm_fallback: workbee_core::DepPrewarmFallback::Copy,
+                ..workbee_core::WorktreeConfig::default()
+            },
+        );
+        let worktree = manager
+            .create(&repo, "sess_01JPREWARM", "workbee/prewarm")
+            .expect("create worktree");
+
+        assert!(worktree.path.join("node_modules").exists());
+        assert!(worktree.path.join(".venv/pyvenv.cfg").exists());
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("node_modules/foo/index.js"))
+                .expect("read module"),
+            "module.exports = 1;\n"
+        );
+
+        // The pre-warmed trees are independent copies, never shared symlinks.
+        for rel in ["node_modules", ".venv"] {
+            let metadata =
+                std::fs::symlink_metadata(worktree.path.join(rel)).expect("symlink metadata");
+            assert!(
+                !metadata.file_type().is_symlink(),
+                "{rel} must not be a symlink"
+            );
+        }
+
+        // Editing the worktree copy must not leak into the source checkout.
+        std::fs::write(worktree.path.join("node_modules/foo/index.js"), "edited\n")
+            .expect("edit module");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("node_modules/foo/index.js"))
+                .expect("read source module"),
+            "module.exports = 1;\n"
+        );
+
+        let marker = dep_prewarm_marker(&worktree.path);
+        assert!(marker.exists(), "pre-warm sidecar recorded");
+        let text = std::fs::read_to_string(&marker).expect("read sidecar");
+        assert!(text.contains("node_modules"), "sidecar lists trees: {text}");
+    }
+
+    #[test]
+    fn prewarm_fallback_skips_or_copies_when_clone_unavailable() {
+        let tmp = tempdir().expect("tmp");
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(src_root.join("node_modules")).expect("mkdir src modules");
+        std::fs::write(src_root.join("node_modules/index.js"), "x\n").expect("write module");
+        std::fs::create_dir_all(&dst_root).expect("mkdir dst");
+
+        let skipped = prewarm_dep_trees_with(
+            &src_root,
+            &dst_root,
+            workbee_core::DepPrewarmFallback::Skip,
+            true,
+        );
+        assert!(skipped.all_unavailable());
+        assert!(!dst_root.join("node_modules").exists());
+        let notice = skipped.unavailable_notice().expect("skip notice");
+        assert!(notice.contains("node_modules"), "{notice}");
+
+        let copied = prewarm_dep_trees_with(
+            &src_root,
+            &dst_root,
+            workbee_core::DepPrewarmFallback::Copy,
+            true,
+        );
+        assert_eq!(copied.entries.len(), 1);
+        assert!(matches!(
+            copied.entries[0].outcome,
+            DepPrewarmOutcome::Copied
+        ));
+        assert!(dst_root.join("node_modules/index.js").exists());
+        std::fs::write(dst_root.join("node_modules/index.js"), "edited\n").expect("edit copy");
+        assert_eq!(
+            std::fs::read_to_string(src_root.join("node_modules/index.js")).expect("read source"),
+            "x\n"
+        );
+    }
+
+    #[test]
+    fn lockfile_changes_are_flagged_for_reinstall() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        seed_dep_trees(&repo);
+        // package-lock.json is written after the initial commit, so the worktree receives it
+        // from the checkout's working tree state only if it is committed; add it explicitly
+        // through an extra commit so the snapshot sees it as a tracked file.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "package-lock.json"])
+            .status()
+            .expect("git add lockfile");
+        assert!(status.success(), "git add package-lock.json failed");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "--quiet", "-m", "lockfile"])
+            .status()
+            .expect("git commit lockfile");
+        assert!(status.success(), "git commit lockfile failed");
+
+        let (manager, _layout) = manager(tmp.path());
+        let worktree = manager
+            .create(&repo, "sess_01JLOCK", "workbee/lock")
+            .expect("create worktree");
+
+        let snapshot = DepLockfileSnapshot::capture(&worktree.path);
+        assert!(
+            snapshot
+                .present
+                .contains_key(&PathBuf::from("package-lock.json"))
+        );
+        assert_eq!(
+            changed_lockfiles(&snapshot, &worktree.path),
+            Vec::<PathBuf>::new()
+        );
+        assert!(lockfile_stale_notice(&snapshot, &worktree.path).is_none());
+
+        std::fs::write(
+            worktree.path.join("package-lock.json"),
+            "{\"lockfileVersion\": 3, \"name\": \"edited\"}\n",
+        )
+        .expect("edit lockfile");
+        let changed = changed_lockfiles(&snapshot, &worktree.path);
+        assert!(
+            changed.contains(&PathBuf::from("package-lock.json")),
+            "changed: {changed:?}"
+        );
+        let notice = lockfile_stale_notice(&snapshot, &worktree.path).expect("stale notice");
+        assert!(notice.contains("reinstall"), "{notice}");
+    }
+
+    #[test]
+    fn find_dep_trees_bounds_depth_and_skips_symlinks() {
+        let tmp = tempdir().expect("tmp");
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("packages/web/node_modules"))
+            .expect("mkdir nested modules");
+        std::fs::create_dir_all(root.join("a/b/c/d/node_modules")).expect("mkdir deep modules");
+        std::fs::create_dir_all(root.join("real/node_modules")).expect("mkdir real modules");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).expect("symlink");
+
+        let trees = find_dep_trees(&root);
+        assert!(
+            trees.contains(&PathBuf::from("packages/web/node_modules")),
+            "{trees:?}"
+        );
+        assert!(
+            trees.contains(&PathBuf::from("real/node_modules")),
+            "{trees:?}"
+        );
+        assert!(
+            !trees.iter().any(|rel| rel.starts_with("linked")),
+            "symlinked trees excluded: {trees:?}"
+        );
+        assert!(
+            !trees.iter().any(|rel| rel.components().count() > 3),
+            "depth bounded: {trees:?}"
         );
     }
 }

@@ -67,6 +67,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 workbee-acp.workspace = true
 workbee-broker.workspace = true
+workbee-codemode.workspace = true
 workbee-core.workspace = true
 workbee-mcp.workspace = true
 workbee-sandbox.workspace = true

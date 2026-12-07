@@ -813,6 +813,10 @@ pub struct SessionStatus {
     /// Pull request URL published by this session, when `tools.publishPr` succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// Hand-off notes about dependency pre-warming: trees that could not be pre-warmed and
+    /// lockfiles changed since the worktree was created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_notes: Vec<String>,
     /// Opaque orchestration tags echoed back from the spawn request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
@@ -1358,6 +1362,7 @@ mod tests {
             base_commit: None,
             completed_commit: None,
             pr_url: None,
+            dependency_notes: Vec::new(),
             tags: Tags::new(),
             summary: None,
             telemetry_summary: None,

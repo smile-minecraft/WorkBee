@@ -68,6 +68,8 @@ pub struct BrokerConfig {
     pub permissions: PermissionsConfig,
     /// Whether worktrees share one build cache.
     pub share_build_caches: bool,
+    /// Dependency pre-warming for new worktrees (`[worktree]`).
+    pub worktree: workbee_core::WorktreeConfig,
     /// Idle timeout after which the daemon exits; `None` keeps it alive forever.
     pub idle_timeout: Option<Duration>,
     /// RAM sampling cadence.
@@ -99,6 +101,7 @@ impl BrokerConfig {
             presets: PresetsConfig::default(),
             permissions: PermissionsConfig::default(),
             share_build_caches: true,
+            worktree: workbee_core::WorktreeConfig::default(),
             idle_timeout: Some(Duration::from_secs(300)),
             ram_check_interval: DEFAULT_RAM_CHECK_INTERVAL,
             worktree_gc_interval: Some(DEFAULT_WORKTREE_GC_INTERVAL),
@@ -118,6 +121,7 @@ impl BrokerConfig {
         self.presets = config.presets.clone();
         self.permissions = config.permissions.clone();
         self.share_build_caches = config.storage.share_build_caches;
+        self.worktree = config.worktree.clone();
         self.idle_timeout = match config.broker.idle_timeout_secs {
             0 => None,
             secs => Some(Duration::from_secs(secs)),
@@ -953,7 +957,10 @@ impl Broker {
         // A kept worktree the session never changed holds nothing to review, so it is removed
         // like a discarded one; decide before publishing the final status so `worktreePath`
         // never points at a directory about to disappear.
-        let kept_worktree = {
+        //
+        // Dependency notes come from the `<sessionId>.dep-prewarm.json` sidecar, which is
+        // removed together with the worktree, so they are captured here while it still exists.
+        let (kept_worktree, dependency_notes) = {
             let sessions = self.sessions();
             let Some(entry) = sessions.get(session_id) else {
                 return;
@@ -961,7 +968,13 @@ impl Broker {
             if entry.record.is_finished() {
                 return;
             }
-            entry
+            let dependency_notes = entry
+                .record
+                .worktree_path
+                .as_deref()
+                .map(crate::worktree::delivery::dependency_notes)
+                .unwrap_or_default();
+            let kept_worktree = entry
                 .keep_worktree
                 .then(|| entry.record.worktree_path.clone())
                 .flatten()
@@ -971,7 +984,8 @@ impl Broker {
                         entry.record.repo_root.clone(),
                         entry.record.base_commit.clone(),
                     )
-                })
+                });
+            (kept_worktree, dependency_notes)
         };
         // The runner has returned, so nothing writes to the worktree any more; removing it here,
         // before the final status is published, means no observer sees a finished session whose
@@ -1000,6 +1014,7 @@ impl Broker {
             if entry.record.is_finished() {
                 return;
             }
+            entry.record.dependency_notes = dependency_notes;
             entry.record.finish(outcome);
             let tokens = entry.record.tokens;
             self.cost.settle(
@@ -1207,6 +1222,7 @@ impl Broker {
                     if let Some(entry) = sessions.get_mut(session_id)
                         && !entry.record.is_finished()
                     {
+                        entry.record.capture_dependency_notes();
                         entry.record.finish(SessionOutcome {
                             stop_reason: StopReason::Cancelled,
                             steps: entry.record.meter.steps(),
@@ -1519,7 +1535,11 @@ impl BrokerBuilder {
         let cache = self
             .cache
             .unwrap_or_else(|| Arc::new(ReadCache::new(self.config.cache_bytes)));
-        let worktrees = WorktreeManager::new(&self.config.layout, self.config.share_build_caches);
+        let worktrees = WorktreeManager::with_prewarm(
+            &self.config.layout,
+            self.config.share_build_caches,
+            self.config.worktree.clone(),
+        );
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
         let cost = Arc::new(CostLedger::seed_from_telemetry(
@@ -1609,6 +1629,13 @@ mod tests {
             }
             if task.prompt == "commit" {
                 commit_all(&task.working_dir);
+            }
+            if task.prompt == "tamper-lockfile" {
+                std::fs::write(
+                    task.working_dir.join("package-lock.json"),
+                    "{\"lockfileVersion\": 3, \"name\": \"edited\"}\n",
+                )
+                .expect("edit lockfile");
             }
             if task.prompt == "probe-scope" {
                 // Mirrors the agent: the policy root is the session worktree or working dir.
@@ -2061,6 +2088,83 @@ mod tests {
             .await
             .expect("status after cancel");
         assert_eq!(status.sessions[0].stop_reason, Some(StopReason::Cancelled));
+
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn editor_session_status_flags_lockfile_changes_for_reinstall() {
+        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo = repo_tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\": 3}\n")
+            .expect("write lockfile");
+        init_repo(&repo);
+
+        let test = TestBroker::start().await;
+        let mut task = spawn_task("tamper-lockfile", &repo, Some(PolicyProfile::Editor));
+        task.use_worktree = Some(true);
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn editor session");
+        let worktree = session.worktree_path.clone().expect("worktree path");
+        let settled = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("status")
+            .sessions
+            .remove(0);
+
+        assert_eq!(settled.state, SessionState::Finished);
+        assert!(
+            settled.dependency_notes.iter().any(
+                |note| note.contains("need reinstalling") && note.contains("package-lock.json")
+            ),
+            "lockfile edits must be flagged in the session status: {:?}",
+            settled.dependency_notes
+        );
+        assert!(
+            !worktree.exists(),
+            "the notes must be captured before the worktree is removed"
+        );
+        assert!(
+            !crate::worktree::dep_prewarm_marker(&worktree).exists(),
+            "the sidecar goes with the worktree"
+        );
+
+        // An untouched worktree reports no dependency notes.
+        let mut task = spawn_task("fast", &repo, Some(PolicyProfile::Editor));
+        task.use_worktree = Some(true);
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn editor session");
+        let settled = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+            })
+            .await
+            .expect("status")
+            .sessions
+            .remove(0);
+        assert!(
+            settled.dependency_notes.is_empty(),
+            "unchanged lockfiles must stay quiet: {:?}",
+            settled.dependency_notes
+        );
 
         test.stop().await;
     }

@@ -25,10 +25,11 @@ pub use branch::{
 };
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
 pub use config::{
-    AcpConfig, CodeModeConfig, CompactionConfig, CompactionMode, ENV_WORKBEE_CONFIG,
-    ENV_WORKBEE_DATA_DIR, ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides, GuardrailsConfig,
-    LimitsConfig, LoadedConfig, MissingDataDirPolicy, PermissionsConfig, PresetsConfig,
-    RetentionConfig, RulesConfig, StorageConfig, TranscriptsMode, WorkbeeConfig, expand_tilde,
+    AcpConfig, CodeModeConfig, CompactionConfig, CompactionMode, DepPrewarmFallback,
+    ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides,
+    GuardrailsConfig, LimitsConfig, LoadedConfig, MissingDataDirPolicy, PermissionsConfig,
+    PresetsConfig, RetentionConfig, RulesConfig, StorageConfig, TranscriptsMode, WorkbeeConfig,
+    WorktreeConfig, expand_tilde,
 };
 pub use error::CoreError;
 pub use guard::{

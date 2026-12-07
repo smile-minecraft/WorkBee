@@ -63,6 +63,7 @@ pub struct WorkbeeConfig {
     pub guardrails: GuardrailsConfig,
     pub compaction: CompactionConfig,
     pub acp: AcpConfig,
+    pub worktree: WorktreeConfig,
     pub mcp: McpConfig,
     pub llm: LlmConfig,
     pub broker: BrokerSettings,
@@ -287,6 +288,44 @@ impl Default for StorageConfig {
             on_missing_data_dir: MissingDataDirPolicy::Fail,
             share_build_caches: true,
             retention: RetentionConfig::default(),
+        }
+    }
+}
+
+/// What happens when a dependency tree cannot be cloned copy-on-write into a new worktree
+/// (`[worktree] dep_prewarm_fallback`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepPrewarmFallback {
+    /// Skip the tree and record a notice on the worktree instead of copying bytes.
+    #[default]
+    Skip,
+    /// Copy the tree byte for byte even without copy-on-write support.
+    Copy,
+}
+
+/// Dependency pre-warming for newly created editor worktrees (`[worktree]`).
+///
+/// Git never tracks `node_modules/` or `.venv/`, and the preset sandbox has no network, so a
+/// fresh worktree otherwise cannot run JS/Python tests at all. When enabled, trees already
+/// installed in the source checkout are cloned copy-on-write (APFS `clonefile` via `cp -c` on
+/// macOS, reflink via `cp --reflink=always` on Linux) into the new worktree as independent
+/// copies — never shared symlinks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeConfig {
+    /// Pre-warm `node_modules` and `.venv` trees from the source checkout when creating an
+    /// editor worktree.
+    pub prewarm_deps: bool,
+    /// Behaviour when copy-on-write cloning is unavailable on either filesystem.
+    pub dep_prewarm_fallback: DepPrewarmFallback,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            prewarm_deps: true,
+            dep_prewarm_fallback: DepPrewarmFallback::Skip,
         }
     }
 }
@@ -1615,6 +1654,39 @@ max_context_tokens = 256_000
                 .max_steps,
             0,
             "the standard budget now runs without a step ceiling"
+        );
+    }
+
+    #[test]
+    fn worktree_dep_prewarm_defaults_on_with_skip_fallback() {
+        let cfg = WorkbeeConfig::default();
+        assert!(cfg.worktree.prewarm_deps);
+        assert_eq!(cfg.worktree.dep_prewarm_fallback, DepPrewarmFallback::Skip);
+
+        let legacy: WorkbeeConfig = toml::from_str("[limits]\npreset_timeout_secs = 300\n")
+            .expect("config without [worktree] parses");
+        assert!(legacy.worktree.prewarm_deps);
+        assert_eq!(
+            legacy.worktree.dep_prewarm_fallback,
+            DepPrewarmFallback::Skip
+        );
+    }
+
+    #[test]
+    fn worktree_dep_prewarm_keys_parse_and_validate() {
+        let cfg: WorkbeeConfig =
+            toml::from_str("[worktree]\nprewarm_deps = false\ndep_prewarm_fallback = \"copy\"\n")
+                .expect("new [worktree] keys parse");
+        assert!(!cfg.worktree.prewarm_deps);
+        assert_eq!(cfg.worktree.dep_prewarm_fallback, DepPrewarmFallback::Copy);
+        cfg.validate().expect("new keys validate");
+
+        let partial: WorkbeeConfig = toml::from_str("[worktree]\nprewarm_deps = false\n")
+            .expect("partial [worktree] parses");
+        assert!(!partial.worktree.prewarm_deps);
+        assert_eq!(
+            partial.worktree.dep_prewarm_fallback,
+            DepPrewarmFallback::Skip
         );
     }
 }
