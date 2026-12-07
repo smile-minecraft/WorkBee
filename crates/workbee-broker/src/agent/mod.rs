@@ -1645,8 +1645,7 @@ impl AgentSession {
             output,
             error,
             truncated,
-            read_only_calls: (self.last_read_only_calls > 0)
-                .then_some(self.last_read_only_calls),
+            read_only_calls: (self.last_read_only_calls > 0).then_some(self.last_read_only_calls),
         })));
     }
 

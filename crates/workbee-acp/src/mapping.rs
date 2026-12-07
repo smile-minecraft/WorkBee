@@ -907,4 +907,156 @@ mod tests {
             "3 files changed\neditor report: cargo test passed\n"
         );
     }
+
+    use workbee_broker::protocol::SandboxActionEvent;
+
+    fn sandbox(
+        kind: SandboxActionKind,
+        phase: SandboxActionPhase,
+        success: bool,
+    ) -> BrokerSandboxAction {
+        BrokerSandboxAction {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            parent_call_id: "call_outer".to_string(),
+            workspace_root: PathBuf::from("/workspace"),
+            action: SandboxActionEvent {
+                action_id: "sandbox-2-0".to_string(),
+                step: 2,
+                tool_name: "editFile".to_string(),
+                kind,
+                phase,
+                success,
+                title: "Edit /workspace/src/lib.rs".to_string(),
+                paths: vec![PathBuf::from("/workspace/src/lib.rs")],
+                lines: vec![7],
+                old_text: Some("old line\n".to_string()),
+                new_text: Some("new line\n".to_string()),
+                output_preview: None,
+                error: None,
+                url: None,
+                truncated: false,
+                summary: false,
+            },
+        }
+    }
+
+    #[test]
+    fn sandbox_edit_cards_carry_absolute_locations_a_diff_and_the_parent_call() {
+        let started = sandbox_action_update(&sandbox(
+            SandboxActionKind::Edit,
+            SandboxActionPhase::Started,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &started else {
+            panic!("expected a tool_call, got {started:?}");
+        };
+        assert_eq!(call.kind, ToolKind::Edit);
+        assert_eq!(call.status, ToolCallStatus::InProgress);
+        assert_eq!(
+            call.locations,
+            vec![ToolCallLocation::new("/workspace/src/lib.rs").line(7)]
+        );
+        assert!(call.content.is_empty(), "no diff before the result");
+        let wire = serde_json::to_value(&started).expect("serialize");
+        assert_eq!(
+            wire["_meta"]["workbee"]["parentToolCallId"],
+            json!("call_outer")
+        );
+
+        let finished = sandbox_action_update(&sandbox(
+            SandboxActionKind::Edit,
+            SandboxActionPhase::Finished,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &finished else {
+            panic!("expected a tool_call, got {finished:?}");
+        };
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        let [ToolCallContent::Diff(diff)] = call.content.as_slice() else {
+            panic!("expected one diff, got {:?}", call.content);
+        };
+        assert_eq!(diff.path, PathBuf::from("/workspace/src/lib.rs"));
+        assert_eq!(diff.old_text.as_deref(), Some("old line\n"));
+        assert_eq!(diff.new_text, "new line\n");
+    }
+
+    #[test]
+    fn sandbox_move_delete_execute_and_publish_cards_use_their_acp_kinds() {
+        let mut moved = sandbox(SandboxActionKind::Move, SandboxActionPhase::Finished, true);
+        moved.action.paths = vec![
+            PathBuf::from("/workspace/src/old.rs"),
+            PathBuf::from("/workspace/src/new.rs"),
+        ];
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&moved) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Move);
+        assert_eq!(
+            call.locations,
+            vec![
+                ToolCallLocation::new("/workspace/src/old.rs").line(7),
+                ToolCallLocation::new("/workspace/src/new.rs").line(7),
+            ]
+        );
+
+        let deleted = sandbox_action_update(&sandbox(
+            SandboxActionKind::Delete,
+            SandboxActionPhase::Finished,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &deleted else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Delete);
+
+        let mut preset = sandbox(
+            SandboxActionKind::Execute,
+            SandboxActionPhase::Finished,
+            true,
+        );
+        preset.action.tool_name = "runPreset".to_string();
+        preset.action.title = "Run preset env FOO=1".to_string();
+        preset.action.output_preview = Some("build ok".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&preset) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.title, "Run preset env FOO=1");
+        assert_eq!(call.content, vec![tool_content("build ok")]);
+
+        let mut published = sandbox(
+            SandboxActionKind::PublishPr,
+            SandboxActionPhase::Finished,
+            true,
+        );
+        published.action.tool_name = "publishPr".to_string();
+        published.action.url = Some("https://example.invalid/pr/1".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&published) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Other);
+        assert_eq!(
+            call.content,
+            vec![tool_content("https://example.invalid/pr/1")]
+        );
+    }
+
+    #[test]
+    fn failed_sandbox_cards_report_the_error_and_the_read_only_count_rides_the_outer_card() {
+        let mut failed = sandbox(SandboxActionKind::Edit, SandboxActionPhase::Finished, false);
+        failed.action.new_text = None;
+        failed.action.error = Some("policy denied: .env".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&failed) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.status, ToolCallStatus::Failed);
+        assert_eq!(call.content, vec![tool_content("policy denied: .env")]);
+
+        let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+        finished.read_only_calls = Some(3);
+        let update = tool_call_finished_update(&finished);
+        let wire = serde_json::to_value(&update).expect("serialize");
+        assert_eq!(wire["_meta"]["workbee"]["readOnlyCalls"], json!(3));
+    }
 }

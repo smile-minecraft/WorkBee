@@ -500,7 +500,8 @@ impl Broker {
         let writer = tokio::spawn(write_loop(BufWriter::new(write_half), outbound_rx));
 
         let mut events = self.events.subscribe();
-        let filter: Arc<Mutex<SubscriptionFilter>> = Arc::new(Mutex::new(SubscriptionFilter::default()));
+        let filter: Arc<Mutex<SubscriptionFilter>> =
+            Arc::new(Mutex::new(SubscriptionFilter::default()));
         let mut in_flight = JoinSet::new();
         let mut line = String::new();
 
@@ -2029,6 +2030,90 @@ mod tests {
         assert_eq!(finished.state, SessionState::Finished);
         assert_eq!(finished.stop_reason, Some(StopReason::Completed));
 
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn sandbox_action_events_reach_only_opted_in_subscribers() {
+        use crate::protocol::{
+            AgentProgress, BrokerSandboxAction, SandboxActionEvent, SandboxActionKind,
+            SandboxActionPhase,
+        };
+
+        fn sandbox_frame(session_id: &str) -> EventFrame {
+            EventFrame::new(Event::SandboxAction(Box::new(BrokerSandboxAction {
+                session_id: session_id.to_string(),
+                run_id: "run_test".to_string(),
+                parent_call_id: "call_1".to_string(),
+                workspace_root: PathBuf::from("/workspace"),
+                action: SandboxActionEvent {
+                    action_id: "sandbox-1-0".to_string(),
+                    step: 1,
+                    tool_name: "editFile".to_string(),
+                    kind: SandboxActionKind::Edit,
+                    phase: SandboxActionPhase::Finished,
+                    success: true,
+                    title: "Edit src/lib.rs".to_string(),
+                    paths: vec![PathBuf::from("/workspace/src/lib.rs")],
+                    lines: vec![1],
+                    old_text: Some("old".to_string()),
+                    new_text: Some("new".to_string()),
+                    output_preview: None,
+                    error: None,
+                    url: None,
+                    truncated: false,
+                    summary: false,
+                },
+            })))
+        }
+
+        fn progress_frame(session_id: &str) -> EventFrame {
+            EventFrame::new(Event::AgentProgress(Box::new(AgentProgress {
+                session_id: session_id.to_string(),
+                run_id: "run_test".to_string(),
+                step: 1,
+                phase: "llm_request".to_string(),
+                message: "calling the model".to_string(),
+                stop_reason: None,
+            })))
+        }
+
+        let test = TestBroker::start().await;
+        test.client
+            .subscribe_events(SubscribeEventsParams {
+                session_ids: Vec::new(),
+                include_sandbox_actions: false,
+            })
+            .await
+            .expect("subscribe");
+
+        let _ = test.broker.events().send(sandbox_frame("sess_x"));
+        let _ = test.broker.events().send(progress_frame("sess_x"));
+        let frame = test.client.next_event().await.expect("event");
+        assert!(
+            matches!(frame.event, Event::AgentProgress(_)),
+            "a subscriber without the opt-in must not receive sandbox actions: {frame:?}"
+        );
+
+        test.client
+            .subscribe_events(SubscribeEventsParams {
+                session_ids: Vec::new(),
+                include_sandbox_actions: true,
+            })
+            .await
+            .expect("subscribe with opt-in");
+        let _ = test.broker.events().send(sandbox_frame("sess_x"));
+        let frame = test.client.next_event().await.expect("event");
+        assert!(
+            matches!(frame.event, Event::SandboxAction(_)),
+            "an opted-in subscriber must receive sandbox actions: {frame:?}"
+        );
+
+        // Filtering never tears the connection down.
+        test.client
+            .broker_info()
+            .await
+            .expect("connection stays healthy");
         test.stop().await;
     }
 

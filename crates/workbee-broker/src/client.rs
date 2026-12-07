@@ -703,4 +703,64 @@ mod tests {
         ));
         server.await.expect("server task");
     }
+
+    #[tokio::test]
+    async fn unknown_event_types_from_a_newer_broker_are_skipped_not_fatal() {
+        use crate::protocol::{BrokerShutdown, Event, ShutdownReason};
+
+        let (_tmp, runtime) = short_runtime();
+        runtime.ensure_dir().expect("runtime dir");
+        let listener = tokio::net::UnixListener::bind(runtime.socket_path()).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let request = read_request(&mut reader).await;
+            // An event type only a newer broker knows: same envelope, unknown tag.
+            let unknown = format!(
+                "{{\"protocolVersion\":{},\"type\":\"futureSandboxAction\",\"payload\":{{}}}}\n",
+                crate::protocol::PROTOCOL_VERSION
+            );
+            write_half
+                .write_all(unknown.as_bytes())
+                .await
+                .expect("write unknown event");
+            let event = EventFrame::new(Event::BrokerShutdown(BrokerShutdown {
+                reason: ShutdownReason::Idle,
+            }));
+            write_half
+                .write_all(&encode_frame(&event).expect("encode event"))
+                .await
+                .expect("write known event");
+            let response =
+                Response::protocol_failure(request.id, "test", "after the unknown event");
+            write_half
+                .write_all(&encode_frame(&response).expect("encode response"))
+                .await
+                .expect("write response");
+            write_half.flush().await.expect("flush");
+        });
+
+        let client = BrokerClient::connect(&runtime).await.expect("connect");
+        let error = client
+            .request::<serde_json::Value>(RequestBody::BrokerInfo(BrokerInfoParams {}))
+            .await
+            .expect_err("the response is an error");
+        assert!(
+            error.to_string().contains("after the unknown event"),
+            "{error}"
+        );
+        // The unknown frame was skipped and the following known event still arrived.
+        let frame = client
+            .next_event()
+            .await
+            .expect("the known event is queued");
+        assert!(matches!(
+            frame.event,
+            Event::BrokerShutdown(BrokerShutdown {
+                reason: ShutdownReason::Idle
+            })
+        ));
+        server.await.expect("server task");
+    }
 }

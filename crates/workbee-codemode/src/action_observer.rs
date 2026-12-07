@@ -120,7 +120,13 @@ impl<T: SandboxActionObserver + ?Sized> SandboxActionObserver for std::sync::Arc
 pub fn is_read_only_builtin(tool_name: &str) -> bool {
     !matches!(
         tool_name,
-        "editFile" | "applyPatch" | "writeFile" | "deleteFile" | "moveFile" | "runPreset" | "publishPr"
+        "editFile"
+            | "applyPatch"
+            | "writeFile"
+            | "deleteFile"
+            | "moveFile"
+            | "runPreset"
+            | "publishPr"
     )
 }
 
@@ -202,7 +208,12 @@ pub fn action_events(
         if let Some(to) = args.get("to").and_then(JsonValue::as_str) {
             event.paths.push(PathBuf::from(to));
         }
-        event.title = format!("Move {}", args.get("from").and_then(JsonValue::as_str).unwrap_or("file"));
+        event.title = format!(
+            "Move {}",
+            args.get("from")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("file")
+        );
     }
 
     let source = per_file.or(result);
@@ -224,7 +235,10 @@ pub fn action_events(
     match tool_name {
         "runPreset" => {
             let preset = args.get("preset").and_then(JsonValue::as_str).unwrap_or("");
-            let params = args.get("params").map(|value| value.to_string()).unwrap_or_default();
+            let params = args
+                .get("params")
+                .map(|value| value.to_string())
+                .unwrap_or_default();
             event.title = if params.is_empty() || params == "null" {
                 format!("Run preset {preset}")
             } else {
@@ -242,7 +256,10 @@ pub fn action_events(
             }
         }
         "publishPr" => {
-            if let Some(url) = result.and_then(|value| value.get("prUrl")).and_then(JsonValue::as_str) {
+            if let Some(url) = result
+                .and_then(|value| value.get("prUrl"))
+                .and_then(JsonValue::as_str)
+            {
                 event.url = Some(url.to_string());
                 event.title = "Publish pull request".to_string();
             }

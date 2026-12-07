@@ -36,9 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use workbee_core::PolicyEngine;
 
-use crate::action_observer::{
-    SandboxActionObserver, action_events, is_read_only_builtin,
-};
+use crate::action_observer::{SandboxActionObserver, action_events, is_read_only_builtin};
 use crate::error::CodeModeError;
 use crate::host::{HostTools, dispatch_builtin_tool, enforce_builtin_policy};
 use crate::mcp::McpBridge;
@@ -630,7 +628,14 @@ async fn run_quickjs_async(
     let eval_result = qjs_ctx
         .async_with(async move |ctx| -> Result<String, CodeModeError> {
             harden_globals(&ctx)?;
-            inject_tools_object(&ctx, &allowed_builtins, &policy, &host_tools, &exec_state, &observer)?;
+            inject_tools_object(
+                &ctx,
+                &allowed_builtins,
+                &policy,
+                &host_tools,
+                &exec_state,
+                &observer,
+            )?;
             inject_mcp_object(&ctx, &allowed_mcp, &policy, &mcp_bridge, &exec_state)?;
 
             let wrapped = format!("(async function __workbee_entry__() {{\n{code}\n}})()");

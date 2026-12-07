@@ -269,11 +269,10 @@ fn bounded_diff_text(text: &str) -> (String, bool) {
     (text[..cut].to_string(), true)
 }
 
-fn diff_payload(
-    original: Option<&str>,
-    updated: &str,
-) -> (Option<String>, Option<String>, bool) {
-    let (old, old_truncated) = original.map(bounded_diff_text).unwrap_or((String::new(), false));
+fn diff_payload(original: Option<&str>, updated: &str) -> (Option<String>, Option<String>, bool) {
+    let (old, old_truncated) = original
+        .map(bounded_diff_text)
+        .unwrap_or((String::new(), false));
     let (new, new_truncated) = bounded_diff_text(updated);
     (
         original.map(|_| old),

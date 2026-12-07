@@ -83,15 +83,17 @@ impl SandboxActionEmitter {
             action = downgrade_to_locations(action);
         }
 
-        let _ = self.events.send(EventFrame::new(Event::SandboxAction(Box::new(
-            BrokerSandboxAction {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                parent_call_id: self.parent_call_id.clone(),
-                workspace_root: self.workspace_root.clone(),
-                action,
-            },
-        ))));
+        let _ = self
+            .events
+            .send(EventFrame::new(Event::SandboxAction(Box::new(
+                BrokerSandboxAction {
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    parent_call_id: self.parent_call_id.clone(),
+                    workspace_root: self.workspace_root.clone(),
+                    action,
+                },
+            ))));
     }
 
     fn emit_summary(&self, action: &SandboxActionEvent) {
@@ -206,7 +208,15 @@ mod tests {
             "newText": "new",
             "changes": [{ "startLine": 4 }],
         });
-        for event in action_events("editFile", &serde_json::json!({}), Some(&result), None, 1, 0, None) {
+        for event in action_events(
+            "editFile",
+            &serde_json::json!({}),
+            Some(&result),
+            None,
+            1,
+            0,
+            None,
+        ) {
             emitter.on_action(event);
         }
         emitter.on_read_only_call();
@@ -216,7 +226,10 @@ mod tests {
             panic!("expected sandbox action");
         };
         assert_eq!(action.parent_call_id, "call_1");
-        assert_eq!(action.action.paths[0], PathBuf::from("/workspace/src/lib.rs"));
+        assert_eq!(
+            action.action.paths[0],
+            PathBuf::from("/workspace/src/lib.rs")
+        );
         assert_eq!(action.action.lines, vec![4]);
     }
 
