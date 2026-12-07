@@ -21,14 +21,16 @@ use tokio::time::{Instant, timeout};
 use workbee_acp::protocol as acp;
 use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, InitializeRequest, McpServer,
-    McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
+    AuthenticateRequest, CancelNotification, ClientCapabilities, ContentBlock, InitializeRequest,
+    McpServer, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate,
     TextContent,
 };
 use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
-use workbee_acp::{AGENT_NAME, AGENT_VERSION, AcpAgent, AcpDefaults, AcpError, StdioShim};
+use workbee_acp::{
+    AGENT_NAME, AGENT_VERSION, AcpAgent, AcpDefaults, AcpError, StdioShim, TERMINAL_AUTH_METHOD_ID,
+};
 
 use workbee_broker::protocol::{
     AgentProgress, EffectiveLimits, Event, EventFrame, GetStatusParams, SessionOutcome,
@@ -61,6 +63,9 @@ const MAX_STEPS: &str = "max steps";
 /// Ceiling values deliberately far below the built-in defaults so clamping is observable.
 fn strict_config() -> WorkbeeConfig {
     let mut config = WorkbeeConfig::default();
+    // Never contacted (the scripted runner replaces the real loop), but `session/new`
+    // refuses a profile with no endpoint, so these configs name one like production does.
+    config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
     config.limits.max_io_concurrency = 4;
     config.limits.max_exec_concurrency = 2;
     config.limits.default_max_steps = 6;
@@ -632,6 +637,24 @@ async fn initialize_enables_subagent_updates_and_scout_meta_is_clamped() {
     assert_eq!(info.name, AGENT_NAME);
     assert_eq!(info.version, AGENT_VERSION);
 
+    // `initialize` advertises the terminal-auth setup every ACP Registry client needs to
+    // discover how to configure the LLM endpoint on an unconfigured host.
+    assert_eq!(
+        initialize.auth_methods.len(),
+        1,
+        "{:?}",
+        initialize.auth_methods
+    );
+    match &initialize.auth_methods[0] {
+        acp::v1::schema::AuthMethod::Terminal(method) => {
+            assert_eq!(method.id.0.as_ref(), TERMINAL_AUTH_METHOD_ID);
+            assert_eq!(method.args, vec!["init".to_string()]);
+            let description = method.description.as_deref().expect("auth description");
+            assert!(description.contains("LLM endpoint"), "{description}");
+        }
+        other => panic!("expected a terminal auth method, got {other:?}"),
+    }
+
     // The turn completed through the broker.
     assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
     let observed = runner.observed_run();
@@ -713,6 +736,186 @@ async fn initialize_enables_subagent_updates_and_scout_meta_is_clamped() {
     assert_eq!(status.stop_reason, Some(StopReason::Completed));
     assert_eq!(harness.spawn_calls(), 0, "the broker was already running");
     harness.stop().await;
+}
+
+#[tokio::test]
+async fn authenticate_and_session_new_report_auth_required_until_an_llm_is_configured() {
+    let harness = Harness::start_without_broker();
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let mut config = harness.config.clone();
+    config.llm.base_url = None;
+    config.llm.profiles = workbee_core::LlmProfiles::default();
+    let agent = AcpAgent::with_launcher(config, harness.launcher());
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+    let cwd = canonical_cwd;
+    let (initialize, authenticate_err, session_err, unknown_err) = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            let initialize = cx
+                .send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let authenticate_err = cx
+                .send_request(AuthenticateRequest::new(TERMINAL_AUTH_METHOD_ID))
+                .block_task()
+                .await
+                .expect_err("authenticate must refuse while no LLM is configured");
+            let session_err = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await
+                .expect_err("session/new must refuse while no LLM is configured");
+            let unknown_err = cx
+                .send_request(AuthenticateRequest::new("bogus-method"))
+                .block_task()
+                .await
+                .expect_err("unknown auth methods must be rejected");
+            Ok::<_, acp::Error>((initialize, authenticate_err, session_err, unknown_err))
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(initialize.auth_methods.len(), 1);
+    for err in [&authenticate_err, &session_err] {
+        assert_eq!(err.code, ErrorCode::AUTH_REQUIRED, "{err:?}");
+        assert!(
+            err.message.contains("workbee init"),
+            "the client must see how to set up: {}",
+            err.message
+        );
+    }
+    assert_eq!(
+        unknown_err.code,
+        ErrorCode::INVALID_PARAMS,
+        "{unknown_err:?}"
+    );
+    assert_eq!(harness.spawn_calls(), 0, "refusals must not start a broker");
+}
+
+/// The ACP Registry handshake, at process level: an empty `HOME`, no config file, a plain
+/// non-git working directory, and the validator's legacy terminal-auth capability markers.
+/// `initialize` must answer (advertising the terminal method) without a broker, a config, or
+/// any writes under `HOME`; `authenticate` and `session/new` then report `auth_required`.
+#[cfg(unix)]
+#[tokio::test]
+async fn registry_handshake_succeeds_with_empty_home_and_no_config() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command as TokioCommand;
+
+    let home = tempfile::tempdir().expect("empty HOME");
+    let plain = home.path().join("plain");
+    std::fs::create_dir_all(&plain).expect("plain cwd");
+    assert!(
+        !home.path().join(".config/workbee/config.toml").exists(),
+        "the handshake starts from no configuration"
+    );
+    let mut child = TokioCommand::new(env!("CARGO_BIN_EXE_workbee"))
+        .current_dir(&plain)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "dumb")
+        .env("WORKBEE_RUNTIME_DIR", home.path().join("run"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn workbee");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+
+    // Exactly the frame the registry validator (`client.py: run_auth_check`) sends.
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientInfo": { "name": "ACP Registry Validator", "version": "1.0.0" },
+            "clientCapabilities": {
+                "terminal": true,
+                "fs": { "readTextFile": true, "writeTextFile": true },
+                "_meta": { "terminal_output": true, "terminal-auth": true }
+            }
+        }
+    });
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .expect("send initialize");
+    stdin.flush().await.expect("flush initialize");
+    let line = timeout(STEP, stdout.next_line())
+        .await
+        .expect("initialize must answer")
+        .expect("read initialize response")
+        .expect("initialize response line");
+    let response: Value = serde_json::from_str(&line).expect("initialize response is JSON");
+    assert!(response.get("error").is_none(), "initialize failed: {line}");
+    let auth_methods = response["result"]["authMethods"]
+        .as_array()
+        .unwrap_or_else(|| panic!("authMethods must be an array: {line}"));
+    assert!(
+        auth_methods.iter().any(|method| {
+            method["type"] == json!("terminal")
+                && method["id"] == json!(TERMINAL_AUTH_METHOD_ID)
+                && method["args"] == json!(["init"])
+                && method["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("LLM endpoint"))
+        }),
+        "authMethods must offer terminal `init` setup: {line}"
+    );
+
+    for (id, method, params) in [
+        (
+            2,
+            "authenticate",
+            json!({ "methodId": TERMINAL_AUTH_METHOD_ID }),
+        ),
+        (
+            3,
+            "session/new",
+            json!({ "cwd": plain.to_str().expect("utf-8 cwd"), "mcpServers": [] }),
+        ),
+    ] {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        });
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("send request");
+        stdin.flush().await.expect("flush request");
+        let line = timeout(STEP, stdout.next_line())
+            .await
+            .expect("request must answer")
+            .expect("read response")
+            .expect("response line");
+        let response: Value = serde_json::from_str(&line).expect("response is JSON");
+        assert_eq!(response["error"]["code"], json!(-32000), "{method}: {line}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("workbee init")),
+            "{method} must name the setup: {line}"
+        );
+    }
+
+    child.kill().await.expect("stop workbee");
+    // The handshake is read-only: no config or data directory appeared under HOME.
+    assert!(!home.path().join(".config").exists());
+    assert!(!home.path().join(".workbee").exists());
 }
 
 #[tokio::test]

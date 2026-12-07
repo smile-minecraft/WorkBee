@@ -45,6 +45,14 @@ pub enum AcpError {
     #[error("{0}")]
     Link(String),
 
+    /// No LLM endpoint is configured, so no session can run yet.
+    ///
+    /// Answered with the ACP `auth_required` code (`-32000`) and the setup instruction in the
+    /// `message`, so a client that only surfaces `message` still tells the user to run the
+    /// terminal-auth setup (`workbee init`) instead of reporting a generic failure.
+    #[error("{0}")]
+    AuthRequired(String),
+
     /// Filesystem or process I/O failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -77,6 +85,7 @@ impl AcpError {
             Self::Broker(err) => internal_error_naming(format!("broker error: {err}")),
             Self::Protocol(err) => err,
             Self::Link(message) => internal_error_naming(message),
+            Self::AuthRequired(message) => auth_required_naming(message),
             Self::Io(err) => ProtocolError::into_internal_error(err),
             Self::Config(err) => internal_error_naming(format!("configuration error: {err}")),
         }
@@ -96,6 +105,24 @@ fn internal_error_naming(reason: impl Into<String>) -> ProtocolError {
     let reason = reason.into();
     ProtocolError::new(ProtocolError::internal_error().code, reason.clone())
         .data(serde_json::Value::from(reason))
+}
+
+/// Builds an `auth_required` (`-32000`) error whose `message` names the missing setup.
+///
+/// Mirrors [`internal_error_naming`]: the reason is the `message` itself and is repeated in
+/// `data`, because clients that surface only one of the two must still show the user how to
+/// configure the LLM endpoint.
+fn auth_required_naming(reason: impl Into<String>) -> ProtocolError {
+    let reason = reason.into();
+    ProtocolError::new(ProtocolError::auth_required().code, reason.clone())
+        .data(serde_json::Value::from(reason))
+}
+
+/// Operator-facing instruction carried by every `auth_required` error.
+pub(crate) fn auth_required_message() -> String {
+    "WorkBee has no LLM endpoint configured; run `workbee init` in a terminal to set `[llm] \\
+     base_url` (or set `WORKBEE_LLM_BASE_URL`) before creating a session"
+        .to_string()
 }
 
 /// Version marker used when reporting protocol negotiation failures.
@@ -126,5 +153,15 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn missing_llm_configuration_is_auth_required_naming_the_setup() {
+        let reason = auth_required_message();
+        let error = AcpError::AuthRequired(reason.clone()).into_protocol_error();
+        assert_eq!(error.code, ErrorCode::AUTH_REQUIRED);
+        assert_eq!(error.message, reason);
+        assert_eq!(error.data, Some(serde_json::Value::from(reason)));
+        assert!(error.message.contains("workbee init"), "{}", error.message);
     }
 }
