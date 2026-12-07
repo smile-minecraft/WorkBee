@@ -165,6 +165,24 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `crates/workbee-mcp`: 軽量 Orchestrator MCP サーバー（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）。
 - `crates/workbee-cli`: 単一バイナリエントリーポイント（`workbee`、`workbee mcp`、`workbee --broker`、`workbee status`、`workbee run`、`workbee ps`、`workbee broker`、`workbee config`、`workbee init`、`workbee doctor`、`workbee gc`）。`cargo-dist` が `workbee` という実行ファイルを配布できるようパッケージ名を `workbee` とし、ディレクトリ名のみ `-cli` を維持しています。
 
+### Windows では：WSL2 を使用する
+
+ネイティブ Windows は**まだサポートされていません**。fail-closed サンドボックスは macOS Seatbelt と Linux Landlock のみで、ネイティブ Windows ビルドはありません。Windows では、WorkBee を **WSL2 内**にインストールして実行してください（Linux 向けプリビルドバイナリ、または WSL ファイルシステム上のチェックアウトから `cargo install --path crates/workbee-cli`）。
+
+```powershell
+# PowerShell で管理者として一度だけ実行：WSL2 をインストールし、既定バージョンに設定
+wsl --install
+wsl --set-default-version 2
+```
+
+`workbee doctor` は最初にプラットフォームを検証します。WSL1 はブロック対象の失敗です（名前空間がなく Landlock が動作しません）。PowerShell で `wsl --set-version <distro> 2` を実行してアップグレードしてください。WSL2 は合格します。
+
+WSL2 内の制限：
+
+- ワーカーは Linux サンドボックス経由でのみプリセットを実行でき、WSL2 内から Windows 実行ファイル（`.exe`）を起動できません。
+- データディレクトリとリポジトリは WSL ネイティブファイルシステム（例：`~/` 以下）に置いてください。`/mnt/<drive>/` 配下の git worktree とファイル I/O は 9P ブリッジを経由するため非常に遅くなります。データディレクトリや現在のリポジトリがそこにある場合、`workbee doctor` が警告します。
+- ネイティブ Windows サポートは次回以降のリリースで予定しています。それまでは WSL2 が Windows でのサポート対象です。
+
 ## 開発とテスト
 
 ```sh

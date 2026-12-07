@@ -13,7 +13,8 @@ use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
 use workbee_core::{
-    ApiKeySource, CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout,
+    ApiKeySource, CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout, WslKind,
+    classify_wsl, windows_drive_mount,
 };
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
@@ -106,6 +107,11 @@ pub trait HostProbe: std::fmt::Debug {
     fn broker_info(&self, _runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
         Ok(None)
     }
+
+    /// Observed host signals for WSL detection: (osrelease, proc version, WSL_DISTRO_NAME).
+    fn platform_signals(&self) -> (Option<String>, Option<String>, Option<String>) {
+        (None, None, None)
+    }
 }
 
 /// Real probe that inspects the host it runs on.
@@ -142,6 +148,19 @@ impl HostProbe for SystemProbe {
 
     fn current_executable(&self) -> Result<PathBuf, String> {
         std::env::current_exe().map_err(|err| err.to_string())
+    }
+
+    fn platform_signals(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let read = |path: &str| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|text| text.trim().to_string())
+        };
+        (
+            read("/proc/sys/kernel/osrelease"),
+            read("/proc/version"),
+            std::env::var("WSL_DISTRO_NAME").ok(),
+        )
     }
 
     fn probe_llm(&self, endpoint: &ResolvedLlmEndpoint) -> Option<Result<ProbeReport, String>> {
@@ -256,6 +275,7 @@ pub fn run(json: bool, offline: bool) -> ExitCode {
 /// aborting the diagnosis of everything else.
 pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
     let mut checks = vec![
+        platform_check(probe),
         sandbox_check(probe.sandbox_capabilities()),
         command_check(probe, "git", REQUIRED_GIT),
         command_check(probe, "rg", REQUIRED_RG),
@@ -264,7 +284,20 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
 
     match loaded {
         Ok(state) => {
+            let (osrelease, proc_version, distro_name) = probe.platform_signals();
+            let wsl = classify_wsl(
+                osrelease.as_deref(),
+                proc_version.as_deref(),
+                distro_name.as_deref(),
+            );
             checks.push(config_check(state.config_path.as_deref()));
+            if let Some(check) = windows_mount_check(
+                wsl,
+                state.layout.data_dir(),
+                std::env::current_dir().ok().as_deref(),
+            ) {
+                checks.push(check);
+            }
             checks.push(storage_check(&state.layout));
             checks.extend(llm_checks(probe, &state.llm));
             checks.push(broker_check(probe, state));
@@ -446,6 +479,77 @@ fn broker_check(probe: &dyn HostProbe, state: &LoadedHostState) -> Check {
 const REQUIRED_GIT: &str = "worktrees and repository inspection need it";
 const REQUIRED_RG: &str = "the scout preset allowlist is `rg`, `git status`, `git diff`, `git log`";
 
+/// Verifies the host platform can run the Linux Landlock sandbox.
+///
+/// On non-WSL hosts this is a no-op pass, so existing doctor results on
+/// macOS/Linux are unchanged. Under WSL1 the Landlock sandbox cannot work,
+/// which is a blocking failure with upgrade guidance; under WSL2 it passes.
+/// A data directory or working directory on a /mnt/<drive>/ mount only
+/// warns: git worktrees and file I/O across the 9P bridge are very slow.
+fn platform_check(probe: &dyn HostProbe) -> Check {
+    let (osrelease, proc_version, distro_name) = probe.platform_signals();
+    let kind = classify_wsl(
+        osrelease.as_deref(),
+        proc_version.as_deref(),
+        distro_name.as_deref(),
+    );
+    match kind {
+        WslKind::None => Check {
+            name: "platform",
+            level: Level::Ok,
+            detail: "not running under WSL (native macOS/Linux host)".to_string(),
+        },
+        WslKind::Wsl2 => Check {
+            name: "platform",
+            level: Level::Ok,
+            detail: "WSL2 detected; the Linux Landlock sandbox is available".to_string(),
+        },
+        WslKind::Wsl1 => Check {
+            name: "platform",
+            level: Level::Fail,
+            detail: "WSL1 detected: it has no namespaces, so the Landlock sandbox is \
+                     unavailable and WorkBee cannot run fail-closed. Upgrade the \
+                     distribution to WSL2 with `wsl --set-version <distro> 2` in \
+                     PowerShell, then restart the distribution."
+                .to_string(),
+        },
+        WslKind::Unknown => Check {
+            name: "platform",
+            level: Level::Warn,
+            detail: "WSL detected but the generation could not be determined; \
+                     if the sandbox fails, upgrade to WSL2 with \
+                     `wsl --set-version <distro> 2` in PowerShell."
+                .to_string(),
+        },
+    }
+}
+
+/// Warns when the data directory or working directory sits on a Windows drive.
+///
+/// Only relevant under WSL; returns None elsewhere so other hosts are
+/// unaffected. Kept in the report even though it is a warning, because the
+/// same slowdown hits git worktrees and every file read.
+fn windows_mount_check(wsl: WslKind, data_dir: &Path, cwd: Option<&Path>) -> Option<Check> {
+    if wsl == WslKind::None {
+        return None;
+    }
+    let (path, drive) = std::iter::once(data_dir)
+        .chain(cwd)
+        .find_map(|path| windows_drive_mount(path).map(|drive| (path, drive)))?;
+    Some(Check {
+        name: "windows_mount",
+        level: Level::Warn,
+        detail: format!(
+            "{} is on the Windows {}: drive (/mnt/{}/), where git worktrees and file I/O \
+             are very slow across the 9P bridge; move the data directory and your \
+             repositories onto the WSL native filesystem (for example under ~/)",
+            path.display(),
+            drive.to_ascii_uppercase(),
+            drive,
+        ),
+    })
+}
+
 fn sandbox_check(capabilities: SandboxCapabilities) -> Check {
     let network = match &capabilities.network_isolation {
         NetworkIsolationStatus::Enforced => "OS network isolation is enforced".to_string(),
@@ -601,6 +705,7 @@ mod tests {
         capabilities: SandboxCapabilities,
         git: Result<String, String>,
         rg: Result<String, String>,
+        platform: (Option<String>, Option<String>, Option<String>),
     }
 
     impl FakeProbe {
@@ -613,6 +718,7 @@ mod tests {
                 },
                 git: Ok("git version 2.55.0".to_string()),
                 rg: Ok("ripgrep 16.0.0".to_string()),
+                platform: (None, None, None),
             }
         }
     }
@@ -632,6 +738,10 @@ mod tests {
 
         fn current_executable(&self) -> Result<PathBuf, String> {
             Ok(PathBuf::from("/usr/local/bin/workbee"))
+        }
+
+        fn platform_signals(&self) -> (Option<String>, Option<String>, Option<String>) {
+            self.platform.clone()
         }
     }
 
@@ -966,6 +1076,84 @@ mod tests {
         let check = find(&report, "config");
         assert_eq!(check.level, Level::Warn);
         assert!(check.detail.contains("workbee init"), "{}", check.detail);
+    }
+
+    #[test]
+    fn wsl1_is_a_blocking_failure_with_upgrade_guidance() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut probe = FakeProbe::healthy();
+        probe.platform = (
+            Some("4.4.0-19041-Microsoft".to_string()),
+            None,
+            Some("Ubuntu".to_string()),
+        );
+        let report = diagnose(&probe, &Ok(state_at(tmp.path().to_path_buf())));
+        let check = find(&report, "platform");
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.detail.contains("WSL1"), "{}", check.detail);
+        assert!(
+            check.detail.contains("wsl --set-version"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["checks"][0]["name"], "platform");
+        assert_eq!(json["checks"][0]["level"], "fail");
+    }
+
+    #[test]
+    fn wsl2_passes_the_platform_check() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut probe = FakeProbe::healthy();
+        probe.platform = (
+            Some("5.15.153.1-microsoft-standard-WSL2".to_string()),
+            None,
+            Some("Ubuntu".to_string()),
+        );
+        let report = diagnose(&probe, &Ok(state_at(tmp.path().to_path_buf())));
+        let check = find(&report, "platform");
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.detail.contains("WSL2"), "{}", check.detail);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["checks"][0]["level"], "ok");
+    }
+
+    #[test]
+    fn a_windows_drive_path_warns_under_wsl_only() {
+        let check = windows_mount_check(
+            WslKind::Wsl2,
+            Path::new("/mnt/c/Users/me/.workbee"),
+            Some(Path::new("/home/me/repo")),
+        )
+        .expect("warn on a /mnt/c data dir under WSL2");
+        assert_eq!(check.name, "windows_mount");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("C:"), "{}", check.detail);
+        assert!(windows_mount_check(WslKind::None, Path::new("/mnt/c/data"), None).is_none());
+        let cwd_check = windows_mount_check(
+            WslKind::Wsl2,
+            Path::new("/home/me/.workbee"),
+            Some(Path::new("/mnt/d/repo")),
+        )
+        .expect("warn on a /mnt/d working directory under WSL2");
+        assert!(cwd_check.detail.contains("D:"), "{}", cwd_check.detail);
+    }
+
+    #[test]
+    fn a_non_wsl_host_keeps_existing_doctor_results() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let report = diagnose(
+            &FakeProbe::healthy(),
+            &Ok(state_at(tmp.path().to_path_buf())),
+        );
+        assert_eq!(find(&report, "platform").level, Level::Ok);
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.name != "windows_mount")
+        );
     }
 
     #[test]

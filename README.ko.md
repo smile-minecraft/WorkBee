@@ -165,6 +165,24 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `crates/workbee-mcp`: 경량 Orchestrator MCP 서버(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
 - `crates/workbee-cli`: 단일 바이너리 진입점(`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`). `cargo-dist`가 `workbee` 이름의 실행 파일을 배포하도록 패키지 이름을 `workbee`로 지정했으며, 디렉터리는 `-cli` 접미사를 유지합니다.
 
+### Windows에서는: WSL2 사용
+
+네이티브 Windows는 **아직 지원되지 않습니다**. fail-closed 샌드박스는 macOS Seatbelt와 Linux Landlock뿐이며 네이티브 Windows 빌드는 없습니다. Windows에서는 WorkBee를 **WSL2 안**에 설치하고 실행하세요(Linux 프리빌드 바이너리, 또는 WSL 파일시스템에 체크아웃한 뒤 `cargo install --path crates/workbee-cli`).
+
+```powershell
+# PowerShell에서 관리자로 한 번 실행: WSL2 설치 후 기본 버전으로 설정
+wsl --install
+wsl --set-default-version 2
+```
+
+`workbee doctor`는 가장 먼저 플랫폼을 검증합니다. WSL1은 차단 실패입니다(네임스페이스가 없어 Landlock이 동작하지 않음). PowerShell에서 `wsl --set-version <distro> 2`를 실행해 업그레이드하세요. WSL2는 통과합니다.
+
+WSL2 내부 제한:
+
+- 워커는 Linux 샌드박스를 통해서만 프리셋을 실행할 수 있으며, WSL2 안에서 Windows 실행 파일(`.exe`)을 호출할 수 없습니다.
+- 데이터 디렉터리와 저장소는 WSL 네이티브 파일시스템(예: `~/` 아래)에 두세요. `/mnt/<drive>/` 아래의 git worktree와 파일 I/O는 9P 브리지를 거쳐 매우 느립니다. `workbee doctor`는 데이터 디렉터리나 현재 저장소가 거기에 있으면 경고합니다.
+- 네이티브 Windows 지원은 이후 릴리스에서 예정되어 있습니다. 그 전까지 Windows에서는 WSL2가 공식 지원 경로입니다.
+
 ## 개발 및 테스트
 
 ```sh

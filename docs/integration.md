@@ -505,6 +505,22 @@ A bee runs commands only through `tools.runPreset({ preset, args? })`, and `pres
 
 ---
 
+
+## Windows: Run Inside WSL2
+
+Native Windows is **not supported yet**: the fail-closed sandbox is macOS Seatbelt / Linux Landlock only, and no native Windows build is published. Windows users install and run WorkBee **inside WSL2** (the prebuilt Linux binaries, or `cargo install --path crates/workbee-cli` from a checkout on the WSL filesystem).
+
+```powershell
+wsl --install
+wsl --set-default-version 2
+```
+
+`workbee doctor` checks the platform first: WSL1 is a blocking failure (no namespaces, so Landlock cannot work) with guidance to run `wsl --set-version <distro> 2` in PowerShell; WSL2 passes. If the data directory or the current repository sits under `/mnt/<drive>/`, doctor warns that git worktrees and file I/O across the 9P bridge are very slow and recommends the WSL native filesystem.
+
+- Bees run presets only through the Linux sandbox; they cannot launch Windows executables (`.exe`) from inside WSL2.
+- Keep the data directory and repositories on the WSL native filesystem (for example under `~/`).
+- Native Windows support is planned for a later release; until then, WSL2 is the supported path on Windows.
+
 ## Security Boundaries
 
 - **Configurable, operator-owned policy**: Every permission, profile default, preset allowlist, sandbox toggle, Code Mode ceiling, and guardrail threshold lives in `config.toml`, which neither ACP clients nor `workbee mcp` callers can mutate.

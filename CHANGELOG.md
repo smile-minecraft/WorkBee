@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **WSL2 support on Windows, guarded by doctor and CI.** Native Windows builds are not published yet; Windows users run WorkBee inside WSL2. `workbee doctor` now starts with a `platform` check: WSL1 is a blocking failure with `wsl --set-version <distro> 2` upgrade guidance (no namespaces, so Landlock cannot run), WSL2 passes, and a data directory or working directory under `/mnt/<drive>/` warns about slow 9P file I/O. CI gains a `windows-check` job that runs `cargo check` for the platform-independent crates (`workbee-core`, `workbee-codemode`) on `windows-latest` so new Unix-only assumptions fail review instead of landing silently.
+
+
 ### Changed
 
 - **`workbee status` draws the swarm as a diagram.** The interactive view now opens with the WorkBee mascot (colored half-block cells) beside the version and broker state, and shows callers, work items and bees as boxes joined by arrows, laid out left to right with a queued → running → done census on top. Each bee box shows its profile, state, steps, elapsed time and session id tail; the selected box is drawn heavy and the diagram scrolls to keep it in view.

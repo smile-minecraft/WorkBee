@@ -165,6 +165,24 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `crates/workbee-mcp`: Thin Orchestrator MCP server (`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
 - `crates/workbee-cli`: Single binary entrypoint (`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`). The package is named `workbee` so `cargo-dist` publishes an executable called `workbee`, while the directory retains the `-cli` suffix.
 
+### On Windows: use WSL2
+
+Native Windows is **not supported yet**: the fail-closed sandbox is macOS Seatbelt / Linux Landlock only, and there is no native Windows build. On Windows, install and run WorkBee **inside WSL2** (the prebuilt Linux binaries, or `cargo install --path crates/workbee-cli` from a checkout on the WSL filesystem).
+
+```powershell
+# In PowerShell, once, as administrator: install WSL2, then set it as the default version
+wsl --install
+wsl --set-default-version 2
+```
+
+`workbee doctor` verifies the platform before anything else: WSL1 is a blocking failure (it has no namespaces, so Landlock cannot work); run `wsl --set-version <distro> 2` in PowerShell to upgrade. WSL2 passes.
+
+Limitations inside WSL2:
+
+- Bees run presets only through the Linux sandbox; they cannot launch Windows executables (`.exe`) from inside WSL2.
+- Keep the data directory and your repositories on the WSL native filesystem (for example under `~/`). Worktrees and file I/O under `/mnt/<drive>/` cross the 9P bridge and are very slow; `workbee doctor` warns when the data directory or the current repository sits there.
+- Native Windows support is planned for a later release; until then, WSL2 is the supported path on Windows.
+
 ## Development
 
 ```sh
