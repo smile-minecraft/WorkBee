@@ -78,6 +78,16 @@ const MAX_SEARCH_CONTEXT_LINES: usize = 20;
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 /// Byte budget of the hits one `tools.searchText` call may return.
 const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+/// Files `tools.readFiles` loads concurrently; more ranges never open more descriptors.
+const MAX_PARALLEL_FILE_READS: usize = 16;
+/// Nearest entries named when a read tool's path does not exist.
+const NOT_FOUND_MAX_SUGGESTIONS: usize = 5;
+/// Change locations one mutating call reports before summarizing the rest.
+const MAX_REPORTED_CHANGES: usize = 20;
+/// Context lines reported before and after each change.
+const MAX_CHANGE_PREVIEW_LINES: usize = 2;
+/// Longest single preview line reported per change.
+const MAX_CHANGE_PREVIEW_CHARS: usize = 200;
 
 /// One `tools.searchText` request, shared by the ripgrep and Rust fallback paths.
 struct SearchOptions<'a> {
@@ -147,6 +157,95 @@ fn search_files_value(files: Vec<String>, truncated: bool) -> Value {
         value["truncated"] = Value::Bool(true);
     }
     value
+}
+
+/// 1-based inclusive line range of one changed region in the final text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChangeRange {
+    start_line: usize,
+    end_line: usize,
+}
+
+/// Line number (1-based) of the line containing byte `offset`.
+fn line_at(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].matches('\n').count() + 1
+}
+
+/// Maps a byte span of `text` to its 1-based inclusive line range.
+fn byte_span_to_range(text: &str, start: usize, end: usize) -> ChangeRange {
+    let start_line = line_at(text, start);
+    let end_line = if end > start {
+        line_at(text, end.saturating_sub(1))
+    } else {
+        start_line
+    };
+    ChangeRange {
+        start_line,
+        end_line: end_line.max(start_line),
+    }
+}
+
+/// Bounded snippet of the changed lines plus up to [`MAX_CHANGE_PREVIEW_LINES`] of context
+/// before and after, each line char-truncated.
+fn change_preview(text: &str, range: ChangeRange) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let before_start = range
+        .start_line
+        .saturating_sub(1 + MAX_CHANGE_PREVIEW_LINES);
+    let before: Vec<String> = (before_start..range.start_line.saturating_sub(1))
+        .filter_map(|index| lines.get(index))
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    let changed: Vec<String> = (range.start_line..=range.end_line)
+        .filter_map(|line| line.checked_sub(1).and_then(|index| lines.get(index)))
+        .take(MAX_CHANGE_PREVIEW_LINES)
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    let after_end = (range.end_line + MAX_CHANGE_PREVIEW_LINES).min(lines.len());
+    let after: Vec<String> = (range.end_line..after_end)
+        .filter_map(|index| lines.get(index))
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    (before, changed, after)
+}
+
+/// Renders one reported change: its line range plus a bounded before/changed/after snippet.
+fn change_entry(path: Option<&str>, text: &str, range: ChangeRange) -> Value {
+    let (before, changed, after) = change_preview(text, range);
+    let mut entry = json!({
+        "startLine": range.start_line,
+        "endLine": range.end_line,
+    });
+    if let Some(path) = path {
+        entry["path"] = Value::String(path.to_string());
+    }
+    if !before.is_empty() {
+        entry["before"] = json!(before);
+    }
+    if !changed.is_empty() {
+        entry["changed"] = json!(changed);
+    }
+    if !after.is_empty() {
+        entry["after"] = json!(after);
+    }
+    entry
+}
+
+/// Renders up to [`MAX_REPORTED_CHANGES`] change entries and whether the list was cut.
+fn change_entries<'a>(
+    path: Option<&str>,
+    text: &str,
+    ranges: impl IntoIterator<Item = &'a ChangeRange>,
+) -> (Vec<Value>, bool) {
+    let mut ranges: Vec<ChangeRange> = ranges.into_iter().copied().collect();
+    ranges.sort_by_key(|range| (range.start_line, range.end_line));
+    let truncated = ranges.len() > MAX_REPORTED_CHANGES;
+    let entries = ranges
+        .into_iter()
+        .take(MAX_REPORTED_CHANGES)
+        .map(|range| change_entry(path, text, range))
+        .collect();
+    (entries, truncated)
 }
 
 /// Ranks a symbol name against the query: exact, case-insensitive exact, prefix, substring.
@@ -298,6 +397,120 @@ impl BrokerHostTools {
     /// whole workspace because a new file name or a changed line can appear in their answers.
     fn invalidate_path(&self, path: &Path) {
         self.cache.invalidate_file(&self.workspace, path);
+    }
+
+    /// Workspace-relative display form of `path` (absolute when it lives outside the workspace).
+    fn display_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.workspace)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Result of a read tool whose target does not exist.
+    ///
+    /// Only called after `policy.check_read` accepted the path, so the answer can never disclose
+    /// an out-of-scope or sensitive target: suggestions run through the same policy and skip
+    /// symlinks, whose names say nothing about their targets.
+    fn not_found_value(&self, requested: &str, resolved: &Path) -> Value {
+        json!({
+            "notFound": requested,
+            "suggestions": self.path_suggestions(resolved),
+        })
+    }
+
+    /// Up to [`NOT_FOUND_MAX_SUGGESTIONS`] existing entries near a missing path, best match first.
+    fn path_suggestions(&self, resolved: &Path) -> Vec<String> {
+        // Walk up to the nearest existing directory: both the file and some of its parents may
+        // be missing (e.g. `src/util/helpers.rs` when only `src/` exists).
+        let mut dir = resolved.parent().unwrap_or(resolved).to_path_buf();
+        while !dir.is_dir() {
+            if !dir.pop() {
+                return Vec::new();
+            }
+        }
+        let requested = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(u8, String)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                // A directory entry's own name is what gets suggested; symlinks are skipped
+                // because their target is unvalidated.
+                if entry.file_type().ok()?.is_symlink() || self.policy.is_sensitive(&path) {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let rank = if name == requested {
+                    0
+                } else if name.contains(&requested) || requested.contains(&name) {
+                    1
+                } else if !requested.is_empty()
+                    && name
+                        .chars()
+                        .zip(requested.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        >= 2
+                {
+                    2
+                } else {
+                    3
+                };
+                Some((rank, self.display_path(&path)))
+            })
+            .collect();
+        scored.sort();
+        scored.dedup_by(|a, b| a.1 == b.1);
+        scored
+            .into_iter()
+            .take(NOT_FOUND_MAX_SUGGESTIONS)
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    /// Whole-file text of `path`, or `None` when the file does not exist.
+    ///
+    /// Any other I/O failure stays an error: only a missing file becomes a `notFound` answer.
+    async fn load_optional_text(&self, path: &Path) -> Result<Option<Arc<str>>, CodeModeError> {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => self.load_file_text(path).await.map(Some),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })),
+        }
+    }
+
+    /// Loads several distinct files with at most [`MAX_PARALLEL_FILE_READS`] in flight,
+    /// preserving request order.
+    async fn load_texts_bounded(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<Vec<Option<Arc<str>>>, CodeModeError> {
+        use futures::StreamExt;
+        use futures::future::BoxFuture;
+
+        // Each path is moved into its future so the future borrows only `self`: a closure
+        // returning a future that borrows its argument is not general enough for `buffered`.
+        let host = self;
+        let mut stream = futures::stream::iter(paths.iter().cloned().map(|path| {
+            let future: BoxFuture<'_, Result<Option<Arc<str>>, CodeModeError>> =
+                Box::pin(async move { host.load_optional_text(&path).await });
+            future
+        }))
+        .buffered(MAX_PARALLEL_FILE_READS);
+        let mut texts = Vec::with_capacity(paths.len());
+        while let Some(text) = stream.next().await {
+            texts.push(text?);
+        }
+        Ok(texts)
     }
 
     fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
@@ -967,13 +1180,17 @@ struct WorkingFile {
     text: String,
     /// Pre-image; `None` when the file did not exist.
     original: Option<String>,
+    /// Changed line ranges reported back to the model.
+    ranges: Vec<ChangeRange>,
 }
 
 impl HostTools for BrokerHostTools {
     fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             let path = self.policy.check_read(Path::new(&req.path))?;
-            let text = self.load_file_text(&path).await?;
+            let Some(text) = self.load_optional_text(&path).await? else {
+                return Ok(self.not_found_value(&req.path, &path));
+            };
             let (content, start, end, total_lines) =
                 slice_lines(&text, req.start_line, req.end_line);
             let mut value = json!({
@@ -1001,18 +1218,17 @@ impl HostTools for BrokerHostTools {
                 let path = self.policy.check_read(Path::new(&range.path))?;
                 planned.push((range, path));
             }
-            // Load each distinct file once, concurrently: several ranges of one file cost one
-            // cache lookup and at most one disk read, and distinct files read in parallel.
+            // Load each distinct file once, concurrently (bounded): several ranges of one file
+            // cost one cache lookup and at most one disk read, and distinct files read in
+            // parallel. A missing file is reported per range instead of failing the batch.
             let mut order: Vec<PathBuf> = Vec::new();
             for (_, path) in &planned {
                 if !order.contains(path) {
                     order.push(path.clone());
                 }
             }
-            let loaded: Vec<Arc<str>> =
-                futures::future::try_join_all(order.iter().map(|path| self.load_file_text(path)))
-                    .await?;
-            let texts: BTreeMap<&Path, Arc<str>> =
+            let loaded = self.load_texts_bounded(&order).await?;
+            let texts: BTreeMap<&Path, Option<Arc<str>>> =
                 order.iter().map(PathBuf::as_path).zip(loaded).collect();
 
             let mut reads = Vec::with_capacity(planned.len());
@@ -1021,6 +1237,10 @@ impl HostTools for BrokerHostTools {
                 let text = texts
                     .get(path.as_path())
                     .expect("every planned path was loaded");
+                let Some(text) = text else {
+                    reads.push(self.not_found_value(&range.path, path));
+                    continue;
+                };
                 let (content, start, end, total_lines) =
                     slice_lines(text, range.start_line, range.end_line);
                 reads.push(json!({
@@ -1080,6 +1300,15 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            // The path passed the policy check, so a missing target is answered as notFound with
+            // suggestions instead of surfacing ripgrep's exit 2.
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let options = SearchOptions {
                 query: &req.query,
                 glob: req.glob.as_deref(),
@@ -1184,6 +1413,13 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let glob_matcher = req
                 .glob
                 .as_deref()
@@ -1354,6 +1590,13 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let max_results = req.max_results.unwrap_or(200).min(1000);
             let glob_matcher = req
                 .glob
@@ -1858,6 +2101,7 @@ impl HostTools for BrokerHostTools {
                     path,
                     text: original.clone().unwrap_or_default(),
                     original,
+                    ranges: Vec::new(),
                 });
             }
 
@@ -1873,13 +2117,14 @@ impl HostTools for BrokerHostTools {
                         ),
                     });
                 }
-                let updated = apply_unified_patch(&file.text, &section.text, is_new_file).map_err(
-                    |message| CodeModeError::HostToolError {
-                        tool: "tools.applyPatch".to_string(),
-                        message: format!("{}: {message}", file.name),
-                    },
-                )?;
+                let (updated, ranges) =
+                    apply_unified_patch_with_spans(&file.text, &section.text, is_new_file)
+                        .map_err(|message| CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!("{}: {message}", file.name),
+                        })?;
                 file.text = updated;
+                file.ranges.extend(ranges);
             }
 
             // Stage every file first, then commit the renames as one unit.
@@ -1913,6 +2158,24 @@ impl HostTools for BrokerHostTools {
                 })
                 .collect();
             let mut value = json!({ "files": entries, "total": total });
+            let mut changes = Vec::new();
+            let mut changes_truncated = false;
+            'files: for file in &working {
+                let (entries, truncated) =
+                    change_entries(Some(&file.name), &file.text, &file.ranges);
+                changes_truncated |= truncated;
+                for entry in entries {
+                    if changes.len() >= MAX_REPORTED_CHANGES {
+                        changes_truncated = true;
+                        break 'files;
+                    }
+                    changes.push(entry);
+                }
+            }
+            value["changes"] = json!(changes);
+            if changes_truncated {
+                value["changesTruncated"] = Value::Bool(true);
+            }
             if total == 1 {
                 // Preserve the single-file result shape older callers rely on.
                 let only = value["files"][0].clone();
@@ -1942,7 +2205,7 @@ impl HostTools for BrokerHostTools {
                 }
             };
 
-            let (updated, replacements, edits_applied) = match &req.edits {
+            let (updated, replacements, edits_applied, ranges) = match &req.edits {
                 Some(edits) => {
                     if !req.old_text.is_empty()
                         || !req.new_text.is_empty()
@@ -1954,8 +2217,8 @@ impl HostTools for BrokerHostTools {
                             message: "pass either edits or oldText/newText, not both".to_string(),
                         });
                     }
-                    let (text, count) = apply_edit_operations(&original, edits, &req.path)?;
-                    (text, count, edits.len())
+                    let (text, count, ranges) = apply_edit_operations(&original, edits, &req.path)?;
+                    (text, count, edits.len(), ranges)
                 }
                 None => {
                     if req.old_text.is_empty() {
@@ -1968,7 +2231,8 @@ impl HostTools for BrokerHostTools {
                                 ),
                             });
                         }
-                        (req.new_text.clone(), 1usize, 1usize)
+                        let range = byte_span_to_range(&req.new_text, 0, req.new_text.len());
+                        (req.new_text.clone(), 1usize, 1usize, vec![range])
                     } else {
                         let operation = EditOperation {
                             old_text: req.old_text.clone(),
@@ -1976,25 +2240,31 @@ impl HostTools for BrokerHostTools {
                             replace_all: req.replace_all,
                             expected_line: req.expected_line,
                         };
-                        let (text, count) = apply_edit_operations(
+                        let (text, count, ranges) = apply_edit_operations(
                             &original,
                             std::slice::from_ref(&operation),
                             &req.path,
                         )?;
-                        (text, count, 1usize)
+                        (text, count, 1usize, ranges)
                     }
                 }
             };
 
             // The whole file is written once, so a failing edit never leaves a partial result.
             self.write_file_atomic(&path, &updated).await?;
-            Ok(json!({
+            let (changes, changes_truncated) = change_entries(None, &updated, &ranges);
+            let mut value = json!({
                 "path": req.path,
                 "bytes": updated.len(),
                 "replacements": replacements,
                 "edits": edits_applied,
                 "created": is_new_file,
-            }))
+                "changes": changes,
+            });
+            if changes_truncated {
+                value["changesTruncated"] = Value::Bool(true);
+            }
+            Ok(value)
         })
     }
 
@@ -2004,10 +2274,13 @@ impl HostTools for BrokerHostTools {
             let path = self.policy.check_write(Path::new(&req.path))?;
             let existed = tokio::fs::metadata(&path).await.is_ok();
             self.write_file_atomic(&path, &req.content).await?;
+            let range = byte_span_to_range(&req.content, 0, req.content.len());
+            let (changes, _) = change_entries(None, &req.content, &[range]);
             Ok(json!({
                 "path": req.path,
                 "bytes": req.content.len(),
                 "created": !existed,
+                "changes": changes,
             }))
         })
     }
@@ -2468,7 +2741,17 @@ fn parse_hunk_old_start(header: &str) -> Option<usize> {
 ///
 /// Honors `@@ -old_start,old_count +new_start,new_count @@` hunk positions (with nearby fuzzy
 /// matching when a model's line numbers drift slightly) and preserves blank context lines.
+#[cfg(test)]
 fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result<String, String> {
+    apply_unified_patch_with_spans(original, patch, is_new_file).map(|(text, _)| text)
+}
+
+/// Like [`apply_unified_patch`], also returning the line range each hunk produced in the result.
+fn apply_unified_patch_with_spans(
+    original: &str,
+    patch: &str,
+    is_new_file: bool,
+) -> Result<(String, Vec<ChangeRange>), String> {
     let source_lines: Vec<&str> = original.lines().collect();
     let patch_lines: Vec<&str> = patch.lines().collect();
 
@@ -2538,6 +2821,7 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
 
     let mut output: Vec<String> = Vec::new();
     let mut cursor = 0usize;
+    let mut ranges: Vec<ChangeRange> = Vec::new();
 
     for (hunk_idx, hunk) in hunks.iter().enumerate() {
         let expected_old: Vec<&str> = hunk
@@ -2575,12 +2859,17 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
                 .iter()
                 .map(|line| (*line).to_string()),
         );
+        let range_start = output.len() + 1;
         for line in &hunk.lines {
             match line {
                 HunkLine::Context(text) | HunkLine::Add(text) => output.push((*text).to_string()),
                 HunkLine::Remove(_) => {}
             }
         }
+        ranges.push(ChangeRange {
+            start_line: range_start,
+            end_line: output.len().max(range_start),
+        });
         cursor = match_pos + expected_old.len();
     }
 
@@ -2591,14 +2880,58 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
     );
 
     if is_new_file && output.is_empty() {
-        Ok(String::new())
+        Ok((String::new(), ranges))
     } else {
-        Ok(format!("{}\n", output.join("\n")))
+        Ok((format!("{}\n", output.join("\n")), ranges))
     }
 }
 
-/// Applies `edits` in order to `original`, returning the resulting text and the total number of
-/// replacements.
+/// Byte span of one applied replacement, in the text as it stands after that replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Replacement {
+    start: usize,
+    end: usize,
+}
+
+/// Applies one replacement at `[offset, offset + old_len)` and shifts every recorded span.
+///
+/// Later edits can move earlier ones (an insertion above them, a replacement overlapping them),
+/// so the tracked spans are adjusted before the new one is recorded. This is what lets the final
+/// line ranges be reported against the fully edited text.
+fn apply_replacement(
+    current: &mut String,
+    spans: &mut Vec<Replacement>,
+    offset: usize,
+    old_len: usize,
+    new_text: &str,
+) {
+    let end = offset + old_len;
+    let delta = new_text.len() as isize - old_len as isize;
+    for span in spans.iter_mut() {
+        if span.end <= offset {
+            continue;
+        }
+        if span.start >= end {
+            span.start = span.start.saturating_add_signed(delta);
+            span.end = span.end.saturating_add_signed(delta);
+        } else {
+            span.start = span.start.min(offset);
+            span.end = span
+                .end
+                .max(end)
+                .saturating_add_signed(delta)
+                .max(span.start);
+        }
+    }
+    current.replace_range(offset..end, new_text);
+    spans.push(Replacement {
+        start: offset,
+        end: offset + new_text.len(),
+    });
+}
+
+/// Applies `edits` in order to `original`, returning the resulting text, the total number of
+/// replacements, and the line range of every replacement in the final text.
 ///
 /// Each edit runs against the text produced by the edits before it, so later edits may target
 /// text an earlier edit introduced. The caller writes the file once at the end, which makes the
@@ -2607,7 +2940,7 @@ fn apply_edit_operations(
     original: &str,
     edits: &[EditOperation],
     path: &str,
-) -> Result<(String, usize), CodeModeError> {
+) -> Result<(String, usize, Vec<ChangeRange>), CodeModeError> {
     if edits.is_empty() {
         return Err(CodeModeError::HostToolError {
             tool: "tools.editFile".to_string(),
@@ -2616,6 +2949,7 @@ fn apply_edit_operations(
     }
     let mut current = original.to_string();
     let mut replacements = 0usize;
+    let mut spans: Vec<Replacement> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
             return Err(CodeModeError::HostToolError {
@@ -2679,13 +3013,33 @@ fn apply_edit_operations(
 
         if edit.replace_all {
             replacements += matches.len();
-            current = current.replace(&edit.old_text, &edit.new_text);
+            // Replace from the last match backwards so the earlier offsets stay valid.
+            for match_offset in matches.iter().rev() {
+                apply_replacement(
+                    &mut current,
+                    &mut spans,
+                    *match_offset,
+                    edit.old_text.len(),
+                    &edit.new_text,
+                );
+            }
         } else {
             replacements += 1;
-            current.replace_range(offset..offset + edit.old_text.len(), &edit.new_text);
+            apply_replacement(
+                &mut current,
+                &mut spans,
+                offset,
+                edit.old_text.len(),
+                &edit.new_text,
+            );
         }
     }
-    Ok((current, replacements))
+    let mut ranges: Vec<ChangeRange> = spans
+        .iter()
+        .map(|span| byte_span_to_range(&current, span.start, span.end))
+        .collect();
+    ranges.sort_by_key(|range| (range.start_line, range.end_line));
+    Ok((current, replacements, ranges))
 }
 
 fn find_hunk_position(
@@ -3469,10 +3823,24 @@ diff --git a/src/b.rs b/src/b.rs
                 expected_line: None,
             },
         ];
-        let (updated, replacements) =
+        let (updated, replacements, ranges) =
             apply_edit_operations(original, &edits, "f").expect("edits apply");
         assert_eq!(updated, "alpha\nbeta\ngamma\ndelta\n");
         assert_eq!(replacements, 2);
+        // Both edits ended on line 4 of the final text.
+        assert_eq!(
+            ranges,
+            vec![
+                ChangeRange {
+                    start_line: 4,
+                    end_line: 4
+                },
+                ChangeRange {
+                    start_line: 4,
+                    end_line: 4
+                }
+            ]
+        );
 
         // A wrong anchor names the lines the oldText actually starts on.
         let err = apply_edit_operations(
@@ -3560,6 +3928,218 @@ diff --git a/src/b.rs b/src/b.rs
         .await
         .expect("cached read");
         assert_eq!(host.meter.cache_counts(), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn missing_read_targets_answer_not_found_with_filtered_suggestions() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn answer() {}\n").expect("lib");
+        std::fs::write(ws.path().join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(ws.path().join("src/.env"), "SECRET=1\n").expect("env");
+        std::os::unix::fs::symlink("lib.rs", ws.path().join("src/link.rs")).expect("symlink");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let suggestions = |value: &Value| -> Vec<String> {
+            value["suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        };
+
+        let read = host
+            .read_file(ReadFileRequest {
+                path: "src/lib.rsx".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("a missing file is a result, not an error");
+        assert_eq!(read["notFound"], "src/lib.rsx", "{read}");
+        let names = suggestions(&read);
+        assert!(names.contains(&"src/lib.rs".to_string()), "{read}");
+        assert!(
+            !names.iter().any(|name| name.contains(".env")),
+            "sensitive entries must never be suggested: {read}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("link.rs")),
+            "symlinks must never be suggested: {read}"
+        );
+
+        // One missing file only marks that item; the rest of the batch reads normally.
+        let batch = host
+            .read_files(ReadFilesRequest {
+                requests: vec![
+                    ReadFileRequest {
+                        path: "src/lib.rs".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    ReadFileRequest {
+                        path: "src/missing.rs".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                ],
+            })
+            .await
+            .expect("batch read");
+        assert_eq!(batch["reads"][0]["content"], "pub fn answer() {}");
+        assert_eq!(batch["reads"][1]["notFound"], "src/missing.rs", "{batch}");
+
+        let search = host
+            .search_text(SearchTextRequest {
+                query: "fn".to_string(),
+                path: Some("src/nope".to_string()),
+                glob: None,
+                max_results: None,
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
+            })
+            .await
+            .expect("missing search root");
+        assert_eq!(search["notFound"], "src/nope", "{search}");
+        assert!(!suggestions(&search).is_empty(), "{search}");
+
+        let listed = host
+            .list_files(ListFilesRequest {
+                path: Some("src/nope".to_string()),
+                glob: None,
+                max_results: None,
+            })
+            .await
+            .expect("missing list root");
+        assert_eq!(listed["notFound"], "src/nope", "{listed}");
+
+        let symbols = host
+            .find_symbols(FindSymbolsRequest {
+                query: "answer".to_string(),
+                path: Some("src/nope".to_string()),
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("missing symbol root");
+        assert_eq!(symbols["notFound"], "src/nope", "{symbols}");
+
+        // Out-of-scope and sensitive paths keep their policy error and are never reported as
+        // notFound with suggestions.
+        for path in ["../outside.rs", ".env.missing"] {
+            let err = host
+                .read_file(ReadFileRequest {
+                    path: path.to_string(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .await
+                .expect_err(path);
+            assert!(matches!(err, CodeModeError::Core(_)), "{path}: {err:?}");
+            assert!(!err.to_string().contains("notFound"), "{path}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_tools_report_change_line_ranges_and_bounded_previews() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("lib");
+        std::fs::write(ws.path().join("src/a.rs"), "one\ntwo\n").expect("a");
+        std::fs::write(ws.path().join("src/b.rs"), "bee\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Two edits in one call: each reports its range in the final text, so the second edit
+        // sits one line lower than it would before the first inserted a line.
+        let edited = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: String::new(),
+                new_text: String::new(),
+                replace_all: false,
+                expected_line: None,
+                edits: Some(vec![
+                    EditOperation {
+                        old_text: "line2".to_string(),
+                        new_text: "LINE2\nEXTRA".to_string(),
+                        replace_all: false,
+                        expected_line: None,
+                    },
+                    EditOperation {
+                        old_text: "line5".to_string(),
+                        new_text: "LINE5".to_string(),
+                        replace_all: false,
+                        expected_line: None,
+                    },
+                ]),
+            })
+            .await
+            .expect("multi edit");
+        let changes = edited["changes"].as_array().expect("changes");
+        assert_eq!(changes.len(), 2, "{edited}");
+        assert_eq!(changes[0]["startLine"], 2, "{edited}");
+        assert_eq!(changes[0]["endLine"], 3, "{edited}");
+        assert_eq!(changes[1]["startLine"], 6, "{edited}");
+        assert_eq!(changes[1]["endLine"], 6, "{edited}");
+        assert!(
+            changes[0]["changed"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty()),
+            "{edited}"
+        );
+
+        // A multi-file patch reports one entry per file, each with its own path and range.
+        let patch = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++alpha
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-bee
++BEE
+";
+        let applied = host
+            .apply_patch(ApplyPatchRequest {
+                path: String::new(),
+                patch: patch.to_string(),
+            })
+            .await
+            .expect("multi-file patch");
+        let changes = applied["changes"].as_array().expect("changes");
+        assert_eq!(changes.len(), 2, "{applied}");
+        assert_eq!(changes[0]["path"], "src/a.rs", "{applied}");
+        assert_eq!(changes[0]["startLine"], 1, "{applied}");
+        assert_eq!(changes[0]["endLine"], 2, "{applied}");
+        assert_eq!(changes[1]["path"], "src/b.rs", "{applied}");
+
+        let written = host
+            .write_file(WriteFileRequest {
+                path: "src/new.rs".to_string(),
+                content: "a\nb\nc\n".to_string(),
+            })
+            .await
+            .expect("write file");
+        assert_eq!(written["changes"][0]["startLine"], 1, "{written}");
+        assert_eq!(written["changes"][0]["endLine"], 3, "{written}");
+        assert!(
+            written["changes"][0]["changed"]
+                .as_array()
+                .is_some_and(|lines| lines == &vec![json!("a"), json!("b")]),
+            "{written}"
+        );
     }
 
     #[tokio::test]

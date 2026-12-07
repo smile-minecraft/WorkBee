@@ -216,6 +216,8 @@ pub struct Broker {
     events: broadcast::Sender<EventFrame>,
     connections: AtomicUsize,
     shutdown: CancellationToken,
+    /// Signal the operator (or the OS) used to stop this daemon, when it was one.
+    shutdown_signal: Mutex<Option<&'static str>>,
     started_at: chrono::DateTime<Utc>,
     last_activity: Mutex<Instant>,
     cost: Arc<CostLedger>,
@@ -267,12 +269,33 @@ impl Broker {
         self.shutdown.cancel();
     }
 
+    /// Records the signal that asked this daemon to stop, so the shutdown log names it.
+    pub fn record_shutdown_signal(&self, signal: &'static str) {
+        *self
+            .shutdown_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
     /// Returns the number of sessions currently queued or running.
     pub fn active_session_count(&self) -> usize {
         self.sessions()
             .values()
             .filter(|entry| !entry.record.is_finished())
             .count()
+    }
+
+    /// Returns the number of client connections currently open.
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Name of the signal that stopped this daemon, or `"none"` for an idle or IPC shutdown.
+    fn shutdown_signal_name(&self) -> &'static str {
+        self.shutdown_signal
+            .lock()
+            .map(|signal| signal.unwrap_or("none"))
+            .unwrap_or("none")
     }
 
     /// Returns the number of retained sessions.
@@ -346,18 +369,24 @@ impl Broker {
             }
         }
 
-        let reason = if self.active_session_count() > 0 {
+        let reason = if self.shutdown_signal_name() != "none" || self.active_session_count() > 0 {
             ShutdownReason::Signal
         } else {
             ShutdownReason::Idle
         };
+        tracing::info!(
+            reason = ?reason,
+            signal = self.shutdown_signal_name(),
+            active_sessions = self.active_session_count(),
+            connections = self.connection_count(),
+            "workbee broker stopped"
+        );
         self.broadcast_event(Event::BrokerShutdown(BrokerShutdown { reason }));
         for task in background {
             task.abort();
         }
         drop(listener);
         self.config.runtime.remove_socket()?;
-        tracing::info!("workbee broker stopped");
         Ok(())
     }
 
@@ -1468,6 +1497,7 @@ impl BrokerBuilder {
             events,
             connections: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
+            shutdown_signal: Mutex::new(None),
             started_at: Utc::now(),
             last_activity: Mutex::new(Instant::now()),
             cost,

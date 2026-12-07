@@ -289,7 +289,7 @@ fn codemode_hard_limits_and_fixed_two_tool_schema_match_spec() {
 }
 
 #[tokio::test]
-async fn search_tools_filters_by_profile_and_caps_at_8_results() {
+async fn search_tools_filters_by_profile_and_caps_at_the_limit() {
     let ws = tempdir().expect("ws");
     let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
     let host = Arc::new(MockHostTools::default());
@@ -445,11 +445,17 @@ async fn sandbox_globals_lack_io_and_timers_and_contexts_are_ephemeral() {
         .execute_code(
             &ExecuteCodeRequest {
                 code: r#"
+                    const probe = (read) => {
+                        try { return read(); }
+                        catch (err) { return `throws: ${err.message}`; }
+                    };
                     return {
                         fetch: typeof fetch,
-                        fs: typeof fs,
-                        process: typeof process,
-                        require: typeof require,
+                        fs: probe(() => fs),
+                        process: probe(() => process),
+                        require: probe(() => require),
+                        Deno: probe(() => Deno),
+                        Bun: probe(() => Bun),
                         setTimeout: typeof setTimeout,
                         setInterval: typeof setInterval,
                         setImmediate: typeof setImmediate,
@@ -467,16 +473,25 @@ async fn sandbox_globals_lack_io_and_timers_and_contexts_are_ephemeral() {
         panic!("expected inline output");
     };
     let parsed: Value = serde_json::from_str(&text).expect("parse json");
-    for key in [
-        "fetch",
-        "fs",
-        "process",
-        "require",
-        "setTimeout",
-        "setInterval",
-        "setImmediate",
-    ] {
+    for key in ["fetch", "setTimeout", "setInterval", "setImmediate"] {
         assert_eq!(parsed[key], "undefined", "global '{key}' must not exist");
+    }
+    // Host globals the sandbox cannot provide stay unusable, but reading them now explains
+    // which built-in tool replaces them instead of a bare ReferenceError.
+    for (key, replacement) in [
+        ("fs", "tools.readFile"),
+        ("process", "tools.runPreset"),
+        ("require", "tools.readFile"),
+        ("Deno", "tools.runPreset"),
+        ("Bun", "tools.runPreset"),
+    ] {
+        let message = parsed[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("global '{key}' must report a message: {parsed}"));
+        assert!(
+            message.starts_with("throws:") && message.contains(replacement),
+            "global '{key}' must throw pointing at {replacement}: {message}"
+        );
     }
 
     // Verify ephemeral context isolation across sequential execute_code calls.

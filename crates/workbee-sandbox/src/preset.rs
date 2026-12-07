@@ -5,7 +5,7 @@
 //! `(program, args)` vector without invoking a shell, and checks extra arguments against dangerous flags,
 //! path traversal (`../`), symlink escapes, and sensitive file patterns.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use workbee_core::{
     PolicyProfile, PresetAllowlist, PresetsConfig, SensitivePathPolicy,
@@ -103,6 +103,42 @@ fn is_forbidden_shell(program: &str) -> bool {
         .unwrap_or(program)
         .to_ascii_lowercase();
     FORBIDDEN_SHELLS.contains(&base.as_str())
+}
+
+/// Resolves the executable a preset would launch, the same way the sandboxed child would.
+///
+/// A bare program name is searched on `PATH`; a name containing a path separator is checked
+/// as given. Resolution happens before the sandbox starts so a missing tool is reported as
+/// "preset 'cargo test' cannot run: executable 'cargo' was not found" on every platform,
+/// instead of a platform-specific spawn error, and the sandbox launches one absolute path.
+pub fn resolve_executable(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Whether `path` is a regular file the current user may execute.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn validate_extra_args(
@@ -509,5 +545,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn executable_resolution_finds_real_tools_and_rejects_missing_or_non_executable_ones() {
+        // A binary every supported host ships with.
+        assert!(
+            resolve_executable("sh").is_some(),
+            "sh must resolve on PATH"
+        );
+        assert!(resolve_executable("workbee-definitely-missing-tool").is_none());
+
+        let ws = tempdir().expect("ws");
+        let plain = ws.path().join("plain.txt");
+        std::fs::write(&plain, "not a program").expect("write");
+        assert!(
+            resolve_executable(&plain.to_string_lossy()).is_none(),
+            "a regular non-executable file must not resolve"
+        );
+        assert!(resolve_executable(ws.path().to_str().expect("utf8")).is_none());
     }
 }

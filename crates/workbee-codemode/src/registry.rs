@@ -3,7 +3,7 @@
 //! Enforces `.project-doc/workbee-v1-spec.md` §5:
 //! - Only the fixed 2-tool surface (`search_tools` and `execute_code`) is exposed to the LLM.
 //! - `search_tools` filters both `tools.*` and `mcp.<server>.<tool>` by active [`PolicyProfile`]
-//!   and returns at most [`MAX_SEARCH_RESULTS`] (8) concise TypeScript signatures.
+//!   and returns at most [`MAX_SEARCH_RESULTS`] (16) concise TypeScript signatures.
 
 use std::collections::BTreeMap;
 
@@ -139,50 +139,63 @@ impl BuiltinTool {
         }
     }
 
-    /// Concise TypeScript signature returned by `search_tools`.
+    /// Concise TypeScript signature returned by `search_tools` and embedded in the frozen
+    /// prefix, naming the key fields of the result instead of `Promise<any>`.
     pub fn ts_signature(self) -> &'static str {
         match self {
             Self::ReadFile => {
-                "tools.readFile(args: { path: string, startLine?: number, endLine?: number }): Promise<any>"
+                "tools.readFile(args: { path: string, startLine?: number, endLine?: number }): Promise<{ path, startLine, endLine, totalLines, content } | { notFound, suggestions }>"
             }
             Self::ReadFiles => {
-                "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<any>"
+                "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<{ reads: ({ path, startLine, endLine, totalLines, content } | { notFound, suggestions })[], total }>"
             }
             Self::SearchText => {
-                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<any>"
+                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<{ hits: { path, line, text, contextBefore?, contextAfter? }[], total, truncated } | { files: string[], total, truncated } | { notFound, suggestions }>"
             }
-            Self::GetOutline => "tools.getOutline(args: { path: string }): Promise<any>",
+            Self::GetOutline => {
+                "tools.getOutline(args: { path: string }): Promise<{ path, language, symbols: { name, kind, line, endLine, container? }[], total, truncated? }>"
+            }
             Self::FindSymbols => {
-                "tools.findSymbols(args: { query: string, path?: string, glob?: string, kind?: string }): Promise<any>"
+                "tools.findSymbols(args: { query: string, path?: string, glob?: string, kind?: string }): Promise<{ symbols: { path, name, kind, line, endLine, container? }[], total, scannedFiles, truncated? } | { notFound, suggestions }>"
             }
             Self::ListFiles => {
-                "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<any>"
+                "tools.listFiles(args?: { path?: string, glob?: string, maxResults?: number }): Promise<{ files: string[], total } | { notFound, suggestions }>"
             }
-            Self::ReadSkill => "tools.readSkill(args: { name: string }): Promise<any>",
+            Self::ReadSkill => {
+                "tools.readSkill(args: { name: string }): Promise<{ name, path, content }>"
+            }
             Self::ReadSpill => {
-                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<any>"
+                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<{ id, startLine, endLine, totalLines, content }>"
             }
-            Self::GitStatus => "tools.gitStatus(): Promise<any>",
+            Self::GitStatus => {
+                "tools.gitStatus(): Promise<{ branch, upstream, ahead, behind, entries: { status, path, origPath? }[], total, filteredSensitive }>"
+            }
             Self::GitDiff => {
-                "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<any>"
+                "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<{ path, staged, base, files: string[], total, filteredSensitive, diff, truncated }>"
             }
-            Self::GitLog => "tools.gitLog(args?: { limit?: number, path?: string }): Promise<any>",
+            Self::GitLog => {
+                "tools.gitLog(args?: { limit?: number, path?: string }): Promise<{ commits: { hash, shortHash, author, date, subject }[], total, limit, path, truncated }>"
+            }
             Self::ApplyPatch => {
-                "tools.applyPatch(args: { path?: string, patch: string }): Promise<any>"
+                "tools.applyPatch(args: { path?: string, patch: string }): Promise<{ files: { path, bytes, created }[], total, changes: { path, startLine, endLine, before?, after? }[], path?, bytes?, created? }>"
             }
             Self::EditFile => {
-                "tools.editFile(args: { path: string, oldText?: string, newText?: string, replaceAll?: boolean, expectedLine?: number, edits?: { oldText: string, newText: string, replaceAll?: boolean, expectedLine?: number }[] }): Promise<any>"
+                "tools.editFile(args: { path: string, oldText?: string, newText?: string, replaceAll?: boolean, expectedLine?: number, edits?: { oldText: string, newText: string, replaceAll?: boolean, expectedLine?: number }[] }): Promise<{ path, bytes, replacements, edits, created, changes: { startLine, endLine, before?, after? }[] }>"
             }
             Self::WriteFile => {
-                "tools.writeFile(args: { path: string, content: string }): Promise<any>"
+                "tools.writeFile(args: { path: string, content: string }): Promise<{ path, bytes, created, changes: { startLine, endLine, before?, after? }[] }>"
             }
-            Self::DeleteFile => "tools.deleteFile(args: { path: string }): Promise<any>",
-            Self::MoveFile => "tools.moveFile(args: { from: string, to: string }): Promise<any>",
+            Self::DeleteFile => {
+                "tools.deleteFile(args: { path: string }): Promise<{ path, deleted }>"
+            }
+            Self::MoveFile => {
+                "tools.moveFile(args: { from: string, to: string }): Promise<{ from, to, moved }>"
+            }
             Self::RunPreset => {
-                "tools.runPreset(args: { preset: string, args?: string[] }): Promise<any>"
+                "tools.runPreset(args: { preset: never, args?: string[] }): Promise<{ preset, exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated, spilled?, hint? }>"
             }
             Self::PublishPr => {
-                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<any>"
+                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created }>"
             }
         }
     }
@@ -306,7 +319,7 @@ pub struct ToolSearchHit {
     pub summary: String,
 }
 
-/// Response payload for `search_tools` (capped at [`MAX_SEARCH_RESULTS`] = 8 hits).
+/// Response payload for `search_tools` (capped at [`MAX_SEARCH_RESULTS`] = 16 hits).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchToolsResponse {
@@ -340,7 +353,9 @@ fn run_preset_signature(policy: &PolicyEngine) -> String {
     } else {
         literals.join(" | ")
     };
-    format!("tools.runPreset(args: {{ preset: {preset_type}, args?: string[] }}): Promise<any>")
+    format!(
+        "tools.runPreset(args: {{ preset: {preset_type}, args?: string[] }}): Promise<{{ preset, exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated, spilled?, hint? }}>"
+    )
 }
 
 /// Deterministic, profile-aware index of all built-in and downstream MCP tools.
@@ -422,6 +437,23 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Renders the signatures of every permitted built-in tool, one per line, in
+    /// [`BuiltinTool::ALL`] order.
+    ///
+    /// This is the Block 1b content embedded in the frozen prompt prefix, so the model starts
+    /// every session already knowing the built-ins: `search_tools` is then only needed for MCP
+    /// tools. The list is derived from the actually permitted entries, so narrowing the policy
+    /// (for example disabling `publishPr`) narrows the prompt too, and the same profile always
+    /// renders the same bytes.
+    pub fn builtin_signatures(&self) -> String {
+        self.allowed_builtins()
+            .into_iter()
+            .filter_map(|tool| self.entries.get(tool.qualified_name()))
+            .map(|entry| format!("- {}", entry.ts_signature))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Executes `search_tools`, returning at most `MAX_SEARCH_RESULTS` permitted tools.
     pub fn search(&self, req: &SearchToolsRequest) -> SearchToolsResponse {
         self.search_with_limit(req, MAX_SEARCH_RESULTS)
@@ -434,45 +466,69 @@ impl ToolRegistry {
         max_results: usize,
     ) -> SearchToolsResponse {
         let cap = max_results.max(1);
-        let terms: Vec<String> = req
-            .query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
+        let terms = query_terms(&req.query);
 
-        let mut scored: Vec<(u32, &ToolEntry)> = self
+        // Every term matching is a strong hit; when nothing matches all terms, partial matches are
+        // still returned (ranked by how many terms they matched) instead of an empty answer. Most
+        // empty searches in practice are loose natural-language queries, not unknown tools.
+        let mut full: Vec<(u32, &ToolEntry)> = Vec::new();
+        let mut partial: Vec<(usize, u32, &ToolEntry)> = Vec::new();
+        for entry in self
             .entries
             .values()
             .filter(|entry| entry.allowed)
             .filter(|entry| req.namespace.is_none_or(|ns| entry.namespace == ns))
-            .filter_map(|entry| {
-                if terms.is_empty() {
-                    return Some((1, entry));
-                }
-                let name_lower = entry.qualified_name.to_ascii_lowercase();
-                let sig_lower = entry.ts_signature.to_ascii_lowercase();
-                let summary_lower = entry.summary.to_ascii_lowercase();
+        {
+            if terms.is_empty() {
+                full.push((1, entry));
+                continue;
+            }
+            let name_lower = entry.qualified_name.to_ascii_lowercase();
+            let sig_lower = entry.ts_signature.to_ascii_lowercase();
+            let summary_lower = entry.summary.to_ascii_lowercase();
 
-                let mut score: u32 = 0;
-                for term in &terms {
-                    if name_lower == *term {
-                        score += 100;
-                    } else if name_lower.contains(term) {
-                        score += 40;
-                    } else if sig_lower.contains(term) {
-                        score += 20;
-                    } else if summary_lower.contains(term) {
-                        score += 10;
-                    } else {
-                        return None;
-                    }
+            let mut score: u32 = 0;
+            let mut matched = 0usize;
+            for term in &terms {
+                if name_lower == *term {
+                    score += 100;
+                } else if name_lower.contains(term) {
+                    score += 40;
+                } else if term_matches(&sig_lower, term) {
+                    score += 20;
+                } else if term_matches(&summary_lower, term) {
+                    score += 10;
+                } else {
+                    continue;
                 }
-                Some((score, entry))
-            })
-            .collect();
+                matched += 1;
+            }
+            if matched == 0 {
+                continue;
+            }
+            if matched == terms.len() {
+                full.push((score, entry));
+            } else {
+                partial.push((matched, score, entry));
+            }
+        }
+
+        let scored: Vec<(u32, &ToolEntry)> = if full.is_empty() {
+            partial.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.qualified_name.cmp(&b.2.qualified_name))
+            });
+            partial
+                .into_iter()
+                .map(|(_, score, entry)| (score, entry))
+                .collect()
+        } else {
+            full
+        };
 
         // Deterministic sort: highest score first, then lexicographical by qualified_name.
+        let mut scored = scored;
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
@@ -497,6 +553,38 @@ impl ToolRegistry {
             truncated,
         }
     }
+}
+
+/// Splits a free-form query into lowercase alphanumeric terms.
+///
+/// Punctuation, dots, underscores and slashes separate terms, so `read_file`, `tools.readFile`
+/// and `read file` all search for the same words.
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `haystack` contains `term` or a crude stem of it.
+///
+/// A model asking for "editing" or "reads" should still find `editFile` / `readFile`, so common
+/// English suffixes are trimmed before the last containment attempt.
+fn term_matches(haystack: &str, term: &str) -> bool {
+    if haystack.contains(term) {
+        return true;
+    }
+    for suffix in ["ing", "ed", "es", "s"] {
+        if let Some(stem) = term.strip_suffix(suffix)
+            && stem.len() >= 3
+            && haystack.contains(stem)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -633,7 +721,7 @@ mod tests {
             .expect("gitDiff is listed");
         assert_eq!(
             hit.signature,
-            "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<any>"
+            "tools.gitDiff(args?: { path?: string, staged?: boolean, base?: string }): Promise<{ path, staged, base, files: string[], total, filteredSensitive, diff, truncated }>"
         );
 
         let log = search(&scout, "gitLog");
@@ -644,7 +732,7 @@ mod tests {
             .expect("gitLog is listed");
         assert_eq!(
             hit.signature,
-            "tools.gitLog(args?: { limit?: number, path?: string }): Promise<any>"
+            "tools.gitLog(args?: { limit?: number, path?: string }): Promise<{ commits: { hash, shortHash, author, date, subject }[], total, limit, path, truncated }>"
         );
 
         let status = search(&scout, "gitStatus");
@@ -653,7 +741,10 @@ mod tests {
             .iter()
             .find(|hit| hit.name == "tools.gitStatus")
             .expect("gitStatus is listed");
-        assert_eq!(hit.signature, "tools.gitStatus(): Promise<any>");
+        assert_eq!(
+            hit.signature,
+            "tools.gitStatus(): Promise<{ branch, upstream, ahead, behind, entries: { status, path, origPath? }[], total, filteredSensitive }>"
+        );
     }
 
     #[test]
@@ -682,7 +773,7 @@ mod tests {
             .expect("getOutline is listed");
         assert_eq!(
             hit.signature,
-            "tools.getOutline(args: { path: string }): Promise<any>"
+            "tools.getOutline(args: { path: string }): Promise<{ path, language, symbols: { name, kind, line, endLine, container? }[], total, truncated? }>"
         );
 
         let symbols = search(&editor, "findSymbols");
@@ -708,5 +799,93 @@ mod tests {
         ] {
             assert!(hit.signature.contains(expected), "{}", hit.signature);
         }
+    }
+
+    #[test]
+    fn builtin_signatures_are_profile_scoped_deterministic_and_frozen_into_the_prefix() {
+        use workbee_core::{FrozenPrefix, LoadedRules, RulesSource, format_blake3_hash};
+
+        let rules = LoadedRules {
+            source: RulesSource::None,
+            path: None,
+            content: String::new(),
+            content_hash: format_blake3_hash(b""),
+            estimated_tokens: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+        let block_for =
+            |profile| ToolRegistry::build(&policy(profile), Vec::new()).builtin_signatures();
+        let scout = block_for(PolicyProfile::Scout);
+        let editor = block_for(PolicyProfile::Editor);
+
+        // The same profile always renders the same bytes.
+        assert_eq!(scout, block_for(PolicyProfile::Scout));
+
+        for denied in [
+            "editFile",
+            "applyPatch",
+            "writeFile",
+            "deleteFile",
+            "moveFile",
+            "publishPr",
+        ] {
+            assert!(
+                !scout.contains(&format!("- tools.{denied}(")),
+                "scout must not list {denied}: {scout}"
+            );
+            assert!(
+                editor.contains(&format!("- tools.{denied}(")),
+                "editor must list {denied}: {editor}"
+            );
+        }
+        assert!(scout.contains("- tools.readFile("));
+
+        // Key result fields are named instead of `Promise<any>`.
+        assert!(
+            scout.contains("Promise<{ path, startLine, endLine, totalLines, content }"),
+            "{scout}"
+        );
+        assert!(!scout.contains("Promise<any>"), "{scout}");
+        // runPreset's preset union follows the profile allowlist.
+        assert!(scout.contains("\"rg\""), "{scout}");
+        assert!(!scout.contains("cargo test"), "{scout}");
+        assert!(
+            editor.contains("\"cargo test\""),
+            "the editor preset union must list the configured presets: {editor}"
+        );
+
+        let prefix = |block: &str| FrozenPrefix::assemble("system", &rules, "repo", block);
+        let first = prefix(&scout);
+        let second = prefix(&scout);
+        assert_eq!(first.prefix_hash(), second.prefix_hash());
+        assert_ne!(first.prefix_hash(), prefix(&editor).prefix_hash());
+        assert!(first.render_system_message().contains("[BUILTIN_TOOLS]"));
+    }
+
+    #[test]
+    fn search_tools_stems_terms_and_falls_back_to_partial_matches() {
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+
+        let editing = search(&editor, "editing");
+        assert!(
+            editing.tools.iter().any(|hit| hit.name == "tools.editFile"),
+            "{editing:?}"
+        );
+
+        // No tool matches every term, so partial matches are returned instead of nothing.
+        let loose = search(&editor, "find symbol usages");
+        assert!(loose.total_matches > 0, "{loose:?}");
+        assert!(
+            loose
+                .tools
+                .iter()
+                .any(|hit| hit.name == "tools.findSymbols"),
+            "{loose:?}"
+        );
+
+        // An exact query still ranks its tool first.
+        let exact = search(&editor, "readFiles");
+        assert_eq!(exact.tools[0].name, "tools.readFiles", "{exact:?}");
     }
 }

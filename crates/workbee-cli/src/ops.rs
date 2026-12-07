@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use workbee_broker::protocol::{
     BrokerInfoResult, CallerKind, CancelSessionParams, Event, ListSessionsParams, SessionStatus,
-    ShutdownParams, SpawnSessionParams, SpawnTask, SubscribeEventsParams,
+    ShutdownParams, ShutdownReason, SpawnSessionParams, SpawnTask, SubscribeEventsParams,
 };
 use workbee_broker::{BrokerClient, BrokerError, local_caller};
 use workbee_core::{PolicyProfile, StopReason};
@@ -445,12 +445,52 @@ pub fn run(options: RunOptions) -> ExitCode {
 /// How long `workbee run` waits for the broker to acknowledge a Ctrl+C cancel.
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Failure of `workbee run` that the operator has to be able to read.
+///
+/// A broker that stops mid-run is not an IPC error the user can act on by retrying: it names the
+/// reason so the operator learns the shared daemon exited instead of reading a bare "not running".
+#[derive(Debug)]
+enum RunError {
+    /// The broker IPC layer failed.
+    Broker(BrokerError),
+    /// The broker announced its shutdown while this run was streaming.
+    BrokerStopped(&'static str),
+}
+
+impl From<BrokerError> for RunError {
+    fn from(err: BrokerError) -> Self {
+        Self::Broker(err)
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Broker(err) => write!(f, "{err}"),
+            Self::BrokerStopped(reason) => write!(
+                f,
+                "WorkBee broker stopped ({reason}) while this run was streaming; the shared daemon \
+                 exited and the session was interrupted (start it again with `workbee broker start`)"
+            ),
+        }
+    }
+}
+
+/// Operator-facing label of why the broker stopped while a run was streaming.
+fn shutdown_reason_label(reason: ShutdownReason) -> &'static str {
+    match reason {
+        ShutdownReason::Idle => "idle timeout",
+        ShutdownReason::Signal => "signal",
+        ShutdownReason::Error => "fatal error",
+    }
+}
+
 /// Runs one bee to completion. `Ok(None)` means the user detached with a second Ctrl+C.
 async fn run_async(
     context: &RuntimeContext,
     task: SpawnTask,
     json: bool,
-) -> Result<Option<SessionStatus>, BrokerError> {
+) -> Result<Option<SessionStatus>, RunError> {
     let launcher = context
         .launcher()
         .map_err(|err| BrokerError::SpawnFailed(err.to_string()))?;
@@ -520,7 +560,9 @@ async fn run_async(
                     {
                         break *status;
                     }
-                    Event::BrokerShutdown(_) => return Err(BrokerError::NotRunning),
+                    Event::BrokerShutdown(shutdown) => {
+                        return Err(RunError::BrokerStopped(shutdown_reason_label(shutdown.reason)));
+                    }
                     _ => {}
                 }
             }

@@ -13,8 +13,8 @@ use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
 use workbee_core::{
-    ApiKeySource, CoreError, LlmConfig, PolicyProfile, ResolvedLlmEndpoint, StorageLayout, WslKind,
-    classify_wsl, windows_drive_mount,
+    ApiKeySource, CoreError, LlmConfig, PolicyProfile, PresetsConfig, ResolvedLlmEndpoint,
+    StorageLayout, WslKind, classify_wsl, windows_drive_mount,
 };
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
@@ -97,6 +97,12 @@ pub trait HostProbe: std::fmt::Debug {
 
     /// Returns the executable a self-exec broker spawner would launch.
     fn current_executable(&self) -> Result<PathBuf, String>;
+
+    /// Resolves `program` on the host `PATH`, exactly as `tools.runPreset` does before it
+    /// launches a sandboxed command.
+    fn find_executable(&self, program: &str) -> Option<PathBuf> {
+        workbee_sandbox::resolve_executable(program)
+    }
 
     /// Reads the key and lists models of one endpoint; `None` means the probe was skipped.
     fn probe_llm(&self, _endpoint: &ResolvedLlmEndpoint) -> Option<Result<ProbeReport, String>> {
@@ -208,6 +214,8 @@ pub struct LoadedHostState {
     pub layout: StorageLayout,
     /// `[llm]` section after environment overrides.
     pub llm: LlmConfig,
+    /// `[presets]` allowlists, checked for executables that are not installed.
+    pub presets: PresetsConfig,
     /// Fingerprint of this shell's effective configuration.
     pub fingerprint: String,
     /// Runtime directory of the broker socket.
@@ -220,6 +228,7 @@ impl From<RuntimeContext> for LoadedHostState {
             config_path: context.config_path().map(Path::to_path_buf),
             layout: context.layout().clone(),
             llm: context.config().llm.clone(),
+            presets: context.config().presets.clone(),
             fingerprint: context.fingerprint(),
             runtime: context.runtime(),
         }
@@ -299,6 +308,7 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
                 checks.push(check);
             }
             checks.push(storage_check(&state.layout));
+            checks.extend(preset_checks(probe, &state.presets));
             checks.extend(llm_checks(probe, &state.llm));
             checks.push(broker_check(probe, state));
         }
@@ -593,6 +603,43 @@ fn command_check(probe: &dyn HostProbe, program: &'static str, why: &str) -> Che
     }
 }
 
+/// One warning per executable that an allowlisted preset needs but the host does not have.
+///
+/// `tools.runPreset` resolves the executable before it launches anything, so a missing tool is a
+/// clear runtime error; doctor reports it before a bee runs into it. Presets sharing a program
+/// (`rg` is in every profile's default allowlist) produce one warning naming an example preset.
+fn preset_checks(probe: &dyn HostProbe, presets: &PresetsConfig) -> Vec<Check> {
+    let mut missing: Vec<(&str, &str)> = Vec::new();
+    for preset in presets
+        .scout
+        .iter()
+        .chain(&presets.editor)
+        .chain(&presets.verifier)
+    {
+        let preset = preset.trim();
+        let Some(program) = preset.split_whitespace().next() else {
+            continue;
+        };
+        if missing.iter().any(|(known, _)| *known == program) {
+            continue;
+        }
+        if probe.find_executable(program).is_none() {
+            missing.push((program, preset));
+        }
+    }
+    missing
+        .into_iter()
+        .map(|(program, preset)| Check {
+            name: "preset",
+            level: Level::Warn,
+            detail: format!(
+                "preset '{preset}' is allowlisted but '{program}' is not on PATH; \
+                 tools.runPreset will report it as not found"
+            ),
+        })
+        .collect()
+}
+
 fn executable_check(probe: &dyn HostProbe) -> Check {
     match probe.current_executable() {
         Ok(path) => Check {
@@ -740,6 +787,10 @@ mod tests {
             Ok(PathBuf::from("/usr/local/bin/workbee"))
         }
 
+        fn find_executable(&self, program: &str) -> Option<PathBuf> {
+            matches!(program, "git" | "rg").then(|| PathBuf::from(format!("/usr/bin/{program}")))
+        }
+
         fn platform_signals(&self) -> (Option<String>, Option<String>, Option<String>) {
             self.platform.clone()
         }
@@ -765,6 +816,13 @@ mod tests {
             config_path: Some(data_dir.join("config.toml")),
             layout,
             llm: configured_llm(),
+            presets: PresetsConfig {
+                scout: vec!["rg".to_string(), "git status".to_string()],
+                editor: Vec::new(),
+                verifier: Vec::new(),
+                allow_shell: false,
+                env_passthrough: Vec::new(),
+            },
             fingerprint: "blake3:shell".to_string(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         }
@@ -1056,6 +1114,13 @@ mod tests {
             config_path: None,
             layout,
             llm: configured_llm(),
+            presets: PresetsConfig {
+                scout: Vec::new(),
+                editor: Vec::new(),
+                verifier: Vec::new(),
+                allow_shell: false,
+                env_passthrough: Vec::new(),
+            },
             fingerprint: String::new(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         });
@@ -1169,6 +1234,44 @@ mod tests {
             report.level(),
             Level::Warn,
             "only the config file is missing"
+        );
+    }
+
+    #[test]
+    fn allowlisted_presets_with_missing_executables_are_warnings() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.presets = PresetsConfig {
+            scout: vec!["rg".to_string()],
+            editor: vec!["cargo test".to_string(), "cargo fmt".to_string()],
+            verifier: vec!["workbee-missing-tool --check".to_string()],
+            allow_shell: false,
+            env_passthrough: Vec::new(),
+        };
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let preset: Vec<&Check> = report
+            .checks
+            .iter()
+            .filter(|check| check.name == "preset")
+            .collect();
+        // One warning per missing executable, not per preset: cargo covers test and fmt.
+        assert_eq!(preset.len(), 2, "{:?}", report.checks);
+        assert!(preset.iter().all(|check| check.level == Level::Warn));
+        assert!(
+            preset.iter().any(
+                |check| check.detail.contains("'cargo'") && check.detail.contains("cargo test")
+            ),
+            "{preset:?}"
+        );
+        assert!(
+            preset
+                .iter()
+                .any(|check| check.detail.contains("workbee-missing-tool")),
+            "{preset:?}"
+        );
+        assert!(
+            !preset.iter().any(|check| check.detail.contains("'rg'")),
+            "{preset:?}"
         );
     }
 }
