@@ -445,13 +445,47 @@ async fn read_loop(
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    if is_unknown_event_frame(line.trim_end()) {
+                        tracing::debug!("ignoring an event type added by a newer broker");
+                        continue;
+                    }
+                    break;
+                }
             },
         }
     }
     // Dropping the pending senders wakes every waiter with `RecvError` (reported as
     // `NotRunning`), and dropping `events` ends `next_event`.
     lock_pending(&pending).clear();
+}
+
+/// Returns true for a well-formed event frame whose `type` is newer than this client knows.
+///
+/// The broker IPC enum is internally tagged and rejects unknown variants. Without this guard one
+/// new event from a newer broker would tear down the whole client connection and clear pending
+/// responses; skipping it keeps old clients and new brokers interoperable.
+fn is_unknown_event_frame(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    if !value.get("id").is_none() || !value.get("result").is_none() || !value.get("error").is_none()
+    {
+        return false;
+    }
+    let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    !matches!(
+        event_type,
+        "sessionUpdate"
+            | "agentProgress"
+            | "toolCallStarted"
+            | "toolCallFinished"
+            | "agentThought"
+            | "usageUpdate"
+            | "brokerShutdown"
+    )
 }
 
 /// Interpreters and shells that usually wrap the real orchestrator; [`local_caller`] looks one

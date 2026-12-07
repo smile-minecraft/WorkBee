@@ -1,6 +1,7 @@
 //! Embedded QuickJS-NG (`rquickjs`) Code Mode execution engine, pre-flight validation,
 //! profile-filtered tool index, and downstream MCP bridge.
 
+pub mod action_observer;
 pub mod engine;
 pub mod error;
 pub mod host;
@@ -10,6 +11,10 @@ pub mod preflight;
 pub mod registry;
 pub mod sandbox;
 
+pub use action_observer::{
+    MAX_OBSERVED_ACTIONS, SandboxActionEvent, SandboxActionKind, SandboxActionObserver,
+    SandboxActionPhase, action_events,
+};
 pub use engine::{CodeModeEngine, ExecuteCodeOutput, ExecuteCodeRequest, ExecuteCodeResponse};
 pub use error::{CodeModeError, PreflightRejection, PreflightRejectionKind};
 pub use host::{

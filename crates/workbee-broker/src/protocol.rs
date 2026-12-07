@@ -342,6 +342,8 @@ impl EventFrame {
     }
 }
 
+pub use workbee_codemode::{SandboxActionEvent, SandboxActionKind, SandboxActionPhase};
+
 /// Session lifecycle events streamed to subscribers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -356,6 +358,8 @@ pub enum Event {
     ToolCallFinished(Box<ToolCallFinished>),
     /// The model produced reasoning or an intermediate message during a step.
     AgentThought(Box<AgentThought>),
+    /// A side-channel action inside `execute_code`, rendered as a child tool card.
+    SandboxAction(Box<BrokerSandboxAction>),
     /// Cumulative token usage and context fill after one LLM response.
     UsageUpdate(Box<TokenUsageUpdate>),
     /// The broker is shutting down; subscribers should reconnect or spawn a new broker.
@@ -374,6 +378,7 @@ impl Event {
             Self::ToolCallStarted(started) => Some(&started.session_id),
             Self::ToolCallFinished(finished) => Some(&finished.session_id),
             Self::AgentThought(thought) => Some(&thought.session_id),
+            Self::SandboxAction(action) => Some(&action.session_id),
             Self::UsageUpdate(usage) => Some(&usage.session_id),
             Self::BrokerShutdown(_) => None,
         }
@@ -446,6 +451,9 @@ pub struct ToolCallFinished {
     pub error: Option<String>,
     /// Set when `output` or `error` is a prefix of the real text.
     pub truncated: bool,
+    /// Number of read-only sandbox host calls observed while this meta-tool ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_calls: Option<u32>,
 }
 
 /// Terminal status of one meta-tool call.
@@ -456,6 +464,19 @@ pub enum ToolCallOutcome {
     Completed,
     /// The tool was denied, rejected, cancelled, or raised an error.
     Failed,
+}
+
+/// Wraps one sandbox action with the session context required for broker filtering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerSandboxAction {
+    pub session_id: String,
+    pub run_id: String,
+    /// Call id of the outer `execute_code` meta-tool.
+    pub parent_call_id: String,
+    /// Absolute workspace root used to resolve relative action paths.
+    pub workspace_root: PathBuf,
+    pub action: workbee_codemode::SandboxActionEvent,
 }
 
 /// Payload of [`Event::AgentThought`].
@@ -971,6 +992,9 @@ pub struct SubscribeEventsParams {
     /// Session ids to filter on; empty subscribes to every session.
     #[serde(default)]
     pub session_ids: Vec<String>,
+    /// Opt in to sandbox action child cards. Defaults to false so old subscribers keep working.
+    #[serde(default)]
+    pub include_sandbox_actions: bool,
 }
 
 /// Result of [`method::SUBSCRIBE_EVENTS`].
@@ -1383,6 +1407,7 @@ mod tests {
             output: None,
             error: Some("policy denied".to_string()),
             truncated: false,
+            read_only_calls: None,
         }
     }
 

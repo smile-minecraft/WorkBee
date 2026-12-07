@@ -594,6 +594,7 @@ async fn stream_turn(
     events
         .subscribe_events(SubscribeEventsParams {
             session_ids: vec![broker_session.to_string()],
+            include_sandbox_actions: true,
         })
         .await?;
 

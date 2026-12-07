@@ -256,6 +256,32 @@ fn change_entries<'a>(
     (entries, truncated)
 }
 
+/// Bounds a full-file diff payload to the side-channel/text ceiling.
+fn bounded_diff_text(text: &str) -> (String, bool) {
+    const LIMIT: usize = 64 * 1024;
+    if text.len() <= LIMIT {
+        return (text.to_string(), false);
+    }
+    let mut cut = LIMIT;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (text[..cut].to_string(), true)
+}
+
+fn diff_payload(
+    original: Option<&str>,
+    updated: &str,
+) -> (Option<String>, Option<String>, bool) {
+    let (old, old_truncated) = original.map(bounded_diff_text).unwrap_or((String::new(), false));
+    let (new, new_truncated) = bounded_diff_text(updated);
+    (
+        original.map(|_| old),
+        Some(new),
+        old_truncated || new_truncated,
+    )
+}
+
 /// Ranks a symbol name against the query: exact, case-insensitive exact, prefix, substring.
 fn symbol_rank(name: &str, query: &str, query_lower: &str) -> u8 {
     if name == query {
@@ -2340,11 +2366,23 @@ impl HostTools for BrokerHostTools {
             let entries: Vec<Value> = working
                 .iter()
                 .map(|file| {
-                    json!({
+                    let (old_text, new_text, diff_truncated) =
+                        diff_payload(file.original.as_deref(), &file.text);
+                    let mut entry = json!({
                         "path": file.name,
                         "bytes": file.text.len(),
                         "created": file.original.is_none(),
-                    })
+                    });
+                    if let Some(old) = old_text {
+                        entry["oldText"] = Value::String(old);
+                    }
+                    if let Some(new) = new_text {
+                        entry["newText"] = Value::String(new);
+                    }
+                    if diff_truncated {
+                        entry["diffTruncated"] = Value::Bool(true);
+                    }
+                    entry
                 })
                 .collect();
             let mut value = json!({ "files": entries, "total": total });
@@ -2443,6 +2481,7 @@ impl HostTools for BrokerHostTools {
             // The whole file is written once, so a failing edit never leaves a partial result.
             self.write_file_atomic(&path, &updated).await?;
             let (changes, changes_truncated) = change_entries(None, &updated, &ranges);
+            let (old_text, new_text, diff_truncated) = diff_payload(Some(&original), &updated);
             let mut value = json!({
                 "path": req.path,
                 "bytes": updated.len(),
@@ -2451,6 +2490,15 @@ impl HostTools for BrokerHostTools {
                 "created": is_new_file,
                 "changes": changes,
             });
+            if let Some(old) = old_text {
+                value["oldText"] = Value::String(old);
+            }
+            if let Some(new) = new_text {
+                value["newText"] = Value::String(new);
+            }
+            if diff_truncated {
+                value["diffTruncated"] = Value::Bool(true);
+            }
             if changes_truncated {
                 value["changesTruncated"] = Value::Bool(true);
             }
@@ -2463,15 +2511,35 @@ impl HostTools for BrokerHostTools {
             self.exploration_mutation();
             let path = self.policy.check_write(Path::new(&req.path))?;
             let existed = tokio::fs::metadata(&path).await.is_ok();
+            let old_text = if existed && !workbee_core::is_sensitive_path(&path) {
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(text) if text.len() <= 64 * 1024 => Some(text),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             self.write_file_atomic(&path, &req.content).await?;
             let range = byte_span_to_range(&req.content, 0, req.content.len());
             let (changes, _) = change_entries(None, &req.content, &[range]);
-            Ok(json!({
+            let (old_diff, new_diff, diff_truncated) =
+                diff_payload(old_text.as_deref(), &req.content);
+            let mut value = json!({
                 "path": req.path,
                 "bytes": req.content.len(),
                 "created": !existed,
                 "changes": changes,
-            }))
+            });
+            if let Some(old) = old_diff {
+                value["oldText"] = Value::String(old);
+            }
+            if let Some(new) = new_diff {
+                value["newText"] = Value::String(new);
+            }
+            if diff_truncated {
+                value["diffTruncated"] = Value::Bool(true);
+            }
+            Ok(value)
         })
     }
 

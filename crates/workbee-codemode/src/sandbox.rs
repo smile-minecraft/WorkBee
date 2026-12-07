@@ -36,6 +36,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use workbee_core::PolicyEngine;
 
+use crate::action_observer::{
+    SandboxActionObserver, action_events, is_read_only_builtin,
+};
 use crate::error::CodeModeError;
 use crate::host::{HostTools, dispatch_builtin_tool, enforce_builtin_policy};
 use crate::mcp::McpBridge;
@@ -207,6 +210,7 @@ struct ExecState {
     timeout: Duration,
     max_host_calls: usize,
     host_calls: AtomicUsize,
+    action_index: AtomicUsize,
     timed_out: AtomicBool,
     cancelled: AtomicBool,
     host_call_exceeded: AtomicBool,
@@ -272,6 +276,8 @@ pub(crate) struct SandboxRunParams {
     pub mcp_bridge: Arc<McpBridge>,
     pub metrics: Arc<CodeModeMetricsCollector>,
     pub external_cancel: CancellationToken,
+    /// Optional side-channel observer for actions with side effects.
+    pub observer: Option<Arc<dyn SandboxActionObserver>>,
 }
 
 /// One queued `execute_code` run dispatched to a [`SandboxWorker`].
@@ -283,6 +289,7 @@ struct SandboxJob {
     host_tools: Arc<dyn HostTools>,
     mcp_bridge: Arc<McpBridge>,
     state: Arc<ExecState>,
+    observer: Option<Arc<dyn SandboxActionObserver>>,
     reply: oneshot::Sender<Result<SandboxRunOutput, CodeModeError>>,
 }
 
@@ -426,6 +433,7 @@ async fn run_job(job: SandboxJob) {
         host_tools,
         mcp_bridge,
         state,
+        observer,
         mut reply,
     } = job;
     let outcome = if reply.is_closed() {
@@ -451,6 +459,7 @@ async fn run_job(job: SandboxJob) {
             host_tools,
             mcp_bridge,
             Arc::clone(&state),
+            observer,
         ));
         let mut abandoned = false;
         loop {
@@ -522,6 +531,7 @@ pub(crate) async fn execute_in_sandbox(
         mcp_bridge,
         metrics,
         external_cancel,
+        observer,
     } = params;
     if external_cancel.is_cancelled() {
         return Err(CodeModeError::Cancelled);
@@ -533,6 +543,7 @@ pub(crate) async fn execute_in_sandbox(
         timeout: config.timeout,
         max_host_calls: config.max_host_calls,
         host_calls: AtomicUsize::new(0),
+        action_index: AtomicUsize::new(0),
         timed_out: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
         host_call_exceeded: AtomicBool::new(false),
@@ -553,6 +564,7 @@ pub(crate) async fn execute_in_sandbox(
         host_tools,
         mcp_bridge,
         state,
+        observer,
         reply: reply_tx,
     })?;
 
@@ -569,6 +581,7 @@ async fn run_quickjs_async(
     host_tools: Arc<dyn HostTools>,
     mcp_bridge: Arc<McpBridge>,
     state: Arc<ExecState>,
+    observer: Option<Arc<dyn SandboxActionObserver>>,
 ) -> Result<SandboxRunOutput, CodeModeError> {
     let qjs_rt = AsyncRuntime::new()
         .map_err(|err| CodeModeError::RuntimeInit(format!("AsyncRuntime::new failed: {err}")))?;
@@ -617,7 +630,7 @@ async fn run_quickjs_async(
     let eval_result = qjs_ctx
         .async_with(async move |ctx| -> Result<String, CodeModeError> {
             harden_globals(&ctx)?;
-            inject_tools_object(&ctx, &allowed_builtins, &policy, &host_tools, &exec_state)?;
+            inject_tools_object(&ctx, &allowed_builtins, &policy, &host_tools, &exec_state, &observer)?;
             inject_mcp_object(&ctx, &allowed_mcp, &policy, &mcp_bridge, &exec_state)?;
 
             let wrapped = format!("(async function __workbee_entry__() {{\n{code}\n}})()");
@@ -834,6 +847,7 @@ fn inject_tools_object<'js>(
     policy: &Arc<PolicyEngine>,
     host_tools: &Arc<dyn HostTools>,
     state: &Arc<ExecState>,
+    observer: &Option<Arc<dyn SandboxActionObserver>>,
 ) -> Result<(), CodeModeError> {
     let tools_obj = Object::new(ctx.clone())
         .map_err(|err| CodeModeError::RuntimeInit(format!("create tools object failed: {err}")))?;
@@ -845,6 +859,7 @@ fn inject_tools_object<'js>(
         let policy = Arc::clone(policy);
         let host_tools = Arc::clone(host_tools);
         let state = Arc::clone(state);
+        let observer = observer.clone();
 
         let func = Function::new(
             ctx.clone(),
@@ -852,16 +867,32 @@ fn inject_tools_object<'js>(
                 let policy = Arc::clone(&policy);
                 let host_tools = Arc::clone(&host_tools);
                 let state = Arc::clone(&state);
+                let observer = observer.clone();
                 async move {
                     state
                         .check_and_increment_host_calls()
                         .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
+                    let step = state.host_calls.load(Ordering::Acquire) as u32;
+                    if is_read_only_builtin(js_name) {
+                        if let Some(observer) = observer.as_ref() {
+                            observer.on_read_only_call();
+                        }
+                    }
 
                     let args_json = js_opt_arg_to_json(&ctx, raw_args)
                         .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
 
                     if let Err(err) = enforce_builtin_policy(&policy, js_name, &args_json) {
                         let msg = err.to_string();
+                        emit_sandbox_actions(
+                            observer.as_ref(),
+                            js_name,
+                            &args_json,
+                            None,
+                            Some(msg.as_str()),
+                            step,
+                            &state,
+                        );
                         state.record_fatal_if_empty(err);
                         return Err(throw_js_error(&ctx, msg));
                     }
@@ -869,7 +900,7 @@ fn inject_tools_object<'js>(
                     let exec_cancel = state.exec_cancel.clone();
                     let _clock_pause = pauses_script_clock.then(|| state.clock.pause());
                     let call_res = tokio::select! {
-                        res = dispatch_builtin_tool(host_tools.as_ref(), js_name, args_json) => res,
+                        res = dispatch_builtin_tool(host_tools.as_ref(), js_name, args_json.clone()) => res,
                         () = exec_cancel.cancelled() => {
                             if state.timed_out.load(Ordering::Acquire) {
                                 Err(CodeModeError::Timeout {
@@ -882,10 +913,30 @@ fn inject_tools_object<'js>(
                     };
 
                     match call_res {
-                        Ok(val) => json_to_js_value(&ctx, &val)
-                            .map_err(|err| throw_js_error(&ctx, err.to_string())),
+                        Ok(val) => {
+                            emit_sandbox_actions(
+                                observer.as_ref(),
+                                js_name,
+                                &args_json,
+                                Some(&val),
+                                None,
+                                step,
+                                &state,
+                            );
+                            json_to_js_value(&ctx, &val)
+                                .map_err(|err| throw_js_error(&ctx, err.to_string()))
+                        }
                         Err(err) => {
                             let msg = err.to_string();
+                            emit_sandbox_actions(
+                                observer.as_ref(),
+                                js_name,
+                                &args_json,
+                                None,
+                                Some(msg.as_str()),
+                                step,
+                                &state,
+                            );
                             Err(throw_js_error(&ctx, msg))
                         }
                     }
@@ -1009,6 +1060,45 @@ fn inject_mcp_object<'js>(
         .set("mcp", mcp_root)
         .map_err(|err| CodeModeError::RuntimeInit(format!("set global mcp failed: {err}")))?;
     Ok(())
+}
+
+fn emit_sandbox_actions(
+    observer: Option<&Arc<dyn SandboxActionObserver>>,
+    tool_name: &str,
+    args: &JsonValue,
+    result: Option<&JsonValue>,
+    error: Option<&str>,
+    step: u32,
+    state: &ExecState,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    if is_read_only_builtin(tool_name) {
+        return;
+    }
+    let mut index = state.action_index.fetch_add(1, Ordering::AcqRel);
+    let files = if tool_name == "applyPatch" {
+        result
+            .and_then(|value| value.get("files"))
+            .and_then(JsonValue::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let targets: Vec<Option<&JsonValue>> = if files.is_empty() {
+        vec![None]
+    } else {
+        files.iter().map(Some).collect()
+    };
+    for per_file in targets {
+        let events = action_events(tool_name, args, result, error, step, index, per_file);
+        for event in events {
+            observer.on_action(event);
+        }
+        index += 1;
+    }
 }
 
 fn freeze_object<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<(), CodeModeError> {

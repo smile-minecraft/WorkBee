@@ -5,14 +5,15 @@
 //! meter instead of one undifferentiated wall of assistant text.
 
 use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, IdleStopReason, Meta, SessionUpdate,
+    Content, ContentBlock, ContentChunk, Diff, IdleStopReason, Meta, SessionUpdate,
     StopReason as AcpStopReason, TextContent, ToolCall as AcpToolCall, ToolCallContent, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use serde_json::{Map, Value, json};
 use workbee_broker::protocol::{
-    AgentProgress, AgentThought, SessionStatus as BrokerStatus, TokenUsageUpdate, ToolCallFinished,
-    ToolCallOutcome, ToolCallStarted,
+    AgentProgress, AgentThought, BrokerSandboxAction, SandboxActionKind, SandboxActionPhase,
+    SessionStatus as BrokerStatus, TokenUsageUpdate, ToolCallFinished, ToolCallOutcome,
+    ToolCallStarted,
 };
 use workbee_core::StopReason as BrokerStopReason;
 
@@ -251,10 +252,18 @@ pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
             .raw_output(json!({ "error": error, "truncated": finished.truncated }))
             .content(vec![tool_content(error)]);
     }
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::new(finished.call_id.clone()),
-        fields,
-    ))
+    let mut meta = Map::new();
+    if let Some(read_only_calls) = finished.read_only_calls {
+        let mut workbee = Map::new();
+        workbee.insert("readOnlyCalls".to_string(), json!(read_only_calls));
+        meta.insert("workbee".to_string(), Value::Object(workbee));
+    }
+    let update = ToolCallUpdate::new(ToolCallId::new(finished.call_id.clone()), fields);
+    if meta.is_empty() {
+        SessionUpdate::ToolCallUpdate(update)
+    } else {
+        SessionUpdate::ToolCallUpdate(update.meta(meta))
+    }
 }
 
 /// Maps one token-usage event onto an ACP `UsageUpdate` (context tokens used, window size).
@@ -284,6 +293,94 @@ pub fn usage_update(usage: &TokenUsageUpdate) -> SessionUpdate {
     SessionUpdate::UsageUpdate(
         UsageUpdate::new(usage.context_used_tokens, usage.context_size_tokens).meta(meta),
     )
+}
+
+/// Builds the `_meta.workbee` object that links a child card to its outer `execute_code` card.
+fn sandbox_parent_meta(parent_call_id: &str) -> Meta {
+    let mut workbee = Map::new();
+    workbee.insert(
+        "parentToolCallId".to_string(),
+        Value::String(parent_call_id.to_string()),
+    );
+    let mut meta = Map::new();
+    meta.insert("workbee".to_string(), Value::Object(workbee));
+    meta
+}
+
+fn sandbox_tool_kind(kind: SandboxActionKind) -> ToolKind {
+    match kind {
+        SandboxActionKind::Edit => ToolKind::Edit,
+        SandboxActionKind::Delete => ToolKind::Delete,
+        SandboxActionKind::Move => ToolKind::Move,
+        SandboxActionKind::Execute | SandboxActionKind::Summary => ToolKind::Execute,
+        SandboxActionKind::PublishPr => ToolKind::Other,
+    }
+}
+
+fn sandbox_locations(action: &BrokerSandboxAction) -> Vec<ToolCallLocation> {
+    let lines = &action.action.lines;
+    action
+        .action
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let line = lines.get(index).or_else(|| lines.first()).copied();
+            let mut location = ToolCallLocation::new(path.clone());
+            if let Some(line) = line {
+                location = location.line(line);
+            }
+            location
+        })
+        .collect()
+}
+
+fn sandbox_content(action: &BrokerSandboxAction) -> Vec<ToolCallContent> {
+    let detail = &action.action;
+    if detail.phase != SandboxActionPhase::Finished {
+        return Vec::new();
+    }
+    let mut content = Vec::new();
+    if detail.kind == SandboxActionKind::Edit
+        && let (Some(path), Some(new_text)) = (detail.paths.first(), detail.new_text.as_deref())
+    {
+        let mut diff = Diff::new(path.clone(), new_text);
+        if let Some(old_text) = detail.old_text.as_deref() {
+            diff = diff.old_text(old_text);
+        }
+        content.push(ToolCallContent::Diff(diff));
+    }
+    if let Some(text) = detail
+        .output_preview
+        .as_deref()
+        .or(detail.url.as_deref())
+        .or(detail.error.as_deref())
+    {
+        content.push(tool_content(text));
+    }
+    if detail.truncated && detail.new_text.is_none() && detail.output_preview.is_none() {
+        content.push(tool_content("content omitted for size or safety"));
+    }
+    content
+}
+
+/// Maps one broker sandbox action onto an ACP child tool card.
+pub fn sandbox_action_update(action: &BrokerSandboxAction) -> SessionUpdate {
+    let detail = &action.action;
+    let status = match detail.phase {
+        SandboxActionPhase::Started => ToolCallStatus::InProgress,
+        SandboxActionPhase::Finished if detail.success => ToolCallStatus::Completed,
+        SandboxActionPhase::Finished => ToolCallStatus::Failed,
+    };
+    let call_id = format!("{}:{}", action.parent_call_id, detail.action_id);
+    let call = AcpToolCall::new(ToolCallId::new(call_id), detail.title.clone())
+        .name(detail.tool_name.clone())
+        .kind(sandbox_tool_kind(detail.kind))
+        .status(status)
+        .locations(sandbox_locations(action))
+        .content(sandbox_content(action))
+        .meta(sandbox_parent_meta(&action.parent_call_id));
+    SessionUpdate::ToolCall(call)
 }
 
 /// Human-readable card title for one WorkBee meta-tool.
@@ -564,6 +661,7 @@ mod tests {
             output: output.map(str::to_string),
             error: error.map(str::to_string),
             truncated: false,
+            read_only_calls: None,
         }
     }
 

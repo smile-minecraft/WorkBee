@@ -496,7 +496,7 @@ impl Broker {
         let writer = tokio::spawn(write_loop(BufWriter::new(write_half), outbound_rx));
 
         let mut events = self.events.subscribe();
-        let filter: Arc<Mutex<Option<BTreeSet<String>>>> = Arc::new(Mutex::new(None));
+        let filter: Arc<Mutex<SubscriptionFilter>> = Arc::new(Mutex::new(SubscriptionFilter::default()));
         let mut in_flight = JoinSet::new();
         let mut line = String::new();
 
@@ -526,12 +526,16 @@ impl Broker {
                             let broker = Arc::clone(self);
                             let outbound = outbound_tx.clone();
                             let filter = Arc::clone(&filter);
+                            let requested_sandbox_actions = sandbox_actions_requested(&line);
                             let line = std::mem::take(&mut line);
                             in_flight.spawn(async move {
                                 let response = broker.dispatch_line(line.trim_end()).await;
-                                if let Some(ids) = subscribed_ids(&response) {
-                                    *filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                        Some(ids);
+                                if response.ok {
+                                    if let Some(ids) = subscribed_ids(&response) {
+                                        let mut filter = filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        filter.session_ids = Some(ids);
+                                        filter.include_sandbox_actions = requested_sandbox_actions;
+                                    }
                                 }
                                 let _ = outbound.send(Outbound::Response(response)).await;
                                 broker.touch_activity();
@@ -545,10 +549,16 @@ impl Broker {
                         Ok(frame) => {
                             let subscribed = {
                                 let filter = filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                filter.as_ref().is_some_and(|ids| match frame.event.session_id() {
-                                    Some(session_id) => ids.is_empty() || ids.contains(session_id),
-                                    None => true,
-                                })
+                                if matches!(frame.event, Event::SandboxAction(_))
+                                    && !filter.include_sandbox_actions
+                                {
+                                    false
+                                } else {
+                                    filter.session_ids.as_ref().is_some_and(|ids| match frame.event.session_id() {
+                                        Some(session_id) => ids.is_empty() || ids.contains(session_id),
+                                        None => true,
+                                    })
+                                }
                             };
                             if subscribed
                                 && outbound_tx.send(Outbound::Event(frame)).await.is_err()
@@ -1407,6 +1417,22 @@ where
         }
     }
     let _ = writer.flush().await;
+}
+
+#[derive(Debug, Default)]
+struct SubscriptionFilter {
+    session_ids: Option<BTreeSet<String>>,
+    include_sandbox_actions: bool,
+}
+
+fn sandbox_actions_requested(line: &str) -> bool {
+    let Ok(Request { body, .. }) = protocol::decode_request(line) else {
+        return false;
+    };
+    matches!(
+        body,
+        RequestBody::SubscribeEvents(params) if params.include_sandbox_actions
+    )
 }
 
 fn subscribed_ids(response: &Response) -> Option<BTreeSet<String>> {
