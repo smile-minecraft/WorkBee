@@ -286,13 +286,16 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
          # thresholds. Add any number of [mcp.servers.<name>] entries; Code Mode `search_tools`\n\
          # keeps MCP context usage bounded.\n\
          #\n\
-         # [llm] is the OpenAI-compatible endpoint bees talk to. Without base_url no session can\n\
+         # [llm] is the endpoint bees talk to. Without base_url no session can\n\
          # run. The key is never stored here: name an environment variable (api_key_env), a 0600\n\
-         # file (api_key_file) or a command (api_key_command = [\"security\", ...]). Add\n\
-         # [llm.profiles.editor] (or scout/verifier) to route a profile to another model, and\n\
-         # [llm.pricing] for cost estimates in `workbee usage`. WORKBEE_LLM_BASE_URL and\n\
-         # WORKBEE_LLM_MODEL still override the file. After editing, run\n\
-         # `workbee broker restart` so the shared daemon picks the change up.\n\
+         # file (api_key_file) or a command (api_key_command = [\"security\", ...]). protocol picks\n\
+         # the wire format: openai_chat (default), openai_responses, anthropic_messages, or\n\
+         # google_gemini; add [llm.profiles.editor] (or scout/verifier) to route a profile to\n\
+         # another model, protocol, or endpoint. reasoning_effort, thinking_budget_tokens,\n\
+         # anthropic_version/anthropic_beta, prompt_cache_key and prompt_cache_retention tune the\n\
+         # protocol-specific caching and reasoning fields. Add [llm.pricing] for cost estimates in\n\
+         # `workbee usage`. WORKBEE_LLM_BASE_URL and WORKBEE_LLM_MODEL still override the file.\n\
+         # After editing, run `workbee broker restart` so the shared daemon picks the change up.\n\
          {body}"
     ))
 }
@@ -532,11 +535,23 @@ mod tests {
             .expect("endpoint");
         assert_eq!(endpoint.model, "fast-coder");
         assert_eq!(
+            endpoint.protocol,
+            workbee_core::llm_config::LlmProtocol::OpenAiChat
+        );
+        assert_eq!(
             endpoint.api_key,
             workbee_core::ApiKeySource::Env {
                 name: "MY_GATEWAY_KEY".to_string()
             }
         );
+
+        // The rendered template names every protocol it can select.
+        for protocol in workbee_core::llm_config::LlmProtocol::ALL {
+            assert!(
+                raw.contains(protocol.as_str()),
+                "the template must document {protocol}: {raw}"
+            );
+        }
 
         let bad = LlmSetup {
             base_url: Some("localhost:4000".to_string()),
@@ -545,5 +560,44 @@ mod tests {
         let err = initialise_with_llm(&env, Some(tmp.path().join("data")), true, &bad)
             .expect_err("a malformed URL is rejected before writing");
         assert!(err.to_string().contains("base_url"), "{err}");
+    }
+
+    #[test]
+    fn a_profile_protocol_written_by_hand_survives_a_reload() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let env = env_for(&home);
+        let llm = LlmSetup {
+            base_url: Some("https://api.anthropic.com".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            api_key_env: Some("ANTHROPIC_KEY".to_string()),
+        };
+        let outcome =
+            initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
+        let raw = std::fs::read_to_string(&outcome.config_path).expect("config");
+        let raw = raw.replace(
+            "protocol = \"openai_chat\"",
+            "protocol = \"openai_responses\"",
+        );
+        let raw = format!(
+            "{raw}\n[llm.profiles.editor]\nprotocol = \"anthropic_messages\"\nmodel = \"claude-sonnet-4\"\n"
+        );
+        std::fs::write(&outcome.config_path, raw).expect("rewrite");
+
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("reload");
+        assert_eq!(
+            loaded
+                .config
+                .llm
+                .protocol_for(workbee_core::PolicyProfile::Scout),
+            workbee_core::llm_config::LlmProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            loaded
+                .config
+                .llm
+                .protocol_for(workbee_core::PolicyProfile::Editor),
+            workbee_core::llm_config::LlmProtocol::AnthropicMessages
+        );
     }
 }

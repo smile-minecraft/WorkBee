@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::{Event, EventFrame};
 use workbee_broker::{
     AgentLoopConfig, AgentLoopRunner, ApiKeyFuture, ApiKeyProvider, FixedMemoryProbe,
@@ -44,6 +45,8 @@ enum MockResponse {
     /// Reject any request carrying `tool_choice` (HTTP 400), otherwise replay the chunks.
     /// Exercises the fallback to a request with no `tools` field at all.
     RejectToolChoice(Vec<Value>),
+    /// Stream a pre-built SSE body verbatim (used by non-OpenAI protocols).
+    Sse(String),
 }
 
 /// Read-only view of a [`MockLlmServer`]'s received requests, usable from another task.
@@ -151,6 +154,12 @@ impl MockLlmServer {
                                     payload.push_str("\n\n");
                                 }
                                 payload.push_str("data: [DONE]\n\n");
+                                let _ = socket
+                                    .write_all(streaming_response(&payload).as_bytes())
+                                    .await;
+                                let _ = socket.flush().await;
+                            }
+                            MockResponse::Sse(payload) => {
                                 let _ = socket
                                     .write_all(streaming_response(&payload).as_bytes())
                                     .await;
@@ -359,14 +368,25 @@ impl Harness {
         events: broadcast::Sender<EventFrame>,
         keys: Option<Arc<dyn ApiKeyProvider>>,
     ) -> Arc<AgentLoopRunner> {
+        self.runner_with_protocol(server, events, keys, LlmProtocol::OpenAiChat)
+    }
+
+    fn runner_with_protocol(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        keys: Option<Arc<dyn ApiKeyProvider>>,
+        protocol: LlmProtocol,
+    ) -> Arc<AgentLoopRunner> {
         let scheduler = Arc::new(Scheduler::new(
             4,
             2,
             Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
         ));
         let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
-        let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone())
-            .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"));
+        let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone()).with_llm(
+            LlmClientConfig::new(server.base_url(), "mock-model").with_protocol(protocol),
+        );
         match keys {
             Some(keys) => {
                 AgentLoopRunner::with_api_key_provider(config, scheduler, cache, events, keys)
@@ -2424,6 +2444,215 @@ async fn search_tools_step_consumption_is_configurable() {
     .await;
     assert_eq!(reason, StopReason::Completed);
     assert_eq!(steps, 1, "search_tools consumes a step when enabled");
+
+    server.stop().await;
+}
+
+/// Builds the Anthropic SSE body that answers one turn with a single `execute_code` tool call.
+fn anthropic_tool_use() -> String {
+    let events = vec![
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":100,"cache_creation_input_tokens":10,"cache_read_input_tokens":80,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"checking the library"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"execute_code","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"return 42;\"}"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+        json!({"type":"message_stop"}),
+    ];
+    sse_events(&events)
+}
+
+/// Builds the Anthropic SSE body of a final text turn.
+fn anthropic_text(text: &str, usage: Value) -> String {
+    let events = vec![
+        json!({"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","content":[],"usage":usage}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}),
+        json!({"type":"message_stop"}),
+    ];
+    sse_events(&events)
+}
+
+fn sse_events(events: &[Value]) -> String {
+    let mut payload = String::new();
+    for event in events {
+        payload.push_str("data: ");
+        payload.push_str(&event.to_string());
+        payload.push_str("\n\n");
+    }
+    payload
+}
+
+/// Runs a full session over the Anthropic Messages protocol, proving the shared message model
+/// survives translation in both directions: `tool_use` in, `tool_result` out, then a summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anthropic_messages_session_runs_a_tool_call_and_summarizes() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![
+        MockResponse::Sse(anthropic_tool_use()),
+        MockResponse::Sse(anthropic_text(
+            "answer() returns 42",
+            json!({"input_tokens":140,"cache_creation_input_tokens":0,"cache_read_input_tokens":130,"output_tokens":1}),
+        )),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(256);
+    let runner =
+        harness.runner_with_protocol(&server, events, None, LlmProtocol::AnthropicMessages);
+    let outcome = runner
+        .run(
+            harness.task("sess_anthropic", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(outcome.summary.as_deref(), Some("answer() returns 42"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and one summary turn");
+    let first = &requests[0];
+    assert_eq!(first["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(first["messages"][0]["role"], "user");
+    assert_eq!(first["tools"][0]["input_schema"]["type"], "object");
+    assert_eq!(first["tools"][0]["name"], "search_tools");
+
+    let second = &requests[1];
+    let messages = second["messages"].as_array().expect("messages");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][1]["id"], "toolu_1");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "toolu_1");
+
+    let records = harness.telemetry_records();
+    let record = records
+        .iter()
+        .find(|record| record.session_id == "sess_anthropic")
+        .expect("telemetry");
+    record.validate().expect("valid v1 telemetry");
+    assert_eq!(record.stop_reason, StopReason::Completed);
+    assert_eq!(record.tokens.cache_read, 210);
+
+    server.stop().await;
+}
+
+/// Runs a full session over the OpenAI Responses protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_openai_responses_session_runs_a_tool_call_and_summarizes() {
+    let harness = Harness::new(TranscriptsMode::Off);
+    let tool_turn = sse_events(&[
+        json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"execute_code","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"code\":\"return 42;\"}"}),
+        json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"code\":\"return 42;\"}"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"execute_code","arguments":"{\"code\":\"return 42;\"}"}}),
+        json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":90},"output_tokens":15}}}),
+    ]);
+    let text_turn = sse_events(&[
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"answer() returns 42"}),
+        json!({"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":140,"input_tokens_details":{"cached_tokens":130},"output_tokens":6}}}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        MockResponse::Sse(tool_turn),
+        MockResponse::Sse(text_turn),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_protocol(&server, events, None, LlmProtocol::OpenAiResponses);
+    let outcome = runner
+        .run(
+            harness.task("sess_responses", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.summary.as_deref(), Some("answer() returns 42"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["instructions"].as_str().is_some());
+    assert_eq!(requests[0]["stream"], true);
+    let input = requests[1]["input"].as_array().expect("input");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["call_id"], "call_1");
+
+    let records = harness.telemetry_records();
+    let record = records
+        .iter()
+        .find(|record| record.session_id == "sess_responses")
+        .expect("telemetry");
+    assert_eq!(record.tokens.cache_read, 220);
+
+    server.stop().await;
+}
+
+/// Runs a full session over the Google Gemini protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gemini_session_runs_a_tool_call_and_summarizes() {
+    let harness = Harness::new(TranscriptsMode::Off);
+    let tool_turn = sse_events(&[
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"checking","thought":true}]}}]}),
+        json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"execute_code","args":{"code":"return 42;"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":90,"candidatesTokenCount":15}}),
+    ]);
+    let text_turn = sse_events(&[
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"answer() returns 42"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":140,"cachedContentTokenCount":130,"candidatesTokenCount":6}}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        MockResponse::Sse(tool_turn),
+        MockResponse::Sse(text_turn),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_protocol(&server, events, None, LlmProtocol::GoogleGemini);
+    let outcome = runner
+        .run(
+            harness.task("sess_gemini", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.summary.as_deref(), Some("answer() returns 42"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        requests[0]["tools"][0]["functionDeclarations"][0]["name"],
+        "search_tools"
+    );
+    let contents = requests[1]["contents"].as_array().expect("contents");
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(
+        contents[1]["parts"][0]["functionCall"]["name"],
+        "execute_code"
+    );
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(
+        contents[2]["parts"][0]["functionResponse"]["name"],
+        "execute_code"
+    );
+
+    let records = harness.telemetry_records();
+    let record = records
+        .iter()
+        .find(|record| record.session_id == "sess_gemini")
+        .expect("telemetry");
+    assert_eq!(record.tokens.cache_read, 220);
 
     server.stop().await;
 }

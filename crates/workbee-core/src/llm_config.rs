@@ -25,6 +25,62 @@ pub const ENV_WORKBEE_LLM_MODEL: &str = "WORKBEE_LLM_MODEL";
 pub const ENV_WORKBEE_LLM_API_KEY: &str = "WORKBEE_LLM_API_KEY";
 /// Model used when `[llm] model` is absent.
 pub const DEFAULT_LLM_MODEL: &str = "workbee-local";
+/// `anthropic-version` sent when `[llm] anthropic_version` is absent.
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Wire protocol one endpoint speaks.
+///
+/// The variants name the request path, the authentication header, and the streaming event format
+/// the client must use; they are not interchangeable. `openai_chat` is the default so every
+/// configuration written before protocols existed keeps hitting `POST /chat/completions`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LlmProtocol {
+    /// OpenAI Chat Completions (`POST {base_url}/chat/completions`), also spoken by the
+    /// OpenAI-compatible gateways WorkBee has always supported.
+    #[default]
+    #[serde(rename = "openai_chat")]
+    OpenAiChat,
+    /// OpenAI Responses API (`POST {base_url}/responses`).
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    /// Anthropic Messages API (`POST {base_url}/v1/messages`, `x-api-key`).
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages,
+    /// Google Gemini API (`POST {base_url}/models/{model}:streamGenerateContent?alt=sse`).
+    #[serde(rename = "google_gemini")]
+    GoogleGemini,
+}
+
+impl LlmProtocol {
+    /// Stable configuration spelling (`openai_chat`, `anthropic_messages`, ...).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai_chat",
+            Self::OpenAiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GoogleGemini => "google_gemini",
+        }
+    }
+
+    /// Every protocol, in configuration order.
+    pub const ALL: [Self; 4] = [
+        Self::OpenAiChat,
+        Self::OpenAiResponses,
+        Self::AnthropicMessages,
+        Self::GoogleGemini,
+    ];
+
+    /// `true` when the protocol accepts OpenAI's `prompt_cache_key` routing hint.
+    pub const fn supports_prompt_cache_key(self) -> bool {
+        matches!(self, Self::OpenAiChat | Self::OpenAiResponses)
+    }
+}
+
+impl std::fmt::Display for LlmProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Where the bearer token for one endpoint comes from. Never holds the key itself.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,6 +136,8 @@ impl LlmPricing {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmEndpointOverride {
+    /// Wire protocol this profile speaks, overriding `[llm] protocol`.
+    pub protocol: Option<LlmProtocol>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
@@ -127,11 +185,13 @@ impl LlmProfiles {
     }
 }
 
-/// `[llm]`: the OpenAI-compatible endpoint the Agent Loop talks to.
+/// `[llm]`: the endpoint the Agent Loop talks to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
-    /// Base URL without `/chat/completions`. Absent means no runner: sessions report
+    /// Wire protocol every profile speaks unless its own override names another.
+    pub protocol: LlmProtocol,
+    /// Base URL without the protocol-specific path. Absent means no runner: sessions report
     /// `runner_unavailable` instead of pretending to run.
     pub base_url: Option<String>,
     /// Model sent with every request unless a session or profile overrides it.
@@ -144,7 +204,7 @@ pub struct LlmConfig {
     pub api_key_command: Option<Vec<String>>,
     /// Fail a request instead of sending it unauthenticated when no key is found.
     pub require_api_key: bool,
-    /// Optional `max_tokens` sent with every request.
+    /// Optional output-token ceiling sent with every request.
     pub max_tokens: Option<u32>,
     /// TCP/TLS connect timeout per request.
     pub connect_timeout_secs: u64,
@@ -156,6 +216,20 @@ pub struct LlmConfig {
     pub retry_backoff_ms: u64,
     /// Optional prices used for cost estimates in `workbee usage` and `workbee status`.
     pub pricing: Option<LlmPricing>,
+    /// `reasoning_effort` hint for OpenAI Chat (`reasoning_effort`) and Responses
+    /// (`reasoning.effort`): `none`, `minimal`, `low`, `medium`, or `high`.
+    pub reasoning_effort: Option<String>,
+    /// Extended-thinking budget in tokens for Anthropic Messages (`thinking.budget_tokens`) and
+    /// Google Gemini (`thinkingConfig.thinkingBudget`).
+    pub thinking_budget_tokens: Option<u32>,
+    /// `anthropic-version` header value; defaults to [`DEFAULT_ANTHROPIC_VERSION`].
+    pub anthropic_version: Option<String>,
+    /// `anthropic-beta` header value, for example `prompt-caching-2024-07-31`.
+    pub anthropic_beta: Option<String>,
+    /// Stable routing hint sent as `prompt_cache_key` so cached prefixes stay on one backend.
+    pub prompt_cache_key: Option<String>,
+    /// `prompt_cache_retention` (`in_memory` or `24h`), sent with OpenAI-style requests.
+    pub prompt_cache_retention: Option<String>,
     /// Per-profile endpoint routing.
     pub profiles: LlmProfiles,
 }
@@ -163,6 +237,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            protocol: LlmProtocol::default(),
             base_url: None,
             model: DEFAULT_LLM_MODEL.to_string(),
             api_key_env: None,
@@ -175,6 +250,12 @@ impl Default for LlmConfig {
             max_retries: 2,
             retry_backoff_ms: 500,
             pricing: None,
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+            anthropic_version: None,
+            anthropic_beta: None,
+            prompt_cache_key: None,
+            prompt_cache_retention: None,
             profiles: LlmProfiles::default(),
         }
     }
@@ -184,6 +265,7 @@ impl Default for LlmConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedLlmEndpoint {
+    pub protocol: LlmProtocol,
     pub base_url: String,
     pub model: String,
     pub api_key: ApiKeySource,
@@ -195,6 +277,18 @@ pub struct ResolvedLlmEndpoint {
     pub retry_backoff_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<LlmPricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub anthropic_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_beta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
 }
 
 impl LlmConfig {
@@ -211,6 +305,14 @@ impl LlmConfig {
     /// Context window declared for `profile`, when its endpoint override names one.
     pub fn max_context_tokens_for(&self, profile: PolicyProfile) -> Option<usize> {
         self.profiles.max_context_tokens(profile)
+    }
+
+    /// Protocol `profile` speaks: its own override, else `[llm] protocol`.
+    pub fn protocol_for(&self, profile: PolicyProfile) -> LlmProtocol {
+        self.profiles
+            .get(profile)
+            .and_then(|over| over.protocol)
+            .unwrap_or(self.protocol)
     }
 
     /// Resolves the endpoint `profile` uses, or `None` when no base URL is configured anywhere.
@@ -242,6 +344,7 @@ impl LlmConfig {
                 name: ENV_WORKBEE_LLM_API_KEY.to_string(),
             });
         Some(ResolvedLlmEndpoint {
+            protocol: self.protocol_for(profile),
             base_url,
             model,
             api_key,
@@ -252,6 +355,15 @@ impl LlmConfig {
             max_retries: self.max_retries,
             retry_backoff_ms: self.retry_backoff_ms,
             pricing: over.and_then(|o| o.pricing).or(self.pricing),
+            reasoning_effort: self.reasoning_effort.clone(),
+            thinking_budget_tokens: self.thinking_budget_tokens,
+            anthropic_version: self
+                .anthropic_version
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.to_string()),
+            anthropic_beta: self.anthropic_beta.clone(),
+            prompt_cache_key: self.prompt_cache_key.clone(),
+            prompt_cache_retention: self.prompt_cache_retention.clone(),
         })
     }
 
@@ -274,6 +386,7 @@ impl LlmConfig {
                 "[llm].max_retries must be at most 10".to_string(),
             ));
         }
+        check_protocol_options(self)?;
         for (profile, over) in self.profiles.iter() {
             let section = format!("[llm.profiles.{}]", profile_name(profile));
             check_endpoint(
@@ -311,6 +424,123 @@ impl LlmConfig {
         }
         Ok(())
     }
+}
+
+/// Lowest Anthropic extended-thinking budget the Messages API accepts.
+const MIN_ANTHROPIC_THINKING_BUDGET: u32 = 1024;
+
+/// Every protocol some profile of this configuration speaks.
+fn protocols_in_use(config: &LlmConfig) -> Vec<LlmProtocol> {
+    let mut protocols = vec![config.protocol];
+    for (_, over) in config.profiles.iter() {
+        let protocol = over.protocol.unwrap_or(config.protocol);
+        if !protocols.contains(&protocol) {
+            protocols.push(protocol);
+        }
+    }
+    protocols
+}
+
+/// Rejects malformed protocol options and options no configured protocol can honour.
+///
+/// The protocol options live on `[llm]` while protocols are chosen per profile, so an option is
+/// accepted as long as at least one endpoint in use supports it; a typo or an option that every
+/// configured protocol would ignore is a load-time error instead of a silent no-op.
+fn check_protocol_options(config: &LlmConfig) -> Result<(), CoreError> {
+    let protocols = protocols_in_use(config);
+    let uses = |predicate: fn(LlmProtocol) -> bool| protocols.iter().copied().any(predicate);
+
+    if let Some(effort) = config.reasoning_effort.as_deref() {
+        if !matches!(
+            effort.trim(),
+            "none" | "minimal" | "low" | "medium" | "high"
+        ) {
+            return Err(CoreError::Config(
+                "[llm].reasoning_effort must be one of none, minimal, low, medium, high"
+                    .to_string(),
+            ));
+        }
+        if !uses(|protocol| {
+            matches!(
+                protocol,
+                LlmProtocol::OpenAiChat | LlmProtocol::OpenAiResponses
+            )
+        }) {
+            return Err(CoreError::Config(
+                "[llm].reasoning_effort only applies to openai_chat and openai_responses; \
+                 use thinking_budget_tokens for anthropic_messages or google_gemini"
+                    .to_string(),
+            ));
+        }
+    }
+    if config
+        .anthropic_version
+        .as_deref()
+        .is_some_and(|version| version.trim().is_empty())
+    {
+        return Err(CoreError::Config(
+            "[llm].anthropic_version must not be empty".to_string(),
+        ));
+    }
+    if config
+        .anthropic_beta
+        .as_deref()
+        .is_some_and(|beta| beta.trim().is_empty())
+    {
+        return Err(CoreError::Config(
+            "[llm].anthropic_beta must not be empty".to_string(),
+        ));
+    }
+    if config
+        .prompt_cache_key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        return Err(CoreError::Config(
+            "[llm].prompt_cache_key must not be empty".to_string(),
+        ));
+    }
+    if let Some(retention) = config.prompt_cache_retention.as_deref() {
+        if !matches!(retention.trim(), "in_memory" | "24h") {
+            return Err(CoreError::Config(
+                "[llm].prompt_cache_retention must be \"in_memory\" or \"24h\"".to_string(),
+            ));
+        }
+        if !uses(LlmProtocol::supports_prompt_cache_key) {
+            return Err(CoreError::Config(
+                "[llm].prompt_cache_retention only applies to openai_chat and openai_responses"
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(budget) = config.thinking_budget_tokens {
+        if budget == 0 {
+            return Err(CoreError::Config(
+                "[llm].thinking_budget_tokens must be greater than 0".to_string(),
+            ));
+        }
+        if !uses(|protocol| {
+            matches!(
+                protocol,
+                LlmProtocol::AnthropicMessages | LlmProtocol::GoogleGemini
+            )
+        }) {
+            return Err(CoreError::Config(
+                "[llm].thinking_budget_tokens only applies to anthropic_messages and \
+                 google_gemini; use reasoning_effort for the OpenAI protocols"
+                    .to_string(),
+            ));
+        }
+        if uses(|protocol| protocol == LlmProtocol::AnthropicMessages)
+            && budget < MIN_ANTHROPIC_THINKING_BUDGET
+        {
+            return Err(CoreError::Config(format!(
+                "[llm].thinking_budget_tokens must be at least \
+                 {MIN_ANTHROPIC_THINKING_BUDGET} for anthropic_messages"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn profile_name(profile: PolicyProfile) -> &'static str {
@@ -475,5 +705,176 @@ api_key_file = "~/.config/workbee/editor.key"
         };
         let usd = pricing.estimate_usd(1_000_000, 500_000, 250_000);
         assert!((usd - (1.0 + 0.25 + 2.0)).abs() < 1e-9, "{usd}");
+    }
+
+    #[test]
+    fn the_default_protocol_is_openai_chat_and_needs_no_configuration() {
+        let config = parse("base_url = \"http://127.0.0.1:4000/v1\"\n").expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(config.protocol, LlmProtocol::OpenAiChat);
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .protocol,
+            LlmProtocol::OpenAiChat
+        );
+        assert_eq!(
+            serde_json::to_value(LlmProtocol::AnthropicMessages).expect("json"),
+            serde_json::json!("anthropic_messages")
+        );
+    }
+
+    #[test]
+    fn each_profile_can_override_the_protocol_independently() {
+        let config = parse(
+            r#"
+base_url = "https://api.example.test"
+model = "shared"
+protocol = "openai_chat"
+[profiles.editor]
+protocol = "anthropic_messages"
+model = "claude-sonnet-4"
+[profiles.scout]
+protocol = "google_gemini"
+[profiles.verifier]
+protocol = "openai_responses"
+"#,
+        )
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config.protocol_for(PolicyProfile::Editor),
+            LlmProtocol::AnthropicMessages
+        );
+        assert_eq!(
+            config.protocol_for(PolicyProfile::Scout),
+            LlmProtocol::GoogleGemini
+        );
+        assert_eq!(
+            config.protocol_for(PolicyProfile::Verifier),
+            LlmProtocol::OpenAiResponses
+        );
+        let editor = config.resolve(PolicyProfile::Editor, None).expect("editor");
+        assert_eq!(editor.protocol, LlmProtocol::AnthropicMessages);
+        assert_eq!(editor.model, "claude-sonnet-4");
+        assert_eq!(editor.anthropic_version, DEFAULT_ANTHROPIC_VERSION);
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("scout")
+                .model,
+            "shared"
+        );
+    }
+
+    #[test]
+    fn protocol_options_are_carried_into_the_resolved_endpoint() {
+        let config = parse(
+            r#"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4"
+protocol = "anthropic_messages"
+thinking_budget_tokens = 4096
+anthropic_version = "2023-06-01"
+anthropic_beta = "prompt-caching-2024-07-31"
+prompt_cache_key = "workbee-prefix-v1"
+prompt_cache_retention = "24h"
+max_tokens = 8192
+"#,
+        )
+        .expect("parse");
+        // `prompt_cache_retention` is rejected for Anthropic, which has no such field.
+        let err = config.validate().expect_err("retention is OpenAI-only");
+        assert!(err.to_string().contains("prompt_cache_retention"), "{err}");
+
+        let mut openai = parse(
+            r#"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+protocol = "openai_responses"
+reasoning_effort = "high"
+prompt_cache_key = "workbee-prefix-v1"
+prompt_cache_retention = "24h"
+"#,
+        )
+        .expect("parse");
+        openai.validate().expect("valid");
+        let resolved = openai
+            .resolve(PolicyProfile::Scout, None)
+            .expect("endpoint");
+        assert_eq!(resolved.protocol, LlmProtocol::OpenAiResponses);
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            resolved.prompt_cache_key.as_deref(),
+            Some("workbee-prefix-v1")
+        );
+        assert_eq!(resolved.prompt_cache_retention.as_deref(), Some("24h"));
+
+        openai.reasoning_effort = Some("extreme".to_string());
+        assert!(openai.validate().is_err(), "unknown effort is rejected");
+        openai.reasoning_effort = Some("high".to_string());
+        openai.protocol = LlmProtocol::AnthropicMessages;
+        let err = openai.validate().expect_err("effort is OpenAI-only");
+        assert!(err.to_string().contains("reasoning_effort"), "{err}");
+    }
+
+    #[test]
+    fn an_option_one_configured_protocol_uses_is_accepted_in_a_mixed_setup() {
+        let config = parse(
+            r#"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+protocol = "anthropic_messages"
+prompt_cache_retention = "24h"
+thinking_budget_tokens = 4096
+[profiles.scout]
+protocol = "openai_responses"
+"#,
+        )
+        .expect("parse");
+        config
+            .validate()
+            .expect("the responses profile keeps the OpenAI-only option alive");
+        assert_eq!(
+            config.protocol_for(PolicyProfile::Scout),
+            LlmProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            config.protocol_for(PolicyProfile::Editor),
+            LlmProtocol::AnthropicMessages
+        );
+    }
+
+    #[test]
+    fn anthropic_thinking_budgets_below_the_provider_minimum_are_rejected() {
+        let config = parse(
+            r#"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4"
+protocol = "anthropic_messages"
+thinking_budget_tokens = 512
+"#,
+        )
+        .expect("parse");
+        let err = config.validate().expect_err("512 is below the minimum");
+        assert!(err.to_string().contains("1024"), "{err}");
+
+        let gemini = parse(
+            r#"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-pro"
+protocol = "google_gemini"
+thinking_budget_tokens = 512
+"#,
+        )
+        .expect("parse");
+        gemini.validate().expect("Gemini has no 1024 floor");
+    }
+
+    #[test]
+    fn unknown_protocol_names_are_rejected_at_load_time() {
+        assert!(parse("protocol = \"openai_legacy\"\n").is_err());
+        assert!(parse("[profiles.editor]\nprotocol = \"grpc\"\n").is_err());
     }
 }
