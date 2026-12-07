@@ -6,7 +6,7 @@
 [![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#라이선스)
 
-WorkBee는 고동시성 서브에이전트 스웜을 위해 설계된 경량 단일 바이너리 Rust ACP 에이전트 겸 Orchestrator MCP 서버입니다. 빠른 모델을 기본 실패-닫힘(fail-closed) OS 샌드박스 안에서 실행하며, 결정적 컨텍스트 거버넌스, 호스트 리소스 제한, 시스템 디스크 누적 방지를 제공합니다.
+WorkBee는 메인 에이전트(ACP/MCP 오케스트레이터) 아래에서 동작하는 병렬 워커 실행 계층이며, 그 자체로 대화하는 인터랙티브 챗 에이전트가 아닙니다. 고동시성 서브에이전트 스웜을 위해 설계된 경량 단일 바이너리 Rust ACP 에이전트 겸 Orchestrator MCP 서버입니다. 빠른 모델을 기본 실패-닫힘(fail-closed) OS 샌드박스 안에서 실행하며, 결정적 컨텍스트 거버넌스, 호스트 리소스 제한, 시스템 디스크 누적 방지를 제공합니다.
 
 ## 주요 기능
 

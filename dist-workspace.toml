@@ -32,6 +32,11 @@ targets = [
 ]
 install-path = "CARGO_HOME"
 install-updater = false
+# The ACP Registry only accepts .zip/.tar.gz/.tgz/.tar.bz2 binary archives, so Unix
+# artifacts ship as .tar.gz instead of cargo-dist's .tar.xz default. The Homebrew
+# formula and the shell installer are generated from the same artifact names and
+# pick the new extension up automatically.
+unix-archive = ".tar.gz"
 # Pull requests plan the release without building the six targets, so a broken
 # dist config is caught in review instead of on the first tag.
 pr-run-mode = "plan"
