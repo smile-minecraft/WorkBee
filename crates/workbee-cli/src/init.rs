@@ -609,10 +609,14 @@ pub fn env_var_is_set(name: &str) -> bool {
 
 /// Names of common API-key variables that are currently set (names only, never values).
 pub fn present_api_key_env_vars() -> Vec<&'static str> {
+    present_api_key_env_vars_matching(env_var_is_set)
+}
+
+fn present_api_key_env_vars_matching(is_set: impl Fn(&str) -> bool) -> Vec<&'static str> {
     COMMON_API_KEY_ENV_VARS
         .iter()
         .copied()
-        .filter(|name| env_var_is_set(name))
+        .filter(|name| is_set(name))
         .collect()
 }
 
@@ -1434,22 +1438,18 @@ mod tests {
         assert_eq!(detected[1].models, ["lm-model"]);
     }
 
-    // Setting the variable is unsafe under edition 2024 rules; the allow is scoped to the
-    // single test and its variable name is unique to it (removed before return).
-    #[allow(unsafe_code)]
     #[test]
     fn env_key_presence_never_exposes_the_value() {
         let name = "WORKBEE_SMOKE_TEST_KEY_9F3K";
         let secret = "sk-smoke-secret-value-9f3k";
-        // SAFETY: the variable name is unique to this test and removed before returning, so
-        // no concurrent test can observe or race on it.
-        unsafe { std::env::set_var(name, secret) };
-        let present = env_var_is_set(name);
-        let listed = present_api_key_env_vars();
-        // SAFETY: same unique name as above; restoring the unset state.
-        unsafe { std::env::remove_var(name) };
-        assert!(present);
+        // Presence is injected here so the test never mutates the process environment (and
+        // never needs an unsafe set_var): the fake reports the unique name as set.
+        let listed = present_api_key_env_vars_matching(|candidate| candidate == "OPENAI_API_KEY");
+        assert_eq!(listed, ["OPENAI_API_KEY"]);
         assert!(!listed.join(",").contains(secret));
+        // The real presence check only answers whether a name is set.
+        assert!(env_var_is_set("PATH"));
+        assert!(!env_var_is_set("WORKBEE_DEFINITELY_UNSET_VAR_9F3K"));
 
         // The written configuration names the variable; it never carries the value.
         let tmp = tempdir().expect("tmp");
