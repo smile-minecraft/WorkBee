@@ -13,6 +13,10 @@
 //! - **Query results** (`searchText`, `listFiles`, `search_tools`), keyed by [`CacheKey`] and
 //!   stamped with the invalidation generation of their workspace. A write bumps that generation,
 //!   which retires every query result of that workspace without touching cached file text.
+//! - **Parsed symbol outlines** (`getOutline`, `findSymbols`), keyed by `(workspace, path, stamp)`
+//!   in a side table with its own byte budget. An outline is only served while the file stamp
+//!   still matches, and a write drops the file's outlines outright, so a changed file is
+//!   re-parsed instead of replaying the old declaration list.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -25,6 +29,7 @@ use serde_json::Value;
 
 use crate::error::BrokerError;
 use crate::protocol::{CacheStatus, canonical_args_hash};
+use workbee_codemode::host::OutlineSymbol;
 
 /// Maximum number of resident entries regardless of payload sizes.
 pub const DEFAULT_CACHE_ENTRIES: usize = 4096;
@@ -34,6 +39,12 @@ pub const DEFAULT_CACHE_ENTRIES: usize = 4096;
 /// A bigger file is still read for the caller but never cached: one huge file would otherwise
 /// flush the whole working set, and re-reading it costs less than evicting everything else.
 pub const MAX_CACHED_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Byte budget (estimated from symbol text) of the parsed-outline side table.
+///
+/// Outlines live outside the shared LRU budget because they are derived data: the file text
+/// itself stays in the LRU, and an outline entry is at most a few hundred small structs.
+pub const MAX_OUTLINE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Validation stamp for a repository snapshot: the HEAD sha when known, else the mtime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,7 +119,7 @@ impl CacheEntry {
 /// The stamp is what makes a same-session edit visible to a later `readFile`: the cache key is the
 /// canonical path alone, and a lookup only counts as a hit when the resident stamp still matches
 /// the file on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     mtime_nanos: u64,
     size_bytes: u64,
@@ -179,6 +190,9 @@ enum SlotKey {
     Result(CacheKey),
 }
 
+/// One cached outline with its estimated byte size (see [`outline_estimated_bytes`]).
+type OutlineEntry = (usize, Arc<Vec<OutlineSymbol>>);
+
 #[derive(Debug)]
 struct CacheState {
     entries: LruCache<SlotKey, EntryBody>,
@@ -188,6 +202,9 @@ struct CacheState {
     misses: u64,
     evictions: u64,
     rejections: u64,
+    /// Parsed outlines by `(file key, stamp)` with their estimated byte size.
+    outlines: HashMap<(FileKey, FileStamp), OutlineEntry>,
+    outline_bytes: usize,
 }
 
 impl CacheState {
@@ -201,6 +218,8 @@ impl CacheState {
             misses: 0,
             evictions: 0,
             rejections: 0,
+            outlines: HashMap::new(),
+            outline_bytes: 0,
         }
     }
 
@@ -319,6 +338,43 @@ impl ReadCache {
         )
     }
 
+    /// Returns the parsed outline of `key` when `stamp` still matches the file on disk.
+    ///
+    /// Outline lookups stay out of the hit/miss counters: those track the shared file-text and
+    /// query-result LRU, and an outline hit deliberately avoids even that lookup.
+    pub fn outline(&self, key: &FileKey, stamp: FileStamp) -> Option<Arc<Vec<OutlineSymbol>>> {
+        let state = self.state.lock().ok()?;
+        state
+            .outlines
+            .get(&(key.clone(), stamp))
+            .map(|(_, symbols)| Arc::clone(symbols))
+    }
+
+    /// Caches a parsed outline under `(key, stamp)`, replacing any previous version.
+    ///
+    /// The side table is bounded by [`MAX_OUTLINE_CACHE_BYTES`] (estimated from symbol text);
+    /// exceeding it drops every outline instead of picking favourites, because a miss only
+    /// costs one re-parse of a file whose text is usually resident already. An outline larger
+    /// than the whole budget is simply not stored.
+    pub fn insert_outline(&self, key: FileKey, stamp: FileStamp, symbols: Arc<Vec<OutlineSymbol>>) {
+        let estimated = outline_estimated_bytes(&symbols);
+        if estimated > MAX_OUTLINE_CACHE_BYTES {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some((previous, _)) = state.outlines.remove(&(key.clone(), stamp)) {
+            state.outline_bytes = state.outline_bytes.saturating_sub(previous);
+        }
+        if state.outline_bytes.saturating_add(estimated) > MAX_OUTLINE_CACHE_BYTES {
+            state.outlines.clear();
+            state.outline_bytes = 0;
+        }
+        state.outline_bytes += estimated;
+        state.outlines.insert((key, stamp), (estimated, symbols));
+    }
+
     /// Looks up a query result, recording a hit or miss.
     ///
     /// Results computed before the workspace's last invalidation are stale: they are dropped and
@@ -373,9 +429,21 @@ impl ReadCache {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
-        let removed = state
-            .remove(&SlotKey::File(FileKey::new(workspace_root, canonical_path)))
-            .is_some() as usize;
+        let file_key = FileKey::new(workspace_root, canonical_path);
+        let removed = state.remove(&SlotKey::File(file_key.clone())).is_some() as usize;
+        // The stamp check would already miss, but dropping now keeps the side table small and
+        // makes the invalidation visible to `status`-style inspections.
+        let stale: Vec<(FileKey, FileStamp)> = state
+            .outlines
+            .keys()
+            .filter(|(key, _)| key == &file_key)
+            .cloned()
+            .collect();
+        for outline_key in stale {
+            if let Some((estimated, _)) = state.outlines.remove(&outline_key) {
+                state.outline_bytes = state.outline_bytes.saturating_sub(estimated);
+            }
+        }
         state.bump_generation(&workspace_root.to_string_lossy());
         removed
     }
@@ -412,6 +480,17 @@ impl ReadCache {
         let removed = doomed.len();
         for slot in doomed {
             state.remove(&slot);
+        }
+        let stale_outlines: Vec<(FileKey, FileStamp)> = state
+            .outlines
+            .keys()
+            .filter(|(key, _)| key.workspace_root == root)
+            .cloned()
+            .collect();
+        for outline_key in stale_outlines {
+            if let Some((estimated, _)) = state.outlines.remove(&outline_key) {
+                state.outline_bytes = state.outline_bytes.saturating_sub(estimated);
+            }
         }
         state.bump_generation(&root);
         removed
@@ -451,6 +530,8 @@ impl ReadCache {
             state.entries.clear();
             state.bytes = 0;
             state.generations.clear();
+            state.outlines.clear();
+            state.outline_bytes = 0;
         }
     }
 
@@ -461,6 +542,19 @@ impl ReadCache {
             .map(|state| state.rejections)
             .unwrap_or_default()
     }
+}
+
+/// Estimated resident bytes of one parsed outline, from its symbol text plus a fixed
+/// per-symbol overhead for the line numbers and struct fields.
+fn outline_estimated_bytes(symbols: &[OutlineSymbol]) -> usize {
+    symbols
+        .iter()
+        .map(|symbol| {
+            32 + symbol.name.len()
+                + symbol.kind.len()
+                + symbol.container.as_ref().map_or(0, String::len)
+        })
+        .sum()
 }
 
 /// Resolves the [`SnapshotStamp`] of `repo_root` by asking git for `HEAD`.
@@ -798,5 +892,55 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let stamp = snapshot_stamp(tmp.path()).expect("stamp");
         assert!(matches!(stamp, SnapshotStamp::MtimeNanos(_)));
+    }
+
+    fn outline_symbols(name: &str) -> Arc<Vec<OutlineSymbol>> {
+        Arc::new(vec![OutlineSymbol {
+            name: name.to_string(),
+            kind: "function".to_string(),
+            line: 1,
+            end_line: 2,
+            container: None,
+        }])
+    }
+
+    #[test]
+    fn outlines_are_served_only_for_the_matching_stamp() {
+        let cache = ReadCache::new(4096);
+        let key = file_key("/ws", "/ws/src/a.rs");
+        cache.insert_outline(key.clone(), stamp(1, 10), outline_symbols("alpha"));
+
+        assert!(cache.outline(&key, stamp(1, 10)).is_some());
+        assert!(
+            cache.outline(&key, stamp(2, 10)).is_none(),
+            "a changed file must not replay the old outline"
+        );
+        // Outline lookups stay out of the LRU hit/miss counters.
+        assert_eq!(cache.hit_miss_counts(), (0, 0));
+    }
+
+    #[test]
+    fn outline_invalidation_follows_file_and_workspace_drops() {
+        let cache = ReadCache::new(4096);
+        let patched = file_key("/ws", "/ws/src/patched.rs");
+        let untouched = file_key("/ws", "/ws/src/untouched.rs");
+        let elsewhere = file_key("/other", "/other/src/patched.rs");
+        cache.insert_outline(patched.clone(), stamp(1, 10), outline_symbols("a"));
+        cache.insert_outline(untouched.clone(), stamp(1, 10), outline_symbols("b"));
+        cache.insert_outline(elsewhere.clone(), stamp(1, 10), outline_symbols("c"));
+
+        cache.invalidate_file(Path::new("/ws"), Path::new("/ws/src/patched.rs"));
+        assert!(cache.outline(&patched, stamp(1, 10)).is_none());
+        assert!(cache.outline(&untouched, stamp(1, 10)).is_some());
+
+        cache.invalidate_workspace(Path::new("/ws"));
+        assert!(cache.outline(&untouched, stamp(1, 10)).is_none());
+        assert!(
+            cache.outline(&elsewhere, stamp(1, 10)).is_some(),
+            "another worktree's outline must stay warm"
+        );
+
+        cache.clear();
+        assert!(cache.outline(&elsewhere, stamp(1, 10)).is_none());
     }
 }

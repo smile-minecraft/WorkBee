@@ -17,6 +17,7 @@ chrono.workspace = true
 fs2.workspace = true
 futures.workspace = true
 globset.workspace = true
+ignore.workspace = true
 lru.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
@@ -38,6 +39,10 @@ harness = false
 
 [[bench]]
 name = "prefix"
+harness = false
+
+[[bench]]
+name = "walk_and_symbols"
 harness = false
 
 [lints]
