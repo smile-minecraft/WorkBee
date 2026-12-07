@@ -562,11 +562,15 @@ impl AgentLoopRunner {
                     inspect_git_checkout(&workspace)?,
                     GitCheckoutState::GitRepo { .. }
                 ));
+        // Inserts rejected by the shared RAM LRU are attributed to the session that attempted
+        // them, so telemetry can report `brokerReadCacheRejections` per run.
+        let cache_rejections = Arc::new(AtomicU64::new(0));
         let host = Arc::new(BrokerHostTools {
             workspace: workspace.clone(),
             spills_dir: session_spills_dir,
             policy: Arc::clone(&policy),
             cache: Arc::clone(&self.cache),
+            cache_rejections: Arc::clone(&cache_rejections),
             snapshot: snapshot_stamp(&repo_root)?,
             scheduler: Arc::clone(&self.scheduler),
             sandbox,
@@ -664,6 +668,7 @@ impl AgentLoopRunner {
             mcp_warnings,
             registry_fingerprint,
             cache: Arc::clone(&self.cache),
+            cache_rejections,
             scheduler: Arc::clone(&self.scheduler),
             storage: self.config.storage.clone(),
             workspace,
@@ -752,6 +757,8 @@ struct AgentSession {
     /// Profile plus the MCP tools this session can call; scopes cached `search_tools` results.
     registry_fingerprint: String,
     cache: Arc<ReadCache>,
+    /// Read-cache inserts this session attempted but the byte budget rejected.
+    cache_rejections: Arc<AtomicU64>,
     scheduler: Arc<Scheduler>,
     storage: workbee_core::StorageLayout,
     workspace: PathBuf,
@@ -1479,7 +1486,9 @@ impl AgentSession {
                 let response = self.engine.search_tools(&request);
                 let payload = serde_json::to_vec(&response)
                     .map_err(|err| ToolError::Failed(err.to_string()))?;
-                self.cache.insert(cache_key, CacheEntry::new(payload));
+                if !self.cache.insert(cache_key, CacheEntry::new(payload)) {
+                    self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok((
                     serde_json::to_string(&response)
                         .map_err(|err| ToolError::Failed(err.to_string()))?,
@@ -1650,11 +1659,7 @@ impl AgentSession {
         let ended_at = Utc::now();
         let duration_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
         let (hits, misses) = self.meter.cache_counts();
-        let hit_rate = if hits + misses == 0 {
-            0.0
-        } else {
-            hits as f64 / (hits + misses) as f64
-        };
+        let cache_rejections = self.cache_rejections.load(Ordering::Relaxed);
         let code_mode = self.engine.metrics();
         let retention = self.storage.retention().clone();
         let telemetry = RunTelemetry {
@@ -1694,12 +1699,14 @@ impl AgentSession {
                 cache_write: self.tokens.cache_write,
                 output: self.tokens.output,
             },
-            cache: CacheMetrics {
-                hit_rate,
-                prefix_drift_count: self.prefix_guard.drift_count(),
-                broker_read_cache_hits: hits,
-                broker_read_cache_misses: misses,
-            },
+            cache: CacheMetrics::new(
+                self.tokens.input,
+                self.tokens.cache_read,
+                self.prefix_guard.drift_count(),
+                hits,
+                misses,
+                cache_rejections,
+            ),
             code_mode: CodeModeMetrics {
                 output_spill_count: self
                     .spill_guard
@@ -2104,6 +2111,8 @@ struct BrokerHostTools {
     spills_dir: PathBuf,
     policy: Arc<PolicyEngine>,
     cache: Arc<ReadCache>,
+    /// Read-cache inserts this session attempted but the byte budget rejected.
+    cache_rejections: Arc<AtomicU64>,
     snapshot: SnapshotStamp,
     scheduler: Arc<Scheduler>,
     sandbox: Arc<SandboxRunner>,
@@ -2157,8 +2166,10 @@ impl BrokerHostTools {
     }
 
     fn remember(&self, key: CacheKey, value: &Value) {
-        if let Ok(payload) = serde_json::to_vec(value) {
-            self.cache.insert(key, CacheEntry::new(payload));
+        if let Ok(payload) = serde_json::to_vec(value)
+            && !self.cache.insert(key, CacheEntry::new(payload))
+        {
+            self.cache_rejections.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -3822,6 +3833,7 @@ mod tests {
             spills_dir,
             policy,
             cache: Arc::new(ReadCache::new(1024 * 1024)),
+            cache_rejections: Arc::new(AtomicU64::new(0)),
             snapshot: snapshot_stamp(&workspace).expect("snapshot"),
             scheduler: Arc::new(Scheduler::new(
                 4,

@@ -436,7 +436,10 @@ pub struct UsageRow {
     pub completed: u64,
     pub input: u64,
     pub cache_read: u64,
+    pub cache_write: u64,
     pub output: u64,
+    /// Prompt-cache read ratio of the bucket (`cacheRead / input`).
+    pub prompt_cache_hit_rate: f64,
     /// `None` when `[llm] pricing` is not configured for the profile.
     pub estimated_usd: Option<f64>,
 }
@@ -463,17 +466,27 @@ pub fn aggregate_usage(
         row.completed += u64::from(record.stop_reason == workbee_core::StopReason::Completed);
         row.input += record.tokens.input;
         row.cache_read += record.tokens.cache_read;
+        row.cache_write += record.tokens.cache_write;
         row.output += record.tokens.output;
         if let Some(pricing) = endpoint_for(record.profile).and_then(|endpoint| endpoint.pricing) {
             let cost = pricing.estimate_usd(
                 record.tokens.input,
                 record.tokens.cache_read,
+                record.tokens.cache_write,
                 record.tokens.output,
             );
             row.estimated_usd = Some(row.estimated_usd.unwrap_or(0.0) + cost);
         }
     }
-    rows.into_values().collect()
+    let mut rows: Vec<UsageRow> = rows.into_values().collect();
+    for row in &mut rows {
+        row.prompt_cache_hit_rate = if row.input == 0 {
+            0.0
+        } else {
+            row.cache_read as f64 / row.input as f64
+        };
+    }
+    rows
 }
 
 fn read_telemetry(layout: &StorageLayout) -> Vec<RunTelemetry> {
@@ -518,36 +531,57 @@ pub fn usage(days: u32, json: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     println!(
-        "{:<10} {:<24} {:>8} {:>9} {:>11} {:>11} {:>10} {:>10}",
-        "DAY", "MODEL", "SESSIONS", "COMPLETED", "INPUT", "CACHED", "OUTPUT", "EST. USD"
+        "{:<10} {:<24} {:>8} {:>9} {:>11} {:>11} {:>11} {:>10} {:>7} {:>10}",
+        "DAY",
+        "MODEL",
+        "SESSIONS",
+        "COMPLETED",
+        "INPUT",
+        "CACHED",
+        "CACHE-W",
+        "OUTPUT",
+        "HIT%",
+        "EST. USD"
     );
     let mut total = UsageRow::default();
     for row in &rows {
         println!(
-            "{:<10} {:<24} {:>8} {:>9} {:>11} {:>11} {:>10} {:>10}",
+            "{:<10} {:<24} {:>8} {:>9} {:>11} {:>11} {:>11} {:>10} {:>6.1}% {:>10}",
             row.day,
             clip(&row.model, 24),
             row.sessions,
             row.completed,
             row.input,
             row.cache_read,
+            row.cache_write,
             row.output,
+            row.prompt_cache_hit_rate * 100.0,
             row.estimated_usd
                 .map(|usd| format!("{usd:.4}"))
                 .unwrap_or_else(|| "-".to_string())
         );
         total.sessions += row.sessions;
         total.input += row.input;
+        total.cache_read += row.cache_read;
+        total.cache_write += row.cache_write;
         total.output += row.output;
         if let Some(usd) = row.estimated_usd {
             total.estimated_usd = Some(total.estimated_usd.unwrap_or(0.0) + usd);
         }
     }
+    let total_hit_rate = if total.input == 0 {
+        0.0
+    } else {
+        total.cache_read as f64 / total.input as f64
+    };
     println!(
-        "total: {} sessions, {} input + {} output tokens{}",
+        "total: {} sessions, {} input ({} cached, {} written) + {} output tokens, {:.1}% prompt cache hit{}",
         total.sessions,
         total.input,
+        total.cache_read,
+        total.cache_write,
         total.output,
+        total_hit_rate * 100.0,
         total
             .estimated_usd
             .map(|usd| format!(", ≈ ${usd:.4}"))
@@ -650,6 +684,7 @@ mod tests {
                 input_per_mtok: 1.0,
                 output_per_mtok: 2.0,
                 cache_read_per_mtok: None,
+                cache_write_per_mtok: None,
             }),
             ..LlmConfig::default()
         };
@@ -659,6 +694,7 @@ mod tests {
                 input_per_mtok: 10.0,
                 output_per_mtok: 20.0,
                 cache_read_per_mtok: None,
+                cache_write_per_mtok: None,
             }),
             ..Default::default()
         });
@@ -683,5 +719,33 @@ mod tests {
         assert!((rows[0].estimated_usd.expect("priced") - 2.0).abs() < 1e-9);
         assert_eq!(rows[1].model, "strong");
         assert!((rows[1].estimated_usd.expect("priced") - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_reports_cache_writes_and_the_prompt_cache_hit_rate() {
+        let llm = LlmConfig {
+            base_url: Some("http://x".to_string()),
+            pricing: Some(LlmPricing {
+                input_per_mtok: 2.0,
+                output_per_mtok: 8.0,
+                cache_read_per_mtok: Some(0.5),
+                cache_write_per_mtok: Some(3.0),
+            }),
+            ..LlmConfig::default()
+        };
+        let mut with_cache = record("2026-12-03", "fast", PolicyProfile::Scout, 120, 8);
+        with_cache.tokens.cache_read = 100;
+        with_cache.tokens.cache_write = 10;
+        let since = NaiveDate::from_ymd_opt(2026, 12, 3).expect("date");
+        let rows = aggregate_usage(vec![with_cache], since, |profile| {
+            llm.resolve(profile, None)
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cache_read, 100);
+        assert_eq!(rows[0].cache_write, 10);
+        assert!((rows[0].prompt_cache_hit_rate - 100.0 / 120.0).abs() < 1e-9);
+        // 10 uncached input + 100 cache reads + 10 cache writes + 8 output tokens.
+        let expected = (10.0 * 2.0 + 100.0 * 0.5 + 10.0 * 3.0 + 8.0 * 8.0) / 1_000_000.0;
+        assert!((rows[0].estimated_usd.expect("priced") - expected).abs() < 1e-12);
     }
 }

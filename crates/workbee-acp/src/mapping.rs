@@ -257,11 +257,32 @@ pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
 }
 
 /// Maps one token-usage event onto an ACP `UsageUpdate` (context tokens used, window size).
+///
+/// ACP v1 only standardises `used`/`size`, so the provider's prompt-cache counters travel in
+/// `_meta`: clients that understand them can show cache reads/writes and the per-response
+/// prompt-cache hit rate without a WorkBee-specific update kind.
 pub fn usage_update(usage: &TokenUsageUpdate) -> SessionUpdate {
-    SessionUpdate::UsageUpdate(UsageUpdate::new(
-        usage.context_used_tokens,
-        usage.context_size_tokens,
-    ))
+    let prompt_cache_hit_rate = if usage.input_tokens == 0 {
+        0.0
+    } else {
+        usage.cache_read_tokens as f64 / usage.input_tokens as f64
+    };
+    let mut meta = Map::new();
+    meta.insert(
+        "cacheReadTokens".to_string(),
+        json!(usage.cache_read_tokens),
+    );
+    meta.insert(
+        "cacheWriteTokens".to_string(),
+        json!(usage.cache_write_tokens),
+    );
+    meta.insert(
+        "promptCacheHitRate".to_string(),
+        json!(prompt_cache_hit_rate),
+    );
+    SessionUpdate::UsageUpdate(
+        UsageUpdate::new(usage.context_used_tokens, usage.context_size_tokens).meta(meta),
+    )
 }
 
 /// Human-readable card title for one WorkBee meta-tool.
@@ -740,10 +761,33 @@ mod tests {
         };
         assert_eq!(meter.used, 9_400);
         assert_eq!(meter.size, 128_000);
-        assert_eq!(
-            serde_json::to_value(&update).expect("serialize usage_update"),
-            json!({ "sessionUpdate": "usage_update", "used": 9_400, "size": 128_000 })
-        );
+        let wire = serde_json::to_value(&update).expect("serialize usage_update");
+        assert_eq!(wire["sessionUpdate"], json!("usage_update"));
+        assert_eq!(wire["used"], json!(9_400));
+        assert_eq!(wire["size"], json!(128_000));
+        assert_eq!(wire["_meta"]["cacheReadTokens"], json!(1_500));
+        assert_eq!(wire["_meta"]["cacheWriteTokens"], json!(300));
+        let hit_rate = wire["_meta"]["promptCacheHitRate"]
+            .as_f64()
+            .expect("prompt cache hit rate");
+        assert!((hit_rate - 1_500.0 / 9_000.0).abs() < 1e-12, "{hit_rate}");
+    }
+
+    #[test]
+    fn a_usage_event_without_prompt_tokens_reports_a_zero_cache_rate() {
+        let update = usage_update(&TokenUsageUpdate {
+            session_id: "sess_test".to_string(),
+            step: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            context_used_tokens: 0,
+            context_size_tokens: 128_000,
+        });
+        let wire = serde_json::to_value(&update).expect("serialize usage_update");
+        assert_eq!(wire["_meta"]["promptCacheHitRate"], json!(0.0));
     }
 
     #[test]
