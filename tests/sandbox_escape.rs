@@ -648,13 +648,21 @@ fn process_group_id(pid: u32) -> Option<i32> {
 }
 
 /// Sends `signal` to the whole process group `pgid`.
+///
+/// The `--` separator matters: util-linux `kill` would otherwise read a negative process-group id
+/// (`-9425`) as an option cluster and fail, while BSD `kill` accepts it either way.
 fn signal_process_group(pgid: i32, signal: &str) {
     assert!(pgid > 0, "refusing to signal the test's own process group");
-    let status = StdCommand::new("/bin/kill")
-        .args([&format!("-{signal}"), &format!("-{pgid}")])
-        .status()
-        .unwrap_or_else(|err| panic!("kill -{signal} -{pgid}: {err}"));
-    assert!(status.success(), "kill -{signal} -{pgid} failed: {status}");
+    let output = StdCommand::new("/bin/kill")
+        .args(["-s", signal, "--", &format!("-{pgid}")])
+        .output()
+        .unwrap_or_else(|err| panic!("kill -s {signal} -{pgid}: {err}"));
+    assert!(
+        output.status.success(),
+        "kill -s {signal} -{pgid} failed: {} ({})",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 }
 
 /// Connects to a broker that was just spawned, polling until its socket is live.
