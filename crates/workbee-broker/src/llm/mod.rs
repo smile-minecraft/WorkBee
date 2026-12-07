@@ -12,6 +12,7 @@
 //! source (environment variable, file, or command) for each request and is never logged or
 //! included in an error message; only a command's output is cached, for five minutes.
 
+pub mod aimd;
 pub mod anthropic_messages;
 pub mod google_gemini;
 pub mod openai_chat;
@@ -43,7 +44,7 @@ pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Fail-closed client configuration. The key itself is never part of this struct.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlmClientConfig {
     /// Wire protocol this endpoint speaks.
     pub protocol: LlmProtocol,
@@ -81,6 +82,8 @@ pub struct LlmClientConfig {
     pub prompt_cache_key_mode: PromptCacheKeyMode,
     /// Which explicit prompt-cache breakpoints the transport attaches.
     pub cache_control_mode: CacheControlMode,
+    /// Resolved price of this endpoint, used to account the cost of every turn in real time.
+    pub pricing: Option<workbee_core::llm_config::LlmPricing>,
 }
 
 impl Default for LlmClientConfig {
@@ -106,6 +109,7 @@ impl Default for LlmClientConfig {
             prompt_cache_retention: None,
             prompt_cache_key_mode: PromptCacheKeyMode::default(),
             cache_control_mode: CacheControlMode::default(),
+            pricing: None,
         }
     }
 }
@@ -141,6 +145,7 @@ impl LlmClientConfig {
             prompt_cache_retention: endpoint.prompt_cache_retention.clone(),
             prompt_cache_key_mode: endpoint.prompt_cache_key_mode,
             cache_control_mode: endpoint.cache_control_mode,
+            pricing: endpoint.pricing,
         }
     }
 
@@ -783,11 +788,15 @@ pub enum AttemptOutcome {
     Retryable {
         /// HTTP status of the failed attempt, when it produced one.
         status: Option<u16>,
+        /// `Retry-After` the endpoint asked for, already capped.
+        retry_after: Option<Duration>,
     },
     /// The attempt failed and the request ends with that error.
     Failed {
         /// HTTP status of the failed attempt, when it produced one.
         status: Option<u16>,
+        /// `Retry-After` the endpoint asked for, already capped.
+        retry_after: Option<Duration>,
     },
 }
 
@@ -829,14 +838,25 @@ pub type AttemptIoFuture<'a> =
 ///
 /// The retry loop calls [`AttemptIo::acquire`] immediately before every attempt and
 /// drops the returned [`AttemptSlot`] before sleeping, so retry waits never hold
-/// concurrency. [`AttemptIo::record`] reports each attempt's outcome so an adaptive
-/// limiter can adjust its window without owning the retry loop.
+/// concurrency. [`AttemptIo::record`] reports each attempt's outcome, keyed by the
+/// endpoint bucket it belongs to, so an adaptive limiter can adjust its window without
+/// owning the retry loop.
 pub trait AttemptIo: fmt::Debug + Send + Sync {
-    /// Acquires one slot, giving up when `cancel` fires first.
-    fn acquire<'a>(&'a self, cancel: &'a CancellationToken) -> AttemptIoFuture<'a>;
+    /// Acquires one slot for an attempt against `key`, giving up when `cancel` fires first.
+    fn acquire<'a>(
+        &'a self,
+        key: &'a aimd::AttemptKey,
+        cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a>;
 
     /// Reports the outcome of one finished attempt. The default ignores it.
-    fn record(&self, _outcome: AttemptOutcome) {}
+    fn record(&self, _key: &aimd::AttemptKey, _outcome: AttemptOutcome) {}
+
+    /// Whether this limiter paces rate-limited retries itself (shared cooldown) instead of
+    /// leaving them to the per-request exponential backoff.
+    fn paces_rate_limits(&self) -> bool {
+        false
+    }
 }
 
 /// [`AttemptIo`] that applies no limit; the default for clients outside the broker.
@@ -844,7 +864,11 @@ pub trait AttemptIo: fmt::Debug + Send + Sync {
 pub struct UnboundedAttemptIo;
 
 impl AttemptIo for UnboundedAttemptIo {
-    fn acquire<'a>(&'a self, _cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+    fn acquire<'a>(
+        &'a self,
+        _key: &'a aimd::AttemptKey,
+        _cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a> {
         Box::pin(async { Ok(AttemptSlot::unbounded()) })
     }
 }
@@ -986,6 +1010,13 @@ impl LlmClient {
             return Err(LlmError::Cancelled);
         }
         let api_key = self.bearer().await?;
+        // One bucket per endpoint, key fingerprint, and model: the key itself is hashed and
+        // never stored, so separate keys to the same gateway do not share a window.
+        let bucket = aimd::AttemptKey::new(
+            &self.config.base_url,
+            api_key.as_deref(),
+            &self.config.model,
+        );
         let prepared = self
             .config
             .prepare(messages, tools, tool_choice, api_key.as_deref())?;
@@ -1004,7 +1035,7 @@ impl LlmClient {
         // rate-limited endpoint never holds concurrency while it sleeps. The slot of a
         // successful attempt stays held while its body streams.
         let (response, _slot) = loop {
-            let slot = self.io.acquire(cancel).await?;
+            let slot = self.io.acquire(&bucket, cancel).await?;
             let mut request = self.http.post(&prepared.url);
             for (name, value) in &headers {
                 request = request.header(name, value);
@@ -1024,7 +1055,7 @@ impl LlmClient {
                 ),
                 Ok(Err(err)) => (LlmError::Transport(transport_message(err)), None, None),
                 Ok(Ok(response)) if response.status().is_success() => {
-                    self.io.record(AttemptOutcome::Success);
+                    self.io.record(&bucket, AttemptOutcome::Success);
                     break (response, slot);
                 }
                 Ok(Ok(response)) => {
@@ -1037,9 +1068,13 @@ impl LlmClient {
                         .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
                     if !is_retryable_status(status) {
                         drop(slot);
-                        self.io.record(AttemptOutcome::Failed {
-                            status: Some(status),
-                        });
+                        self.io.record(
+                            &bucket,
+                            AttemptOutcome::Failed {
+                                status: Some(status),
+                                retry_after,
+                            },
+                        );
                         return Err(LlmError::HttpStatus(status));
                     }
                     (LlmError::HttpStatus(status), retry_after, Some(status))
@@ -1048,12 +1083,35 @@ impl LlmClient {
             // Release the slot before waiting: the next attempt takes a fresh one.
             drop(slot);
             if attempt >= self.config.max_retries {
-                self.io.record(AttemptOutcome::Failed { status });
+                self.io.record(
+                    &bucket,
+                    AttemptOutcome::Failed {
+                        status,
+                        retry_after,
+                    },
+                );
                 return Err(error);
             }
-            self.io.record(AttemptOutcome::Retryable { status });
-            let delay = retry_after.unwrap_or_else(|| self.config.backoff(attempt));
-            tracing::warn!(attempt = attempt + 1, ?delay, error = %error, "retrying LLM request");
+            self.io.record(
+                &bucket,
+                AttemptOutcome::Retryable {
+                    status,
+                    retry_after,
+                },
+            );
+            // A rate-limited bucket owns the wait: its shared cooldown (Retry-After or the
+            // configured default) already spaces the next attempt, so stacking the
+            // per-request exponential backoff on top would only delay the swarm further.
+            // Other retryable failures keep the single-request backoff.
+            let rate_limited = matches!(status, Some(429 | 529)) && self.io.paces_rate_limits();
+            let delay = if rate_limited {
+                Duration::ZERO
+            } else {
+                retry_after.unwrap_or_else(|| self.config.backoff(attempt))
+            };
+            if !rate_limited {
+                tracing::warn!(attempt = attempt + 1, ?delay, error = %error, "retrying LLM request");
+            }
             attempt += 1;
             tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),

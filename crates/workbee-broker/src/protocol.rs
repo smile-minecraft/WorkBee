@@ -25,6 +25,9 @@ use workbee_core::{PolicyProfile, StopReason, Tags, TokenMetrics, format_blake3_
 
 use crate::error::BrokerError;
 
+pub use crate::cost::BatchSpend;
+pub use crate::llm::aimd::AimdBucketStatus;
+
 /// Version of the broker IPC contract. Bumped on any breaking wire change.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -585,6 +588,9 @@ pub struct SpawnTask {
     /// Opaque orchestration tags forwarded verbatim to telemetry and `bee_status`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: Tags,
+    /// Batch id grouping related bees; the broker generates one when the caller omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// Who asked for this session. Filled by the ACP agent, the MCP server or the CLI, never by
     /// the model, so operators can see which orchestrator a bee works for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,6 +674,9 @@ pub struct SpawnSessionResult {
     /// Git branch checked out in the worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// Batch the session was admitted under (generated when the caller omitted one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// State right after admission (always `queued` or `running`).
     pub state: SessionState,
     /// Values actually used after clamping to configuration ceilings.
@@ -801,6 +810,12 @@ pub struct SessionStatus {
     /// Model the session talks to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Batch this session belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    /// Estimated LLM cost so far in USD; absent until the first priced turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     /// Condensed telemetry for the caller instead of raw logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_summary: Option<SessionTelemetrySummary>,
@@ -913,7 +928,11 @@ pub struct PoolStatus {
 #[serde(rename_all = "camelCase")]
 pub struct CancelSessionParams {
     /// Sessions to cancel.
+    #[serde(default)]
     pub session_ids: Vec<String>,
+    /// Batches whose live sessions are all cancelled (whole-batch braking).
+    #[serde(default)]
+    pub batch_ids: Vec<String>,
     /// Remove the session worktrees synchronously.
     #[serde(default)]
     pub cleanup_worktrees: bool,
@@ -1022,6 +1041,12 @@ pub struct BrokerInfoResult {
     /// Tokens spent today (UTC) and the configured daily budget.
     #[serde(default)]
     pub daily_tokens: DailyTokens,
+    /// Live AIMD windows, one per endpoint/model/key bucket.
+    #[serde(default)]
+    pub aimd_buckets: Vec<AimdBucketStatus>,
+    /// Spending per batch seen today.
+    #[serde(default)]
+    pub batches: Vec<BatchSpend>,
 }
 
 /// Secret-free view of the configured endpoints.
@@ -1044,14 +1069,20 @@ pub struct LlmEndpointInfo {
 }
 
 /// Daily token accounting.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyTokens {
-    /// Input + output tokens of sessions finished today (UTC).
+    /// Input + output tokens spent today (UTC), including turns still running.
     pub used: u64,
     /// `[limits] daily_token_budget`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
+    /// Estimated USD spent today.
+    #[serde(default)]
+    pub usd_used: f64,
+    /// `[limits] daily_usd_budget`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_budget: Option<f64>,
 }
 
 /// Parameters of [`method::LIST_SESSIONS`].
@@ -1224,6 +1255,7 @@ mod tests {
             max_context_tokens: None,
             branch_name: None,
             tags: Tags::new(),
+            batch_id: None,
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),
@@ -1310,6 +1342,8 @@ mod tests {
             repo_root: None,
             prompt_preview: None,
             model: None,
+            batch_id: None,
+            cost_usd: None,
         };
         let frame = EventFrame::new(Event::SessionUpdate(Box::new(status)));
         let line = serde_json::to_string(&frame).expect("serialize event");

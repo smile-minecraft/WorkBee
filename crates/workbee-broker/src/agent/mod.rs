@@ -44,9 +44,9 @@ use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
 use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
 use crate::error::BrokerError;
 use crate::llm::{
-    ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptSlot, ChatCompletion, ChatMessage,
-    LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode, SourceApiKeyProvider,
-    ToolCall, ToolChoice,
+    ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptOutcome, AttemptSlot, ChatCompletion,
+    ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode,
+    SourceApiKeyProvider, ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -74,6 +74,9 @@ pub struct AgentLoopConfig {
     pub storage: workbee_core::StorageLayout,
     /// Home directory used to expand `~/` skill directories.
     pub home_dir: Option<PathBuf>,
+    /// How long a session may keep wrapping up after crossing a spending ceiling before it is
+    /// cancelled.
+    pub budget_grace: Duration,
 }
 
 impl AgentLoopConfig {
@@ -84,12 +87,19 @@ impl AgentLoopConfig {
             workbee,
             storage,
             home_dir: env::var_os("HOME").map(PathBuf::from),
+            budget_grace: crate::broker::DEFAULT_CANCEL_GRACE,
         }
     }
 
     /// Overrides the LLM client configuration (used by tests pointing at a local mock server).
     pub fn with_llm(mut self, llm: LlmClientConfig) -> Self {
         self.llm = Some(llm);
+        self
+    }
+
+    /// Overrides the delay between a spending-ceiling wrap-up and the cancellation.
+    pub fn with_budget_grace(mut self, grace: Duration) -> Self {
+        self.budget_grace = grace;
         self
     }
 
@@ -284,7 +294,7 @@ impl AgentLoopRunner {
             tokio::spawn(async move {
                 let at = deadline - Duration::from_secs(reserve_secs);
                 tokio::time::sleep_until(at).await;
-                wrapup.request();
+                wrapup.request(WrapupReason::Timeout);
             })
         });
         let stall_watchdog = self.spawn_stall_watchdog(&session);
@@ -581,6 +591,7 @@ impl AgentLoopRunner {
         let keys = self.keys_for(&llm_config);
         let http = self.http_client(llm_config.connect_timeout)?;
         let io = Arc::new(SchedulerAttemptIo::new(Arc::clone(&self.scheduler)));
+        let pricing = llm_config.pricing;
         let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http, io)?;
 
         // Started last so a session that cannot run never spawns server processes.
@@ -664,6 +675,9 @@ impl AgentLoopRunner {
             stalled,
             wrapup,
             tokens: LlmUsage::default(),
+            pricing,
+            budget_wrapup: false,
+            budget_grace: self.config.budget_grace,
             noop: NoOpGuard::new(self.config.workbee.guardrails.noop_threshold),
             breaker: workbee_core::LoopBreaker::new(
                 self.config.workbee.guardrails.loop_breaker_threshold,
@@ -764,6 +778,12 @@ struct AgentSession {
     /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
     wrapup: Arc<WrapupSignal>,
     tokens: LlmUsage,
+    /// Resolved price of this session's endpoint, for per-turn cost accounting.
+    pricing: Option<workbee_core::llm_config::LlmPricing>,
+    /// `true` once the budget wrap-up was armed, so it happens once per session.
+    budget_wrapup: bool,
+    /// Delay between a spending-ceiling wrap-up and the cancellation.
+    budget_grace: Duration,
     noop: NoOpGuard,
     breaker: workbee_core::LoopBreaker,
     policy_denies: u32,
@@ -825,20 +845,38 @@ impl ActivityTracker {
     }
 }
 
-/// One-shot latch raised by the wall-clock wrap-up timer.
+/// One-shot latch raised by the wall-clock wrap-up timer or a spending ceiling.
 #[derive(Debug, Default)]
 struct WrapupSignal {
-    requested: AtomicBool,
+    requested: std::sync::Mutex<Option<WrapupReason>>,
+}
+
+/// Why the loop was asked to wrap up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapupReason {
+    /// The wall-clock budget is nearly exhausted.
+    Timeout,
+    /// A session, batch, daily or token spending ceiling was crossed.
+    Budget,
 }
 
 impl WrapupSignal {
-    fn request(&self) {
-        self.requested.store(true, Ordering::SeqCst);
+    fn request(&self, reason: WrapupReason) {
+        let mut requested = self
+            .requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if requested.is_none() {
+            *requested = Some(reason);
+        }
     }
 
-    /// Returns `true` exactly once after [`Self::request`].
-    fn take(&self) -> bool {
-        self.requested.swap(false, Ordering::SeqCst)
+    /// Returns the pending reason exactly once after [`Self::request`].
+    fn take(&self) -> Option<WrapupReason> {
+        self.requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -890,15 +928,38 @@ impl SchedulerAttemptIo {
 }
 
 impl AttemptIo for SchedulerAttemptIo {
-    fn acquire<'a>(&'a self, cancel: &'a CancellationToken) -> AttemptIoFuture<'a> {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a crate::llm::aimd::AttemptKey,
+        cancel: &'a CancellationToken,
+    ) -> AttemptIoFuture<'a> {
         Box::pin(async move {
+            // The bucket permit comes first: while the bucket cools down or its window is
+            // full, this attempt holds no I/O slot.
+            let bucket = self
+                .scheduler
+                .aimd()
+                .acquire(key, cancel)
+                .await
+                .map_err(|_| LlmError::Cancelled)?;
             let permit = self
                 .scheduler
                 .acquire_io_or_cancel(cancel)
                 .await
                 .map_err(|err| LlmError::Transport(err.to_string()))?;
-            permit.map(AttemptSlot::new).ok_or(LlmError::Cancelled)
+            match permit {
+                Some(permit) => Ok(AttemptSlot::new((bucket, permit))),
+                None => Err(LlmError::Cancelled),
+            }
         })
+    }
+
+    fn record(&self, key: &crate::llm::aimd::AttemptKey, outcome: AttemptOutcome) {
+        self.scheduler.aimd().record(key, outcome);
+    }
+
+    fn paces_rate_limits(&self) -> bool {
+        true
     }
 }
 
@@ -934,6 +995,7 @@ impl AgentSession {
             // usage event carries the fresh context fill for the client's context meter.
             self.emit_thought(steps, "reasoning", &completion.reasoning);
             self.emit_usage(steps, &completion);
+            self.record_turn_spend(steps, completion.usage);
 
             if completion.tool_calls.is_empty() {
                 let stop_reason = self.summary_requested.unwrap_or(StopReason::Completed);
@@ -1100,6 +1162,42 @@ impl AgentSession {
         }
     }
 
+    /// Charges one completed turn to the shared ledger and arms the budget wrap-up once.
+    ///
+    /// The ledger keeps the session, batch and UTC-day totals, so a breach can come from any of
+    /// the three USD ceilings or from `[limits].daily_token_budget`. Crossing one asks the loop
+    /// for its summary turn (the same wrap-up the wall clock uses) and starts a grace timer;
+    /// a session still running when it expires is cancelled.
+    fn record_turn_spend(&mut self, steps: u32, usage: LlmUsage) {
+        let usd = self.task.cost.record_turn(
+            &self.task.session_id,
+            self.task.batch_id.as_deref(),
+            usage,
+            self.pricing.as_ref(),
+        );
+        self.meter.add_cost_usd(usd);
+        if self.budget_wrapup {
+            return;
+        }
+        let Some(breach) = self.task.cost.breach(&self.task.session_id) else {
+            return;
+        };
+        self.budget_wrapup = true;
+        self.wrapup.request(WrapupReason::Budget);
+        self.emit(
+            steps,
+            "budget",
+            &format!("spending ceiling reached: {breach}"),
+            None,
+        );
+        let cancel = self.cancel.clone();
+        let grace = self.budget_grace;
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            cancel.cancel();
+        });
+    }
+
     /// Requests the text-only summary turn once a ceiling is reached, and starts the turn.
     ///
     /// Checked before every `stream_chat` so a tool that consumed the last step still yields
@@ -1119,13 +1217,21 @@ impl AgentSession {
                 "Maximum tool steps reached. Do not call tools; output a concise summary of progress and remaining work.",
                 "max_steps reached; summary requested",
             )
-        } else if self.wrapup.take() {
-            (
-                StopReason::Timeout,
-                "wrapup",
-                "The wall-clock budget is nearly exhausted. Do not call tools; output a concise summary of what was done, what is verified, and what remains.",
-                "wall-clock wrap-up; summary requested",
-            )
+        } else if let Some(wrapup) = self.wrapup.take() {
+            match wrapup {
+                WrapupReason::Timeout => (
+                    StopReason::Timeout,
+                    "wrapup",
+                    "The wall-clock budget is nearly exhausted. Do not call tools; output a concise summary of what was done, what is verified, and what remains.",
+                    "wall-clock wrap-up; summary requested",
+                ),
+                WrapupReason::Budget => (
+                    StopReason::Timeout,
+                    "budget",
+                    "The spending ceiling for this session was reached. Do not call tools; output a concise summary of what was done, what is verified, and what remains.",
+                    "spending ceiling reached; summary requested",
+                ),
+            }
         } else {
             return;
         };
@@ -1829,5 +1935,92 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use crate::llm::aimd::AttemptKey;
+    use crate::scheduler::FixedMemoryProbe;
+    use crate::{RamGate, Scheduler};
+
+    fn scheduler(max_io: usize) -> Arc<Scheduler> {
+        let gate = Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2));
+        Arc::new(Scheduler::new(max_io, 2, gate))
+    }
+
+    fn rate_limited(retry_after: Duration) -> AttemptOutcome {
+        AttemptOutcome::Retryable {
+            status: Some(429),
+            retry_after: Some(retry_after),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cooling_bucket_waits_without_holding_an_io_slot() {
+        let scheduler = scheduler(1);
+        let key = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "model");
+        scheduler
+            .aimd()
+            .record(&key, rate_limited(Duration::from_millis(200)));
+
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let waiter = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { io.acquire(&key, &cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!waiter.is_finished(), "the cooldown must delay the attempt");
+        assert_eq!(
+            scheduler.io_status().in_use,
+            0,
+            "a bee waiting out a cooldown must not hold an I/O permit"
+        );
+        assert_eq!(scheduler.io_status().available, 1);
+
+        let slot = waiter.await.expect("join").expect("slot after cooldown");
+        assert!(started.elapsed() >= Duration::from_millis(180));
+        assert_eq!(scheduler.io_status().in_use, 1);
+        drop(slot);
+        assert_eq!(scheduler.io_status().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn another_model_or_endpoint_is_not_slowed_by_a_cooling_bucket() {
+        let scheduler = scheduler(2);
+        let cooling = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "slow");
+        scheduler
+            .aimd()
+            .record(&cooling, rate_limited(Duration::from_secs(5)));
+
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let cancel = CancellationToken::new();
+        for key in [
+            AttemptKey::new("http://endpoint/v1", Some("sk-test"), "fast"),
+            AttemptKey::new("http://other/v1", Some("sk-test"), "slow"),
+        ] {
+            let slot = tokio::time::timeout(Duration::from_millis(500), io.acquire(&key, &cancel))
+                .await
+                .expect("a different bucket must not inherit the cooldown")
+                .expect("slot");
+            drop(slot);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_reported_through_the_wiring_halves_the_bucket() {
+        let scheduler = scheduler(2);
+        let key = AttemptKey::new("http://endpoint/v1", Some("sk-test"), "model");
+        let io = SchedulerAttemptIo::new(Arc::clone(&scheduler));
+        let before = scheduler.aimd().status_for(&key).cwnd;
+        io.record(&key, rate_limited(Duration::from_millis(10)));
+        let after = scheduler.aimd().status_for(&key).cwnd;
+        assert_eq!(after, (before / 2).max(1));
+        assert!(io.paces_rate_limits());
     }
 }

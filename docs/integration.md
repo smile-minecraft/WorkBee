@@ -48,6 +48,22 @@ Every session records its caller, which `workbee status` (TUI, `--text`, `--merm
 
 Bees are then grouped by the `workId` / `projectId` the caller attached. The caller is identity for operators only: it grants nothing and cannot change limits.
 
+### Batches, Live Cost, and AIMD Windows
+
+Every bee belongs to a **batch**. `bee_spawn` accepts an optional `batchId` per task; when it is omitted the broker generates one and returns it as `batchId` in the spawn result. Passing the same id groups several bees together, and `bee_cancel` accepts `batchIds` next to `sessionIds` to stop every live session of a batch at once (`workbee cancel --batch <id>`, or `b` in the status TUI). The ACP `SpawnTask` and `CancelSessionParams` carry the same optional fields, so callers that omit them keep the old behaviour.
+
+Spending is accounted per completed LLM turn instead of at session end:
+
+| Surface | New fields |
+| :--- | :--- |
+| `SessionStatus` (`bee_status`, `list_sessions`, `workbee ps`/`status --json`) | `batchId`, `costUsd` (estimated USD so far; absent until the first priced turn) |
+| `BrokerInfoResult.dailyTokens` | `usdUsed`, `usdBudget` |
+| `BrokerInfoResult` | `batches` (`batchId`, `sessions`, `running`, `tokens`, `usd`) and `aimdBuckets` (`endpoint`, `keyFingerprint`, `model`, `cwnd`, `maxCwnd`, `inFlight`, `cooldownMsRemaining`, `halvings`, `admitted`) |
+
+`[limits]` gains three optional USD ceilings: `session_usd_budget`, `batch_usd_budget`, and `daily_usd_budget`. When a turn crosses one (or `daily_token_budget`), the bee is asked for its wrap-up summary first and cancelled only if it is still running after the grace period; with no ceiling set nothing changes. Prices come from the endpoint's resolved `LlmPricing` (`[llm.pricing]` or `[llm.profiles.<profile>].pricing`), fall back to the dated built-in table (`builtin_pricing = true` by default), and degrade to token-only accounting when the model has no price at all.
+
+The broker keeps one **AIMD window per (endpoint, key fingerprint, model)** bucket. A 429/529 halves that bucket's `cwnd` once per rate-limit wave and shares the `Retry-After` cooldown across it; consecutive successes raise `cwnd` linearly back towards `max_io_concurrency`, and a cooling bucket waits without holding an I/O permit so other buckets keep sending. Only an irreversible fingerprint of the API key is ever reported, never the key itself.
+
 ### The Broker Outlives the Client That Started It
 
 One broker serves every client, so its lifetime is deliberately **not** tied to whichever process happened to start it:
