@@ -6,10 +6,11 @@
 //!   truncating with a warning when exceeded.
 //! - `AGENTS.md` is NEVER loaded by default (only when `rules.fallback_agents_md = true`).
 //! - Explicit skills (at most 2) are loaded from `skill_dirs` for the dynamic tail only.
-//! - Frozen prefix contains Block 1 (System Prompt), Block 2 (fixed 2-tool schema serialized via
-//!   `BTreeMap`), and Block 3 (`.workbee/RULES.md` + shared repo structure summary), strictly free
-//!   of timestamps, `sessionId`, worktree paths, or the checked-out commit. The commit (`head_sha`)
-//!   travels in the dynamic task tail so the prefix survives every commit.
+//! - Frozen prefix contains Block 1 (System Prompt), Block 1b (the built-in tool signatures the
+//!   active profile allows), Block 2 (fixed 2-tool schema serialized via `BTreeMap`), and Block 3
+//!   (`.workbee/RULES.md` + shared repo structure summary), strictly free of timestamps,
+//!   `sessionId`, worktree paths, or the checked-out commit. The commit (`head_sha`) travels in
+//!   the dynamic task tail so the prefix survives every commit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,9 @@ pub const BYTES_PER_TOKEN: usize = 4;
 /// Must never contain timestamps, session IDs, or worktree paths.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are WorkBee, a headless, fail-closed worker agent operating inside a constrained Code Mode sandbox.
-Use `search_tools` to discover permitted capabilities and `execute_code` to batch multi-step tool calls in JavaScript.
+The built-in tools this profile allows are already listed below: call them directly inside `execute_code` as `tools.<name>(...)` and batch multi-step work in one JavaScript snippet.
+Use `search_tools` only to discover MCP tools; never spend a turn searching for a built-in that is already listed.
+Always `return` the value you want back: a snippet without `return` answers `null`.
 Prefer one batched call over many round trips: `tools.readFiles` for several files or ranges, `tools.editFile` with `edits` for several replacements, and one multi-file `tools.applyPatch`.
 Return concise, factual results grounded strictly in observed files and tool outputs.";
 
@@ -182,7 +185,9 @@ pub fn fixed_tool_schemas_json() -> String {
         (
             "description".to_string(),
             Value::String(
-                "Search permitted tools in the active profile and return concise signatures (max 8)."
+                "Search permitted MCP tools (and confirm built-ins) and return concise signatures; \
+                 built-in tools are already listed in the system prompt. Capped by \
+                 [code_mode].max_search_results (16 by default)."
                     .to_string(),
             ),
         ),
@@ -412,6 +417,9 @@ pub fn load_explicit_skills(
 pub struct FrozenPrefix {
     /// Block 1: System prompt.
     pub system_prompt: String,
+    /// Block 1b: Concise signatures of the built-in tools the active profile allows, rendered
+    /// deterministically by the caller (the broker owns the tool registry).
+    pub builtin_tools_block: String,
     /// Block 2: Deterministic JSON schema of `search_tools` and `execute_code`.
     pub tools_schema_json: String,
     /// Block 3: Versioned `.workbee/RULES.md` plus shared repo structure summary.
@@ -421,14 +429,16 @@ pub struct FrozenPrefix {
 }
 
 impl FrozenPrefix {
-    /// Assembles the frozen prefix from Block 1, Block 2 (fixed 2-tool schema), and Block 3
-    /// (loaded rules + shared repo structure summary).
+    /// Assembles the frozen prefix from Block 1, Block 1b (built-in signatures), Block 2 (fixed
+    /// 2-tool schema), and Block 3 (loaded rules + shared repo structure summary).
     pub fn assemble(
         system_prompt: impl Into<String>,
         rules: &LoadedRules,
         repo_summary: &str,
+        builtin_tools_block: &str,
     ) -> Self {
         let system_prompt = system_prompt.into();
+        let builtin_tools_block = builtin_tools_block.trim().to_string();
         let tools_schema_json = fixed_tool_schemas_json();
         let rules_and_repo_block = format!(
             "[RULES hash={}]\n{}\n\n[REPO_SUMMARY]\n{}",
@@ -437,12 +447,17 @@ impl FrozenPrefix {
             repo_summary.trim(),
         );
 
-        let canonical =
-            Self::serialize_blocks(&system_prompt, &tools_schema_json, &rules_and_repo_block);
+        let canonical = Self::serialize_blocks(
+            &system_prompt,
+            &builtin_tools_block,
+            &tools_schema_json,
+            &rules_and_repo_block,
+        );
         let prefix_hash = format_blake3_hash(&canonical);
 
         Self {
             system_prompt,
+            builtin_tools_block,
             tools_schema_json,
             rules_and_repo_block,
             prefix_hash,
@@ -452,14 +467,16 @@ impl FrozenPrefix {
     /// Assembles the frozen prefix using [`DEFAULT_SYSTEM_PROMPT`], optionally appending custom
     /// operator instructions from `[rules] system_prompt_append`.
     pub fn assemble_default(rules: &LoadedRules, repo_summary: &str) -> Self {
-        Self::assemble(DEFAULT_SYSTEM_PROMPT, rules, repo_summary)
+        Self::assemble(DEFAULT_SYSTEM_PROMPT, rules, repo_summary, "")
     }
 
-    /// Assembles the frozen prefix with optional appended system instructions.
+    /// Assembles the frozen prefix with optional appended system instructions and the built-in
+    /// tool signatures the active profile allows.
     pub fn assemble_with_append(
         rules: &LoadedRules,
         repo_summary: &str,
         system_prompt_append: Option<&str>,
+        builtin_tools_block: &str,
     ) -> Self {
         match system_prompt_append
             .map(str::trim)
@@ -469,8 +486,14 @@ impl FrozenPrefix {
                 format!("{DEFAULT_SYSTEM_PROMPT}\n\n{extra}"),
                 rules,
                 repo_summary,
+                builtin_tools_block,
             ),
-            None => Self::assemble_default(rules, repo_summary),
+            None => Self::assemble(
+                DEFAULT_SYSTEM_PROMPT,
+                rules,
+                repo_summary,
+                builtin_tools_block,
+            ),
         }
     }
 
@@ -478,6 +501,7 @@ impl FrozenPrefix {
     pub fn canonical_bytes(&self) -> Vec<u8> {
         Self::serialize_blocks(
             &self.system_prompt,
+            &self.builtin_tools_block,
             &self.tools_schema_json,
             &self.rules_and_repo_block,
         )
@@ -488,21 +512,27 @@ impl FrozenPrefix {
         &self.prefix_hash
     }
 
-    /// Renders the complete deterministic system message (Block 1 + Block 3) sent as
-    /// `ChatMessage::System` so `.workbee/RULES.md` and the shared repo summary reach the model
-    /// while preserving cross-swarm KV-cache prefix stability.
+    /// Renders the complete deterministic system message (Block 1 + Block 1b + Block 3) sent as
+    /// `ChatMessage::System` so the built-in tool list, `.workbee/RULES.md` and the shared repo
+    /// summary reach the model while preserving cross-swarm KV-cache prefix stability.
     pub fn render_system_message(&self) -> String {
-        format!(
-            "{}\n\n{}",
-            self.system_prompt.trim_end(),
-            self.rules_and_repo_block
-        )
+        let mut rendered = self.system_prompt.trim_end().to_string();
+        if !self.builtin_tools_block.is_empty() {
+            rendered.push_str("\n\n[BUILTIN_TOOLS]\n");
+            rendered.push_str(&self.builtin_tools_block);
+        }
+        rendered.push_str("\n\n");
+        rendered.push_str(&self.rules_and_repo_block);
+        rendered
     }
 
-    fn serialize_blocks(block1: &str, block2: &str, block3: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(block1.len() + block2.len() + block3.len() + 64);
+    fn serialize_blocks(block1: &str, block1b: &str, block2: &str, block3: &str) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(block1.len() + block1b.len() + block2.len() + block3.len() + 96);
         out.extend_from_slice(b"---BLOCK1:SYSTEM---\n");
         out.extend_from_slice(block1.as_bytes());
+        out.extend_from_slice(b"\n---BLOCK1B:BUILTIN_TOOLS---\n");
+        out.extend_from_slice(block1b.as_bytes());
         out.extend_from_slice(b"\n---BLOCK2:TOOLS---\n");
         out.extend_from_slice(block2.as_bytes());
         out.extend_from_slice(b"\n---BLOCK3:RULES_REPO---\n");

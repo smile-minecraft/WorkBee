@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::host::{
     EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
-    OutlineLanguage, ReadFilesRequest, parse_outline, split_patch_sections, validate_git_revision,
+    OutlineLanguage, OutlineSymbol, ReadFilesRequest, parse_outline, split_patch_sections,
+    validate_git_revision,
 };
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeError, DeleteFileRequest, EditFileRequest, HostFuture, HostTools,
@@ -78,6 +79,23 @@ const MAX_SEARCH_CONTEXT_LINES: usize = 20;
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 /// Byte budget of the hits one `tools.searchText` call may return.
 const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+/// Files `tools.readFiles` loads concurrently; more ranges never open more descriptors.
+/// The same bound caps candidate parsing in `tools.findSymbols`.
+const MAX_PARALLEL_FILE_READS: usize = 16;
+/// Hard ceiling on files one tree walk collects before sorting and truncating.
+///
+/// Every caller passes a smaller `max_results`; this only guards a pathological tree from
+/// unbounded memory while still collecting enough entries that the sorted truncation to
+/// `max_results` is the caller's real limit.
+const WALK_HARD_MAX_FILES: usize = 100_000;
+/// Nearest entries named when a read tool's path does not exist.
+const NOT_FOUND_MAX_SUGGESTIONS: usize = 5;
+/// Change locations one mutating call reports before summarizing the rest.
+const MAX_REPORTED_CHANGES: usize = 20;
+/// Context lines reported before and after each change.
+const MAX_CHANGE_PREVIEW_LINES: usize = 2;
+/// Longest single preview line reported per change.
+const MAX_CHANGE_PREVIEW_CHARS: usize = 200;
 
 /// One `tools.searchText` request, shared by the ripgrep and Rust fallback paths.
 struct SearchOptions<'a> {
@@ -147,6 +165,95 @@ fn search_files_value(files: Vec<String>, truncated: bool) -> Value {
         value["truncated"] = Value::Bool(true);
     }
     value
+}
+
+/// 1-based inclusive line range of one changed region in the final text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChangeRange {
+    start_line: usize,
+    end_line: usize,
+}
+
+/// Line number (1-based) of the line containing byte `offset`.
+fn line_at(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].matches('\n').count() + 1
+}
+
+/// Maps a byte span of `text` to its 1-based inclusive line range.
+fn byte_span_to_range(text: &str, start: usize, end: usize) -> ChangeRange {
+    let start_line = line_at(text, start);
+    let end_line = if end > start {
+        line_at(text, end.saturating_sub(1))
+    } else {
+        start_line
+    };
+    ChangeRange {
+        start_line,
+        end_line: end_line.max(start_line),
+    }
+}
+
+/// Bounded snippet of the changed lines plus up to [`MAX_CHANGE_PREVIEW_LINES`] of context
+/// before and after, each line char-truncated.
+fn change_preview(text: &str, range: ChangeRange) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let before_start = range
+        .start_line
+        .saturating_sub(1 + MAX_CHANGE_PREVIEW_LINES);
+    let before: Vec<String> = (before_start..range.start_line.saturating_sub(1))
+        .filter_map(|index| lines.get(index))
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    let changed: Vec<String> = (range.start_line..=range.end_line)
+        .filter_map(|line| line.checked_sub(1).and_then(|index| lines.get(index)))
+        .take(MAX_CHANGE_PREVIEW_LINES)
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    let after_end = (range.end_line + MAX_CHANGE_PREVIEW_LINES).min(lines.len());
+    let after: Vec<String> = (range.end_line..after_end)
+        .filter_map(|index| lines.get(index))
+        .map(|line| truncate_chars(line, MAX_CHANGE_PREVIEW_CHARS))
+        .collect();
+    (before, changed, after)
+}
+
+/// Renders one reported change: its line range plus a bounded before/changed/after snippet.
+fn change_entry(path: Option<&str>, text: &str, range: ChangeRange) -> Value {
+    let (before, changed, after) = change_preview(text, range);
+    let mut entry = json!({
+        "startLine": range.start_line,
+        "endLine": range.end_line,
+    });
+    if let Some(path) = path {
+        entry["path"] = Value::String(path.to_string());
+    }
+    if !before.is_empty() {
+        entry["before"] = json!(before);
+    }
+    if !changed.is_empty() {
+        entry["changed"] = json!(changed);
+    }
+    if !after.is_empty() {
+        entry["after"] = json!(after);
+    }
+    entry
+}
+
+/// Renders up to [`MAX_REPORTED_CHANGES`] change entries and whether the list was cut.
+fn change_entries<'a>(
+    path: Option<&str>,
+    text: &str,
+    ranges: impl IntoIterator<Item = &'a ChangeRange>,
+) -> (Vec<Value>, bool) {
+    let mut ranges: Vec<ChangeRange> = ranges.into_iter().copied().collect();
+    ranges.sort_by_key(|range| (range.start_line, range.end_line));
+    let truncated = ranges.len() > MAX_REPORTED_CHANGES;
+    let entries = ranges
+        .into_iter()
+        .take(MAX_REPORTED_CHANGES)
+        .map(|range| change_entry(path, text, range))
+        .collect();
+    (entries, truncated)
 }
 
 /// Ranks a symbol name against the query: exact, case-insensitive exact, prefix, substring.
@@ -300,41 +407,207 @@ impl BrokerHostTools {
         self.cache.invalidate_file(&self.workspace, path);
     }
 
-    fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
+    /// Workspace-relative display form of `path` (absolute when it lives outside the workspace).
+    fn display_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.workspace)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Result of a read tool whose target does not exist.
+    ///
+    /// Only called after `policy.check_read` accepted the path, so the answer can never disclose
+    /// an out-of-scope or sensitive target: suggestions run through the same policy and skip
+    /// symlinks, whose names say nothing about their targets.
+    fn not_found_value(&self, requested: &str, resolved: &Path) -> Value {
+        json!({
+            "notFound": requested,
+            "suggestions": self.path_suggestions(resolved),
+        })
+    }
+
+    /// Up to [`NOT_FOUND_MAX_SUGGESTIONS`] existing entries near a missing path, best match first.
+    fn path_suggestions(&self, resolved: &Path) -> Vec<String> {
+        // Walk up to the nearest existing directory: both the file and some of its parents may
+        // be missing (e.g. `src/util/helpers.rs` when only `src/` exists).
+        let mut dir = resolved.parent().unwrap_or(resolved).to_path_buf();
+        while !dir.is_dir() {
+            if !dir.pop() {
+                return Vec::new();
+            }
+        }
+        let requested = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(u8, String)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                // A directory entry's own name is what gets suggested; symlinks are skipped
+                // because their target is unvalidated.
+                if entry.file_type().ok()?.is_symlink() || self.policy.is_sensitive(&path) {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let rank = if name == requested {
+                    0
+                } else if name.contains(&requested) || requested.contains(&name) {
+                    1
+                } else if !requested.is_empty()
+                    && name
+                        .chars()
+                        .zip(requested.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        >= 2
+                {
+                    2
+                } else {
+                    3
+                };
+                Some((rank, self.display_path(&path)))
+            })
+            .collect();
+        scored.sort();
+        scored.dedup_by(|a, b| a.1 == b.1);
+        scored
+            .into_iter()
+            .take(NOT_FOUND_MAX_SUGGESTIONS)
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    /// Whole-file text of `path`, or `None` when the file does not exist.
+    ///
+    /// Any other I/O failure stays an error: only a missing file becomes a `notFound` answer.
+    async fn load_optional_text(&self, path: &Path) -> Result<Option<Arc<str>>, CodeModeError> {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => self.load_file_text(path).await.map(Some),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })),
+        }
+    }
+
+    /// Loads several distinct files with at most [`MAX_PARALLEL_FILE_READS`] in flight,
+    /// preserving request order.
+    async fn load_texts_bounded(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<Vec<Option<Arc<str>>>, CodeModeError> {
+        use futures::StreamExt;
+        use futures::future::BoxFuture;
+
+        // Each path is moved into its future so the future borrows only `self`: a closure
+        // returning a future that borrows its argument is not general enough for `buffered`.
+        let host = self;
+        let mut stream = futures::stream::iter(paths.iter().cloned().map(|path| {
+            let future: BoxFuture<'_, Result<Option<Arc<str>>, CodeModeError>> =
+                Box::pin(async move { host.load_optional_text(&path).await });
+            future
+        }))
+        .buffered(MAX_PARALLEL_FILE_READS);
+        let mut texts = Vec::with_capacity(paths.len());
+        while let Some(text) = stream.next().await {
+            texts.push(text?);
+        }
+        Ok(texts)
+    }
+
+    /// Collects the files under `root` with the ignore-aware walker, off the async threads.
+    ///
+    /// `.gitignore` / `.ignore` / git exclude rules apply, hidden entries are included, `.git/`
+    /// is pruned, symlinks are never followed and sensitive paths are skipped. The walk is
+    /// collected in full (bounded by [`WALK_HARD_MAX_FILES`]), sorted, and only then truncated
+    /// to `max_results`, so the same tree always yields the same prefix.
+    async fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
+        self.walk_files_with(root, max_results, false).await
+    }
+
+    /// [`Self::walk_files`] with ignore rules optionally disabled (`tools.listFiles`
+    /// `includeIgnored`); `.git/`, sensitive paths and symlinks stay excluded either way.
+    async fn walk_files_with(
+        &self,
+        root: &Path,
+        max_results: usize,
+        include_ignored: bool,
+    ) -> Result<Vec<PathBuf>, String> {
+        let root = root.to_path_buf();
+        let policy = Arc::clone(&self.policy);
+        tokio::task::spawn_blocking(move || {
+            Self::walk_tree(&root, max_results, include_ignored, &policy)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    /// Synchronous ignore-aware tree walk, run on the blocking pool by [`Self::walk_files_with`]
+    /// so no async worker ever blocks on directory reads.
+    fn walk_tree(
+        root: &Path,
+        max_results: usize,
+        include_ignored: bool,
+        policy: &PolicyEngine,
+    ) -> Result<Vec<PathBuf>, String> {
         // `rg` accepts a file as its search root; mirror that instead of failing with
         // "Not a directory" when the caller targets a single file.
         if root.is_file() {
             return Ok(vec![root.to_path_buf()]);
         }
-        let mut stack = vec![root.to_path_buf()];
+        // A missing root stays an error (callers turn an *explicit* missing path into a
+        // `notFound` result before walking); per-entry errors below are skipped like the old
+        // `read_dir` flattening did.
+        std::fs::symlink_metadata(root).map_err(|err| err.to_string())?;
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .follow_links(false)
+            .git_ignore(!include_ignored)
+            .git_global(!include_ignored)
+            .git_exclude(!include_ignored)
+            .ignore(!include_ignored)
+            .parents(!include_ignored)
+            .sort_by_file_path(|a, b| a.cmp(b))
+            // `rg --hidden` descends into `.git/`; prune it explicitly at every level.
+            .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"));
         let mut files = Vec::new();
-        while let Some(dir) = stack.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|err| err.to_string())?;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name == ".git" || name == "target" || name == "node_modules" {
-                    continue;
-                }
-                if self.policy.is_sensitive(&path) {
-                    continue;
-                }
-                // Like `rg`, never follow symlinks: a link's own name says nothing about whether
-                // its target is sensitive or even inside the workspace.
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_dir() {
-                    stack.push(path);
-                } else if file_type.is_file() {
-                    files.push(path);
-                    if files.len() >= max_results {
-                        return Ok(files);
-                    }
-                }
+        for entry in builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            // Like `rg`, never follow symlinks: a link's own name says nothing about whether
+            // its target is sensitive or even inside the workspace.
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.into_path();
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            if relative
+                .components()
+                .any(|component| component.as_os_str() == ".git")
+            {
+                continue;
+            }
+            if policy.is_sensitive(&path) {
+                continue;
+            }
+            files.push(path);
+            if files.len() >= WALK_HARD_MAX_FILES {
+                break;
             }
         }
         files.sort();
+        files.truncate(max_results);
         Ok(files)
     }
 
@@ -600,6 +873,7 @@ impl BrokerHostTools {
             })?;
         let files = self
             .walk_files(root, FALLBACK_MAX_FILES)
+            .await
             .map_err(|message| CodeModeError::HostToolError {
                 tool: "tools.searchText".to_string(),
                 message,
@@ -767,21 +1041,36 @@ impl BrokerHostTools {
         }
     }
 
-    /// Lists candidate files for `tools.findSymbols`.
+    /// Asks ripgrep for the `tools.findSymbols` candidate files: those containing the query.
     ///
-    /// Prefers `rg --files`, which honours `.gitignore`, and returns `None` when ripgrep is
-    /// unavailable so the caller can walk the tree itself.
-    async fn rg_files(
+    /// `rg -l -i -F --hidden` applies the same ignore rules and hidden-file visibility as
+    /// the fallback walker, so only files that can define a matching symbol are ever opened
+    /// here. Exit 1 (no matches) is an empty candidate list, not an error — unlike
+    /// [`Self::run_rg`], a non-zero exit here must never masquerade as "no candidates" for
+    /// other failures, so remaining non-zero exits stay errors. Returns `None` only when
+    /// ripgrep is not installed, so the caller can prefilter with the Rust walker instead.
+    async fn rg_candidate_files(
         &self,
         root: &Path,
+        query: &str,
         glob: Option<&str>,
     ) -> Result<Option<Vec<PathBuf>>, CodeModeError> {
         let mut cmd = tokio::process::Command::new("rg");
-        cmd.arg("--files").arg("--color=never");
+        cmd.arg("-l")
+            .arg("-i")
+            .arg("-F")
+            .arg("--hidden")
+            .arg("--color=never")
+            .arg("--max-filesize")
+            .arg("2M");
         if let Some(glob_pat) = glob {
             cmd.arg("--glob").arg(glob_pat);
         }
+        // `--hidden` descends into `.git/`; exclude it explicitly (the caller also drops any
+        // path with a `.git` component, whatever the search root shape).
+        cmd.arg("--glob").arg("!.git/**");
         cmd.arg("--")
+            .arg(query)
             .arg(root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -817,24 +1106,123 @@ impl BrokerHostTools {
                 }
             },
         };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|path| {
+                        !path
+                            .components()
+                            .any(|component| component.as_os_str() == ".git")
+                    })
+                    .collect(),
+            )),
+            // No file contains the query: a valid empty answer, not a failure.
+            Some(1) => Ok(Some(Vec::new())),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(CodeModeError::HostToolError {
+                    tool: "tools.findSymbols".to_string(),
+                    message: format!(
+                        "rg candidate search failed with status {}: {}",
+                        output.status,
+                        stderr.trim()
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Fallback candidate prefilter for when ripgrep is unavailable: walk the tree, then read
+    /// each outlineable file *without* the shared read cache and keep only files containing
+    /// the query. Non-candidates therefore never enter (or evict from) the shared cache; the
+    /// few candidates are parsed through [`Self::load_outline`] afterwards.
+    async fn fallback_symbol_candidates(
+        &self,
+        root: &Path,
+        query: &str,
+        glob_matcher: &Option<globset::GlobMatcher>,
+    ) -> Result<Vec<PathBuf>, CodeModeError> {
+        use futures::StreamExt;
+        use futures::future::BoxFuture;
+
+        let files = self
+            .walk_files(root, FIND_SYMBOLS_MAX_FILES)
+            .await
+            .map_err(|message| CodeModeError::HostToolError {
+                tool: "tools.findSymbols".to_string(),
+                message,
+            })?;
+        let host = self;
+        let mut stream = futures::stream::iter(files.into_iter().map(|path| {
+            let future: BoxFuture<'_, Option<PathBuf>> = Box::pin(async move {
+                OutlineLanguage::from_path(&path)?;
+                let relative = path.strip_prefix(&host.workspace).unwrap_or(&path);
+                if let Some(matcher) = glob_matcher
+                    && !matcher.is_match(relative)
+                    && !path.file_name().is_some_and(|name| matcher.is_match(name))
+                {
+                    return None;
+                }
+                let metadata = tokio::fs::metadata(&path).await.ok()?;
+                if metadata.len() > MAX_SYMBOL_FILE_BYTES {
+                    return None;
+                }
+                // Direct read, deliberately bypassing the shared cache: most walked files
+                // are not candidates and must not displace resident file text.
+                let text = tokio::fs::read_to_string(&path).await.ok()?;
+                contains_ignore_ascii_case(&text, query).then_some(path)
+            });
+            future
+        }))
+        .buffered(MAX_PARALLEL_FILE_READS);
+        let mut candidates = Vec::new();
+        while let Some(candidate) = stream.next().await {
+            if let Some(path) = candidate {
+                candidates.push(path);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Returns the parsed outline of `path`, serving repeats from the `(path, stamp)` outline
+    /// cache in [`ReadCache`] and parsing through the shared file-text cache on a miss.
+    ///
+    /// `max_bytes` caps the file size considered (the `findSymbols` ceiling); `None` reads any
+    /// size, as `getOutline` always did.
+    async fn load_outline(
+        &self,
+        path: &Path,
+        language: OutlineLanguage,
+        max_bytes: Option<u64>,
+    ) -> Result<Arc<Vec<OutlineSymbol>>, CodeModeError> {
+        let metadata = tokio::fs::metadata(path).await.map_err(|source| {
+            CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })?;
+        if max_bytes.is_some_and(|max| metadata.len() > max) {
             return Err(CodeModeError::HostToolError {
                 tool: "tools.findSymbols".to_string(),
                 message: format!(
-                    "rg --files failed with status {}: {}",
-                    output.status,
-                    stderr.trim()
+                    "file '{}' exceeds the {} byte symbol-search ceiling",
+                    path.display(),
+                    max_bytes.unwrap_or_default()
                 ),
             });
         }
-        Ok(Some(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-        ))
+        let stamp = FileStamp::from_metadata(&metadata);
+        let key = FileKey::new(&self.workspace, path);
+        if let Some(symbols) = self.cache.outline(&key, stamp) {
+            return Ok(symbols);
+        }
+        let text = self.load_file_text(path).await?;
+        let symbols = Arc::new(parse_outline(&text, language));
+        self.cache.insert_outline(key, stamp, Arc::clone(&symbols));
+        Ok(symbols)
     }
 
     /// Returns the resident whole-file text of `path`, reading it once on a cache miss.
@@ -967,13 +1355,17 @@ struct WorkingFile {
     text: String,
     /// Pre-image; `None` when the file did not exist.
     original: Option<String>,
+    /// Changed line ranges reported back to the model.
+    ranges: Vec<ChangeRange>,
 }
 
 impl HostTools for BrokerHostTools {
     fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             let path = self.policy.check_read(Path::new(&req.path))?;
-            let text = self.load_file_text(&path).await?;
+            let Some(text) = self.load_optional_text(&path).await? else {
+                return Ok(self.not_found_value(&req.path, &path));
+            };
             let (content, start, end, total_lines) =
                 slice_lines(&text, req.start_line, req.end_line);
             let mut value = json!({
@@ -1001,18 +1393,17 @@ impl HostTools for BrokerHostTools {
                 let path = self.policy.check_read(Path::new(&range.path))?;
                 planned.push((range, path));
             }
-            // Load each distinct file once, concurrently: several ranges of one file cost one
-            // cache lookup and at most one disk read, and distinct files read in parallel.
+            // Load each distinct file once, concurrently (bounded): several ranges of one file
+            // cost one cache lookup and at most one disk read, and distinct files read in
+            // parallel. A missing file is reported per range instead of failing the batch.
             let mut order: Vec<PathBuf> = Vec::new();
             for (_, path) in &planned {
                 if !order.contains(path) {
                     order.push(path.clone());
                 }
             }
-            let loaded: Vec<Arc<str>> =
-                futures::future::try_join_all(order.iter().map(|path| self.load_file_text(path)))
-                    .await?;
-            let texts: BTreeMap<&Path, Arc<str>> =
+            let loaded = self.load_texts_bounded(&order).await?;
+            let texts: BTreeMap<&Path, Option<Arc<str>>> =
                 order.iter().map(PathBuf::as_path).zip(loaded).collect();
 
             let mut reads = Vec::with_capacity(planned.len());
@@ -1021,6 +1412,10 @@ impl HostTools for BrokerHostTools {
                 let text = texts
                     .get(path.as_path())
                     .expect("every planned path was loaded");
+                let Some(text) = text else {
+                    reads.push(self.not_found_value(&range.path, path));
+                    continue;
+                };
                 let (content, start, end, total_lines) =
                     slice_lines(text, range.start_line, range.end_line);
                 reads.push(json!({
@@ -1080,6 +1475,15 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            // The path passed the policy check, so a missing target is answered as notFound with
+            // suggestions instead of surfacing ripgrep's exit 2.
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let options = SearchOptions {
                 query: &req.query,
                 glob: req.glob.as_deref(),
@@ -1138,13 +1542,14 @@ impl HostTools for BrokerHostTools {
                         req.path
                     ),
                 })?;
-            // Whole-file text comes from the shared read cache, so outlining a file that was
-            // already read never touches the disk twice.
-            let text = self.load_file_text(&path).await?;
-            let symbols = parse_outline(&text, language);
-            let total = symbols.len();
+            // Outlines come from the `(path, stamp)` outline cache, backed by the shared
+            // whole-file read cache on a miss, so re-outlining (or a later `findSymbols` over
+            // the same file) never re-reads or re-parses unchanged text.
+            let outline = self.load_outline(&path, language, None).await?;
+            let total = outline.len();
             let truncated = total > MAX_OUTLINE_SYMBOLS;
-            let symbols: Vec<_> = symbols.into_iter().take(MAX_OUTLINE_SYMBOLS).collect();
+            let symbols: Vec<OutlineSymbol> =
+                outline.iter().take(MAX_OUTLINE_SYMBOLS).cloned().collect();
             let mut value = json!({
                 "path": req.path,
                 "language": language.as_str(),
@@ -1184,6 +1589,13 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let glob_matcher = req
                 .glob
                 .as_deref()
@@ -1211,62 +1623,73 @@ impl HostTools for BrokerHostTools {
                 .map(str::to_ascii_lowercase);
             let query_lower = query.to_ascii_lowercase();
 
-            let (mut files, rg_listed) = match self.rg_files(&root, req.glob.as_deref()).await? {
-                Some(files) => (files, true),
-                None => (
-                    self.walk_files(&root, FIND_SYMBOLS_MAX_FILES)
-                        .map_err(|message| CodeModeError::HostToolError {
-                            tool: "tools.findSymbols".to_string(),
-                            message,
-                        })?,
-                    false,
-                ),
-            };
-            files.sort();
-
-            let mut found: Vec<(u8, String, workbee_codemode::host::OutlineSymbol)> = Vec::new();
-            let mut scanned = 0usize;
+            // Candidate files first: ripgrep's `rg -l -i -F` names only files containing the
+            // query (exit 1 = none), and the no-ripgrep fallback prefilters by reading files
+            // outside the shared cache. Either way, outlines are parsed for candidates only,
+            // so a search for one symbol never floods the read cache with the whole tree.
             let mut truncated = false;
-            'files: for path in files {
-                if scanned >= FIND_SYMBOLS_MAX_FILES {
-                    truncated = true;
-                    break;
+            let candidates = match self
+                .rg_candidate_files(&root, &query, req.glob.as_deref())
+                .await?
+            {
+                Some(files) => files,
+                None => {
+                    self.fallback_symbol_candidates(&root, &query, &glob_matcher)
+                        .await?
                 }
-                if self.policy.is_sensitive(&path) {
-                    continue;
-                }
-                if !rg_listed {
-                    let rel = path.strip_prefix(&self.workspace).unwrap_or(&path);
-                    if let Some(matcher) = &glob_matcher
-                        && !matcher.is_match(rel)
-                        && !path.file_name().is_some_and(|name| matcher.is_match(name))
-                    {
-                        continue;
-                    }
-                }
-                let Some(language) = OutlineLanguage::from_path(&path) else {
-                    continue;
-                };
-                let Ok(metadata) = tokio::fs::metadata(&path).await else {
-                    continue;
-                };
-                if metadata.len() > MAX_SYMBOL_FILE_BYTES {
-                    continue;
-                }
-                let Ok(text) = self.load_file_text(&path).await else {
+            };
+            // Keep the parse set bounded and deterministic, whatever order `rg` printed.
+            let mut targets: Vec<(PathBuf, OutlineLanguage)> = candidates
+                .into_iter()
+                .filter(|path| !self.policy.is_sensitive(path))
+                .filter(|path| {
+                    !path
+                        .components()
+                        .any(|component| component.as_os_str() == ".git")
+                })
+                .filter_map(|path| OutlineLanguage::from_path(&path).map(|lang| (path, lang)))
+                .collect();
+            targets.sort_by(|a, b| a.0.cmp(&b.0));
+            targets.dedup();
+            if targets.len() > FIND_SYMBOLS_MAX_FILES {
+                truncated = true;
+                targets.truncate(FIND_SYMBOLS_MAX_FILES);
+            }
+
+            // Parse candidate outlines with bounded parallelism, preserving candidate order.
+            // A file that vanished or outgrew the size ceiling since the prefilter is skipped,
+            // exactly as the old sequential loop skipped unreadable files.
+            use futures::StreamExt;
+            use futures::future::BoxFuture;
+
+            let host = self;
+            let mut stream = futures::stream::iter(targets.into_iter().map(|(path, language)| {
+                let future: BoxFuture<'_, Option<(PathBuf, Arc<Vec<OutlineSymbol>>)>> =
+                    Box::pin(async move {
+                        host.load_outline(&path, language, Some(MAX_SYMBOL_FILE_BYTES))
+                            .await
+                            .ok()
+                            .map(|symbols| (path, symbols))
+                    });
+                future
+            }))
+            .buffered(MAX_PARALLEL_FILE_READS);
+
+            let mut found: Vec<(u8, String, OutlineSymbol)> = Vec::new();
+            let mut scanned = 0usize;
+            'candidates: while let Some(loaded) = stream.next().await {
+                // A candidate that vanished, outgrew the ceiling or is not UTF-8 is skipped;
+                // it must not end the scan for the candidates after it.
+                let Some((path, symbols)) = loaded else {
                     continue;
                 };
                 scanned += 1;
-                // Cheap prefilter: a file without the query text cannot define a matching symbol.
-                if !contains_ignore_ascii_case(&text, &query) {
-                    continue;
-                }
                 let rel = path
                     .strip_prefix(&self.workspace)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .into_owned();
-                for symbol in parse_outline(&text, language) {
+                for symbol in symbols.iter() {
                     if !symbol.name.to_ascii_lowercase().contains(&query_lower) {
                         continue;
                     }
@@ -1278,11 +1701,11 @@ impl HostTools for BrokerHostTools {
                     found.push((
                         symbol_rank(&symbol.name, &query, &query_lower),
                         rel.clone(),
-                        symbol,
+                        symbol.clone(),
                     ));
                     if found.len() >= FIND_SYMBOLS_MAX_MATCHES {
                         truncated = true;
-                        break 'files;
+                        break 'candidates;
                     }
                 }
             }
@@ -1339,9 +1762,10 @@ impl HostTools for BrokerHostTools {
             if let Some(mut value) = self.cached(&key) {
                 let decision = self.exploration_check(
                     &format!(
-                        "listFiles:{}|{}",
+                        "listFiles:{}|{}|{}",
                         req.path.as_deref().unwrap_or(""),
-                        req.glob.as_deref().unwrap_or("")
+                        req.glob.as_deref().unwrap_or(""),
+                        req.include_ignored
                     ),
                     None,
                 );
@@ -1354,6 +1778,13 @@ impl HostTools for BrokerHostTools {
                 .map(|path| self.policy.check_read(Path::new(path)))
                 .transpose()?
                 .unwrap_or_else(|| self.workspace.clone());
+            if let Some(requested) = req.path.as_deref()
+                && tokio::fs::symlink_metadata(&root)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(self.not_found_value(requested, &root));
+            }
             let max_results = req.max_results.unwrap_or(200).min(1000);
             let glob_matcher = req
                 .glob
@@ -1381,12 +1812,13 @@ impl HostTools for BrokerHostTools {
             } else {
                 max_results
             };
-            let files = self.walk_files(&root, walk_cap).map_err(|message| {
-                CodeModeError::HostToolError {
+            let files = self
+                .walk_files_with(&root, walk_cap, req.include_ignored)
+                .await
+                .map_err(|message| CodeModeError::HostToolError {
                     tool: "tools.listFiles".to_string(),
                     message,
-                }
-            })?;
+                })?;
             let names: Vec<String> = files
                 .iter()
                 .filter_map(|path| {
@@ -1405,9 +1837,10 @@ impl HostTools for BrokerHostTools {
             self.remember(key, &value);
             let decision = self.exploration_check(
                 &format!(
-                    "listFiles:{}|{}",
+                    "listFiles:{}|{}|{}",
                     req.path.as_deref().unwrap_or(""),
-                    req.glob.as_deref().unwrap_or("")
+                    req.glob.as_deref().unwrap_or(""),
+                    req.include_ignored
                 ),
                 None,
             );
@@ -1858,6 +2291,7 @@ impl HostTools for BrokerHostTools {
                     path,
                     text: original.clone().unwrap_or_default(),
                     original,
+                    ranges: Vec::new(),
                 });
             }
 
@@ -1873,13 +2307,14 @@ impl HostTools for BrokerHostTools {
                         ),
                     });
                 }
-                let updated = apply_unified_patch(&file.text, &section.text, is_new_file).map_err(
-                    |message| CodeModeError::HostToolError {
-                        tool: "tools.applyPatch".to_string(),
-                        message: format!("{}: {message}", file.name),
-                    },
-                )?;
+                let (updated, ranges) =
+                    apply_unified_patch_with_spans(&file.text, &section.text, is_new_file)
+                        .map_err(|message| CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!("{}: {message}", file.name),
+                        })?;
                 file.text = updated;
+                file.ranges.extend(ranges);
             }
 
             // Stage every file first, then commit the renames as one unit.
@@ -1913,6 +2348,24 @@ impl HostTools for BrokerHostTools {
                 })
                 .collect();
             let mut value = json!({ "files": entries, "total": total });
+            let mut changes = Vec::new();
+            let mut changes_truncated = false;
+            'files: for file in &working {
+                let (entries, truncated) =
+                    change_entries(Some(&file.name), &file.text, &file.ranges);
+                changes_truncated |= truncated;
+                for entry in entries {
+                    if changes.len() >= MAX_REPORTED_CHANGES {
+                        changes_truncated = true;
+                        break 'files;
+                    }
+                    changes.push(entry);
+                }
+            }
+            value["changes"] = json!(changes);
+            if changes_truncated {
+                value["changesTruncated"] = Value::Bool(true);
+            }
             if total == 1 {
                 // Preserve the single-file result shape older callers rely on.
                 let only = value["files"][0].clone();
@@ -1942,7 +2395,7 @@ impl HostTools for BrokerHostTools {
                 }
             };
 
-            let (updated, replacements, edits_applied) = match &req.edits {
+            let (updated, replacements, edits_applied, ranges) = match &req.edits {
                 Some(edits) => {
                     if !req.old_text.is_empty()
                         || !req.new_text.is_empty()
@@ -1954,8 +2407,8 @@ impl HostTools for BrokerHostTools {
                             message: "pass either edits or oldText/newText, not both".to_string(),
                         });
                     }
-                    let (text, count) = apply_edit_operations(&original, edits, &req.path)?;
-                    (text, count, edits.len())
+                    let (text, count, ranges) = apply_edit_operations(&original, edits, &req.path)?;
+                    (text, count, edits.len(), ranges)
                 }
                 None => {
                     if req.old_text.is_empty() {
@@ -1968,7 +2421,8 @@ impl HostTools for BrokerHostTools {
                                 ),
                             });
                         }
-                        (req.new_text.clone(), 1usize, 1usize)
+                        let range = byte_span_to_range(&req.new_text, 0, req.new_text.len());
+                        (req.new_text.clone(), 1usize, 1usize, vec![range])
                     } else {
                         let operation = EditOperation {
                             old_text: req.old_text.clone(),
@@ -1976,25 +2430,31 @@ impl HostTools for BrokerHostTools {
                             replace_all: req.replace_all,
                             expected_line: req.expected_line,
                         };
-                        let (text, count) = apply_edit_operations(
+                        let (text, count, ranges) = apply_edit_operations(
                             &original,
                             std::slice::from_ref(&operation),
                             &req.path,
                         )?;
-                        (text, count, 1usize)
+                        (text, count, 1usize, ranges)
                     }
                 }
             };
 
             // The whole file is written once, so a failing edit never leaves a partial result.
             self.write_file_atomic(&path, &updated).await?;
-            Ok(json!({
+            let (changes, changes_truncated) = change_entries(None, &updated, &ranges);
+            let mut value = json!({
                 "path": req.path,
                 "bytes": updated.len(),
                 "replacements": replacements,
                 "edits": edits_applied,
                 "created": is_new_file,
-            }))
+                "changes": changes,
+            });
+            if changes_truncated {
+                value["changesTruncated"] = Value::Bool(true);
+            }
+            Ok(value)
         })
     }
 
@@ -2004,10 +2464,13 @@ impl HostTools for BrokerHostTools {
             let path = self.policy.check_write(Path::new(&req.path))?;
             let existed = tokio::fs::metadata(&path).await.is_ok();
             self.write_file_atomic(&path, &req.content).await?;
+            let range = byte_span_to_range(&req.content, 0, req.content.len());
+            let (changes, _) = change_entries(None, &req.content, &[range]);
             Ok(json!({
                 "path": req.path,
                 "bytes": req.content.len(),
                 "created": !existed,
+                "changes": changes,
             }))
         })
     }
@@ -2468,7 +2931,17 @@ fn parse_hunk_old_start(header: &str) -> Option<usize> {
 ///
 /// Honors `@@ -old_start,old_count +new_start,new_count @@` hunk positions (with nearby fuzzy
 /// matching when a model's line numbers drift slightly) and preserves blank context lines.
+#[cfg(test)]
 fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result<String, String> {
+    apply_unified_patch_with_spans(original, patch, is_new_file).map(|(text, _)| text)
+}
+
+/// Like [`apply_unified_patch`], also returning the line range each hunk produced in the result.
+fn apply_unified_patch_with_spans(
+    original: &str,
+    patch: &str,
+    is_new_file: bool,
+) -> Result<(String, Vec<ChangeRange>), String> {
     let source_lines: Vec<&str> = original.lines().collect();
     let patch_lines: Vec<&str> = patch.lines().collect();
 
@@ -2538,6 +3011,7 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
 
     let mut output: Vec<String> = Vec::new();
     let mut cursor = 0usize;
+    let mut ranges: Vec<ChangeRange> = Vec::new();
 
     for (hunk_idx, hunk) in hunks.iter().enumerate() {
         let expected_old: Vec<&str> = hunk
@@ -2575,12 +3049,17 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
                 .iter()
                 .map(|line| (*line).to_string()),
         );
+        let range_start = output.len() + 1;
         for line in &hunk.lines {
             match line {
                 HunkLine::Context(text) | HunkLine::Add(text) => output.push((*text).to_string()),
                 HunkLine::Remove(_) => {}
             }
         }
+        ranges.push(ChangeRange {
+            start_line: range_start,
+            end_line: output.len().max(range_start),
+        });
         cursor = match_pos + expected_old.len();
     }
 
@@ -2591,14 +3070,58 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
     );
 
     if is_new_file && output.is_empty() {
-        Ok(String::new())
+        Ok((String::new(), ranges))
     } else {
-        Ok(format!("{}\n", output.join("\n")))
+        Ok((format!("{}\n", output.join("\n")), ranges))
     }
 }
 
-/// Applies `edits` in order to `original`, returning the resulting text and the total number of
-/// replacements.
+/// Byte span of one applied replacement, in the text as it stands after that replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Replacement {
+    start: usize,
+    end: usize,
+}
+
+/// Applies one replacement at `[offset, offset + old_len)` and shifts every recorded span.
+///
+/// Later edits can move earlier ones (an insertion above them, a replacement overlapping them),
+/// so the tracked spans are adjusted before the new one is recorded. This is what lets the final
+/// line ranges be reported against the fully edited text.
+fn apply_replacement(
+    current: &mut String,
+    spans: &mut Vec<Replacement>,
+    offset: usize,
+    old_len: usize,
+    new_text: &str,
+) {
+    let end = offset + old_len;
+    let delta = new_text.len() as isize - old_len as isize;
+    for span in spans.iter_mut() {
+        if span.end <= offset {
+            continue;
+        }
+        if span.start >= end {
+            span.start = span.start.saturating_add_signed(delta);
+            span.end = span.end.saturating_add_signed(delta);
+        } else {
+            span.start = span.start.min(offset);
+            span.end = span
+                .end
+                .max(end)
+                .saturating_add_signed(delta)
+                .max(span.start);
+        }
+    }
+    current.replace_range(offset..end, new_text);
+    spans.push(Replacement {
+        start: offset,
+        end: offset + new_text.len(),
+    });
+}
+
+/// Applies `edits` in order to `original`, returning the resulting text, the total number of
+/// replacements, and the line range of every replacement in the final text.
 ///
 /// Each edit runs against the text produced by the edits before it, so later edits may target
 /// text an earlier edit introduced. The caller writes the file once at the end, which makes the
@@ -2607,7 +3130,7 @@ fn apply_edit_operations(
     original: &str,
     edits: &[EditOperation],
     path: &str,
-) -> Result<(String, usize), CodeModeError> {
+) -> Result<(String, usize, Vec<ChangeRange>), CodeModeError> {
     if edits.is_empty() {
         return Err(CodeModeError::HostToolError {
             tool: "tools.editFile".to_string(),
@@ -2616,6 +3139,7 @@ fn apply_edit_operations(
     }
     let mut current = original.to_string();
     let mut replacements = 0usize;
+    let mut spans: Vec<Replacement> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
             return Err(CodeModeError::HostToolError {
@@ -2679,13 +3203,33 @@ fn apply_edit_operations(
 
         if edit.replace_all {
             replacements += matches.len();
-            current = current.replace(&edit.old_text, &edit.new_text);
+            // Replace from the last match backwards so the earlier offsets stay valid.
+            for match_offset in matches.iter().rev() {
+                apply_replacement(
+                    &mut current,
+                    &mut spans,
+                    *match_offset,
+                    edit.old_text.len(),
+                    &edit.new_text,
+                );
+            }
         } else {
             replacements += 1;
-            current.replace_range(offset..offset + edit.old_text.len(), &edit.new_text);
+            apply_replacement(
+                &mut current,
+                &mut spans,
+                offset,
+                edit.old_text.len(),
+                &edit.new_text,
+            );
         }
     }
-    Ok((current, replacements))
+    let mut ranges: Vec<ChangeRange> = spans
+        .iter()
+        .map(|span| byte_span_to_range(&current, span.start, span.end))
+        .collect();
+    ranges.sort_by_key(|range| (range.start_line, range.end_line));
+    Ok((current, replacements, ranges))
 }
 
 fn find_hunk_position(
@@ -2887,8 +3431,8 @@ mod tests {
         assert_eq!(updated, "one\ntwo\nthree\nmid_a\nmid_b\nfour\nfive\n");
     }
 
-    #[test]
-    fn walk_files_skips_symlinks() {
+    #[tokio::test]
+    async fn walk_files_skips_symlinks() {
         let ws = tempdir().expect("ws");
         let spills = tempdir().expect("spills");
         std::fs::write(ws.path().join(".env"), "TOKEN=1").expect("env");
@@ -2898,11 +3442,330 @@ mod tests {
 
         let names: Vec<String> = host
             .walk_files(&host.workspace, 100)
+            .await
             .expect("walk")
             .iter()
             .filter_map(|path| path.file_name()?.to_str().map(str::to_string))
             .collect();
         assert_eq!(names, vec!["plain.txt".to_string()]);
+    }
+
+    /// Builds a tiny git-shaped tree: `.gitignore` and `.git/info/exclude` rules, a hidden
+    /// `.github/` tree, an ignored `dist/`, a sensitive `.env` and a symlink.
+    fn write_ignore_test_repo(ws: &Path) {
+        std::fs::create_dir_all(ws.join(".git/info")).expect(".git/info");
+        std::fs::create_dir_all(ws.join(".github/workflows")).expect("workflows");
+        std::fs::create_dir_all(ws.join("src")).expect("src");
+        std::fs::create_dir_all(ws.join("dist")).expect("dist");
+        std::fs::write(ws.join(".gitignore"), "ignored.txt\ndist/\n").expect("gitignore");
+        std::fs::write(ws.join(".git/info/exclude"), "excluded.txt\n").expect("exclude");
+        std::fs::write(ws.join(".git/junk.txt"), "junk\n").expect("git junk");
+        std::fs::write(ws.join(".github/workflows/ci.yml"), "name: ci\n").expect("ci");
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(ws.join("ignored.txt"), "ignored\n").expect("ignored");
+        std::fs::write(ws.join("excluded.txt"), "excluded\n").expect("excluded");
+        std::fs::write(ws.join("dist/bundle.js"), "bundle\n").expect("bundle");
+        std::fs::write(ws.join(".env"), "TOKEN=1\n").expect("env");
+        std::os::unix::fs::symlink("src/main.rs", ws.join("link.txt")).expect("symlink");
+    }
+
+    fn listed_names(value: &Value) -> Vec<String> {
+        value["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_files_respects_gitignore_unless_include_ignored() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        write_ignore_test_repo(ws.path());
+        let host = test_host_tools(ws.path(), spills.path());
+        let list = |include_ignored: bool| ListFilesRequest {
+            path: None,
+            glob: None,
+            max_results: None,
+            include_ignored,
+        };
+
+        let default = host.list_files(list(false)).await.expect("list");
+        let names = listed_names(&default);
+        for expected in ["src/main.rs", ".github/workflows/ci.yml", ".gitignore"] {
+            assert!(names.iter().any(|name| name == expected), "{names:?}");
+        }
+        for hidden in [
+            "ignored.txt",
+            "excluded.txt",
+            "dist/bundle.js",
+            ".env",
+            "link.txt",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == hidden),
+                "{hidden} must not be listed by default: {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|name| name.starts_with(".git/")),
+            ".git contents must never be listed: {names:?}"
+        );
+
+        let all = host.list_files(list(true)).await.expect("list ignored");
+        let names = listed_names(&all);
+        for expected in ["ignored.txt", "excluded.txt", "dist/bundle.js"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "includeIgnored must surface {expected}: {names:?}"
+            );
+        }
+        for hidden in [".env", "link.txt"] {
+            assert!(
+                !names.iter().any(|name| name == hidden),
+                "{hidden} stays excluded with includeIgnored: {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|name| name.starts_with(".git/")),
+            ".git stays excluded with includeIgnored: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn walk_truncation_is_the_sorted_prefix_and_stable() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        for name in ["c.txt", "a.txt", "d.txt", "b.txt"] {
+            std::fs::write(ws.path().join(name), name).expect("file");
+        }
+        let host = test_host_tools(ws.path(), spills.path());
+        let relative = |paths: Vec<PathBuf>| -> Vec<String> {
+            paths
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&host.workspace)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        let first = relative(host.walk_files(&host.workspace, 2).await.expect("walk"));
+        assert_eq!(first, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        let second = relative(
+            host.walk_files(&host.workspace, 2)
+                .await
+                .expect("walk again"),
+        );
+        assert_eq!(first, second, "repeated walks must be identical");
+
+        let listed = host
+            .list_files(ListFilesRequest {
+                path: None,
+                glob: None,
+                max_results: Some(2),
+                include_ignored: false,
+            })
+            .await
+            .expect("list");
+        assert_eq!(listed_names(&listed), first);
+    }
+
+    #[tokio::test]
+    async fn rg_candidates_and_fallback_walker_agree_on_the_same_repo() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(ws.path().join(".hidden")).expect(".hidden");
+        // The comment keeps the token in `.gitignore` itself, so it is a candidate too and
+        // both listings cover exactly the same files.
+        std::fs::write(ws.path().join(".gitignore"), "ignored.txt\n# NEEDLE\n").expect("gitignore");
+        std::fs::write(ws.path().join(".git/junk.txt"), "NEEDLE\n").expect("git junk");
+        std::fs::write(ws.path().join("a.txt"), "NEEDLE\n").expect("a");
+        std::fs::write(ws.path().join(".hidden/b.txt"), "NEEDLE\n").expect("b");
+        std::fs::write(ws.path().join("ignored.txt"), "NEEDLE\n").expect("ignored");
+        std::os::unix::fs::symlink("a.txt", ws.path().join("link.txt")).expect("symlink");
+        let host = test_host_tools(ws.path(), spills.path());
+        let relative = |paths: &[PathBuf]| -> Vec<String> {
+            let mut names: Vec<String> = paths
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&host.workspace)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        let walked = relative(&host.walk_files(&host.workspace, 1000).await.expect("walk"));
+        assert_eq!(
+            walked,
+            vec![
+                ".gitignore".to_string(),
+                ".hidden/b.txt".to_string(),
+                "a.txt".to_string(),
+            ],
+            "walker must skip ignored, .git and symlink entries"
+        );
+        // Without ripgrep installed there is nothing to agree with; the walker assertions
+        // above still pin the fallback behaviour.
+        if let Some(candidates) = host
+            .rg_candidate_files(&host.workspace, "NEEDLE", None)
+            .await
+            .expect("rg candidates")
+        {
+            assert_eq!(relative(&candidates), walked);
+        }
+    }
+
+    #[tokio::test]
+    async fn find_symbols_skips_an_unreadable_candidate_and_keeps_scanning() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("src");
+        // Sorts first and contains the query, but is not UTF-8, so its outline cannot load.
+        std::fs::write(
+            ws.path().join("src/a_latin1.rs"),
+            b"// caf\xe9\npub struct NeedleLatin;\n",
+        )
+        .expect("latin1");
+        std::fs::write(ws.path().join("src/b_ok.rs"), "pub struct NeedleOk;\n").expect("ok");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let found = host
+            .find_symbols(FindSymbolsRequest {
+                query: "Needle".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find");
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(found["symbols"][0]["path"], "src/b_ok.rs", "{found}");
+        assert_eq!(found["scannedFiles"], 1, "{found}");
+    }
+
+    #[tokio::test]
+    async fn find_symbols_only_loads_candidate_files_into_the_shared_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("src");
+        std::fs::write(
+            ws.path().join("src/candidate.rs"),
+            "pub struct NeedleWidget;\n",
+        )
+        .expect("candidate");
+        std::fs::write(
+            ws.path().join("src/other.rs"),
+            "pub struct OtherWidget;\nfn other_fn() {}\n",
+        )
+        .expect("other");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let found = host
+            .find_symbols(FindSymbolsRequest {
+                query: "NeedleWidget".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find");
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(
+            found["scannedFiles"], 1,
+            "only the candidate is parsed: {found}"
+        );
+        assert_eq!(found["symbols"][0]["path"], "src/candidate.rs");
+        // One query-cache miss and one candidate file-text miss; the non-candidate file was
+        // never loaded into the shared cache.
+        assert_eq!(host.meter.cache_counts(), (0, 2));
+        for (relative, resident) in [("src/candidate.rs", true), ("src/other.rs", false)] {
+            let path = host.workspace.join(relative);
+            let stamp = FileStamp::from_metadata(&std::fs::metadata(&path).expect("metadata"));
+            let key = FileKey::new(&host.workspace, &path);
+            assert_eq!(
+                host.cache.file_text(&key, stamp).is_some(),
+                resident,
+                "{relative} resident={resident}"
+            );
+        }
+
+        // No candidate anywhere is an empty result, not an `rg` exit-1 error.
+        let none = host
+            .find_symbols(FindSymbolsRequest {
+                query: "AbsentSymbolZzz".to_string(),
+                path: None,
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("find without matches");
+        assert_eq!(none["total"], 0, "{none}");
+        assert_eq!(none["scannedFiles"], 0, "{none}");
+        assert!(
+            none["symbols"].as_array().is_some_and(Vec::is_empty),
+            "{none}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_symbols_outline_cache_invalidates_when_the_file_changes() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("src");
+        let lib = ws.path().join("src/lib.rs");
+        std::fs::write(&lib, "pub struct Widget;\n").expect("lib");
+        let host = test_host_tools(ws.path(), spills.path());
+        let find = |query: &str| FindSymbolsRequest {
+            query: query.to_string(),
+            path: None,
+            glob: None,
+            kind: None,
+        };
+        let struct_line = |value: &Value| -> Option<u64> {
+            value["symbols"].as_array()?.iter().find_map(|symbol| {
+                (symbol["name"] == "Widget" && symbol["kind"] == "struct")
+                    .then(|| symbol["line"].as_u64())
+                    .flatten()
+            })
+        };
+
+        let first = host.find_symbols(find("Widget")).await.expect("first find");
+        assert_eq!(struct_line(&first), Some(1), "{first}");
+
+        std::fs::write(
+            &lib,
+            "// header\n// more\npub struct Widget;\nimpl Widget {}\n",
+        )
+        .expect("rewrite");
+        let second = host
+            .find_symbols(find("Widg"))
+            .await
+            .expect("find after edit");
+        assert_eq!(
+            struct_line(&second),
+            Some(3),
+            "a changed stamp must re-parse instead of replaying the cached outline: {second}"
+        );
+
+        // A further query variant hits the refreshed outline cache: only the query-result
+        // lookup itself misses.
+        let (hits, misses) = host.meter.cache_counts();
+        let third = host
+            .find_symbols(find("Wid"))
+            .await
+            .expect("cached outline find");
+        assert_eq!(struct_line(&third), Some(3), "{third}");
+        assert_eq!(host.meter.cache_counts(), (hits, misses + 1));
     }
 
     #[tokio::test]
@@ -3336,11 +4199,12 @@ mod tests {
             .map(|symbol| symbol["name"].as_str().unwrap_or_default())
             .collect();
         assert_eq!(names, vec!["Widget", "Widget"]);
-        // lib.rs was already resident from getOutline, app.ts is loaded once, and the query
-        // lookup itself is one miss.
+        // lib.rs's outline is already cached from getOutline (an outline-cache hit, so no
+        // shared read-cache lookup), and app.ts is not even a candidate (it never mentions
+        // `Widget`), so it is never loaded. The only movement is the query lookup miss.
         let (after_hits, after_misses) = host.meter.cache_counts();
-        assert_eq!(after_hits, hits + 1);
-        assert_eq!(after_misses, misses + 2);
+        assert_eq!(after_hits, hits);
+        assert_eq!(after_misses, misses + 1);
 
         // A repeated lookup is a query-cache hit, and a kind filter narrows the answer.
         host.find_symbols(FindSymbolsRequest {
@@ -3374,7 +4238,7 @@ mod tests {
         assert_eq!(ts_only["total"], 1, "{ts_only}");
         assert_eq!(ts_only["symbols"][0]["path"], "src/app.ts");
 
-        // The file text loaded by findSymbols stays resident for a later readFile.
+        // The lib.rs text loaded while outlining stays resident for a later readFile.
         let (hits, _) = host.meter.cache_counts();
         host.read_file(ReadFileRequest {
             path: "src/lib.rs".to_string(),
@@ -3469,10 +4333,24 @@ diff --git a/src/b.rs b/src/b.rs
                 expected_line: None,
             },
         ];
-        let (updated, replacements) =
+        let (updated, replacements, ranges) =
             apply_edit_operations(original, &edits, "f").expect("edits apply");
         assert_eq!(updated, "alpha\nbeta\ngamma\ndelta\n");
         assert_eq!(replacements, 2);
+        // Both edits ended on line 4 of the final text.
+        assert_eq!(
+            ranges,
+            vec![
+                ChangeRange {
+                    start_line: 4,
+                    end_line: 4
+                },
+                ChangeRange {
+                    start_line: 4,
+                    end_line: 4
+                }
+            ]
+        );
 
         // A wrong anchor names the lines the oldText actually starts on.
         let err = apply_edit_operations(
@@ -3560,6 +4438,219 @@ diff --git a/src/b.rs b/src/b.rs
         .await
         .expect("cached read");
         assert_eq!(host.meter.cache_counts(), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn missing_read_targets_answer_not_found_with_filtered_suggestions() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn answer() {}\n").expect("lib");
+        std::fs::write(ws.path().join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(ws.path().join("src/.env"), "SECRET=1\n").expect("env");
+        std::os::unix::fs::symlink("lib.rs", ws.path().join("src/link.rs")).expect("symlink");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let suggestions = |value: &Value| -> Vec<String> {
+            value["suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        };
+
+        let read = host
+            .read_file(ReadFileRequest {
+                path: "src/lib.rsx".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("a missing file is a result, not an error");
+        assert_eq!(read["notFound"], "src/lib.rsx", "{read}");
+        let names = suggestions(&read);
+        assert!(names.contains(&"src/lib.rs".to_string()), "{read}");
+        assert!(
+            !names.iter().any(|name| name.contains(".env")),
+            "sensitive entries must never be suggested: {read}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("link.rs")),
+            "symlinks must never be suggested: {read}"
+        );
+
+        // One missing file only marks that item; the rest of the batch reads normally.
+        let batch = host
+            .read_files(ReadFilesRequest {
+                requests: vec![
+                    ReadFileRequest {
+                        path: "src/lib.rs".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    ReadFileRequest {
+                        path: "src/missing.rs".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                ],
+            })
+            .await
+            .expect("batch read");
+        assert_eq!(batch["reads"][0]["content"], "pub fn answer() {}");
+        assert_eq!(batch["reads"][1]["notFound"], "src/missing.rs", "{batch}");
+
+        let search = host
+            .search_text(SearchTextRequest {
+                query: "fn".to_string(),
+                path: Some("src/nope".to_string()),
+                glob: None,
+                max_results: None,
+                context_lines: None,
+                files_only: false,
+                case_sensitive: false,
+                multiline: false,
+            })
+            .await
+            .expect("missing search root");
+        assert_eq!(search["notFound"], "src/nope", "{search}");
+        assert!(!suggestions(&search).is_empty(), "{search}");
+
+        let listed = host
+            .list_files(ListFilesRequest {
+                path: Some("src/nope".to_string()),
+                glob: None,
+                max_results: None,
+                include_ignored: false,
+            })
+            .await
+            .expect("missing list root");
+        assert_eq!(listed["notFound"], "src/nope", "{listed}");
+
+        let symbols = host
+            .find_symbols(FindSymbolsRequest {
+                query: "answer".to_string(),
+                path: Some("src/nope".to_string()),
+                glob: None,
+                kind: None,
+            })
+            .await
+            .expect("missing symbol root");
+        assert_eq!(symbols["notFound"], "src/nope", "{symbols}");
+
+        // Out-of-scope and sensitive paths keep their policy error and are never reported as
+        // notFound with suggestions.
+        for path in ["../outside.rs", ".env.missing"] {
+            let err = host
+                .read_file(ReadFileRequest {
+                    path: path.to_string(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .await
+                .expect_err(path);
+            assert!(matches!(err, CodeModeError::Core(_)), "{path}: {err:?}");
+            assert!(!err.to_string().contains("notFound"), "{path}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_tools_report_change_line_ranges_and_bounded_previews() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("lib");
+        std::fs::write(ws.path().join("src/a.rs"), "one\ntwo\n").expect("a");
+        std::fs::write(ws.path().join("src/b.rs"), "bee\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Two edits in one call: each reports its range in the final text, so the second edit
+        // sits one line lower than it would before the first inserted a line.
+        let edited = host
+            .edit_file(EditFileRequest {
+                path: "src/lib.rs".to_string(),
+                old_text: String::new(),
+                new_text: String::new(),
+                replace_all: false,
+                expected_line: None,
+                edits: Some(vec![
+                    EditOperation {
+                        old_text: "line2".to_string(),
+                        new_text: "LINE2\nEXTRA".to_string(),
+                        replace_all: false,
+                        expected_line: None,
+                    },
+                    EditOperation {
+                        old_text: "line5".to_string(),
+                        new_text: "LINE5".to_string(),
+                        replace_all: false,
+                        expected_line: None,
+                    },
+                ]),
+            })
+            .await
+            .expect("multi edit");
+        let changes = edited["changes"].as_array().expect("changes");
+        assert_eq!(changes.len(), 2, "{edited}");
+        assert_eq!(changes[0]["startLine"], 2, "{edited}");
+        assert_eq!(changes[0]["endLine"], 3, "{edited}");
+        assert_eq!(changes[1]["startLine"], 6, "{edited}");
+        assert_eq!(changes[1]["endLine"], 6, "{edited}");
+        assert!(
+            changes[0]["changed"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty()),
+            "{edited}"
+        );
+
+        // A multi-file patch reports one entry per file, each with its own path and range.
+        let patch = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++alpha
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-bee
++BEE
+";
+        let applied = host
+            .apply_patch(ApplyPatchRequest {
+                path: String::new(),
+                patch: patch.to_string(),
+            })
+            .await
+            .expect("multi-file patch");
+        let changes = applied["changes"].as_array().expect("changes");
+        assert_eq!(changes.len(), 2, "{applied}");
+        assert_eq!(changes[0]["path"], "src/a.rs", "{applied}");
+        assert_eq!(changes[0]["startLine"], 1, "{applied}");
+        assert_eq!(changes[0]["endLine"], 2, "{applied}");
+        assert_eq!(changes[1]["path"], "src/b.rs", "{applied}");
+
+        let written = host
+            .write_file(WriteFileRequest {
+                path: "src/new.rs".to_string(),
+                content: "a\nb\nc\n".to_string(),
+            })
+            .await
+            .expect("write file");
+        assert_eq!(written["changes"][0]["startLine"], 1, "{written}");
+        assert_eq!(written["changes"][0]["endLine"], 3, "{written}");
+        assert!(
+            written["changes"][0]["changed"]
+                .as_array()
+                .is_some_and(|lines| lines == &vec![json!("a"), json!("b")]),
+            "{written}"
+        );
     }
 
     #[tokio::test]

@@ -29,6 +29,19 @@ Every session records its caller, which `workbee status` (TUI, `--text`, `--merm
 | CLI | `workbee run --caller <label>` | pid of `workbee run` |
 
 Bees are then grouped by the `workId` / `projectId` the caller attached. The caller is identity for operators only: it grants nothing and cannot change limits.
+
+### The Broker Outlives the Client That Started It
+
+One broker serves every client, so its lifetime is deliberately **not** tied to whichever process happened to start it:
+
+- **Its own process group (Unix).** The launcher starts `workbee --broker` with `process_group(0)`, so the daemon is never inside a client's process group. A harness that tears a client scope down with `kill(-pgid, SIGTERM)` — T3 Code does this when an ACP session closes — kills only that client. Before this, one workbee finishing could take the shared broker down with it, and every other client's prompt failed with an unattributed internal error. The guarantee is Unix-only: on Windows the daemon is spawned without a job object, so the equivalent `taskkill /T` problem is not addressed yet.
+- **`SIGHUP` is ignored.** Closing the terminal that launched a client does not stop the daemon either; only `SIGTERM`, `SIGINT`, or an IPC `shutdown` does.
+- **Idle exit, not client exit.** The daemon stays up for `[broker] idle_timeout_secs` (default `300`, `0` keeps it alive) after the last session and connection end, then exits on its own.
+- **Stopping it explicitly.** `workbee broker stop` shuts the daemon down immediately and refuses while bees are running unless `--force` cancels them first; `workbee broker restart` applies an edited `config.toml`.
+- **Ctrl+C is client-scoped.** Interrupting `workbee run` sends an IPC `cancel_session` for that bee and leaves the daemon and every other bee alone; a second Ctrl+C detaches the run and lets the bee wind down in the broker.
+
+When the daemon does stop mid-turn (an operator stop, a crash, or an idle timeout that raced a client), the failure names it instead of collapsing into a bare internal error: the ACP `session/prompt` error message reads `WorkBee broker stopped (<reason>) while <sessionId> was running …`, the MCP tool error says the broker stopped and points at `workbee broker start`, and `workbee run` prints the same reason. The broker log's last line records the signal, the active session count, and the open connection count.
+
 ---
 
 ## Registering WorkBee in T3 Code (ACP)
