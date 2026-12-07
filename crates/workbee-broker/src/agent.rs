@@ -40,7 +40,11 @@ use crate::llm::{
     ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
     SourceApiKeyProvider, ToolCall,
 };
-use crate::protocol::{AgentProgress, Event, EventFrame, SessionOutcome, SessionTelemetrySummary};
+use crate::protocol::{
+    AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
+    SessionTelemetrySummary, TokenUsageUpdate, ToolCallFinished, ToolCallOutcome, ToolCallStarted,
+    truncate_preview,
+};
 use crate::scheduler::Scheduler;
 use crate::session::{SessionMeter, SessionRunner, SessionTask};
 use crate::worktree::{GitCheckoutState, completed_commit, head_sha, inspect_git_checkout};
@@ -726,7 +730,10 @@ impl AgentSession {
                 .saturating_add(completion.usage.cache_write);
             self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
             self.record_assistant(&completion, steps);
-            self.emit(steps, "llm_response", "stream completed", None);
+            // Reasoning streams and intermediate text are thought material, not the answer; the
+            // usage event carries the fresh context fill for the client's context meter.
+            self.emit_thought(steps, "reasoning", &completion.reasoning);
+            self.emit_usage(steps, &completion);
 
             if completion.tool_calls.is_empty() {
                 let stop_reason = if self.max_steps_requested {
@@ -753,6 +760,8 @@ impl AgentSession {
 
             let calls = completion.tool_calls.clone();
             let response_text = completion.content.clone();
+            // Assistant text accompanying tool calls is narration for the next step, not the reply.
+            self.emit_thought(steps, "intermediate_text", &response_text);
             self.messages.push(ChatMessage::Assistant {
                 content: (!response_text.is_empty()).then_some(response_text),
                 tool_calls: calls.clone(),
@@ -770,6 +779,8 @@ impl AgentSession {
                     }
                 }
 
+                let call_step = steps;
+                self.emit_tool_started(call_step, &call, &args);
                 match self.execute_tool(&call, &args).await {
                     Ok((output, consumes_step)) => {
                         if consumes_step {
@@ -780,11 +791,11 @@ impl AgentSession {
                         self.consecutive_preset_denies = 0;
                         self.consecutive_policy_denies = 0;
                         self.push_tool_result(&call, &output);
-                        self.emit(
-                            steps,
-                            "tool_result",
-                            &format!("{} completed", call.function.name),
-                            None,
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Completed,
+                            &output,
                         );
                     }
                     Err(ToolError::Policy(message)) => {
@@ -797,6 +808,12 @@ impl AgentSession {
                                 "policy denied ({}/{}): {message}. Adjust your target path or tool call to stay within allowed boundaries.",
                                 self.consecutive_policy_denies, self.max_consecutive_policy_denies
                             ),
+                        );
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
                         );
                         if self.consecutive_policy_denies >= self.max_consecutive_policy_denies {
                             return Ok(LoopDecision {
@@ -814,6 +831,12 @@ impl AgentSession {
                         self.consecutive_preset_denies =
                             self.consecutive_preset_denies.saturating_add(1);
                         self.push_tool_result(&call, &message);
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
                         if self.consecutive_preset_denies >= self.max_consecutive_preset_denies {
                             return Ok(LoopDecision {
                                 stop_reason: StopReason::PolicyDenied,
@@ -826,6 +849,12 @@ impl AgentSession {
                         self.emit(steps, "policy_deny", "preset outside the allowlist", None);
                     }
                     Err(ToolError::Cancelled) => {
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            "tool execution cancelled",
+                        );
                         return Ok(LoopDecision {
                             stop_reason: StopReason::Cancelled,
                             summary: "tool execution cancelled".to_string(),
@@ -833,7 +862,12 @@ impl AgentSession {
                     }
                     Err(ToolError::Preflight(message)) => {
                         self.push_tool_result(&call, &message);
-                        self.emit(steps, "preflight_reject", "script rejected", None);
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
                         continue;
                     }
                     Err(ToolError::Failed(message)) => {
@@ -843,6 +877,12 @@ impl AgentSession {
                             &call,
                             &format!("tool failed ({fingerprint}): {message}"),
                         );
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
                         if let workbee_core::LoopBreakerDecision::Trip { .. } = decision {
                             self.emit(steps, "loop_breaker", "identical error repeated", None);
                             return Ok(LoopDecision {
@@ -850,7 +890,6 @@ impl AgentSession {
                                 summary: format!("repeated tool error: {message}"),
                             });
                         }
-                        self.emit(steps, "tool_error", "tool failed", None);
                     }
                 }
             }
@@ -1105,18 +1144,114 @@ impl AgentSession {
     }
 
     fn emit(&self, step: u32, phase: &str, message: &str, stop_reason: Option<StopReason>) {
-        let _ = self
-            .events
-            .send(EventFrame::new(Event::AgentProgress(Box::new(
-                AgentProgress {
-                    session_id: self.task.session_id.clone(),
-                    run_id: self.run_id.clone(),
-                    step,
-                    phase: phase.to_string(),
-                    message: message.to_string(),
-                    stop_reason,
-                },
-            ))));
+        self.send(Event::AgentProgress(Box::new(AgentProgress {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            phase: phase.to_string(),
+            message: message.to_string(),
+            stop_reason,
+        })));
+    }
+
+    /// Announces a meta-tool call before it runs, so a client can open a tool card immediately.
+    ///
+    /// Arguments travel as a bounded preview: `execute_code` payloads can be arbitrarily large and
+    /// the broker IPC frame ceiling is one MiB.
+    fn emit_tool_started(&self, step: u32, call: &ToolCall, args: &Value) {
+        let args = serde_json::to_string(args).unwrap_or_else(|_| call.function.arguments.clone());
+        let (arguments, truncated) = truncate_preview(&args, MAX_PREVIEW_CHARS);
+        self.send(Event::ToolCallStarted(Box::new(ToolCallStarted {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            arguments,
+            truncated,
+        })));
+    }
+
+    /// Announces that one meta-tool call settled, with a bounded preview of its result or failure.
+    fn emit_tool_finished(&self, step: u32, call: &ToolCall, status: ToolCallOutcome, text: &str) {
+        let (preview, truncated) = truncate_preview(text.trim(), MAX_PREVIEW_CHARS);
+        let (output, error) = match status {
+            ToolCallOutcome::Completed => (Some(preview), None),
+            ToolCallOutcome::Failed => (None, Some(preview)),
+        };
+        self.send(Event::ToolCallFinished(Box::new(ToolCallFinished {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            status,
+            output,
+            error,
+            truncated,
+        })));
+    }
+
+    /// Streams reasoning or intermediate model text as a thought event.
+    fn emit_thought(&self, step: u32, phase: &str, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let (text, truncated) = truncate_preview(text, MAX_PREVIEW_CHARS);
+        self.send(Event::AgentThought(Box::new(AgentThought {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            phase: phase.to_string(),
+            text,
+            truncated,
+        })));
+    }
+
+    /// Reports token usage and context fill after one LLM response.
+    fn emit_usage(&self, step: u32, completion: &ChatCompletion) {
+        let usage = completion.usage;
+        self.send(Event::UsageUpdate(Box::new(TokenUsageUpdate {
+            session_id: self.task.session_id.clone(),
+            step,
+            input_tokens: usage.input,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            output_tokens: usage.output,
+            total_tokens: usage.input.saturating_add(usage.output),
+            context_used_tokens: self.context_used_tokens(completion),
+            context_size_tokens: self.task.limits.max_context_tokens as u64,
+        })));
+    }
+
+    /// Tokens currently in context: the endpoint's own count when it reported one, else an estimate.
+    fn context_used_tokens(&self, completion: &ChatCompletion) -> u64 {
+        let reported = completion
+            .usage
+            .input
+            .saturating_add(completion.usage.output);
+        if reported > 0 {
+            return reported;
+        }
+        let estimated: usize = self
+            .messages
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>()
+            .saturating_add(estimate_tokens(&completion.content))
+            .saturating_add(
+                completion
+                    .tool_calls
+                    .iter()
+                    .map(|call| estimate_tokens(&call.function.arguments))
+                    .sum::<usize>(),
+            );
+        estimated as u64
+    }
+
+    fn send(&self, event: Event) {
+        let _ = self.events.send(EventFrame::new(event));
     }
 
     async fn finish(

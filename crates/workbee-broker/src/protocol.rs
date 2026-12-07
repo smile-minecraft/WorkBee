@@ -31,6 +31,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum accepted line length for a single IPC frame (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+/// Maximum characters of tool arguments, tool output, or model text carried by one event.
+///
+/// A sandboxed `execute_code` result can be megabytes; structured events carry a bounded preview
+/// and the full text stays in the transcript, so one event can never approach
+/// [`MAX_FRAME_BYTES`] on its own.
+pub const MAX_PREVIEW_CHARS: usize = 480;
+
 /// Canonical method names accepted by the broker.
 pub mod method {
     /// Start one session and return its id immediately (non-blocking).
@@ -340,8 +347,34 @@ pub enum Event {
     SessionUpdate(Box<SessionStatus>),
     /// One Agent Loop step produced progress for ACP/MCP consumers.
     AgentProgress(Box<AgentProgress>),
+    /// A meta-tool call started; clients render it as a live tool card.
+    ToolCallStarted(Box<ToolCallStarted>),
+    /// A meta-tool call settled, successfully or not.
+    ToolCallFinished(Box<ToolCallFinished>),
+    /// The model produced reasoning or an intermediate message during a step.
+    AgentThought(Box<AgentThought>),
+    /// Cumulative token usage and context fill after one LLM response.
+    UsageUpdate(Box<TokenUsageUpdate>),
     /// The broker is shutting down; subscribers should reconnect or spawn a new broker.
     BrokerShutdown(BrokerShutdown),
+}
+
+impl Event {
+    /// Session this event belongs to, or `None` for broker-wide events.
+    ///
+    /// Subscribers filter pushed frames by session; keeping the session lookup in one place means a
+    /// new event variant can never be silently broadcast to every subscriber.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionUpdate(status) => Some(&status.session_id),
+            Self::AgentProgress(progress) => Some(&progress.session_id),
+            Self::ToolCallStarted(started) => Some(&started.session_id),
+            Self::ToolCallFinished(finished) => Some(&finished.session_id),
+            Self::AgentThought(thought) => Some(&thought.session_id),
+            Self::UsageUpdate(usage) => Some(&usage.session_id),
+            Self::BrokerShutdown(_) => None,
+        }
+    }
 }
 
 /// Per-step Agent Loop progress pushed through the broker event channel.
@@ -352,7 +385,7 @@ pub struct AgentProgress {
     pub session_id: String,
     /// Telemetry run id generated at session start.
     pub run_id: String,
-    /// One-based loop step index (`0` for lifecycle messages).
+    /// Tool steps completed when the event was produced (`0` before the first one settles).
     pub step: u32,
     /// Stable phase name (`llm_request`, `tool_result`, `compaction`, `finished`).
     pub phase: String,
@@ -361,6 +394,107 @@ pub struct AgentProgress {
     /// Set only on the terminal event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+}
+
+/// Payload of [`Event::ToolCallStarted`].
+///
+/// Emitted before a meta-tool runs so a client can open a tool card immediately instead of
+/// waiting for the result. Arguments are a bounded preview, never the full payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallStarted {
+    /// Session the call belongs to.
+    pub session_id: String,
+    /// Telemetry run id generated at session start.
+    pub run_id: String,
+    /// Tool steps completed when the call was issued (`0` for a session's first call).
+    pub step: u32,
+    /// Provider tool call id, stable across the matching [`ToolCallFinished`].
+    pub call_id: String,
+    /// Meta-tool name (`search_tools` or `execute_code`).
+    pub tool_name: String,
+    /// JSON arguments preview, truncated to [`MAX_PREVIEW_CHARS`].
+    pub arguments: String,
+    /// Set when `arguments` is a prefix of the real arguments.
+    pub truncated: bool,
+}
+
+/// Payload of [`Event::ToolCallFinished`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallFinished {
+    /// Session the call belongs to.
+    pub session_id: String,
+    /// Telemetry run id generated at session start.
+    pub run_id: String,
+    /// Tool steps completed when the call settled; matches the [`ToolCallStarted`] step.
+    pub step: u32,
+    /// Provider tool call id copied from the matching [`ToolCallStarted`].
+    pub call_id: String,
+    /// Meta-tool name (`search_tools` or `execute_code`).
+    pub tool_name: String,
+    /// Whether the call produced a result or failed.
+    pub status: ToolCallOutcome,
+    /// Output preview on success, truncated to [`MAX_PREVIEW_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Failure message (policy denial, rejection, cancellation, tool error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Set when `output` or `error` is a prefix of the real text.
+    pub truncated: bool,
+}
+
+/// Terminal status of one meta-tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallOutcome {
+    /// The tool ran and produced a result.
+    Completed,
+    /// The tool was denied, rejected, cancelled, or raised an error.
+    Failed,
+}
+
+/// Payload of [`Event::AgentThought`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentThought {
+    /// Session the text belongs to.
+    pub session_id: String,
+    /// Telemetry run id generated at session start.
+    pub run_id: String,
+    /// Tool steps completed when the text was produced.
+    pub step: u32,
+    /// Short source label (`reasoning`, `intermediate_text`).
+    pub phase: String,
+    /// Thinking or intermediate model text, truncated to [`MAX_PREVIEW_CHARS`].
+    pub text: String,
+    /// Set when `text` is a prefix of the real text.
+    pub truncated: bool,
+}
+
+/// Payload of [`Event::UsageUpdate`]; mirrors one ACP v1 `UsageUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageUpdate {
+    /// Session the usage belongs to.
+    pub session_id: String,
+    /// Tool steps completed when the response arrived.
+    pub step: u32,
+    /// Prompt tokens of this response.
+    pub input_tokens: u64,
+    /// Prompt tokens served from cache.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written into cache.
+    pub cache_write_tokens: u64,
+    /// Completion tokens of this response.
+    pub output_tokens: u64,
+    /// `input_tokens + output_tokens` for this response.
+    pub total_tokens: u64,
+    /// Tokens currently in context.
+    pub context_used_tokens: u64,
+    /// Configured context ceiling in tokens.
+    pub context_size_tokens: u64,
 }
 
 /// Payload of [`Event::BrokerShutdown`].
@@ -1049,6 +1183,18 @@ pub fn worktree_branch_name(session_id: &str) -> String {
     format!("workbee/{session_id}")
 }
 
+/// Cuts `text` down to at most `max_chars` characters on a UTF-8 boundary.
+///
+/// Returns the preview plus whether anything was dropped, so an event can say it is incomplete
+/// instead of silently shipping half a JSON document. Tool arguments and sandbox output are the
+/// unbounded inputs here; transcripts keep the full text.
+pub fn truncate_preview(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => (text[..end].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
 /// Hashes canonical tool arguments into the `canonical_args_hash` cache-key component.
 pub fn canonical_args_hash(args: &Value) -> Result<String, BrokerError> {
     let canonical = workbee_core::canonicalize_json(args).map_err(BrokerError::from)?;
@@ -1058,6 +1204,7 @@ pub fn canonical_args_hash(args: &Value) -> Result<String, BrokerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn task() -> SpawnTask {
         SpawnTask {
@@ -1177,6 +1324,164 @@ mod tests {
             ServerFrame::Response(_) => {}
             ServerFrame::Event(other) => panic!("expected response, got {other:?}"),
         }
+    }
+
+    fn tool_call_started() -> ToolCallStarted {
+        ToolCallStarted {
+            session_id: "sess_01J".to_string(),
+            run_id: "run_01J".to_string(),
+            step: 2,
+            call_id: "call_1".to_string(),
+            tool_name: "execute_code".to_string(),
+            arguments: "{\"code\":\"return 1;\"}".to_string(),
+            truncated: false,
+        }
+    }
+
+    fn tool_call_finished() -> ToolCallFinished {
+        ToolCallFinished {
+            session_id: "sess_01J".to_string(),
+            run_id: "run_01J".to_string(),
+            step: 2,
+            call_id: "call_1".to_string(),
+            tool_name: "execute_code".to_string(),
+            status: ToolCallOutcome::Failed,
+            output: None,
+            error: Some("policy denied".to_string()),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn tool_call_lifecycle_events_roundtrip_with_camel_case_fields() {
+        let started = EventFrame::new(Event::ToolCallStarted(Box::new(tool_call_started())));
+        let line = serde_json::to_string(&started).expect("serialize tool call start");
+        let value: Value = serde_json::from_str(&line).expect("parse frame");
+        assert_eq!(value["type"], json!("toolCallStarted"));
+        assert_eq!(value["protocolVersion"], json!(PROTOCOL_VERSION));
+        assert_eq!(value["sessionId"], json!("sess_01J"));
+        assert_eq!(value["runId"], json!("run_01J"));
+        assert_eq!(value["step"], json!(2));
+        assert_eq!(value["callId"], json!("call_1"));
+        assert_eq!(value["toolName"], json!("execute_code"));
+        assert_eq!(value["arguments"], json!("{\"code\":\"return 1;\"}"));
+        assert_eq!(value["truncated"], json!(false));
+        match decode_server_frame(&line).expect("decode tool call start") {
+            ServerFrame::Event(decoded) => assert_eq!(decoded, started),
+            ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
+        }
+
+        let finished = EventFrame::new(Event::ToolCallFinished(Box::new(tool_call_finished())));
+        let line = serde_json::to_string(&finished).expect("serialize tool call finish");
+        let value: Value = serde_json::from_str(&line).expect("parse frame");
+        assert_eq!(value["type"], json!("toolCallFinished"));
+        assert_eq!(value["callId"], json!("call_1"));
+        assert_eq!(value["toolName"], json!("execute_code"));
+        assert_eq!(value["status"], json!("failed"));
+        assert_eq!(value["error"], json!("policy denied"));
+        assert!(
+            value.get("output").is_none(),
+            "an absent output must not be serialized: {value}"
+        );
+        match decode_server_frame(&line).expect("decode tool call finish") {
+            ServerFrame::Event(decoded) => assert_eq!(decoded, finished),
+            ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thought_and_usage_events_roundtrip_with_camel_case_fields() {
+        let thought = EventFrame::new(Event::AgentThought(Box::new(AgentThought {
+            session_id: "sess_01J".to_string(),
+            run_id: "run_01J".to_string(),
+            step: 3,
+            phase: "reasoning".to_string(),
+            text: "checking the policy".to_string(),
+            truncated: false,
+        })));
+        let line = serde_json::to_string(&thought).expect("serialize thought");
+        let value: Value = serde_json::from_str(&line).expect("parse frame");
+        assert_eq!(value["type"], json!("agentThought"));
+        assert_eq!(value["phase"], json!("reasoning"));
+        assert_eq!(value["text"], json!("checking the policy"));
+        match decode_server_frame(&line).expect("decode thought") {
+            ServerFrame::Event(decoded) => assert_eq!(decoded, thought),
+            ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
+        }
+
+        let usage = EventFrame::new(Event::UsageUpdate(Box::new(TokenUsageUpdate {
+            session_id: "sess_01J".to_string(),
+            step: 3,
+            input_tokens: 1_200,
+            cache_read_tokens: 800,
+            cache_write_tokens: 100,
+            output_tokens: 42,
+            total_tokens: 1_242,
+            context_used_tokens: 1_242,
+            context_size_tokens: 8_192,
+        })));
+        let line = serde_json::to_string(&usage).expect("serialize usage");
+        let value: Value = serde_json::from_str(&line).expect("parse frame");
+        assert_eq!(value["type"], json!("usageUpdate"));
+        assert_eq!(value["inputTokens"], json!(1_200));
+        assert_eq!(value["cacheReadTokens"], json!(800));
+        assert_eq!(value["totalTokens"], json!(1_242));
+        assert_eq!(value["contextUsedTokens"], json!(1_242));
+        assert_eq!(value["contextSizeTokens"], json!(8_192));
+        match decode_server_frame(&line).expect("decode usage") {
+            ServerFrame::Event(decoded) => assert_eq!(decoded, usage),
+            ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_event_reports_the_session_it_belongs_to() {
+        let started = Event::ToolCallStarted(Box::new(tool_call_started()));
+        assert_eq!(started.session_id(), Some("sess_01J"));
+
+        let finished = Event::ToolCallFinished(Box::new(tool_call_finished()));
+        assert_eq!(finished.session_id(), Some("sess_01J"));
+
+        let thought = Event::AgentThought(Box::new(AgentThought {
+            session_id: "sess_02K".to_string(),
+            run_id: "run_02K".to_string(),
+            step: 0,
+            phase: "reasoning".to_string(),
+            text: "thinking".to_string(),
+            truncated: false,
+        }));
+        assert_eq!(thought.session_id(), Some("sess_02K"));
+
+        let shutdown = Event::BrokerShutdown(BrokerShutdown {
+            reason: ShutdownReason::Signal,
+        });
+        assert_eq!(
+            shutdown.session_id(),
+            None,
+            "broker-wide events have no session"
+        );
+    }
+
+    #[test]
+    fn truncate_preview_cuts_on_a_char_boundary_and_reports_the_loss() {
+        let (short, truncated) = truncate_preview("search_tools", 64);
+        assert_eq!(short, "search_tools");
+        assert!(!truncated);
+
+        let (exact, truncated) = truncate_preview("abcd", 4);
+        assert_eq!(exact, "abcd");
+        assert!(!truncated, "text at the limit is not truncated");
+
+        let (cut, truncated) = truncate_preview("abcdef", 4);
+        assert_eq!(cut, "abcd");
+        assert!(truncated);
+
+        let (multibyte, truncated) = truncate_preview("工作蜂工作蜂", 3);
+        assert_eq!(
+            multibyte, "工作蜂",
+            "a multi-byte cut lands on a char boundary"
+        );
+        assert!(truncated);
     }
 
     #[test]

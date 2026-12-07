@@ -595,14 +595,11 @@ impl Broker {
                     };
                     match received {
                         Ok(frame) => {
-                            let matches = match &frame.event {
-                                Event::SessionUpdate(status) => {
-                                    filter.is_empty() || filter.contains(&status.session_id)
+                            let matches = match frame.event.session_id() {
+                                Some(session_id) => {
+                                    filter.is_empty() || filter.contains(session_id)
                                 }
-                                Event::AgentProgress(progress) => {
-                                    filter.is_empty() || filter.contains(&progress.session_id)
-                                }
-                                Event::BrokerShutdown(_) => true,
+                                None => true,
                             };
                             if matches && write_frame(&mut writer, &frame).await.is_err() {
                                 break;
