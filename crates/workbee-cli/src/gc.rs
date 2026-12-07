@@ -510,8 +510,16 @@ mod tests {
             .expect("write pyvenv.cfg");
 
         let layout = layout_at(tmp.path());
-        let manager =
-            WorktreeManager::with_prewarm(&layout, true, workbee_core::WorktreeConfig::default());
+        // Force the copy fallback so the trees exist on filesystems without reflink support
+        // (the CI runner's /tmp): this test proves gc reclaims them, not how they were cloned.
+        let manager = WorktreeManager::with_prewarm(
+            &layout,
+            true,
+            workbee_core::WorktreeConfig {
+                dep_prewarm_fallback: workbee_core::DepPrewarmFallback::Copy,
+                ..workbee_core::WorktreeConfig::default()
+            },
+        );
         let stale = manager
             .create(&repo, "sess_01JGCPRE", "workbee/gc-pre")
             .expect("create stale");

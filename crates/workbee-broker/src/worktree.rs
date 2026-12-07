@@ -1585,8 +1585,16 @@ mod tests {
         seed_dep_trees(&repo);
 
         let (_manager, layout) = manager(tmp.path());
-        let manager =
-            WorktreeManager::with_prewarm(&layout, true, workbee_core::WorktreeConfig::default());
+        // The copy fallback keeps the trees present on filesystems without reflink support;
+        // this test proves independence of the copies, not the clone strategy.
+        let manager = WorktreeManager::with_prewarm(
+            &layout,
+            true,
+            workbee_core::WorktreeConfig {
+                dep_prewarm_fallback: workbee_core::DepPrewarmFallback::Copy,
+                ..workbee_core::WorktreeConfig::default()
+            },
+        );
         let worktree = manager
             .create(&repo, "sess_01JPREWARM", "workbee/prewarm")
             .expect("create worktree");
