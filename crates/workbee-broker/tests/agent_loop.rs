@@ -4555,6 +4555,7 @@ async fn the_side_channel_never_enters_the_llm_request() {
         "code": "await tools.editFile({ path: 'src/a.rs', oldText: '', newText: 'a\\n' });\nreturn 'ok';"
     });
     let mut second_requests = Vec::new();
+    let mut token_counts = Vec::new();
     for with_subscriber in [true, false] {
         // Each run starts from the same worktree: the edit creates the same file.
         let _ = std::fs::remove_file(harness.root.join("src/a.rs"));
@@ -4581,12 +4582,22 @@ async fn the_side_channel_never_enters_the_llm_request() {
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
         second_requests.push(requests[1].clone());
+        let record = harness
+            .telemetry_records()
+            .into_iter()
+            .rfind(|record| record.session_id == "sess_bypass")
+            .expect("telemetry for the run");
+        token_counts.push(serde_json::to_value(record.tokens).expect("tokens"));
         server.stop().await;
     }
 
     assert_eq!(
         second_requests[0], second_requests[1],
         "the side channel must not change what the model sees"
+    );
+    assert_eq!(
+        token_counts[0], token_counts[1],
+        "the side channel must not change token accounting"
     );
     let serialized = second_requests[0].to_string();
     assert!(!serialized.contains("parentToolCallId"));
