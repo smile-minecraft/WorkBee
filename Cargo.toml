@@ -51,6 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 
 # Core utilities
 blake3 = "1.8"
+ignore = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 globset = { version = "0.4", features = ["serde1"] }
