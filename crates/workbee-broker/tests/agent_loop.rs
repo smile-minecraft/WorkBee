@@ -755,7 +755,7 @@ async fn structured_tool_thought_and_usage_events_reach_subscribers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_tool_calls_close_their_card_with_the_error() {
     let harness = Harness::new(TranscriptsMode::All);
-    let code = json!({"code": "return await tools.readFile({ path: 'src/missing.rs' });"});
+    let code = json!({"code": "return await tools.readFile({ path: '../outside.rs' });"});
     let server = MockLlmServer::start(vec![
         MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
         MockResponse::Chunks(text_chunks("giving up", usage(10, 0, 0, 1))),
@@ -786,7 +786,7 @@ async fn failed_tool_calls_close_their_card_with_the_error() {
         "a failed call carries an error, not output"
     );
     let error = finished[0].error.as_deref().expect("error preview");
-    assert!(error.contains("missing.rs"), "{error}");
+    assert!(error.contains("outside.rs"), "{error}");
     assert!(
         !finished[0].truncated
             && error.chars().count() <= workbee_broker::protocol::MAX_PREVIEW_CHARS,
@@ -1607,6 +1607,56 @@ async fn task_prompt_and_search_tools_list_only_the_profile_presets() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_signatures_reach_the_first_prompt_so_read_file_needs_no_search() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "const file = await tools.readFile({ path: 'src/lib.rs' });\nreturn file.content;"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_direct_read",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    // The frozen prefix already lists the built-in signatures, so the model goes straight to
+    // execute_code + tools.readFile: no search_tools turn is spent discovering a tool it has.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and one summary turn");
+    let system = requests[0]["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    assert!(system.contains("[BUILTIN_TOOLS]"), "{system}");
+    assert!(system.contains("- tools.readFile("), "{system}");
+    let tool_turn = requests[1]["messages"].to_string();
+    assert!(
+        tool_turn.contains("\"name\":\"execute_code\""),
+        "{tool_turn}"
+    );
+    assert!(
+        !tool_turn.contains("\"name\":\"search_tools\""),
+        "no search_tools call happened before the read: {tool_turn}"
+    );
+
+    let outputs = tool_outputs(&harness, "sess_direct_read").join("\n");
+    assert!(
+        outputs.contains("pub fn answer() -> u32 { 42 }"),
+        "{outputs}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_preset_outside_the_allowlist_is_recoverable() {
     let mut harness = Harness::new(TranscriptsMode::All);
     harness.workbee.presets.editor.push("env".to_string());
@@ -1971,11 +2021,11 @@ async fn a_session_without_progress_is_closed_as_stalled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_tool_errors_trip_the_loop_breaker() {
     let harness = Harness::new(TranscriptsMode::All);
-    // Different scripts defeat the No-op Guard while the underlying read failure stays identical.
+    // Different scripts defeat the No-op Guard while the underlying tool failure stays identical.
     let scripts: Vec<MockResponse> = (1..=4)
         .map(|n| {
             let code = json!({
-                "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
+                "code": format!("await tools.readSpill({{ id: 'missing-spill' }}); return {n};")
             });
             MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1)))
         })
@@ -2659,7 +2709,7 @@ async fn every_stop_reason_is_reachable_and_recorded() {
     let scripts: Vec<MockResponse> = (1..=4)
         .map(|n| {
             let code = json!({
-                "code": format!("await tools.readFile({{ path: 'src/missing.rs' }}); return {n};")
+                "code": format!("await tools.readSpill({{ id: 'missing-spill' }}); return {n};")
             });
             MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(1, 0, 0, 1)))
         })

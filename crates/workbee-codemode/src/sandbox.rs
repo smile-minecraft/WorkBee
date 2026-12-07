@@ -8,9 +8,11 @@
 //!   afterwards, so a step no longer pays for a fresh 4 MiB-stack thread plus a fresh
 //!   Tokio runtime. Isolation is unchanged because the QuickJS runtime/context pair
 //!   remains per-call.
-//! - Global scope contains NO `fetch`, `fs`, `process`, `require`, `import`, `eval`,
-//!   `setTimeout`, `setInterval`, or `Proxy`; only policy-filtered `tools.*` and
-//!   `mcp.<server>.<tool>` async functions are injected (and frozen).
+//! - Global scope contains NO `fetch`, `import`, `eval`, `setTimeout`, `setInterval`, or
+//!   `Proxy`; only policy-filtered `tools.*` and `mcp.<server>.<tool>` async functions are
+//!   injected (and frozen). A `console` shim collects `log/info/warn/error/debug` output, and
+//!   `require`, `process`, `fs`, `Deno`, `Bun` are throwing accessors whose message names the
+//!   `tools.*` capability that replaces them.
 //! - Hard runtime limits:
 //!   1. `set_memory_limit(16 MiB)` -> `CodeModeError::MemoryLimitExceeded` + `sandboxOomKills`
 //!   2. `set_interrupt_handler` (10 s wall-clock + external `CancellationToken`, also
@@ -626,8 +628,14 @@ async fn run_quickjs_async(
             let value: Value<'_> = promise.into_future().await.map_err(|err| {
                 classify_js_error(&ctx, err, &exec_state, config.memory_limit_bytes)
             })?;
-
-            js_value_to_output_string(&ctx, value, &exec_state, config.memory_limit_bytes)
+            let was_undefined = value.is_undefined();
+            let rendered =
+                js_value_to_output_string(&ctx, value, &exec_state, config.memory_limit_bytes)?;
+            Ok(compose_console_output(
+                rendered,
+                was_undefined,
+                console_logs(&ctx),
+            ))
         })
         .await;
 
@@ -699,9 +707,6 @@ fn harden_globals(ctx: &Ctx<'_>) -> Result<(), CodeModeError> {
     for name in [
         "eval",
         "fetch",
-        "fs",
-        "process",
-        "require",
         "setTimeout",
         "setInterval",
         "setImmediate",
@@ -734,7 +739,93 @@ fn harden_globals(ctx: &Ctx<'_>) -> Result<(), CodeModeError> {
         })();"#,
     )
     .map_err(|err| CodeModeError::RuntimeInit(format!("disable dynamic code failed: {err}")))?;
+    install_runtime_globals(ctx)
+}
+
+/// Installs the `console` shim and readable errors for host globals the sandbox does not provide.
+///
+/// `console.log/info/warn/error/debug` append to a hidden array that the engine appends to the
+/// returned value (see [`compose_console_output`]). `require`, `process`, `fs`, `Deno` and `Bun`
+/// stay unavailable, but using them now throws one sentence naming the `tools.*` capability that
+/// replaces them instead of a bare `X is not defined` ReferenceError.
+fn install_runtime_globals(ctx: &Ctx<'_>) -> Result<(), CodeModeError> {
+    ctx.eval::<(), _>(
+        r#"(() => {
+            delete globalThis.console;
+            const logs = [];
+            const format = (value) => {
+                if (typeof value === "string") return value;
+                if (value instanceof Error) return value.stack || String(value);
+                try {
+                    const text = JSON.stringify(value);
+                    return text === undefined ? String(value) : text;
+                } catch (_) {
+                    return String(value);
+                }
+            };
+            const shim = {};
+            for (const level of ["log", "info", "warn", "error", "debug"]) {
+                shim[level] = (...args) => {
+                    const line = args.map(format).join(" ");
+                    logs.push(level === "log" ? line : `[${level}] ${line}`);
+                };
+            }
+            Object.freeze(shim);
+            Object.defineProperty(globalThis, "console", {
+                value: shim, writable: false, configurable: false,
+            });
+            Object.defineProperty(globalThis, "__workbee_console_logs__", {
+                value: logs, writable: false, configurable: false,
+            });
+
+            const blocked = {
+                require: "`require` is not available in this sandbox; use the built-in tools.* functions (for example tools.readFile or tools.runPreset) or mcp.* tools instead.",
+                process: "`process` is not available in this sandbox; use tools.runPreset to run an allowlisted project command and tools.* for files and search.",
+                fs: "`fs` is not available in this sandbox; use tools.readFile, tools.readFiles, tools.writeFile, tools.editFile or tools.applyPatch instead.",
+                Deno: "`Deno` is not available in this sandbox; use tools.runPreset to run an allowlisted project command.",
+                Bun: "`Bun` is not available in this sandbox; use tools.runPreset to run an allowlisted project command.",
+            };
+            for (const [name, message] of Object.entries(blocked)) {
+                delete globalThis[name];
+                Object.defineProperty(globalThis, name, {
+                    get() { throw new Error(message); },
+                    set() { throw new Error(message); },
+                    enumerable: false,
+                    configurable: false,
+                });
+            }
+        })();"#,
+    )
+    .map_err(|err| CodeModeError::RuntimeInit(format!("install sandbox globals failed: {err}")))?;
     Ok(())
+}
+
+/// Collects the lines `console.*` recorded during this run.
+fn console_logs(ctx: &Ctx<'_>) -> Vec<String> {
+    let Ok(logs) = ctx
+        .globals()
+        .get::<_, rquickjs::Array>("__workbee_console_logs__")
+    else {
+        return Vec::new();
+    };
+    logs.iter::<String>().flatten().collect()
+}
+
+/// Combines the script's return value with the `console` output of the run.
+///
+/// With no console output the text is exactly the return value's rendering, unchanged. Logs alone
+/// (the script returned `undefined`) become the answer, and a real return value keeps the logs
+/// after a `[console logs]` marker.
+fn compose_console_output(rendered: String, was_undefined: bool, logs: Vec<String>) -> String {
+    if logs.is_empty() {
+        return rendered;
+    }
+    let block = logs.join("\n");
+    if was_undefined {
+        block
+    } else {
+        format!("{rendered}\n[console logs]\n{block}")
+    }
 }
 
 fn inject_tools_object<'js>(
