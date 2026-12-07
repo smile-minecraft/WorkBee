@@ -189,6 +189,7 @@ pub(crate) struct SessionRecord {
     pub(crate) base_commit: Option<String>,
     pub(crate) completed_commit: Option<String>,
     pub(crate) pr_url: Option<String>,
+    pub(crate) dependency_notes: Vec<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) ended_at: Option<DateTime<Utc>>,
@@ -230,6 +231,7 @@ impl SessionRecord {
             base_commit: None,
             completed_commit: None,
             pr_url: None,
+            dependency_notes: Vec::new(),
             created_at: Utc::now(),
             started_at: None,
             ended_at: None,
@@ -292,6 +294,7 @@ impl SessionRecord {
             base_commit: self.base_commit.clone(),
             completed_commit: self.completed_commit.clone(),
             pr_url: self.pr_url.clone(),
+            dependency_notes: self.dependency_notes.clone(),
             tags: self.tags.clone(),
             summary: self.summary.clone(),
             caller: self.caller.clone(),
@@ -301,6 +304,17 @@ impl SessionRecord {
             telemetry_summary: self.is_finished().then(|| self.telemetry_summary()),
             cancel_requested: self.cancel_requested,
         }
+    }
+
+    /// Records hand-off notes from the worktree's pre-warm sidecar.
+    ///
+    /// Must run while the worktree still exists: finalization removes it right after.
+    pub(crate) fn capture_dependency_notes(&mut self) {
+        self.dependency_notes = self
+            .worktree_path
+            .as_deref()
+            .map(crate::worktree::delivery::dependency_notes)
+            .unwrap_or_default();
     }
 
     pub(crate) fn finish(&mut self, outcome: SessionOutcome) {

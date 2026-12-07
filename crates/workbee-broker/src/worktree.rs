@@ -397,6 +397,100 @@ pub fn dep_prewarm_marker(worktree_path: &Path) -> PathBuf {
     worktree_path.with_file_name(name)
 }
 
+/// Pre-warm state read back from `<sessionId>.dep-prewarm.json` at hand-off time.
+///
+/// The sidecar is written when the worktree is created ([`WorktreeManager::record_prewarm`]) and
+/// is the only record of what was pre-warmed and which lockfiles existed, so it is read before
+/// the worktree is removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepPrewarmMarker {
+    /// Per-tree pre-warm outcomes recorded at creation.
+    pub report: DepPrewarmReport,
+    /// Lockfile state recorded at creation.
+    pub snapshot: DepLockfileSnapshot,
+}
+
+impl DepPrewarmMarker {
+    /// Reads the sidecar recorded for the worktree at `worktree_path`.
+    ///
+    /// Returns `None` when no sidecar exists or it cannot be parsed; unknown or missing fields
+    /// are tolerated so a sidecar written by an older build still yields its trees.
+    pub fn read(worktree_path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dep_prewarm_marker(worktree_path)).ok()?;
+        let payload: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+        let mut report = DepPrewarmReport::default();
+        for entry in payload
+            .get("trees")
+            .and_then(|trees| trees.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(rel_path) = entry.get("path").and_then(|path| path.as_str()) else {
+                continue;
+            };
+            let reason = entry
+                .get("reason")
+                .and_then(|reason| reason.as_str())
+                .map(str::to_string);
+            let outcome = match entry.get("outcome").and_then(|outcome| outcome.as_str()) {
+                Some("cloned") => DepPrewarmOutcome::Cloned,
+                Some("copied") => DepPrewarmOutcome::Copied,
+                Some("skipped") => DepPrewarmOutcome::Skipped {
+                    reason: reason.unwrap_or_default(),
+                },
+                Some("failed") => DepPrewarmOutcome::Failed {
+                    reason: reason.unwrap_or_default(),
+                },
+                _ => continue,
+            };
+            report.entries.push(DepPrewarmEntry {
+                rel_path: PathBuf::from(rel_path),
+                outcome,
+            });
+        }
+        report.entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut snapshot = DepLockfileSnapshot::default();
+        for entry in payload
+            .get("lockfiles")
+            .and_then(|lockfiles| lockfiles.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let (Some(rel_path), Some(len)) = (
+                entry.get("path").and_then(|path| path.as_str()),
+                entry.get("len").and_then(|len| len.as_u64()),
+            ) else {
+                continue;
+            };
+            let modified_nanos = entry
+                .get("modifiedNanos")
+                .and_then(|nanos| nanos.as_str())
+                .and_then(|nanos| nanos.parse::<i128>().ok())
+                .unwrap_or(0);
+            snapshot
+                .present
+                .insert(PathBuf::from(rel_path), (len, modified_nanos));
+        }
+
+        Some(Self { report, snapshot })
+    }
+
+    /// Hand-off notes for the session: trees that were not pre-warmed, then lockfiles that
+    /// changed since creation.
+    pub fn notes(&self, worktree_path: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(notice) = self.report.unavailable_notice() {
+            notes.push(notice);
+        }
+        if let Some(note) = self.snapshot.stale_notice(worktree_path) {
+            notes.push(note);
+        }
+        notes
+    }
+}
+
 /// Lockfiles whose content changed since worktree creation, for hand-off reporting.
 ///
 /// Compares each recorded lockfile against the worktree copy; lockfiles present only in the
@@ -410,17 +504,7 @@ pub fn lockfile_stale_notice(
     snapshot: &DepLockfileSnapshot,
     worktree_path: &Path,
 ) -> Option<String> {
-    let changed = changed_lockfiles(snapshot, worktree_path);
-    (!changed.is_empty()).then(|| {
-        format!(
-            "dependencies need reinstalling: lockfiles changed since the worktree was created ({})",
-            changed
-                .iter()
-                .map(|rel| rel.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })
+    snapshot.stale_notice(worktree_path)
 }
 
 /// A worktree created and owned by the broker.
@@ -616,10 +700,16 @@ impl WorktreeManager {
     /// session are detected against the installed state.
     pub fn record_prewarm(&self, path: &Path, report: &DepPrewarmReport) {
         let snapshot = DepLockfileSnapshot::capture(path);
-        let lockfiles: Vec<String> = snapshot
+        let lockfiles: Vec<serde_json::Value> = snapshot
             .present
-            .keys()
-            .map(|rel| rel.to_string_lossy().into_owned())
+            .iter()
+            .map(|(rel, (len, modified_nanos))| {
+                serde_json::json!({
+                    "path": rel.to_string_lossy(),
+                    "len": len,
+                    "modifiedNanos": modified_nanos.to_string(),
+                })
+            })
             .collect();
         let trees: Vec<serde_json::Value> = report
             .entries

@@ -155,13 +155,13 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, kept_ttl_mins: u64) -
     let worktree = status.worktree_path.as_deref()?;
     let changes = match delivery {
         Delivery::Discarded => {
-            return Some(
+            return Some(workbee_broker::worktree::delivery::render_delivery_notes(
                 "\n\nWorkBee editor result: the temporary worktree was removed when the turn ended, \
                  so its file changes were discarded. Launch WorkBee with `--keep-worktree` (or \
                  set `keep_worktree = true` under `[acp]` in config.toml) to keep editor changes \
-                 for review."
-                    .to_string(),
-            );
+                 for review.",
+                &status.dependency_notes,
+            ));
         }
         Delivery::Kept { changes } => changes,
     };
@@ -206,6 +206,8 @@ pub fn render(status: &SessionStatus, delivery: &Delivery, kept_ttl_mins: u64) -
             text.push_str(&format!("- changed files: unavailable ({reason})\n"));
         }
     }
+    text =
+        workbee_broker::worktree::delivery::render_delivery_notes(&text, &status.dependency_notes);
     if kept_ttl_mins == 0 {
         text.push_str(
             "Review, commit, or merge from that worktree; WorkBee keeps it until you remove it.",
@@ -283,6 +285,38 @@ mod tests {
         status.completed_commit = Some("def456".to_string());
         let text = render(&status, &delivery, 60).expect("editor turn reports");
         assert!(text.contains("- completed commit: def456"), "{text}");
+    }
+
+    #[test]
+    fn dependency_notes_are_appended_to_editor_deliveries() {
+        let mut status = status(PolicyProfile::Editor, Some("/wt"));
+        let delivery = Delivery::Kept {
+            changes: WorktreeChanges::Listed(Vec::new()),
+        };
+        let plain = render(&status, &delivery, 60).expect("report");
+        assert!(
+            !plain.contains("- dependencies:"),
+            "no notes, no dependency lines: {plain}"
+        );
+
+        status.dependency_notes = vec![
+            "dependencies need reinstalling: lockfiles changed since the worktree was created \
+             (package-lock.json)"
+                .to_string(),
+        ];
+        let text = render(&status, &delivery, 60).expect("report");
+        assert!(
+            text.contains("- dependencies: dependencies need reinstalling"),
+            "{text}"
+        );
+        assert!(text.contains("package-lock.json"), "{text}");
+        assert!(
+            text.find("need reinstalling") < text.find("Review, commit, or merge"),
+            "notes come before the closing sentence: {text}"
+        );
+
+        let discarded = render(&status, &Delivery::Discarded, 60).expect("report");
+        assert!(discarded.contains("need reinstalling"), "{discarded}");
     }
 
     #[test]

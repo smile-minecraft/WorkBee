@@ -625,6 +625,7 @@ pub(crate) mod fixtures {
             base_commit: None,
             completed_commit: None,
             pr_url: None,
+            dependency_notes: Vec::new(),
             tags: workbee_core::Tags::new(),
             summary: None,
             caller,

@@ -363,6 +363,7 @@ mod tests {
             base_commit: Some("a".repeat(40)),
             completed_commit: Some("b".repeat(40)),
             pr_url: None,
+            dependency_notes: Vec::new(),
             tags: workbee_core::Tags::new(),
             summary: Some("stopped at the step ceiling".to_string()),
             caller: None,
