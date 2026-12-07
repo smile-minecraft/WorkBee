@@ -1,0 +1,1801 @@
+//! Controlled Agent Loop session runner.
+//!
+//! The model only sees the fixed `search_tools` / `execute_code` meta-tools. Every tool call is
+//! validated by `workbee-core` policy, optionally served from the broker's RAM-only read cache,
+//! and executed through `workbee-codemode` plus the OS sandbox. Every terminal state writes a v1
+//! telemetry record and, when configured, a v1 transcript.
+//!
+//! Responsibilities are split by concern: [`compaction`] owns the three-layer context
+//! compaction and calibration, [`host_tools`] the Code Mode host callbacks, [`preset_runner`]
+//! preset execution, [`publish_pr`] branch publishing, and [`telemetry_sink`] the run record.
+
+mod compaction;
+mod host_tools;
+mod preset_runner;
+mod publish_pr;
+mod telemetry_sink;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use workbee_codemode::{
+    CodeModeEngine, CodeModeError, ExecuteCodeRequest, McpBridge, McpServerStdioConfig,
+    SearchToolsRequest,
+};
+use workbee_core::llm_config::auto_prompt_cache_key;
+use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
+use workbee_core::{
+    DynamicTaskPrompt, FrozenPrefix, MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard,
+    PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult, PrefixHashGuard, PresetAllowlist,
+    SessionSpillGuard, StepLimit, StopReason, TokenMetrics, TranscriptEntry, TranscriptRole,
+    WorkbeeConfig, error_fingerprint, estimate_tokens, generate_run_id, load_explicit_skills,
+    load_project_rules,
+};
+use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
+
+use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
+use crate::error::BrokerError;
+use crate::llm::{
+    ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
+    PromptCacheKeyMode, SourceApiKeyProvider, ToolCall, ToolChoice,
+};
+use crate::protocol::{
+    AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
+    SessionTelemetrySummary, TokenUsageUpdate, ToolCallFinished, ToolCallOutcome, ToolCallStarted,
+    truncate_preview,
+};
+use crate::scheduler::Scheduler;
+use crate::session::{SessionMeter, SessionRunner, SessionTask};
+use crate::worktree::{GitCheckoutState, head_sha, inspect_git_checkout};
+
+use compaction::{
+    CacheBreakpoint, CompactionCeilings, ContextCalibration, estimate_message_tokens,
+};
+use host_tools::BrokerHostTools;
+
+/// Configuration shared by every session created by one [`AgentLoopRunner`].
+#[derive(Debug, Clone)]
+pub struct AgentLoopConfig {
+    /// Fixed endpoint for every profile (tests pointing at a mock server). `None` resolves the
+    /// endpoint per profile from `workbee.llm`.
+    pub llm: Option<LlmClientConfig>,
+    /// WorkBee limits, rules, presets, and transcript mode.
+    pub workbee: WorkbeeConfig,
+    /// Resolved data directory layout used for telemetry, transcripts, spills, and temp files.
+    pub storage: workbee_core::StorageLayout,
+    /// Home directory used to expand `~/` skill directories.
+    pub home_dir: Option<PathBuf>,
+}
+
+impl AgentLoopConfig {
+    /// Builds a config from loaded WorkBee configuration and its resolved data directory.
+    pub fn new(workbee: WorkbeeConfig, storage: workbee_core::StorageLayout) -> Self {
+        Self {
+            llm: None,
+            workbee,
+            storage,
+            home_dir: env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+
+    /// Overrides the LLM client configuration (used by tests pointing at a local mock server).
+    pub fn with_llm(mut self, llm: LlmClientConfig) -> Self {
+        self.llm = Some(llm);
+        self
+    }
+
+    /// Endpoint a session of `profile` talks to, with the session's model override applied.
+    fn endpoint_for(
+        &self,
+        profile: workbee_core::PolicyProfile,
+        model: Option<&str>,
+    ) -> Option<LlmClientConfig> {
+        let mut endpoint = match &self.llm {
+            Some(fixed) => fixed.clone(),
+            None => LlmClientConfig::from_resolved(
+                &self
+                    .workbee
+                    .llm
+                    .resolve(profile, self.home_dir.as_deref())?,
+            ),
+        };
+        if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+            endpoint.model = model.to_string();
+        }
+        Some(endpoint)
+    }
+}
+
+/// Real [`SessionRunner`] implementing the v1 Agent Loop.
+#[derive(Debug)]
+pub struct AgentLoopRunner {
+    config: AgentLoopConfig,
+    scheduler: Arc<Scheduler>,
+    cache: Arc<ReadCache>,
+    events: broadcast::Sender<EventFrame>,
+    /// Explicit key provider (tests); `None` reads each endpoint's configured source.
+    keys: Option<Arc<dyn ApiKeyProvider>>,
+    /// One provider per key source, so `api_key_command` results are cached across sessions.
+    key_cache: std::sync::Mutex<
+        std::collections::HashMap<workbee_core::ApiKeySource, Arc<SourceApiKeyProvider>>,
+    >,
+    /// One HTTP connection pool shared by every session of this runner.
+    http: std::sync::OnceLock<reqwest::Client>,
+}
+
+impl AgentLoopRunner {
+    /// Creates a runner sharing the broker's scheduler, read cache, and event channel.
+    pub fn new(
+        config: AgentLoopConfig,
+        scheduler: Arc<Scheduler>,
+        cache: Arc<ReadCache>,
+        events: broadcast::Sender<EventFrame>,
+    ) -> Self {
+        Self {
+            config,
+            scheduler,
+            cache,
+            events,
+            keys: None,
+            key_cache: std::sync::Mutex::default(),
+            http: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Creates a runner with an explicit [`ApiKeyProvider`] (tests use this to avoid env mutation).
+    pub fn with_api_key_provider(
+        config: AgentLoopConfig,
+        scheduler: Arc<Scheduler>,
+        cache: Arc<ReadCache>,
+        events: broadcast::Sender<EventFrame>,
+        keys: Arc<dyn ApiKeyProvider>,
+    ) -> Self {
+        Self {
+            config,
+            scheduler,
+            cache,
+            events,
+            keys: Some(keys),
+            key_cache: std::sync::Mutex::default(),
+            http: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Returns the runner-wide HTTP client, building the pool on first use.
+    ///
+    /// Every session clones this handle instead of building its own pool, so keep-alive
+    /// connections (and their TLS state) survive between sessions.
+    fn http_client(&self, connect_timeout: Duration) -> Result<reqwest::Client, LlmError> {
+        if let Some(client) = self.http.get() {
+            return Ok(client.clone());
+        }
+        let client = crate::llm::pooled_http_client(connect_timeout)?;
+        // A concurrent session may win the race; either client is valid, but the stored one
+        // is what every later session reuses.
+        let _ = self.http.set(client);
+        self.http.get().cloned().ok_or_else(|| {
+            LlmError::Transport("shared HTTP client failed to initialise".to_string())
+        })
+    }
+
+    fn keys_for(&self, endpoint: &LlmClientConfig) -> Arc<dyn ApiKeyProvider> {
+        if let Some(keys) = &self.keys {
+            return Arc::clone(keys);
+        }
+        let mut cache = self
+            .key_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let provider = cache
+            .entry(endpoint.api_key.clone())
+            .or_insert_with(|| Arc::new(SourceApiKeyProvider::new(endpoint.api_key.clone())));
+        Arc::clone(provider) as Arc<dyn ApiKeyProvider>
+    }
+
+    async fn run_session(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Result<SessionCompletion, AgentError> {
+        let started_at = Utc::now();
+        let run_id = generate_run_id();
+        let cancel = task.cancel.child_token();
+        let timeout_secs = task.limits.timeout_secs.max(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        // Keep a slice of the wall clock for one final summary turn instead of cancelling the
+        // session mid-stream with nothing written down. A quarter of the budget is the cap: a flat
+        // 30s reserve would otherwise pre-empt a session that only has 30s in total.
+        let reserve_secs = self
+            .config
+            .workbee
+            .limits
+            .timeout_wrapup_reserve_secs
+            .min(timeout_secs / 4)
+            .min(timeout_secs.saturating_sub(1));
+
+        let temp_root = self.config.storage.data_dir().join("session-tmp");
+        std::fs::create_dir_all(&temp_root).map_err(|source| AgentError::Io {
+            path: temp_root.clone(),
+            source,
+        })?;
+        let temp_dir = temp_root.join(&task.session_id);
+        std::fs::create_dir_all(&temp_dir).map_err(|source| AgentError::Io {
+            path: temp_dir.clone(),
+            source,
+        })?;
+        let _temp_guard = DirectoryGuard(temp_dir.clone());
+
+        let io_cancel = cancel.child_token();
+        let signals = SessionSignals {
+            cancel: cancel.clone(),
+            io_cancel,
+            activity: Arc::new(ActivityTracker::new()),
+            stalled: Arc::new(AtomicBool::new(false)),
+            wrapup: Arc::new(WrapupSignal::default()),
+        };
+
+        let mut session = match self
+            .prepare(
+                &task,
+                Arc::clone(&meter),
+                temp_dir,
+                signals,
+                run_id.clone(),
+                deadline,
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let reason = decision_from_error(err);
+                self.write_failure_telemetry(
+                    &task,
+                    &started_at,
+                    reason.stop_reason,
+                    &reason.summary,
+                )?;
+                return Ok(SessionCompletion {
+                    outcome: SessionOutcome {
+                        stop_reason: reason.stop_reason,
+                        steps: meter.steps(),
+                        summary: Some(reason.summary),
+                        telemetry_summary: None,
+                        pr_url: None,
+                    },
+                });
+            }
+        };
+
+        for warning in std::mem::take(&mut session.mcp_warnings) {
+            session.emit(0, "mcp", &warning, None);
+        }
+
+        let wrapup_timer = (reserve_secs > 0).then(|| {
+            let wrapup = Arc::clone(&session.wrapup);
+            tokio::spawn(async move {
+                let at = deadline - Duration::from_secs(reserve_secs);
+                tokio::time::sleep_until(at).await;
+                wrapup.request();
+            })
+        });
+        let stall_watchdog = self.spawn_stall_watchdog(&session);
+        // Cloned out of the session: the select below also borrows it mutably for the loop.
+        let stalled = Arc::clone(&session.stalled);
+
+        let decision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => LoopDecision {
+                stop_reason: if stalled.load(Ordering::SeqCst) {
+                    StopReason::Stalled
+                } else {
+                    StopReason::Cancelled
+                },
+                summary: "session cancelled by broker".to_string(),
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.cancel();
+                LoopDecision {
+                    stop_reason: StopReason::Timeout,
+                    summary: format!("session exceeded {timeout_secs}s wall-clock budget"),
+                }
+            }
+            result = session.loop_until_stop() => match result {
+                Ok(decision) => decision,
+                Err(err) => decision_from_error(err),
+            },
+        };
+
+        if let Some(timer) = wrapup_timer {
+            timer.abort();
+        }
+        if let Some(watchdog) = stall_watchdog {
+            watchdog.abort();
+        }
+
+        session
+            .finish(
+                started_at,
+                decision.stop_reason,
+                decision.summary,
+                temp_root,
+            )
+            .await
+    }
+
+    /// Starts the stall watchdog for one prepared session, if `[limits].stall_timeout_secs` is on.
+    ///
+    /// The watchdog observes [`ActivityTracker`]; once a session has made no progress at all for
+    /// the configured stretch it raises the session's I/O cancellation and marks it stalled, so
+    /// the loop can wrap up and report [`StopReason::Stalled`] instead of hanging forever.
+    fn spawn_stall_watchdog(&self, session: &AgentSession) -> Option<tokio::task::JoinHandle<()>> {
+        let stall_secs = self.config.workbee.limits.stall_timeout_secs;
+        if stall_secs == 0 {
+            return None;
+        }
+        let stall = Duration::from_secs(stall_secs);
+        let interval = Duration::from_millis(250).min(stall);
+        let activity = Arc::clone(&session.activity);
+        let stalled = Arc::clone(&session.stalled);
+        let io_cancel = session.io_cancel.clone();
+        let cancel = session.cancel.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                let idle = activity.idle_for();
+                if idle >= stall {
+                    tracing::warn!(
+                        idle_secs = idle.as_secs(),
+                        stall_timeout_secs = stall_secs,
+                        "session made no progress; cancelling its I/O"
+                    );
+                    stalled.store(true, Ordering::SeqCst);
+                    io_cancel.cancel();
+                    return;
+                }
+            }
+        }))
+    }
+
+    async fn prepare(
+        &self,
+        task: &SessionTask,
+        meter: Arc<SessionMeter>,
+        temp_dir: PathBuf,
+        signals: SessionSignals,
+        run_id: String,
+        deadline: tokio::time::Instant,
+    ) -> Result<AgentSession, AgentError> {
+        let SessionSignals {
+            cancel,
+            io_cancel,
+            activity,
+            stalled,
+            wrapup,
+        } = signals;
+        let repo_root =
+            std::fs::canonicalize(&task.repo_root).map_err(|source| AgentError::Io {
+                path: task.repo_root.clone(),
+                source,
+            })?;
+        let workspace =
+            std::fs::canonicalize(&task.working_dir).map_err(|source| AgentError::Io {
+                path: task.working_dir.clone(),
+                source,
+            })?;
+
+        let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;
+        let skills = load_explicit_skills(
+            &task.limits.skills,
+            &self.config.workbee.rules,
+            &repo_root,
+            self.config.home_dir.as_deref(),
+        )?;
+        let repo_name = repo_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Block 3 carries only values that survive a commit; the checked-out commit travels in the
+        // dynamic tail, so a swarm keeps one frozen prefix (and one provider cache) across commits.
+        let repo_summary = frozen_repo_summary(&repo_name, env!("CARGO_PKG_VERSION"));
+        let head = head_sha(&repo_root)?;
+        let prefix = FrozenPrefix::assemble_with_append(
+            &rules,
+            &repo_summary,
+            self.config.workbee.rules.system_prompt_append.as_deref(),
+        );
+        let dynamic = DynamicTaskPrompt {
+            session_id: task.session_id.clone(),
+            work_id: task.work_id.clone(),
+            profile: task.limits.profile,
+            scope_paths: task.scope_paths.clone(),
+            allowed_presets: PresetAllowlist::for_profile(
+                task.limits.profile,
+                &self.config.workbee.presets,
+            )
+            .allowed_presets()
+            .iter()
+            .cloned()
+            .collect(),
+            worktree_path: task
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| task.working_dir.clone()),
+            skills,
+            extra_instructions: task.system_prompt_append.clone(),
+            head_sha: head,
+            objective: task.prompt.clone(),
+            acceptance: task.acceptance.clone(),
+        };
+
+        let policy = Arc::new(PolicyEngine::new(PolicyConfig {
+            profile: task.limits.profile,
+            worktree_root: workspace.clone(),
+            scope_paths: task.scope_paths.clone(),
+            session_temp_dir: Some(temp_dir.clone()),
+            allow_in_place: true,
+            allow_network: self.config.workbee.permissions.allow_network,
+            presets: self.config.workbee.presets.clone(),
+            mcp_allowlist: if task.limits.profile == PolicyProfile::Editor {
+                self.config.workbee.mcp.editor_allowlist()
+            } else {
+                std::collections::BTreeSet::new()
+            },
+            extra_read_roots: task.additional_directories.clone(),
+            extra_sensitive_patterns: self
+                .config
+                .workbee
+                .permissions
+                .extra_sensitive_patterns
+                .clone(),
+            allow_sensitive_patterns: self
+                .config
+                .workbee
+                .permissions
+                .allow_sensitive_patterns
+                .clone(),
+        })?);
+        let build_cache_dir = if task.limits.profile == PolicyProfile::Editor
+            && self.config.workbee.storage.share_build_caches
+            && !task.env.is_empty()
+        {
+            let dir = self
+                .config
+                .storage
+                .data_dir()
+                .join(crate::worktree::BUILD_CACHE_DIR_NAME);
+            std::fs::create_dir_all(&dir).map_err(|source| AgentError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            Some(dir)
+        } else {
+            None
+        };
+
+        let sandbox = Arc::new(
+            SandboxRunner::new(SandboxRunnerConfig {
+                profile: task.limits.profile,
+                workspace_root: workspace.clone(),
+                session_tmp_dir: (task.limits.profile != PolicyProfile::Scout).then_some(temp_dir),
+                build_cache_dir,
+                presets: self.config.workbee.presets.clone(),
+                require_network_isolation: false,
+                allow_network: self.config.workbee.permissions.allow_network,
+                linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
+                sensitive: policy.sensitive_policy().clone(),
+            })
+            .map_err(|err| AgentError::Sandbox(err.to_string()))?,
+        );
+
+        let published_pr = Arc::new(std::sync::Mutex::new(None));
+        let session_spills_dir = self.config.storage.spills_dir().join(&task.session_id);
+        // `tools.publishPr` is permitted for any `editor` session running inside a git repository
+        // (isolated worktree, reused linked worktree, or feature-branch checkout).
+        let can_publish_pr = task.limits.profile == PolicyProfile::Editor
+            && (task.worktree_path.is_some()
+                || matches!(
+                    inspect_git_checkout(&workspace)?,
+                    GitCheckoutState::GitRepo { .. }
+                ));
+        // One spill guard per session, shared with the host tools: `execute_code` output and every
+        // `runPreset` stream spill into the same directory, share one sequence, and are deleted
+        // together when the session ends.
+        let spill_guard = SessionSpillGuard::with_limits(
+            session_spills_dir.clone(),
+            self.config.workbee.code_mode.spill_threshold_bytes.max(1),
+            self.config.workbee.code_mode.spill_preview_lines.max(1),
+        );
+        // Inserts rejected by the shared RAM LRU (byte budget or per-file ceiling) are attributed
+        // to the session that attempted them, so telemetry can report
+        // `brokerReadCacheRejections` per run.
+        let cache_rejections = Arc::new(AtomicU64::new(0));
+        let host = Arc::new(BrokerHostTools {
+            workspace: workspace.clone(),
+            spills_dir: session_spills_dir,
+            policy: Arc::clone(&policy),
+            cache: Arc::clone(&self.cache),
+            cache_rejections: Arc::clone(&cache_rejections),
+            snapshot: snapshot_stamp(&repo_root)?,
+            scheduler: Arc::clone(&self.scheduler),
+            sandbox,
+            meter: Arc::clone(&meter),
+            // Tools observe the I/O token so the stall watchdog can abort a hung child process
+            // without ending the session; a client cancel still reaches it through the parent.
+            cancel: io_cancel.clone(),
+            env: task.env.clone(),
+            skill_dirs: self.config.workbee.rules.skill_dirs.clone(),
+            home_dir: self.config.home_dir.clone(),
+            preset_timeout: Duration::from_secs(
+                self.config.workbee.limits.preset_timeout_secs.max(1),
+            ),
+            session_deadline: deadline,
+            can_publish_pr,
+            branch_name: task.branch_name.clone(),
+            base_commit: task.base_commit.clone(),
+            published_pr: Arc::clone(&published_pr),
+            spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
+            spill_guard: spill_guard.clone(),
+            exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::new(
+                self.config.workbee.guardrails.noop_threshold,
+            ))),
+        });
+        let tools: Arc<[Value]> =
+            serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json)?.into();
+        let mut llm_config = self
+            .config
+            .endpoint_for(task.limits.profile, task.model.as_deref())
+            .ok_or_else(|| {
+                LlmError::InvalidConfig(format!(
+                    "no [llm] endpoint is configured for the {:?} profile",
+                    task.limits.profile
+                ))
+            })?;
+        // A derived key keeps every request for this prefix on the backend that already holds it;
+        // an explicitly configured key always wins, and `"off"` disables derivation.
+        if llm_config.prompt_cache_key.is_none()
+            && llm_config.prompt_cache_key_mode == PromptCacheKeyMode::Auto
+            && llm_config.protocol.supports_prompt_cache_key()
+        {
+            llm_config.prompt_cache_key =
+                Some(auto_prompt_cache_key(prefix.prefix_hash(), &repo_root));
+        }
+        let keys = self.keys_for(&llm_config);
+        let http = self.http_client(llm_config.connect_timeout)?;
+        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http)?;
+
+        // Started last so a session that cannot run never spawns server processes.
+        let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
+            &self.config.workbee.mcp,
+            task.limits.profile,
+            &workspace,
+            &cancel,
+            deadline,
+        )
+        .await;
+        let mcp_bridge = Arc::new(mcp_bridge);
+        let code_mode_cfg =
+            workbee_codemode::SandboxConfig::from_code_mode_config(&self.config.workbee.code_mode);
+        let engine = Arc::new(CodeModeEngine::with_config(
+            policy,
+            host,
+            Arc::clone(&mcp_bridge),
+            code_mode_cfg,
+        ));
+        let registry_fingerprint = registry_fingerprint(task.limits.profile, &engine);
+
+        let system_message = prefix.render_system_message();
+        let user_message = dynamic.render();
+        let messages = vec![
+            ChatMessage::System {
+                content: system_message.clone(),
+            },
+            ChatMessage::User {
+                content: user_message.clone(),
+            },
+        ];
+        // The guard fingerprints the serialized system turn plus the frozen tool schema handed to
+        // the transport, so drift in the request prefix is detected instead of self-comparing.
+        let prefix_guard =
+            PrefixHashGuard::from_wire_bytes(prefix_wire_bytes(&messages[0], &tools)?);
+        let transcript = vec![
+            transcript_entry(
+                &task.session_id,
+                &run_id,
+                task.work_id.as_deref(),
+                0,
+                TranscriptRole::System,
+                None,
+                system_message,
+            ),
+            transcript_entry(
+                &task.session_id,
+                &run_id,
+                task.work_id.as_deref(),
+                0,
+                TranscriptRole::User,
+                None,
+                user_message,
+            ),
+        ];
+
+        Ok(AgentSession {
+            task: task.clone(),
+            meter,
+            run_id,
+            prefix_guard,
+            llm,
+            tools,
+            engine,
+            mcp_bridge,
+            mcp_warnings,
+            registry_fingerprint,
+            cache: Arc::clone(&self.cache),
+            cache_rejections,
+            scheduler: Arc::clone(&self.scheduler),
+            storage: self.config.storage.clone(),
+            workspace,
+            repo_root,
+            messages,
+            transcript,
+            spill_guard,
+            events: self.events.clone(),
+            cancel,
+            io_cancel,
+            activity,
+            stalled,
+            wrapup,
+            tokens: LlmUsage::default(),
+            noop: NoOpGuard::new(self.config.workbee.guardrails.noop_threshold),
+            breaker: workbee_core::LoopBreaker::new(
+                self.config.workbee.guardrails.loop_breaker_threshold,
+            ),
+            policy_denies: 0,
+            consecutive_policy_denies: 0,
+            max_consecutive_policy_denies: self
+                .config
+                .workbee
+                .permissions
+                .max_consecutive_policy_denies
+                .max(1),
+            consecutive_preset_denies: 0,
+            max_consecutive_preset_denies: self
+                .config
+                .workbee
+                .guardrails
+                .max_consecutive_preset_denies
+                .max(1),
+            compaction_count: 0,
+            max_compactions: self.config.workbee.max_compactions(),
+            compaction: CompactionCeilings::new(
+                &self.config.workbee.compaction,
+                task.limits.max_context_tokens,
+            ),
+            calibration: None,
+            ineffective_compactions: 0,
+            context_exhausted: None,
+            cache_breakpoint: None,
+            free_search_tools_left: if self.config.workbee.permissions.search_tools_consumes_step {
+                0
+            } else {
+                self.config.workbee.permissions.free_search_tools_calls
+            },
+            summary_requested: None,
+            summary_tools_omitted: false,
+            wrapup_hinted: false,
+            published_pr,
+        })
+    }
+}
+
+impl SessionRunner for AgentLoopRunner {
+    async fn run(
+        &self,
+        task: SessionTask,
+        meter: Arc<SessionMeter>,
+    ) -> Result<SessionOutcome, BrokerError> {
+        match self.run_session(task, meter).await {
+            Ok(completion) => Ok(completion.outcome),
+            Err(err) => Ok(SessionOutcome {
+                stop_reason: decision_from_error(err).stop_reason,
+                steps: 0,
+                summary: Some("agent loop failed before execution".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AgentSession {
+    task: SessionTask,
+    meter: Arc<SessionMeter>,
+    run_id: String,
+    prefix_guard: PrefixHashGuard,
+    llm: LlmClient,
+    /// Frozen tool schema: parsed once per session and shared by every turn.
+    tools: Arc<[Value]>,
+    engine: Arc<CodeModeEngine>,
+    /// Downstream MCP connections owned by this session; shut down in `finish`, killed on drop.
+    mcp_bridge: Arc<McpBridge>,
+    /// Servers that could not be connected, reported as progress events once the loop starts.
+    mcp_warnings: Vec<String>,
+    /// Profile plus the MCP tools this session can call; scopes cached `search_tools` results.
+    registry_fingerprint: String,
+    cache: Arc<ReadCache>,
+    /// Read-cache inserts this session attempted but the byte budget or per-file ceiling
+    /// rejected.
+    cache_rejections: Arc<AtomicU64>,
+    scheduler: Arc<Scheduler>,
+    storage: workbee_core::StorageLayout,
+    workspace: PathBuf,
+    repo_root: PathBuf,
+    messages: Vec<ChatMessage>,
+    transcript: Vec<TranscriptEntry>,
+    spill_guard: SessionSpillGuard,
+    events: broadcast::Sender<EventFrame>,
+    /// Session-wide cancellation raised by the client, the broker, or the wall clock.
+    cancel: CancellationToken,
+    /// Cancellation of the I/O in flight; the stall watchdog raises this one alone so the
+    /// session can still be wrapped up before it is closed.
+    io_cancel: CancellationToken,
+    /// Last observed progress, shared with the stall watchdog.
+    activity: Arc<ActivityTracker>,
+    /// Raised by the stall watchdog when it cancelled [`Self::io_cancel`].
+    stalled: Arc<AtomicBool>,
+    /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
+    wrapup: Arc<WrapupSignal>,
+    tokens: LlmUsage,
+    noop: NoOpGuard,
+    breaker: workbee_core::LoopBreaker,
+    policy_denies: u32,
+    consecutive_policy_denies: u32,
+    max_consecutive_policy_denies: u32,
+    /// Preset denials since the last successful tool call.
+    consecutive_preset_denies: u32,
+    max_consecutive_preset_denies: u32,
+    compaction_count: u32,
+    max_compactions: u32,
+    /// Resolved three-layer compaction policy for this session.
+    compaction: CompactionCeilings,
+    /// Provider-anchored context measurement, refreshed after every successful turn.
+    calibration: Option<ContextCalibration>,
+    /// Consecutive compactions that reclaimed less than `min_reclaim_ratio`.
+    ineffective_compactions: u32,
+    /// Why the context can no longer fit, once the loop decided to wrap up.
+    context_exhausted: Option<String>,
+    /// Rebuilt cacheable prefix left behind by the last compaction.
+    cache_breakpoint: Option<CacheBreakpoint>,
+    /// `search_tools` calls that may still run without consuming a step.
+    free_search_tools_left: u32,
+    /// Why the current turn is a text-only summary turn, once the loop reached a ceiling.
+    summary_requested: Option<StopReason>,
+    /// `true` once the provider rejected `tool_choice: "none"` and the schema was dropped.
+    summary_tools_omitted: bool,
+    /// `true` once the proactive wrap-up hint was attached to a tool result.
+    wrapup_hinted: bool,
+    published_pr: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Monotonic last-progress clock shared between one session and its stall watchdog.
+#[derive(Debug)]
+struct ActivityTracker {
+    started: Instant,
+    last_millis: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_millis: AtomicU64::new(0),
+        }
+    }
+
+    /// Records progress (streamed chunk, tool call, child output, lifecycle event).
+    fn touch(&self) {
+        let millis = self.started.elapsed().as_millis() as u64;
+        self.last_millis.store(millis, Ordering::Relaxed);
+    }
+
+    /// Time since the last recorded progress.
+    fn idle_for(&self) -> Duration {
+        let last = self.last_millis.load(Ordering::Relaxed);
+        self.started
+            .elapsed()
+            .saturating_sub(Duration::from_millis(last))
+    }
+}
+
+/// One-shot latch raised by the wall-clock wrap-up timer.
+#[derive(Debug, Default)]
+struct WrapupSignal {
+    requested: AtomicBool,
+}
+
+impl WrapupSignal {
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` exactly once after [`Self::request`].
+    fn take(&self) -> bool {
+        self.requested.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Session-scoped cancellation and liveness signals.
+///
+/// Bundled so the agent loop, the host tools, the wall-clock timer and the stall watchdog can be
+/// wired together without threading five separate arguments through preparation.
+#[derive(Debug)]
+struct SessionSignals {
+    /// Session-wide cancellation raised by the client, the broker, or the wall clock.
+    cancel: CancellationToken,
+    /// Cancellation of the I/O in flight; the stall watchdog raises this one alone so the
+    /// session can still be wrapped up before it is closed.
+    io_cancel: CancellationToken,
+    /// Last observed progress, shared with the stall watchdog.
+    activity: Arc<ActivityTracker>,
+    /// Raised by the stall watchdog when it cancelled [`Self::io_cancel`].
+    stalled: Arc<AtomicBool>,
+    /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
+    wrapup: Arc<WrapupSignal>,
+}
+
+#[derive(Debug)]
+struct LoopDecision {
+    stop_reason: StopReason,
+    summary: String,
+}
+
+#[derive(Debug)]
+struct SessionCompletion {
+    outcome: SessionOutcome,
+}
+
+impl AgentSession {
+    async fn loop_until_stop(&mut self) -> Result<LoopDecision, AgentError> {
+        let mut steps = 0u32;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Ok(self.cancelled_decision("session cancelled"));
+            }
+
+            self.check_prefix();
+            self.compact_context().await?;
+            self.request_summary_turn_if_needed(steps);
+
+            let completion = match self.stream_turn(steps).await {
+                Ok(completion) => completion,
+                Err(err) => return self.decision_after_stream_error(err).await,
+            };
+            self.record_calibration(&completion);
+            self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+            self.tokens.cache_read = self
+                .tokens
+                .cache_read
+                .saturating_add(completion.usage.cache_read);
+            self.tokens.cache_write = self
+                .tokens
+                .cache_write
+                .saturating_add(completion.usage.cache_write);
+            self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+            self.record_assistant(&completion, steps);
+            // Reasoning streams and intermediate text are thought material, not the answer; the
+            // usage event carries the fresh context fill for the client's context meter.
+            self.emit_thought(steps, "reasoning", &completion.reasoning);
+            self.emit_usage(steps, &completion);
+
+            if completion.tool_calls.is_empty() {
+                let stop_reason = self.summary_requested.unwrap_or(StopReason::Completed);
+                return Ok(LoopDecision {
+                    stop_reason,
+                    summary: if completion.content.trim().is_empty() {
+                        "session completed without a final summary".to_string()
+                    } else {
+                        completion.content
+                    },
+                });
+            }
+
+            if let Some(reason) = self.summary_requested {
+                // The provider ignored `tool_choice: "none"` and asked for a tool anyway; the
+                // summary turn is over, and its text (if any) is what the session reports.
+                return Ok(LoopDecision {
+                    stop_reason: reason,
+                    summary: if completion.content.trim().is_empty() {
+                        "summary turn requested a tool call".to_string()
+                    } else {
+                        completion.content
+                    },
+                });
+            }
+
+            let calls = completion.tool_calls.clone();
+            let response_text = completion.content.clone();
+            // Assistant text accompanying tool calls is narration for the next step, not the reply.
+            self.emit_thought(steps, "intermediate_text", &response_text);
+            self.messages.push(ChatMessage::Assistant {
+                content: (!response_text.is_empty()).then_some(response_text),
+                tool_calls: calls.clone(),
+            });
+
+            for call in calls {
+                let args: Value = serde_json::from_str(&call.function.arguments)
+                    .unwrap_or_else(|_| json!({ "raw": call.function.arguments }));
+                match self.noop.check_call(&call.function.name, &args) {
+                    NoOpDecision::Allow => {}
+                    // Consecutive duplicates are the only thing `check_call` reports; the
+                    // cross-turn exploration guard lives in the host tools.
+                    NoOpDecision::Hint { .. } => {}
+                    NoOpDecision::Blocked { hint, .. } => {
+                        self.push_tool_result(&call, &hint);
+                        self.emit(steps, "no_op", "duplicate call blocked", None);
+                        continue;
+                    }
+                }
+
+                let call_step = steps;
+                self.emit_tool_started(call_step, &call, &args);
+                self.activity.touch();
+                match self.execute_tool(&call, &args).await {
+                    Ok((output, consumes_step)) => {
+                        self.activity.touch();
+                        if consumes_step {
+                            steps = steps.saturating_add(1);
+                            self.meter.set_steps(steps);
+                        }
+                        self.breaker.record_success();
+                        self.consecutive_preset_denies = 0;
+                        self.consecutive_policy_denies = 0;
+                        self.push_tool_result(&call, &output);
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Completed,
+                            &output,
+                        );
+                    }
+                    Err(ToolError::Policy(message)) => {
+                        self.policy_denies = self.policy_denies.saturating_add(1);
+                        self.consecutive_policy_denies =
+                            self.consecutive_policy_denies.saturating_add(1);
+                        self.push_tool_result(
+                            &call,
+                            &format!(
+                                "policy denied ({}/{}): {message}. Adjust your target path or tool call to stay within allowed boundaries.",
+                                self.consecutive_policy_denies, self.max_consecutive_policy_denies
+                            ),
+                        );
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
+                        if self.consecutive_policy_denies >= self.max_consecutive_policy_denies {
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::PolicyDenied,
+                                summary: format!(
+                                    "{} policy denials in a row; last: {message}",
+                                    self.max_consecutive_policy_denies
+                                ),
+                            });
+                        }
+                        self.emit(steps, "policy_deny", "tool call denied by policy", None);
+                    }
+                    Err(ToolError::PresetNotAllowed(message)) => {
+                        self.policy_denies = self.policy_denies.saturating_add(1);
+                        self.consecutive_preset_denies =
+                            self.consecutive_preset_denies.saturating_add(1);
+                        self.push_tool_result(&call, &message);
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
+                        if self.consecutive_preset_denies >= self.max_consecutive_preset_denies {
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::PolicyDenied,
+                                summary: format!(
+                                    "{} presets outside the allowlist in a row; last: {message}",
+                                    self.max_consecutive_preset_denies
+                                ),
+                            });
+                        }
+                        self.emit(steps, "policy_deny", "preset outside the allowlist", None);
+                    }
+                    Err(ToolError::Cancelled) => {
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            "tool execution cancelled",
+                        );
+                        return Ok(self.cancelled_decision("tool execution cancelled"));
+                    }
+                    Err(ToolError::Preflight(message)) => {
+                        self.push_tool_result(&call, &message);
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
+                        continue;
+                    }
+                    Err(ToolError::Failed(message)) => {
+                        let fingerprint = error_fingerprint(&message);
+                        let decision = self.breaker.record_error(&message);
+                        self.push_tool_result(
+                            &call,
+                            &format!("tool failed ({fingerprint}): {message}"),
+                        );
+                        self.emit_tool_finished(
+                            call_step,
+                            &call,
+                            ToolCallOutcome::Failed,
+                            &message,
+                        );
+                        if let workbee_core::LoopBreakerDecision::Trip { .. } = decision {
+                            self.emit(steps, "loop_breaker", "identical error repeated", None);
+                            return Ok(LoopDecision {
+                                stop_reason: StopReason::LoopBreaker,
+                                summary: format!("repeated tool error: {message}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Requests the text-only summary turn once a ceiling is reached, and starts the turn.
+    ///
+    /// Checked before every `stream_chat` so a tool that consumed the last step still yields
+    /// `StopReason::MaxSteps` instead of being misreported as `Completed`. The wall-clock
+    /// wrap-up latch (`[limits].timeout_wrapup_reserve_secs`) uses the same turn with
+    /// `StopReason::Timeout`, so the last seconds of a session produce a report instead of a
+    /// cancelled stream.
+    fn request_summary_turn_if_needed(&mut self, steps: u32) {
+        if self.summary_requested.is_some() {
+            return;
+        }
+        let limit = self.step_limit();
+        let (reason, phase, prompt, note) = if limit.reached(steps) {
+            (
+                StopReason::MaxSteps,
+                "max_steps",
+                "Maximum tool steps reached. Do not call tools; output a concise summary of progress and remaining work.",
+                "max_steps reached; summary requested",
+            )
+        } else if self.wrapup.take() {
+            (
+                StopReason::Timeout,
+                "wrapup",
+                "The wall-clock budget is nearly exhausted. Do not call tools; output a concise summary of what was done, what is verified, and what remains.",
+                "wall-clock wrap-up; summary requested",
+            )
+        } else {
+            return;
+        };
+        self.summary_requested = Some(reason);
+        self.messages.push(ChatMessage::User {
+            content: prompt.to_string(),
+        });
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            steps,
+            TranscriptRole::User,
+            None,
+            note.to_string(),
+        ));
+        self.emit(
+            steps,
+            phase,
+            "tool schema kept; tool calls forbidden for the summary turn",
+            None,
+        );
+    }
+
+    /// Streams one turn, keeping the frozen tool schema on the summary turn.
+    ///
+    /// The summary turn first sends the session's real tool schema together with
+    /// `tool_choice: "none"`, which keeps the provider's prompt cache valid and every message
+    /// history shape intact. Only when the provider rejects that combination (a 4xx) does the
+    /// loop fall back to a request without any `tools` field.
+    async fn stream_turn(&mut self, steps: u32) -> Result<ChatCompletion, AgentError> {
+        let summary = self.summary_requested.is_some();
+        loop {
+            let omit_tools = summary && self.summary_tools_omitted;
+            // The schema is frozen per session, so borrow it instead of cloning it every turn.
+            let tools: &[Value] = if omit_tools { &[] } else { &self.tools };
+            let tool_choice = (summary && !omit_tools).then_some(ToolChoice::None);
+            let activity = Arc::clone(&self.activity);
+            let _permit = self.scheduler_io_permit().await?;
+            let result = self
+                .llm
+                .stream_chat_with(
+                    &self.messages,
+                    tools,
+                    tool_choice,
+                    &self.io_cancel,
+                    Some(&move || activity.touch()),
+                )
+                .await;
+            match result {
+                Ok(completion) => {
+                    self.activity.touch();
+                    return Ok(completion);
+                }
+                Err(LlmError::HttpStatus(status))
+                    if summary && !omit_tools && (400..500).contains(&status) =>
+                {
+                    // The endpoint rejects `tool_choice` (or a tool schema on a text request);
+                    // retry once as a plain text request instead of failing the session.
+                    self.summary_tools_omitted = true;
+                    self.emit(
+                        steps,
+                        "summary",
+                        &format!(
+                            "provider rejected the tool hint (HTTP {status}); retrying the summary without tools"
+                        ),
+                        None,
+                    );
+                }
+                Err(err) => return Err(AgentError::Llm(err)),
+            }
+        }
+    }
+
+    /// Step ceiling of this session (`0` in `EffectiveLimits` means unlimited).
+    fn step_limit(&self) -> StepLimit {
+        StepLimit::from_raw(self.task.limits.max_steps)
+    }
+
+    /// Number of trailing steps that earn a proactive wrap-up hint (`max(3, 15%)`).
+    fn wrapup_window(limit: StepLimit) -> Option<u32> {
+        match limit {
+            StepLimit::Unlimited => None,
+            StepLimit::Bounded(bound) => Some(bound.saturating_mul(15).div_euclid(100).max(3)),
+        }
+    }
+
+    /// Returns the one-shot wrap-up hint once the remaining step budget is nearly spent.
+    fn take_wrapup_hint(&mut self) -> Option<String> {
+        if self.wrapup_hinted || self.summary_requested.is_some() {
+            return None;
+        }
+        let limit = self.step_limit();
+        let window = Self::wrapup_window(limit)?;
+        let remaining = limit.remaining(self.meter.steps())?;
+        if remaining > window {
+            return None;
+        }
+        self.wrapup_hinted = true;
+        Some(format!(
+            "\n\n[workbee] {remaining} tool step(s) remain before the hard step ceiling. Start wrapping up: finish the current change, run only the verification you still need, then summarize progress and remaining work."
+        ))
+    }
+
+    /// Turns a cancelled stop into [`StopReason::Stalled`] when the watchdog raised it.
+    fn cancelled_decision(&self, summary: &str) -> LoopDecision {
+        if self.stalled.load(Ordering::SeqCst) {
+            let idle = self.activity.idle_for();
+            return LoopDecision {
+                stop_reason: StopReason::Stalled,
+                summary: format!(
+                    "session stalled: no progress for {}s ({summary})",
+                    idle.as_secs()
+                ),
+            };
+        }
+        LoopDecision {
+            stop_reason: StopReason::Cancelled,
+            summary: summary.to_string(),
+        }
+    }
+
+    /// Returns the stall decision when a stream failed because the watchdog fired.
+    async fn decision_after_stream_error(
+        &mut self,
+        err: AgentError,
+    ) -> Result<LoopDecision, AgentError> {
+        if !self.stalled.load(Ordering::SeqCst) {
+            // The report turn requested after context exhaustion is allowed to fail: the session
+            // still ends as `ContextExhausted` with the reason instead of a generic failure.
+            if let Some(reason) = self.context_exhausted.as_deref() {
+                return Ok(LoopDecision {
+                    stop_reason: StopReason::ContextExhausted,
+                    summary: format!(
+                        "context exhausted: {reason}; the final report request failed: {err}"
+                    ),
+                });
+            }
+            return Err(err);
+        }
+        Ok(self.stalled_decision().await)
+    }
+
+    /// Tries one short summary turn after a stall, then closes the session as `Stalled`.
+    async fn stalled_decision(&mut self) -> LoopDecision {
+        let idle_secs = self.activity.idle_for().as_secs();
+        let mut summary = format!(
+            "session stalled: no progress for {idle_secs}s; the stall watchdog cancelled the session"
+        );
+        self.messages.push(ChatMessage::User {
+            content: "The session stopped making progress and was interrupted. Output a short \
+                      summary of what was done, what is verified, and what remains."
+                .to_string(),
+        });
+        let token = self.cancel.child_token();
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(STALL_WRAPUP_TIMEOUT_SECS),
+            self.llm
+                .stream_chat_with(&self.messages, &[], None, &token, None),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(completion)) => {
+                self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+                self.tokens.cache_read = self
+                    .tokens
+                    .cache_read
+                    .saturating_add(completion.usage.cache_read);
+                self.tokens.cache_write = self
+                    .tokens
+                    .cache_write
+                    .saturating_add(completion.usage.cache_write);
+                self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+                if !completion.content.trim().is_empty() {
+                    self.record_assistant(&completion, self.meter.steps());
+                    summary = completion.content;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "stall wrap-up summary failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = STALL_WRAPUP_TIMEOUT_SECS,
+                    "stall wrap-up summary timed out"
+                );
+            }
+        }
+        LoopDecision {
+            stop_reason: StopReason::Stalled,
+            summary,
+        }
+    }
+
+    async fn scheduler_io_permit(&self) -> Result<crate::scheduler::IoPermit, AgentError> {
+        Ok(self.scheduler.acquire_io().await?)
+    }
+
+    fn check_prefix(&mut self) {
+        let Some(system) = self.messages.first() else {
+            return;
+        };
+        let Ok(sent) = prefix_wire_bytes(system, &self.tools) else {
+            return;
+        };
+        if let PrefixCheckResult::Drifted { .. } = self.prefix_guard.check_bytes(&sent) {
+            self.emit(0, "prefix_drift", "frozen prefix drift detected", None);
+        }
+    }
+
+    fn record_assistant(&mut self, completion: &ChatCompletion, step: u32) {
+        if completion.content.trim().is_empty() && completion.tool_calls.is_empty() {
+            return;
+        }
+        let tool_name = completion
+            .tool_calls
+            .first()
+            .map(|call| call.function.name.clone());
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            step,
+            TranscriptRole::Assistant,
+            tool_name,
+            completion.content.clone(),
+        ));
+    }
+
+    fn push_tool_result(&mut self, call: &ToolCall, output: &str) {
+        self.messages.push(ChatMessage::Tool {
+            tool_call_id: call.id.clone(),
+            content: output.to_string(),
+        });
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            self.meter.steps(),
+            TranscriptRole::Tool,
+            Some(call.function.name.clone()),
+            output.to_string(),
+        ));
+        // The wrap-up nudge travels as its own user message instead of being appended to the tool
+        // result: tool output is data the model parses (JSON, diffs, file contents), and appending
+        // prose to it corrupts structured results.
+        if let Some(hint) = self.take_wrapup_hint() {
+            self.messages.push(ChatMessage::User {
+                content: hint.clone(),
+            });
+            self.transcript.push(transcript_entry(
+                &self.task.session_id,
+                &self.run_id,
+                self.task.work_id.as_deref(),
+                self.meter.steps(),
+                TranscriptRole::User,
+                None,
+                hint,
+            ));
+            self.emit(
+                self.meter.steps(),
+                "wrapup",
+                "step budget nearly spent; wrap-up reminder sent",
+                None,
+            );
+        }
+    }
+
+    async fn execute_tool(
+        &mut self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<(String, bool), ToolError> {
+        match call.function.name.as_str() {
+            "search_tools" => {
+                let request: SearchToolsRequest =
+                    serde_json::from_value(args.clone()).map_err(|err| {
+                        ToolError::Preflight(format!("invalid search_tools args: {err}"))
+                    })?;
+                let scoped_args = json!({ "registry": self.registry_fingerprint, "args": args });
+                let cache_key = CacheKey::new(
+                    &self.workspace,
+                    self.host_snapshot()?,
+                    "search_tools",
+                    &scoped_args,
+                )
+                .map_err(|err| ToolError::Failed(err.to_string()))?;
+                let consumes_step = match self.free_search_tools_left.checked_sub(1) {
+                    Some(left) => {
+                        self.free_search_tools_left = left;
+                        false
+                    }
+                    None => true,
+                };
+                if let Some(entry) = self.cache.get_result(&cache_key) {
+                    self.meter.record_cache_hit();
+                    return Ok((
+                        String::from_utf8_lossy(&entry.payload).into_owned(),
+                        consumes_step,
+                    ));
+                }
+                self.meter.record_cache_miss();
+                let response = self.engine.search_tools(&request);
+                let payload = serde_json::to_vec(&response)
+                    .map_err(|err| ToolError::Failed(err.to_string()))?;
+                if !self
+                    .cache
+                    .insert_result(cache_key, CacheEntry::new(payload))
+                {
+                    self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok((
+                    serde_json::to_string(&response)
+                        .map_err(|err| ToolError::Failed(err.to_string()))?,
+                    consumes_step,
+                ))
+            }
+            "execute_code" => {
+                let request: ExecuteCodeRequest =
+                    serde_json::from_value(args.clone()).map_err(|err| {
+                        ToolError::Preflight(format!("invalid execute_code args: {err}"))
+                    })?;
+                match self
+                    .engine
+                    .execute_code(
+                        &request,
+                        Some(&mut self.spill_guard),
+                        self.io_cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        let output = match response.output {
+                            workbee_codemode::ExecuteCodeOutput::Inline(text) => text,
+                            workbee_codemode::ExecuteCodeOutput::Spilled(preview) => {
+                                let spill_id = preview.spill_id();
+                                format!(
+                                    "output spilled (id={spill_id}, {} bytes, {} preview lines; call tools.readSpill({{ id: \"{spill_id}\", startLine, endLine }}) to read more):\n{}",
+                                    preview.total_bytes, preview.preview_lines, preview.preview
+                                )
+                            }
+                        };
+                        Ok((output, true))
+                    }
+                    Err(err) => Err(tool_error_from_code_mode(err)),
+                }
+            }
+            other => Err(ToolError::Policy(format!(
+                "unknown meta-tool '{other}'; only search_tools and execute_code are exposed"
+            ))),
+        }
+    }
+
+    fn host_snapshot(&self) -> Result<SnapshotStamp, ToolError> {
+        snapshot_stamp(&self.repo_root).map_err(|err| ToolError::Failed(err.to_string()))
+    }
+
+    fn emit(&self, step: u32, phase: &str, message: &str, stop_reason: Option<StopReason>) {
+        self.send(Event::AgentProgress(Box::new(AgentProgress {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            phase: phase.to_string(),
+            message: message.to_string(),
+            stop_reason,
+        })));
+    }
+
+    /// Announces a meta-tool call before it runs, so a client can open a tool card immediately.
+    ///
+    /// Arguments travel as a bounded preview: `execute_code` payloads can be arbitrarily large and
+    /// the broker IPC frame ceiling is one MiB.
+    fn emit_tool_started(&self, step: u32, call: &ToolCall, args: &Value) {
+        let args = serde_json::to_string(args).unwrap_or_else(|_| call.function.arguments.clone());
+        let (arguments, truncated) = truncate_preview(&args, MAX_PREVIEW_CHARS);
+        self.send(Event::ToolCallStarted(Box::new(ToolCallStarted {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            arguments,
+            truncated,
+        })));
+    }
+
+    /// Announces that one meta-tool call settled, with a bounded preview of its result or failure.
+    fn emit_tool_finished(&self, step: u32, call: &ToolCall, status: ToolCallOutcome, text: &str) {
+        let (preview, truncated) = truncate_preview(text.trim(), MAX_PREVIEW_CHARS);
+        let (output, error) = match status {
+            ToolCallOutcome::Completed => (Some(preview), None),
+            ToolCallOutcome::Failed => (None, Some(preview)),
+        };
+        self.send(Event::ToolCallFinished(Box::new(ToolCallFinished {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            status,
+            output,
+            error,
+            truncated,
+        })));
+    }
+
+    /// Streams reasoning or intermediate model text as a thought event.
+    fn emit_thought(&self, step: u32, phase: &str, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let (text, truncated) = truncate_preview(text, MAX_PREVIEW_CHARS);
+        self.send(Event::AgentThought(Box::new(AgentThought {
+            session_id: self.task.session_id.clone(),
+            run_id: self.run_id.clone(),
+            step,
+            phase: phase.to_string(),
+            text,
+            truncated,
+        })));
+    }
+
+    /// Reports token usage and context fill after one LLM response.
+    fn emit_usage(&self, step: u32, completion: &ChatCompletion) {
+        let usage = completion.usage;
+        self.send(Event::UsageUpdate(Box::new(TokenUsageUpdate {
+            session_id: self.task.session_id.clone(),
+            step,
+            input_tokens: usage.input,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            output_tokens: usage.output,
+            total_tokens: usage.input.saturating_add(usage.output),
+            context_used_tokens: self.context_used_tokens(completion),
+            context_size_tokens: self.task.limits.max_context_tokens as u64,
+        })));
+    }
+
+    /// Tokens currently in context: the endpoint's own count when it reported one, else an estimate.
+    fn context_used_tokens(&self, completion: &ChatCompletion) -> u64 {
+        let reported = completion
+            .usage
+            .input
+            .saturating_add(completion.usage.output);
+        if reported > 0 {
+            return reported;
+        }
+        let estimated: usize = self
+            .messages
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>()
+            .saturating_add(estimate_tokens(&completion.content))
+            .saturating_add(
+                completion
+                    .tool_calls
+                    .iter()
+                    .map(|call| estimate_tokens(&call.function.arguments))
+                    .sum::<usize>(),
+            );
+        estimated as u64
+    }
+
+    fn send(&self, event: Event) {
+        // Any lifecycle event is progress as far as the stall watchdog is concerned.
+        self.activity.touch();
+        let _ = self.events.send(EventFrame::new(event));
+    }
+    async fn finish(
+        self,
+        started_at: DateTime<Utc>,
+        stop_reason: StopReason,
+        summary: String,
+        temp_root: PathBuf,
+    ) -> Result<SessionCompletion, AgentError> {
+        self.mcp_bridge.shutdown().await;
+        let record = telemetry_sink::record_run(&self, started_at, stop_reason)?;
+
+        self.emit(
+            self.meter.steps(),
+            "finished",
+            "session finalized",
+            Some(stop_reason),
+        );
+
+        let pr_url = self.published_pr.lock().ok().and_then(|g| g.clone());
+        let outcome = SessionOutcome {
+            stop_reason,
+            steps: self.meter.steps(),
+            summary: Some(summary),
+            telemetry_summary: Some(SessionTelemetrySummary {
+                steps: self.meter.steps(),
+                max_steps: self.task.limits.max_steps,
+                duration_ms: record.duration_ms,
+                exec_queue_wait_ms: self.meter.exec_queue_wait_ms(),
+                ram_throttle_ms: self.meter.ram_throttle_ms(),
+                broker_read_cache_hits: record.hits,
+                broker_read_cache_misses: record.misses,
+                tokens: TokenMetrics {
+                    input: self.tokens.input,
+                    cache_read: self.tokens.cache_read,
+                    cache_write: self.tokens.cache_write,
+                    output: self.tokens.output,
+                },
+            }),
+            pr_url,
+        };
+
+        let session_dir = temp_root.join(&self.task.session_id);
+        if session_dir.exists() {
+            std::fs::remove_dir_all(&session_dir).map_err(|source| AgentError::Io {
+                path: session_dir,
+                source,
+            })?;
+        }
+        Ok(SessionCompletion { outcome })
+    }
+}
+
+/// Errors raised inside the Agent Loop before it can return a canonical stop reason.
+#[derive(Debug, Error)]
+enum AgentError {
+    /// LLM stream failure.
+    #[error(transparent)]
+    Llm(#[from] LlmError),
+    /// Core configuration, policy, contract, or spill failure.
+    #[error(transparent)]
+    Core(#[from] workbee_core::CoreError),
+    /// Broker scheduler or snapshot failure.
+    #[error(transparent)]
+    Broker(#[from] BrokerError),
+    /// JSON serialization failure for prompt/tool payloads.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Sandbox initialization failure.
+    #[error("sandbox initialization failed: {0}")]
+    Sandbox(String),
+    /// Internal state was inconsistent.
+    #[error("{0}")]
+    Internal(String),
+    /// Filesystem error with a stable path.
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        /// Path involved in the failure.
+        path: PathBuf,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+}
+
+/// Budget for the single summary attempt after a stall: the endpoint already proved unresponsive,
+/// so it may not consume the rest of the session.
+const STALL_WRAPUP_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Debug)]
+enum ToolError {
+    /// A security boundary was crossed (path escape, write outside scope); ends the session.
+    Policy(String),
+    /// `tools.runPreset` named a preset outside the allowlist; the model may retry.
+    PresetNotAllowed(String),
+    Cancelled,
+    Preflight(String),
+    Failed(String),
+}
+
+fn tool_error_from_code_mode(err: CodeModeError) -> ToolError {
+    match err {
+        CodeModeError::Cancelled => ToolError::Cancelled,
+        CodeModeError::PolicyDenied { .. } => ToolError::Policy(err.to_string()),
+        CodeModeError::PresetNotAllowed { .. } => ToolError::PresetNotAllowed(err.to_string()),
+        CodeModeError::PreflightRejected(rejection) => ToolError::Preflight(rejection.message),
+        other => ToolError::Failed(other.to_string()),
+    }
+}
+
+fn decision_from_error(err: AgentError) -> LoopDecision {
+    let stop_reason = match &err {
+        AgentError::Llm(LlmError::Cancelled) => StopReason::Cancelled,
+        AgentError::Core(workbee_core::CoreError::PolicyDenied { .. })
+        | AgentError::Core(workbee_core::CoreError::SensitivePathBlocked { .. }) => {
+            StopReason::PolicyDenied
+        }
+        _ => StopReason::Failed,
+    };
+    LoopDecision {
+        stop_reason,
+        summary: err.to_string(),
+    }
+}
+
+fn transcript_entry(
+    session_id: &str,
+    run_id: &str,
+    work_id: Option<&str>,
+    step: u32,
+    role: TranscriptRole,
+    tool_name: Option<String>,
+    content: String,
+) -> TranscriptEntry {
+    TranscriptEntry {
+        schema_version: workbee_core::SCHEMA_VERSION,
+        ts: Utc::now(),
+        session_id: session_id.to_string(),
+        run_id: run_id.to_string(),
+        work_id: work_id.map(str::to_string),
+        step,
+        role,
+        tool_name,
+        content,
+    }
+}
+
+/// Connects every `[mcp.servers]` entry that serves `profile`.
+///
+/// A server that fails to start, initialize, or list its tools before its `connect_timeout_secs`
+/// (or the session deadline) is skipped and reported as a warning; the session runs without it.
+/// Each server runs in `workspace` with an environment rebuilt from scratch, so it never sees the
+/// broker's LLM credentials.
+async fn connect_mcp_servers(
+    config: &McpConfig,
+    profile: PolicyProfile,
+    workspace: &Path,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> (McpBridge, Vec<String>) {
+    let mut bridge = McpBridge::empty();
+    let mut warnings = Vec::new();
+    for (name, server) in config.servers_for(profile) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warnings.push(format!(
+                "MCP server '{name}' skipped: session deadline reached"
+            ));
+            continue;
+        }
+        let stdio = McpServerStdioConfig {
+            name: name.clone(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env: server.env.clone(),
+            tool_kinds: server
+                .tools
+                .iter()
+                .map(|(tool, kind)| (tool.clone(), (*kind).into()))
+                .collect(),
+            cwd: Some(workspace.to_path_buf()),
+            inherit_env: MCP_BASE_ENV
+                .iter()
+                .map(|key| (*key).to_string())
+                .chain(server.env_passthrough.iter().cloned())
+                .collect(),
+        };
+        let limit = (tokio::time::Instant::now()
+            + Duration::from_secs(server.connect_timeout_secs))
+        .min(deadline);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            outcome = tokio::time::timeout_at(limit, bridge.connect_stdio(stdio)) => outcome,
+        };
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warnings.push(format!("MCP server '{name}' skipped: {err}")),
+            Err(_) => warnings.push(format!(
+                "MCP server '{name}' skipped: not ready within {}s",
+                server.connect_timeout_secs
+            )),
+        }
+    }
+    (bridge, warnings)
+}
+
+/// Identifies the tool surface a session sees, so cached `search_tools` results never leak
+/// between sessions with a different profile or a different set of connected MCP tools.
+fn registry_fingerprint(profile: PolicyProfile, engine: &CodeModeEngine) -> String {
+    let mut fingerprint = profile.as_str().to_string();
+    for entry in engine.registry().allowed_mcp_tools() {
+        fingerprint.push('|');
+        fingerprint.push_str(&entry.qualified_name);
+        fingerprint.push('#');
+        fingerprint.push_str(&entry.ts_signature);
+    }
+    fingerprint
+}
+
+/// Removes a per-session temp directory when the run ends, even on cancellation.
+#[derive(Debug)]
+struct DirectoryGuard(PathBuf);
+
+impl Drop for DirectoryGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Shortens `text` to at most `max_chars` characters, marking a cut with `...`.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}

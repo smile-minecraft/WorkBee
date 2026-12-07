@@ -1,0 +1,662 @@
+//! `tools.publishPr`: request validation, committing and pushing the worktree
+//! branch, and opening (or reusing) the pull request.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use workbee_codemode::{CodeModeError, HostFuture, PublishPrRequest};
+use workbee_core::{PolicyEngine, PolicyProfile};
+
+use crate::worktree::head_sha;
+
+use super::host_tools::BrokerHostTools;
+
+pub(super) fn publish_pr<'a>(
+    host: &'a BrokerHostTools,
+    req: PublishPrRequest,
+) -> HostFuture<'a, Value> {
+    Box::pin(async move {
+        host.exploration_mutation();
+        if host.policy.profile() != PolicyProfile::Editor || !host.can_publish_pr {
+            return Err(CodeModeError::PolicyDenied {
+                tool: "tools.publishPr".to_string(),
+                reason: "publishPr requires an isolated editor worktree or a reused linked \
+                             worktree"
+                    .to_string(),
+            });
+        }
+        // An explicit `branchName` decides where the PR branch is pushed; without one the
+        // branch the session is bound to is used.
+        let branch = publish_branch(req.branch_name.as_deref(), host.branch_name.as_deref())?;
+
+        let commit_message = req.commit_message.trim().to_string();
+        let title = req.title.trim().to_string();
+        let body = req.body.unwrap_or_default().trim().to_string();
+        validate_publish_text("commitMessage", &commit_message)?;
+        validate_publish_text("title", &title)?;
+        validate_publish_text("body", &body)?;
+
+        let base_branch = match req.base_branch {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                validate_branch_arg("baseBranch", &trimmed)?;
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let draft = req.draft.unwrap_or(false);
+
+        let workspace = host.workspace.clone();
+        let policy = Arc::clone(&host.policy);
+        let base_commit = host.base_commit.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            publish_worktree_pr(
+                &workspace,
+                &policy,
+                &branch,
+                base_commit.as_deref(),
+                &commit_message,
+                &title,
+                &body,
+                base_branch.as_deref(),
+                draft,
+            )
+        })
+        .await
+        .map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("publish task failed: {err}"),
+        })??;
+
+        if let Some(url) = result.get("prUrl").and_then(Value::as_str)
+            && let Ok(mut slot) = host.published_pr.lock()
+        {
+            *slot = Some(url.to_string());
+        }
+        // Publishing pushes the branch and may move `HEAD`, so nothing this worktree cached
+        // is trusted afterwards.
+        host.cache.invalidate_workspace(&host.workspace);
+        Ok(result)
+    })
+}
+
+fn validate_publish_text(field: &str, text: &str) -> Result<(), CodeModeError> {
+    if text.contains('\0') {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("{field} contains invalid NUL byte"),
+        });
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("co-authored-by:") {
+        return Err(CodeModeError::PolicyDenied {
+            tool: "tools.publishPr".to_string(),
+            reason: format!("{field} must not include Co-Authored-By trailers"),
+        });
+    }
+    if contains_smilework_id(&lower) {
+        return Err(CodeModeError::PolicyDenied {
+            tool: "tools.publishPr".to_string(),
+            reason: format!("{field} must not contain internal work tracking IDs"),
+        });
+    }
+    Ok(())
+}
+
+fn contains_smilework_id(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let prefix = b"work-";
+    let mut i = 0;
+    while i + prefix.len() + 8 <= bytes.len() {
+        if &bytes[i..i + prefix.len()] == prefix {
+            let hex_slice = &bytes[i + prefix.len()..i + prefix.len() + 8];
+            if hex_slice.iter().all(|b| b.is_ascii_hexdigit())
+                && bytes.get(i + prefix.len() + 8) == Some(&b'-')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_forbidden_remote_path(rel_path: &str) -> bool {
+    Path::new(rel_path).components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".ultrawork") | Some(".project-doc")
+        )
+    })
+}
+
+fn parse_porcelain_z_paths(raw: &[u8]) -> Result<Vec<String>, CodeModeError> {
+    let mut paths = Vec::new();
+    let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: "unexpected git status --porcelain=v1 -z entry".to_string(),
+            });
+        }
+        let status_xy = &entry[..2];
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        paths.push(path);
+        // Rename (`R`) and copy (`C`) records carry the original path as the next NUL field.
+        if (status_xy.contains(&b'R') || status_xy.contains(&b'C'))
+            && let Some(orig) = iter.next()
+        {
+            paths.push(String::from_utf8_lossy(orig).into_owned());
+        }
+    }
+    Ok(paths)
+}
+
+/// Rejects branch names that could be parsed as CLI flags or escape the ref namespace.
+///
+/// The push target (`branch`) additionally may not be a protected branch; a `baseBranch` may
+/// legitimately be `main` or `master`, so only its shape is checked.
+fn validate_branch_arg(label: &str, branch: &str) -> Result<(), CodeModeError> {
+    let checked = if label == "branch" {
+        workbee_core::validate_branch_name(branch)
+    } else {
+        workbee_core::validate_branch_syntax(branch)
+    };
+    checked.map_err(|reason| CodeModeError::HostToolError {
+        tool: "tools.publishPr".to_string(),
+        message: format!("invalid {label} '{branch}': {reason}"),
+    })
+}
+
+/// Resolves the branch a `tools.publishPr` call pushes to.
+///
+/// An explicit `branchName` wins over the branch the session is bound to; either way the result
+/// must be a usable, non-protected branch name.
+fn publish_branch(explicit: Option<&str>, bound: Option<&str>) -> Result<String, CodeModeError> {
+    let branch = match explicit {
+        Some(raw) => raw.trim().to_string(),
+        None => bound
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| CodeModeError::PolicyDenied {
+                tool: "tools.publishPr".to_string(),
+                reason: "publishPr requires a feature branch name".to_string(),
+            })?
+            .to_string(),
+    };
+    validate_branch_arg("branch", &branch)?;
+    Ok(branch)
+}
+
+/// Lists the paths touched by commits between `base_commit` (or the whole history) and HEAD.
+fn committed_paths_since(
+    workspace: &Path,
+    base_commit: Option<&str>,
+) -> Result<Vec<String>, CodeModeError> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(workspace).env("GIT_OPTIONAL_LOCKS", "0");
+    match base_commit {
+        Some(base) => {
+            cmd.args(["diff", "--name-only", "-z", &format!("{base}..HEAD")]);
+        }
+        None => {
+            // Works for root commits on newly initialized/orphan repositories as well.
+            cmd.args([
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                "--root",
+                "HEAD",
+            ]);
+        }
+    }
+    let output = cmd.output().map_err(|err| CodeModeError::HostToolError {
+        tool: "tools.publishPr".to_string(),
+        message: format!("failed to list committed paths: {err}"),
+    })?;
+    if !output.status.success() {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!(
+                "git path listing failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect())
+}
+
+/// Applies the dirty-worktree path rules to commits that are already on the branch.
+fn ensure_committed_paths_allowed(
+    workspace: &Path,
+    policy: &PolicyEngine,
+    base_commit: Option<&str>,
+) -> Result<(), CodeModeError> {
+    for rel in committed_paths_since(workspace, base_commit)? {
+        if is_forbidden_remote_path(&rel) {
+            return Err(CodeModeError::PolicyDenied {
+                tool: "tools.publishPr".to_string(),
+                reason: format!("refusing to publish internal/local path '{rel}'"),
+            });
+        }
+        policy.check_write(Path::new(&rel))?;
+    }
+    Ok(())
+}
+
+fn commit_and_push_worktree(
+    workspace: &Path,
+    branch: &str,
+    commit_message: &str,
+    has_changes: bool,
+) -> Result<String, CodeModeError> {
+    if has_changes {
+        run_host_cmd(workspace, "git", &["add", "-A", "--", "."])?;
+        run_host_cmd(workspace, "git", &["commit", "-m", commit_message])?;
+    }
+    let commit_sha = head_sha(workspace)
+        .map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: err.to_string(),
+        })?
+        .ok_or_else(|| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: "could not resolve HEAD commit SHA after commit".to_string(),
+        })?;
+    // Qualify the destination so pushing to an explicit override branch works even when that
+    // branch does not exist locally or on `origin` yet.
+    let remote_ref = if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let refspec = format!("HEAD:{remote_ref}");
+    run_host_cmd(workspace, "git", &["push", "-u", "origin", &refspec])?;
+    Ok(commit_sha)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_worktree_pr(
+    workspace: &Path,
+    policy: &PolicyEngine,
+    branch: &str,
+    base_commit: Option<&str>,
+    commit_message: &str,
+    title: &str,
+    body: &str,
+    base_branch: Option<&str>,
+    draft: bool,
+) -> Result<Value, CodeModeError> {
+    validate_branch_arg("branch", branch)?;
+    if let Some(base) = base_branch {
+        validate_branch_arg("baseBranch", base)?;
+    }
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("failed to inspect git status: {err}"),
+        })?;
+    if !status_out.status.success() {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&status_out.stderr).trim()
+            ),
+        });
+    }
+
+    let changed_paths = parse_porcelain_z_paths(&status_out.stdout)?;
+    for rel in &changed_paths {
+        if is_forbidden_remote_path(rel) {
+            return Err(CodeModeError::PolicyDenied {
+                tool: "tools.publishPr".to_string(),
+                reason: format!("refusing to publish internal/local path '{rel}'"),
+            });
+        }
+        policy.check_write(Path::new(rel))?;
+    }
+
+    let has_changes = !changed_paths.is_empty();
+    if !has_changes {
+        let head = head_sha(workspace).map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: err.to_string(),
+        })?;
+        if head.is_none() || head.as_deref() == base_commit {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: "no worktree changes or new commits to publish".to_string(),
+            });
+        }
+        ensure_committed_paths_allowed(workspace, policy, base_commit)?;
+    }
+
+    let commit_sha = commit_and_push_worktree(workspace, branch, commit_message, has_changes)?;
+
+    if let Some(existing_url) = existing_pr_url(workspace, branch) {
+        return Ok(json!({
+            "commitSha": commit_sha,
+            "branchName": branch,
+            "baseBranch": base_branch,
+            "prUrl": existing_url,
+            "created": false,
+        }));
+    }
+
+    let mut gh_args: Vec<&str> = vec![
+        "pr", "create", "--head", branch, "--title", title, "--body", body,
+    ];
+    if let Some(base) = base_branch {
+        gh_args.push("--base");
+        gh_args.push(base);
+    }
+    if draft {
+        gh_args.push("--draft");
+    }
+    let pr_stdout = run_host_cmd(workspace, "gh", &gh_args)?;
+    let pr_url = pr_stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .ok_or_else(|| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("gh pr create did not output a PR URL: {pr_stdout}"),
+        })?
+        .to_string();
+
+    Ok(json!({
+        "commitSha": commit_sha,
+        "branchName": branch,
+        "baseBranch": base_branch,
+        "prUrl": pr_url,
+        "created": true,
+    }))
+}
+
+fn run_host_cmd(workspace: &Path, program: &str, args: &[&str]) -> Result<String, CodeModeError> {
+    let output = std::process::Command::new(program)
+        .current_dir(workspace)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("failed to run {program}: {err}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("{program} {} failed: {detail}", args.join(" ")),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn existing_pr_url(workspace: &Path, branch: &str) -> Option<String> {
+    let output = std::process::Command::new("gh")
+        .current_dir(workspace)
+        .args(["pr", "view", branch, "--json", "url,state"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let state = parsed.get("state").and_then(Value::as_str)?;
+    if !state.eq_ignore_ascii_case("OPEN") {
+        return None;
+    }
+    parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod publish_pr_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use workbee_core::{PolicyConfig, PresetsConfig};
+
+    #[test]
+    fn validate_publish_text_rejects_ai_trailers_and_work_ids() {
+        assert!(validate_publish_text("commitMessage", "feat: add jwt auth").is_ok());
+        assert!(
+            validate_publish_text(
+                "commitMessage",
+                "feat: add jwt auth\n\nCo-Authored-By: Assistant <ai@example.com>"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_publish_text(
+                "title",
+                "feat: work-9eaf3355-cd84-46d4-9457-03b4d56c197c fix"
+            )
+            .is_err()
+        );
+        assert!(is_forbidden_remote_path(".ultrawork/state.md"));
+        assert!(is_forbidden_remote_path(".project-doc/spec.md"));
+        assert!(!is_forbidden_remote_path("src/lib.rs"));
+    }
+
+    #[test]
+    fn parse_porcelain_z_handles_modified_untracked_and_renamed_paths() {
+        let raw = b" M src/lib.rs\0?? tests/new_test.rs\0R  src/new_name.rs\0src/old_name.rs\0";
+        let paths = parse_porcelain_z_paths(raw).expect("parse");
+        assert_eq!(
+            paths,
+            vec![
+                "src/lib.rs",
+                "tests/new_test.rs",
+                "src/new_name.rs",
+                "src/old_name.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn publish_worktree_pr_rejects_out_of_scope_and_internal_paths() {
+        let ws = tempdir().expect("ws");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(ws.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir");
+        std::fs::write(ws.path().join("src/a.rs"), "pub fn a() {}\n").expect("write");
+        std::fs::write(ws.path().join("README.md"), "# hi\n").expect("write");
+
+        let policy = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+        })
+        .expect("policy");
+
+        let err = publish_worktree_pr(
+            ws.path(),
+            &policy,
+            "feat/test",
+            None,
+            "feat: update",
+            "feat: update",
+            "",
+            None,
+            false,
+        )
+        .expect_err("README.md outside src/** must be rejected");
+        assert!(matches!(err, CodeModeError::Core(_)), "{err:?}");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn editor_policy(root: &Path, scope: &[&str]) -> PolicyEngine {
+        PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: root.to_path_buf(),
+            scope_paths: scope.iter().map(|s| s.to_string()).collect(),
+            session_temp_dir: None,
+            allow_in_place: false,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+        })
+        .expect("policy")
+    }
+
+    #[test]
+    fn publish_worktree_pr_rejects_flag_like_branch_names() {
+        let ws = tempdir().expect("ws");
+        let policy = editor_policy(ws.path(), &["src/**"]);
+        for branch in [
+            "--upload-pack=evil",
+            "feat/../main",
+            "feat branch",
+            "feat\0branch",
+        ] {
+            let err = publish_worktree_pr(
+                ws.path(),
+                &policy,
+                branch,
+                None,
+                "feat: update",
+                "feat: update",
+                "",
+                None,
+                false,
+            )
+            .expect_err("branch must be rejected");
+            assert!(
+                matches!(err, CodeModeError::HostToolError { .. }),
+                "{branch}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_branch_prefers_the_explicit_name_and_rejects_protected_targets() {
+        assert_eq!(
+            publish_branch(Some("feat/override"), Some("feat/bound")).expect("explicit"),
+            "feat/override"
+        );
+        assert_eq!(
+            publish_branch(None, Some("feat/bound")).expect("bound"),
+            "feat/bound"
+        );
+        assert_eq!(
+            publish_branch(Some("  feat/trimmed  "), None).expect("trimmed"),
+            "feat/trimmed"
+        );
+
+        for protected in ["main", "master", "HEAD", "head", "refs/heads/main"] {
+            let err = publish_branch(Some(protected), Some("feat/bound"))
+                .expect_err("a protected push target must be rejected");
+            assert!(err.to_string().contains("protected"), "{protected}: {err}");
+        }
+
+        let err = publish_branch(None, None).expect_err("no branch at all");
+        assert!(
+            err.to_string().contains("requires a feature branch"),
+            "{err}"
+        );
+
+        // A `baseBranch` may legitimately be the protected branch a PR targets.
+        assert!(validate_branch_arg("baseBranch", "main").is_ok());
+        assert!(validate_branch_arg("baseBranch", "master").is_ok());
+        assert!(validate_branch_arg("branch", "main").is_err());
+        assert!(validate_branch_arg("branch", "feat/ok").is_ok());
+    }
+
+    #[test]
+    fn commit_and_push_worktree_publishes_to_a_local_bare_remote() {
+        let root = tempdir().expect("root");
+        let remote = root.path().join("remote.git");
+        let ws = root.path().join("work");
+        std::fs::create_dir_all(&remote).expect("mkdir remote");
+        std::fs::create_dir_all(&ws).expect("mkdir work");
+        git(&remote, &["init", "--bare", "-q"]);
+        git(&ws, &["init", "-q"]);
+        git(&ws, &["config", "user.email", "dev@example.com"]);
+        git(&ws, &["config", "user.name", "Dev"]);
+        git(
+            &ws,
+            &["remote", "add", "origin", remote.to_str().expect("utf8")],
+        );
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("src/lib.rs"), "pub fn a() {}\n").expect("write");
+
+        let sha =
+            commit_and_push_worktree(&ws, "feat/test", "feat: update", true).expect("publish");
+
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/feat/test"]), sha);
+        assert_eq!(
+            git(&remote, &["log", "-1", "--pretty=%s", "feat/test"]),
+            "feat: update"
+        );
+    }
+
+    #[test]
+    fn ensure_committed_paths_allowed_rejects_internal_paths_already_committed() {
+        let ws = tempdir().expect("ws");
+        git(ws.path(), &["init", "-q"]);
+        git(ws.path(), &["config", "user.email", "dev@example.com"]);
+        git(ws.path(), &["config", "user.name", "Dev"]);
+        std::fs::create_dir_all(ws.path().join(".project-doc")).expect("mkdir");
+        std::fs::write(ws.path().join(".project-doc/spec.md"), "# spec\n").expect("write");
+        git(ws.path(), &["add", "-A"]);
+        git(ws.path(), &["commit", "-qm", "docs"]);
+
+        let policy = editor_policy(ws.path(), &["**"]);
+        let err = ensure_committed_paths_allowed(ws.path(), &policy, None)
+            .expect_err("internal path must be rejected");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
+}
