@@ -32,8 +32,9 @@ use crate::config_options::{parse_config_change, session_config_options};
 use crate::delivery::{self, Delivery};
 use crate::error::{AcpError, auth_required_message, supported_protocol_versions};
 use crate::mapping::{
-    idle_stop_reason, message_update, progress_update, telemetry_meta, thought_event_update,
-    thought_update, tool_call_finished_update, tool_call_update, turn_stop_reason, usage_update,
+    idle_stop_reason, message_update, progress_update, sandbox_action_update, telemetry_meta,
+    thought_event_update, thought_update, tool_call_finished_update, tool_call_update,
+    turn_stop_reason, usage_update,
 };
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
 use crate::state::{ConnectionState, SessionRequest};
@@ -594,6 +595,7 @@ async fn stream_turn(
     events
         .subscribe_events(SubscribeEventsParams {
             session_ids: vec![broker_session.to_string()],
+            include_sandbox_actions: true,
         })
         .await?;
 
@@ -675,6 +677,11 @@ async fn stream_turn(
                                 session_id,
                                 tool_call_finished_update(&finished),
                             )?;
+                        }
+                    }
+                    Event::SandboxAction(action) => {
+                        if action.session_id == broker_session {
+                            send_update(connection, session_id, sandbox_action_update(&action))?;
                         }
                     }
                     Event::UsageUpdate(usage) => {

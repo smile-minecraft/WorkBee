@@ -254,6 +254,16 @@ Orchestrators such as T3 Code may create the Git worktree themselves (`isolation
 
 `useWorktree: true` still forces a nested worktree, and any other `cwd` keeps the previous behaviour (an isolated worktree, or an error for `useWorktree: false`). In a reused worktree nothing is recorded as broker-managed: `worktreePath` is omitted, and `branchName` / `baseCommit` report the external branch and its `HEAD`. The external worktree is never deleted when the session finishes or is cancelled, so `_meta.workbee.branchName` (defaulting to the reused branch) is what `tools.publishPr` pushes.
 
+### Sandbox Action Cards (Side-Channel Events)
+
+A meta-tool card alone ("Run WorkBee sandbox code") hides what a script actually did. The broker therefore also broadcasts one child event per host call with side effects inside `execute_code`, over the same IPC event stream as the other session events:
+
+- **Opt-in.** `subscribe_events` accepts `includeSandboxActions` (default `false`). Only subscribers that set it receive the new events; everyone else keeps the previous stream, and a client that meets an event type it does not know skips it instead of dropping the connection.
+- **Never model-visible.** The events are a side channel: they are not part of the script result, the model conversation, or the transcript. Model requests are byte-identical whether or not anyone listens.
+- **Actions.** `editFile`, `applyPatch` (one card per target file), `writeFile`, `deleteFile`, `moveFile`, `runPreset`, and `publishPr` each emit a started and a finished event carrying the action kind, absolute paths, changed line numbers, bounded diff text, a preset output preview, or the PR URL. Failed calls (policy denial, an unappliable patch) settle as failed cards with the error. Read-only calls open no card; their count rides the outer card's settled update as `_meta.workbee.readOnlyCalls`.
+- **ACP mapping.** Edits become `edit` cards with `locations` (`{ path, line }`, absolute) and a `Diff { path, oldText, newText }`; deletes are `delete`, moves `move` with both locations, preset runs `execute` with the text output preview, and `publishPr` `other` with the PR link. Every child card carries `_meta.workbee.parentToolCallId` pointing at the outer `execute_code` card.
+- **Limits and safety.** A diff over 64 KiB ships locations plus a truncation note instead of text, events approaching the 1 MiB IPC frame ceiling are downgraded to locations, sensitive paths never carry content, and a flood of actions in one script collapses into a single summary card.
+
 ### Publishing an Editor Branch (`tools.publishPr`)
 
 An `editor` worker can turn its worktree into a pull request in one call:

@@ -11,6 +11,7 @@ use workbee_core::{
     fixed_tool_schemas_json,
 };
 
+use crate::action_observer::SandboxActionObserver;
 use crate::error::CodeModeError;
 use crate::host::HostTools;
 use crate::mcp::McpBridge;
@@ -138,6 +139,21 @@ impl CodeModeEngine {
         spill_guard: Option<&mut SessionSpillGuard>,
         cancel_token: CancellationToken,
     ) -> Result<ExecuteCodeResponse, CodeModeError> {
+        self.execute_code_with_observer(req, spill_guard, cancel_token, None)
+            .await
+    }
+
+    /// Same as [`Self::execute_code`], with a side-channel observer for host actions.
+    ///
+    /// The observer only receives events over IPC; its presence never changes the script result,
+    /// the tool surface, or the model-facing payload.
+    pub async fn execute_code_with_observer(
+        &self,
+        req: &ExecuteCodeRequest,
+        spill_guard: Option<&mut SessionSpillGuard>,
+        cancel_token: CancellationToken,
+        observer: Option<Arc<dyn SandboxActionObserver>>,
+    ) -> Result<ExecuteCodeResponse, CodeModeError> {
         if let Err(rejection) =
             run_preflight(&req.code, &self.registry, self.config.max_script_bytes)
         {
@@ -157,6 +173,7 @@ impl CodeModeEngine {
                 mcp_bridge: Arc::clone(&self.mcp_bridge),
                 metrics: Arc::clone(&self.metrics),
                 external_cancel: cancel_token,
+                observer,
             },
             &self.sandbox_worker,
         )

@@ -21,11 +21,12 @@ use tokio::time::{Instant, timeout};
 use workbee_acp::protocol as acp;
 use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
-    AuthenticateRequest, CancelNotification, ClientCapabilities, ContentBlock, InitializeRequest,
-    McpServer, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate,
-    TextContent,
+    AuthenticateRequest, CancelNotification, ClientCapabilities, Content, ContentBlock,
+    InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, SessionConfigKind, SessionConfigOption,
+    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate, TextContent, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolKind,
 };
 use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
 use workbee_acp::{
@@ -33,8 +34,9 @@ use workbee_acp::{
 };
 
 use workbee_broker::protocol::{
-    AgentProgress, EffectiveLimits, Event, EventFrame, GetStatusParams, SessionOutcome,
-    SessionState, SessionStatus, WaitMode,
+    AgentProgress, BrokerSandboxAction, EffectiveLimits, Event, EventFrame, GetStatusParams,
+    SandboxActionEvent, SandboxActionKind, SandboxActionPhase, SessionOutcome, SessionState,
+    SessionStatus, ToolCallFinished, ToolCallOutcome, ToolCallStarted, WaitMode,
 };
 use workbee_broker::session::{SessionMeter, SessionRunner, SessionTask};
 use workbee_broker::{
@@ -59,6 +61,51 @@ const EDIT_FILES: &str = "edit files";
 
 /// Prompt whose session ends at the step ceiling with a report instead of a completed turn.
 const MAX_STEPS: &str = "max steps";
+
+/// Prompt that emits a scripted `execute_code` turn with sandbox-action child events.
+const SANDBOX_ACTIONS: &str = "sandbox actions";
+
+/// Builds the broker frame for one scripted sandbox action.
+fn sandbox_action_frame(
+    session_id: &str,
+    parent_call_id: &str,
+    action: SandboxActionEvent,
+) -> EventFrame {
+    EventFrame::new(Event::SandboxAction(Box::new(BrokerSandboxAction {
+        session_id: session_id.to_string(),
+        run_id: "run_test".to_string(),
+        parent_call_id: parent_call_id.to_string(),
+        workspace_root: PathBuf::from("/workspace"),
+        action,
+    })))
+}
+
+/// One scripted sandbox action event with only the fields the ACP mapping reads.
+fn scripted_action(
+    tool_name: &str,
+    kind: SandboxActionKind,
+    phase: SandboxActionPhase,
+    path: &str,
+) -> SandboxActionEvent {
+    SandboxActionEvent {
+        action_id: format!("sandbox-1-{}", path.replace('/', "-")),
+        step: 1,
+        tool_name: tool_name.to_string(),
+        kind,
+        phase,
+        success: true,
+        title: format!("{tool_name} {path}"),
+        paths: vec![PathBuf::from(path)],
+        lines: vec![1],
+        old_text: None,
+        new_text: None,
+        output_preview: None,
+        error: None,
+        url: None,
+        truncated: false,
+        summary: false,
+    }
+}
 
 /// Ceiling values deliberately far below the built-in defaults so clamping is observable.
 fn strict_config() -> WorkbeeConfig {
@@ -227,6 +274,64 @@ impl SessionRunner for ScriptedRunner {
         }
         // Long enough for the ACP layer to observe the running state, short enough for tests.
         tokio::time::sleep(Duration::from_millis(25)).await;
+        if task.prompt == SANDBOX_ACTIONS {
+            let session_id = task.session_id.clone();
+            let sender = self.events.lock().expect("events lock").clone();
+            if let Some(sender) = sender {
+                let send = |event: Event| {
+                    let _ = sender.send(EventFrame::new(event));
+                };
+                send(Event::ToolCallStarted(Box::new(ToolCallStarted {
+                    session_id: session_id.clone(),
+                    run_id: "run_test".to_string(),
+                    step: 1,
+                    call_id: "call_exec_1".to_string(),
+                    tool_name: "execute_code".to_string(),
+                    arguments: json!({ "code": "return 'scripted';" }).to_string(),
+                    truncated: false,
+                })));
+                for (path, old, new) in [
+                    ("/workspace/a.rs", "old a\n", "new a\n"),
+                    ("/workspace/b.rs", "old b\n", "new b\n"),
+                ] {
+                    for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
+                        let finished = phase == SandboxActionPhase::Finished;
+                        let mut action =
+                            scripted_action("editFile", SandboxActionKind::Edit, phase, path);
+                        if finished {
+                            action.old_text = Some(old.to_string());
+                            action.new_text = Some(new.to_string());
+                        }
+                        let _ =
+                            sender.send(sandbox_action_frame(&session_id, "call_exec_1", action));
+                    }
+                }
+                for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
+                    let mut action = scripted_action(
+                        "runPreset",
+                        SandboxActionKind::Execute,
+                        phase,
+                        "/workspace",
+                    );
+                    if phase == SandboxActionPhase::Finished {
+                        action.output_preview = Some("preset output".to_string());
+                    }
+                    let _ = sender.send(sandbox_action_frame(&session_id, "call_exec_1", action));
+                }
+                send(Event::ToolCallFinished(Box::new(ToolCallFinished {
+                    session_id: session_id.clone(),
+                    run_id: "run_test".to_string(),
+                    step: 1,
+                    call_id: "call_exec_1".to_string(),
+                    tool_name: "execute_code".to_string(),
+                    status: ToolCallOutcome::Completed,
+                    output: Some("scripted".to_string()),
+                    error: None,
+                    truncated: false,
+                    read_only_calls: Some(2),
+                })));
+            }
+        }
         self.emit_progress(&task.session_id, 1, "llm_request", "calling the model");
         self.emit_progress(&task.session_id, 2, "tool_result", "read 3 files");
         if task.cancel.is_cancelled() {
@@ -2314,6 +2419,129 @@ async fn a_broker_that_stops_mid_turn_names_the_reason_in_the_error_message() {
         error.message.contains("sess_"),
         "the message must name the interrupted broker session: {}",
         error.message
+    );
+
+    harness.stop().await;
+}
+
+/// One execute_code turn with two file edits and a preset run arrives as an outer execute card
+/// plus per-action child cards linked back to it by `_meta.workbee.parentToolCallId`.
+#[tokio::test]
+async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let agent = harness.agent();
+    let sink = Arc::new(UpdateSink::default());
+    let observes = Arc::clone(&sink);
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1().on_receive_notification(
+        async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
+            observes.push(notification.update);
+            Ok(())
+        },
+        acp::on_receive_notification!(),
+    );
+
+    let cwd = canonical_cwd;
+    timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            cx.send_request(text_prompt(&session.session_id, SANDBOX_ACTIONS))
+                .block_task()
+                .await
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let updates = sink.take();
+    let calls: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    let outer_id = ToolCallId::new("call_exec_1");
+    let outer = calls
+        .iter()
+        .find(|call| call.tool_call_id == outer_id)
+        .expect("the outer execute card");
+    assert_eq!(outer.kind, ToolKind::Execute);
+
+    let edits: Vec<_> = calls
+        .iter()
+        .filter(|call| call.kind == ToolKind::Edit && call.status == ToolCallStatus::Completed)
+        .collect();
+    assert_eq!(edits.len(), 2, "one settled edit card per file: {calls:?}");
+    for (card, path) in edits.iter().zip(["/workspace/a.rs", "/workspace/b.rs"]) {
+        assert_eq!(card.locations[0].path, PathBuf::from(path));
+        assert_eq!(card.locations[0].line, Some(1));
+        let [ToolCallContent::Diff(diff)] = card.content.as_slice() else {
+            panic!("expected one diff on {card:?}");
+        };
+        assert_eq!(diff.path, PathBuf::from(path));
+        assert!(diff.old_text.is_some() && !diff.new_text.is_empty());
+        let parent = card
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("workbee"))
+            .and_then(|workbee| workbee.get("parentToolCallId"));
+        assert_eq!(parent, Some(&json!("call_exec_1")), "{card:?}");
+    }
+
+    let preset = calls
+        .iter()
+        .find(|call| {
+            call.tool_call_id != outer_id
+                && call.kind == ToolKind::Execute
+                && call.status == ToolCallStatus::Completed
+        })
+        .expect("the preset card");
+    assert_eq!(preset.title, "runPreset /workspace");
+    assert_eq!(
+        preset.content,
+        vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
+            TextContent::new("preset output")
+        )))]
+    );
+
+    // The outer card settles with the read-only call count in its `_meta`.
+    let outer_finished = updates
+        .iter()
+        .find_map(|update| match update {
+            SessionUpdate::ToolCallUpdate(update) if update.tool_call_id == outer_id => {
+                Some(update)
+            }
+            _ => None,
+        })
+        .expect("the outer card must settle");
+    assert_eq!(
+        outer_finished.fields.status,
+        Some(ToolCallStatus::Completed)
+    );
+    assert_eq!(
+        outer_finished
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("workbee"))
+            .and_then(|workbee| workbee.get("readOnlyCalls")),
+        Some(&json!(2))
     );
 
     harness.stop().await;

@@ -13,6 +13,7 @@ mod compaction;
 mod host_tools;
 mod preset_runner;
 mod publish_pr;
+mod sandbox_actions;
 mod telemetry_sink;
 
 use std::env;
@@ -61,6 +62,7 @@ use compaction::{
     CacheBreakpoint, CompactionCeilings, ContextCalibration, estimate_message_tokens,
 };
 use host_tools::BrokerHostTools;
+use sandbox_actions::SandboxActionEmitter;
 
 /// Configuration shared by every session created by one [`AgentLoopRunner`].
 #[derive(Debug, Clone)]
@@ -684,6 +686,7 @@ impl AgentLoopRunner {
                 self.config.workbee.guardrails.loop_breaker_threshold,
             ),
             policy_denies: 0,
+            last_read_only_calls: 0,
             consecutive_policy_denies: 0,
             max_consecutive_policy_denies: self
                 .config
@@ -788,6 +791,8 @@ struct AgentSession {
     noop: NoOpGuard,
     breaker: workbee_core::LoopBreaker,
     policy_denies: u32,
+    /// Read-only sandbox calls observed during the current tool call, for outer-card `_meta`.
+    last_read_only_calls: u32,
     consecutive_policy_denies: u32,
     max_consecutive_policy_denies: u32,
     /// Preset denials since the last successful tool call.
@@ -1048,6 +1053,7 @@ impl AgentSession {
                 }
 
                 let call_step = steps;
+                self.last_read_only_calls = 0;
                 self.emit_tool_started(call_step, &call, &args);
                 self.activity.touch();
                 match self.execute_tool(&call, &args).await {
@@ -1550,15 +1556,24 @@ impl AgentSession {
                     serde_json::from_value(args.clone()).map_err(|err| {
                         ToolError::Preflight(format!("invalid execute_code args: {err}"))
                     })?;
-                match self
+                let observer = Arc::new(SandboxActionEmitter::new(
+                    self.events.clone(),
+                    self.task.session_id.clone(),
+                    self.run_id.clone(),
+                    call.id.clone(),
+                    self.repo_root.clone(),
+                ));
+                let exec_result = self
                     .engine
-                    .execute_code(
+                    .execute_code_with_observer(
                         &request,
                         Some(&mut self.spill_guard),
                         self.io_cancel.clone(),
+                        Some(observer.clone()),
                     )
-                    .await
-                {
+                    .await;
+                self.last_read_only_calls = observer.read_only_calls();
+                match exec_result {
                     Ok(response) => {
                         let output = match response.output {
                             workbee_codemode::ExecuteCodeOutput::Inline(text) => text,
@@ -1631,6 +1646,7 @@ impl AgentSession {
             output,
             error,
             truncated,
+            read_only_calls: (self.last_read_only_calls > 0).then_some(self.last_read_only_calls),
         })));
     }
 

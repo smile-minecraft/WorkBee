@@ -5,14 +5,15 @@
 //! meter instead of one undifferentiated wall of assistant text.
 
 use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, IdleStopReason, Meta, SessionUpdate,
+    Content, ContentBlock, ContentChunk, Diff, IdleStopReason, Meta, SessionUpdate,
     StopReason as AcpStopReason, TextContent, ToolCall as AcpToolCall, ToolCallContent, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use serde_json::{Map, Value, json};
 use workbee_broker::protocol::{
-    AgentProgress, AgentThought, SessionStatus as BrokerStatus, TokenUsageUpdate, ToolCallFinished,
-    ToolCallOutcome, ToolCallStarted,
+    AgentProgress, AgentThought, BrokerSandboxAction, SandboxActionKind, SandboxActionPhase,
+    SessionStatus as BrokerStatus, TokenUsageUpdate, ToolCallFinished, ToolCallOutcome,
+    ToolCallStarted,
 };
 use workbee_core::StopReason as BrokerStopReason;
 
@@ -251,10 +252,18 @@ pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
             .raw_output(json!({ "error": error, "truncated": finished.truncated }))
             .content(vec![tool_content(error)]);
     }
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::new(finished.call_id.clone()),
-        fields,
-    ))
+    let mut meta = Map::new();
+    if let Some(read_only_calls) = finished.read_only_calls {
+        let mut workbee = Map::new();
+        workbee.insert("readOnlyCalls".to_string(), json!(read_only_calls));
+        meta.insert("workbee".to_string(), Value::Object(workbee));
+    }
+    let update = ToolCallUpdate::new(ToolCallId::new(finished.call_id.clone()), fields);
+    if meta.is_empty() {
+        SessionUpdate::ToolCallUpdate(update)
+    } else {
+        SessionUpdate::ToolCallUpdate(update.meta(meta))
+    }
 }
 
 /// Maps one token-usage event onto an ACP `UsageUpdate` (context tokens used, window size).
@@ -284,6 +293,94 @@ pub fn usage_update(usage: &TokenUsageUpdate) -> SessionUpdate {
     SessionUpdate::UsageUpdate(
         UsageUpdate::new(usage.context_used_tokens, usage.context_size_tokens).meta(meta),
     )
+}
+
+/// Builds the `_meta.workbee` object that links a child card to its outer `execute_code` card.
+fn sandbox_parent_meta(parent_call_id: &str) -> Meta {
+    let mut workbee = Map::new();
+    workbee.insert(
+        "parentToolCallId".to_string(),
+        Value::String(parent_call_id.to_string()),
+    );
+    let mut meta = Map::new();
+    meta.insert("workbee".to_string(), Value::Object(workbee));
+    meta
+}
+
+fn sandbox_tool_kind(kind: SandboxActionKind) -> ToolKind {
+    match kind {
+        SandboxActionKind::Edit => ToolKind::Edit,
+        SandboxActionKind::Delete => ToolKind::Delete,
+        SandboxActionKind::Move => ToolKind::Move,
+        SandboxActionKind::Execute | SandboxActionKind::Summary => ToolKind::Execute,
+        SandboxActionKind::PublishPr => ToolKind::Other,
+    }
+}
+
+fn sandbox_locations(action: &BrokerSandboxAction) -> Vec<ToolCallLocation> {
+    let lines = &action.action.lines;
+    action
+        .action
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let line = lines.get(index).or_else(|| lines.first()).copied();
+            let mut location = ToolCallLocation::new(path.clone());
+            if let Some(line) = line {
+                location = location.line(line);
+            }
+            location
+        })
+        .collect()
+}
+
+fn sandbox_content(action: &BrokerSandboxAction) -> Vec<ToolCallContent> {
+    let detail = &action.action;
+    if detail.phase != SandboxActionPhase::Finished {
+        return Vec::new();
+    }
+    let mut content = Vec::new();
+    if detail.kind == SandboxActionKind::Edit
+        && let (Some(path), Some(new_text)) = (detail.paths.first(), detail.new_text.as_deref())
+    {
+        let mut diff = Diff::new(path.clone(), new_text);
+        if let Some(old_text) = detail.old_text.as_deref() {
+            diff = diff.old_text(old_text);
+        }
+        content.push(ToolCallContent::Diff(diff));
+    }
+    if let Some(text) = detail
+        .output_preview
+        .as_deref()
+        .or(detail.url.as_deref())
+        .or(detail.error.as_deref())
+    {
+        content.push(tool_content(text));
+    }
+    if detail.truncated && detail.new_text.is_none() && detail.output_preview.is_none() {
+        content.push(tool_content("content omitted for size or safety"));
+    }
+    content
+}
+
+/// Maps one broker sandbox action onto an ACP child tool card.
+pub fn sandbox_action_update(action: &BrokerSandboxAction) -> SessionUpdate {
+    let detail = &action.action;
+    let status = match detail.phase {
+        SandboxActionPhase::Started => ToolCallStatus::InProgress,
+        SandboxActionPhase::Finished if detail.success => ToolCallStatus::Completed,
+        SandboxActionPhase::Finished => ToolCallStatus::Failed,
+    };
+    let call_id = format!("{}:{}", action.parent_call_id, detail.action_id);
+    let call = AcpToolCall::new(ToolCallId::new(call_id), detail.title.clone())
+        .name(detail.tool_name.clone())
+        .kind(sandbox_tool_kind(detail.kind))
+        .status(status)
+        .locations(sandbox_locations(action))
+        .content(sandbox_content(action))
+        .meta(sandbox_parent_meta(&action.parent_call_id));
+    SessionUpdate::ToolCall(call)
 }
 
 /// Human-readable card title for one WorkBee meta-tool.
@@ -566,6 +663,7 @@ mod tests {
             output: output.map(str::to_string),
             error: error.map(str::to_string),
             truncated: false,
+            read_only_calls: None,
         }
     }
 
@@ -809,5 +907,157 @@ mod tests {
             answer,
             "3 files changed\neditor report: cargo test passed\n"
         );
+    }
+
+    use workbee_broker::protocol::SandboxActionEvent;
+
+    fn sandbox(
+        kind: SandboxActionKind,
+        phase: SandboxActionPhase,
+        success: bool,
+    ) -> BrokerSandboxAction {
+        BrokerSandboxAction {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            parent_call_id: "call_outer".to_string(),
+            workspace_root: PathBuf::from("/workspace"),
+            action: SandboxActionEvent {
+                action_id: "sandbox-2-0".to_string(),
+                step: 2,
+                tool_name: "editFile".to_string(),
+                kind,
+                phase,
+                success,
+                title: "Edit /workspace/src/lib.rs".to_string(),
+                paths: vec![PathBuf::from("/workspace/src/lib.rs")],
+                lines: vec![7],
+                old_text: Some("old line\n".to_string()),
+                new_text: Some("new line\n".to_string()),
+                output_preview: None,
+                error: None,
+                url: None,
+                truncated: false,
+                summary: false,
+            },
+        }
+    }
+
+    #[test]
+    fn sandbox_edit_cards_carry_absolute_locations_a_diff_and_the_parent_call() {
+        let started = sandbox_action_update(&sandbox(
+            SandboxActionKind::Edit,
+            SandboxActionPhase::Started,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &started else {
+            panic!("expected a tool_call, got {started:?}");
+        };
+        assert_eq!(call.kind, ToolKind::Edit);
+        assert_eq!(call.status, ToolCallStatus::InProgress);
+        assert_eq!(
+            call.locations,
+            vec![ToolCallLocation::new("/workspace/src/lib.rs").line(7)]
+        );
+        assert!(call.content.is_empty(), "no diff before the result");
+        let wire = serde_json::to_value(&started).expect("serialize");
+        assert_eq!(
+            wire["_meta"]["workbee"]["parentToolCallId"],
+            json!("call_outer")
+        );
+
+        let finished = sandbox_action_update(&sandbox(
+            SandboxActionKind::Edit,
+            SandboxActionPhase::Finished,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &finished else {
+            panic!("expected a tool_call, got {finished:?}");
+        };
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        let [ToolCallContent::Diff(diff)] = call.content.as_slice() else {
+            panic!("expected one diff, got {:?}", call.content);
+        };
+        assert_eq!(diff.path, PathBuf::from("/workspace/src/lib.rs"));
+        assert_eq!(diff.old_text.as_deref(), Some("old line\n"));
+        assert_eq!(diff.new_text, "new line\n");
+    }
+
+    #[test]
+    fn sandbox_move_delete_execute_and_publish_cards_use_their_acp_kinds() {
+        let mut moved = sandbox(SandboxActionKind::Move, SandboxActionPhase::Finished, true);
+        moved.action.paths = vec![
+            PathBuf::from("/workspace/src/old.rs"),
+            PathBuf::from("/workspace/src/new.rs"),
+        ];
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&moved) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Move);
+        assert_eq!(
+            call.locations,
+            vec![
+                ToolCallLocation::new("/workspace/src/old.rs").line(7),
+                ToolCallLocation::new("/workspace/src/new.rs").line(7),
+            ]
+        );
+
+        let deleted = sandbox_action_update(&sandbox(
+            SandboxActionKind::Delete,
+            SandboxActionPhase::Finished,
+            true,
+        ));
+        let SessionUpdate::ToolCall(call) = &deleted else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Delete);
+
+        let mut preset = sandbox(
+            SandboxActionKind::Execute,
+            SandboxActionPhase::Finished,
+            true,
+        );
+        preset.action.tool_name = "runPreset".to_string();
+        preset.action.title = "Run preset env FOO=1".to_string();
+        preset.action.output_preview = Some("build ok".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&preset) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.title, "Run preset env FOO=1");
+        assert_eq!(call.content, vec![tool_content("build ok")]);
+
+        let mut published = sandbox(
+            SandboxActionKind::PublishPr,
+            SandboxActionPhase::Finished,
+            true,
+        );
+        published.action.tool_name = "publishPr".to_string();
+        published.action.url = Some("https://example.invalid/pr/1".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&published) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Other);
+        assert_eq!(
+            call.content,
+            vec![tool_content("https://example.invalid/pr/1")]
+        );
+    }
+
+    #[test]
+    fn failed_sandbox_cards_report_the_error_and_the_read_only_count_rides_the_outer_card() {
+        let mut failed = sandbox(SandboxActionKind::Edit, SandboxActionPhase::Finished, false);
+        failed.action.new_text = None;
+        failed.action.error = Some("policy denied: .env".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&failed) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.status, ToolCallStatus::Failed);
+        assert_eq!(call.content, vec![tool_content("policy denied: .env")]);
+
+        let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+        finished.read_only_calls = Some(3);
+        let update = tool_call_finished_update(&finished);
+        let wire = serde_json::to_value(&update).expect("serialize");
+        assert_eq!(wire["_meta"]["workbee"]["readOnlyCalls"], json!(3));
     }
 }
