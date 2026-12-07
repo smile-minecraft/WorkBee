@@ -31,7 +31,7 @@ WorkBee `v0.1.6`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee
 | 셸 인스톨러 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew가 없는 깨끗한 Linux 또는 macOS 호스트; `$CARGO_HOME/bin`(또는 `~/.cargo/bin`)에 설치 |
 | 소스에서 빌드 | `cargo install --path crates/workbee-cli` | 체크아웃된 저장소에서 로컬 빌드 (Rust `>= 1.95` 필요) |
 
-> 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 각 릴리스에는 `workbee.rb`가 첨부되며, `smile-minecraft/homebrew-tap`(`Formula/workbee.rb`)은 릴리스 후 수동으로 유지 관리됩니다.
+> 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 각 릴리스에는 `workbee.rb`가 첨부되며, `smile-minecraft/homebrew-tap`(`Formula/workbee.rb`)은 릴리스 워크플로의 `publish-homebrew-formula` 작업이 자동으로 업데이트합니다.
 
 ### 첫 실행
 

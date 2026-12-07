@@ -31,7 +31,7 @@ WorkBee `v0.1.6` 已於 [GitHub Releases](https://github.com/smile-minecraft/Wor
 | Shell 安裝腳本 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | 未安裝 Homebrew 的乾淨 Linux 或 macOS 主機；會安裝至 `$CARGO_HOME/bin`（或 `~/.cargo/bin`） |
 | 從原始碼編譯 | `cargo install --path crates/workbee-cli` | 本機從原始碼建置（需要 Rust `>= 1.95`） |
 
-> 發布產物由 `.github/workflows/release.yml` 產生，該 workflow 是由 `cargo-dist`（`0.34.0`）依 `dist-workspace.toml` 自動生成，CI 會透過 `dist generate --mode=ci --check` 檢查設定是否同步。每次發版都會隨 release 附上 `workbee.rb`，而 `smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）則於發版後手動更新維護。
+> 發布產物由 `.github/workflows/release.yml` 產生，該 workflow 是由 `cargo-dist`（`0.34.0`）依 `dist-workspace.toml` 自動生成，CI 會透過 `dist generate --mode=ci --check` 檢查設定是否同步。每次發版都會隨 release 附上 `workbee.rb`，而 `smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）則由發版 workflow 的 `publish-homebrew-formula` job 自動更新。
 
 ### 首次執行
 

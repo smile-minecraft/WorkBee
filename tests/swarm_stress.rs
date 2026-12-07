@@ -1001,15 +1001,29 @@ fn the_release_builds_both_documented_installers_for_every_target() {
         );
     }
 
-    // Releases to a tap need a HOMEBREW_TAP_TOKEN secret and a publish step, neither of which
-    // exists. Declaring them produced configuration that promised a tap push no step performed.
-    assert!(
-        dist.get("tap").is_none(),
-        "`tap` must not be configured while nothing publishes to it"
+    // Each release pushes its formula to the tap. `tap` alone would promise a push no step
+    // performs, so the tap, the publish job and the generated workflow step must agree.
+    assert_eq!(
+        dist.get("tap").and_then(|v| v.as_str()),
+        Some("smile-minecraft/homebrew-tap"),
+        "the release must publish its formula to the smile-minecraft tap"
     );
+    let publish_jobs: Vec<&str> = dist
+        .get("publish-jobs")
+        .and_then(|v| v.as_array())
+        .expect("publish-jobs")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
     assert!(
-        dist.get("publish-jobs").is_none(),
-        "`publish-jobs` must not be configured while nothing performs the publish"
+        publish_jobs.contains(&"homebrew"),
+        "`publish-jobs` must include homebrew, got {publish_jobs:?}"
+    );
+    let workflow = read_workspace_toml(".github/workflows/release.yml");
+    assert!(
+        workflow.contains("publish-homebrew-formula:")
+            && workflow.contains("secrets.HOMEBREW_TAP_TOKEN"),
+        "release.yml must run the generated publish-homebrew-formula job with HOMEBREW_TAP_TOKEN"
     );
 }
 
