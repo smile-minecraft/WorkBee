@@ -477,6 +477,19 @@ fn text_chunks(updates: &[SessionUpdate]) -> Vec<String> {
         .collect()
 }
 
+fn thought_chunks(updates: &[SessionUpdate]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 fn subagent_updates(updates: &[SessionUpdate]) -> Vec<SubagentUpdate> {
     updates
         .iter()
@@ -632,30 +645,33 @@ async fn initialize_enables_subagent_updates_and_scout_meta_is_clamped() {
     assert_eq!(telemetry["mcpServers"], json!(1));
     assert!(telemetry.get("worktreePath").is_none());
 
-    // `session/update`: status lines plus the condensed final answer.
+    // `session/update`: status lines and step progress stream as thoughts, while the assistant
+    // message stream carries only the final summary.
     let updates = sink.take();
     let texts = text_chunks(&updates);
+    let thoughts = thought_chunks(&updates);
     assert!(
-        texts.iter().any(|text| text.contains(&observed.session_id)),
-        "expected a status update naming the broker session, got {texts:?}"
+        thoughts
+            .iter()
+            .any(|text| text.contains(&observed.session_id)),
+        "expected a status update naming the broker session in thoughts, got {thoughts:?}"
+    );
+    assert_eq!(
+        texts,
+        vec!["done: summarize the workspace\n".to_string()],
+        "expected only the broker summary in agent message chunks, got {texts:?}"
     );
     assert!(
-        texts
+        thoughts
             .iter()
-            .any(|text| text == "done: summarize the workspace"),
-        "expected the broker summary as an agent message chunk, got {texts:?}"
+            .any(|text| text == "[llm_request] step 1: calling the model\n"),
+        "expected the first agent-loop step as a thought chunk, got {thoughts:?}"
     );
     assert!(
-        texts
+        thoughts
             .iter()
-            .any(|text| text == "[llm_request] step 1: calling the model"),
-        "expected the first agent-loop step as a session/update, got {texts:?}"
-    );
-    assert!(
-        texts
-            .iter()
-            .any(|text| text == "[tool_result] step 2: read 3 files"),
-        "expected the second agent-loop step as a session/update, got {texts:?}"
+            .any(|text| text == "[tool_result] step 2: read 3 files\n"),
+        "expected the second agent-loop step as a thought chunk, got {thoughts:?}"
     );
 
     // `subagent_update` was announced because the client advertised the capability.
