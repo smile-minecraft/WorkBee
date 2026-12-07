@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+use workbee_codemode::host::{EditOperation, ReadFilesRequest, split_patch_sections};
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, DeleteFileRequest, EditFileRequest,
     ExecuteCodeRequest, HostFuture, HostTools, ListFilesRequest, McpBridge, McpServerStdioConfig,
@@ -2432,7 +2433,57 @@ impl BrokerHostTools {
         Ok(RgSearchOutcome::Hits(hits))
     }
 
+    /// Returns the resident whole-file text of `path`, reading it once on a cache miss.
+    ///
+    /// The whole file is cached once and sliced in memory, so a second line range of the same file
+    /// never re-reads it. The stamp decides whether the resident text is still the file's text; a
+    /// write drops the entry outright.
+    async fn load_file_text(&self, path: &Path) -> Result<Arc<str>, CodeModeError> {
+        let metadata = tokio::fs::metadata(path).await.map_err(|source| {
+            CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })?;
+        let stamp = FileStamp::from_metadata(&metadata);
+        let key = FileKey::new(&self.workspace, path);
+        if let Some(text) = self.cache.file_text(&key, stamp) {
+            self.meter.record_cache_hit();
+            return Ok(text);
+        }
+        self.meter.record_cache_miss();
+        let text: Arc<str> =
+            Arc::from(tokio::fs::read_to_string(path).await.map_err(|source| {
+                CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            })?);
+        if !self.cache.insert_file(key, stamp, Arc::clone(&text)) {
+            self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(text)
+    }
+
     async fn write_file_atomic(&self, path: &Path, content: &str) -> Result<(), CodeModeError> {
+        let temp = self.stage_file(path, content).await?;
+        if let Err(source) = tokio::fs::rename(&temp, path).await {
+            // Best-effort cleanup so a failed rename never leaves staging files behind.
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }));
+        }
+        self.invalidate_path(path);
+        Ok(())
+    }
+
+    /// Writes `content` to a unique staging file next to `path` and returns its location.
+    ///
+    /// The caller renames it into place, so a multi-file write can stage every file first and only
+    /// then commit the renames.
+    async fn stage_file(&self, path: &Path, content: &str) -> Result<PathBuf, CodeModeError> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|source| {
                 CodeModeError::Core(workbee_core::CoreError::Io {
@@ -2456,54 +2507,69 @@ impl BrokerHostTools {
                     source,
                 })
             })?;
-        if let Err(source) = tokio::fs::rename(&temp, path).await {
-            // Best-effort cleanup so a failed rename never leaves staging files behind.
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(CodeModeError::Core(workbee_core::CoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            }));
+        Ok(temp)
+    }
+
+    /// Commits several staged writes as one unit.
+    ///
+    /// Every file is staged before the first rename. If a rename fails, renamed files are restored
+    /// from their original contents (or removed when they were created) and the remaining staging
+    /// files are deleted, so a multi-file patch never leaves a half-applied set behind.
+    async fn commit_staged_writes(&self, staged: Vec<StagedWrite>) -> Result<(), CodeModeError> {
+        let mut committed: Vec<StagedWrite> = Vec::new();
+        for write in staged {
+            if let Err(source) = tokio::fs::rename(&write.temp, &write.path).await {
+                let _ = tokio::fs::remove_file(&write.temp).await;
+                // Roll back everything already renamed so the patch is all-or-nothing.
+                for done in committed.into_iter().rev() {
+                    match done.original {
+                        Some(text) => {
+                            if let Ok(temp) = self.stage_file(&done.path, &text).await {
+                                let _ = tokio::fs::rename(&temp, &done.path).await;
+                            }
+                        }
+                        None => {
+                            let _ = tokio::fs::remove_file(&done.path).await;
+                        }
+                    }
+                    self.invalidate_path(&done.path);
+                }
+                return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: write.path,
+                    source,
+                }));
+            }
+            self.invalidate_path(&write.path);
+            committed.push(write);
         }
-        self.invalidate_path(path);
         Ok(())
     }
+}
+
+/// One file write staged for [`BrokerHostTools::commit_staged_writes`].
+struct StagedWrite {
+    path: PathBuf,
+    temp: PathBuf,
+    /// Previous file text; `None` when the file did not exist.
+    original: Option<String>,
+}
+
+/// One file of a multi-section `tools.applyPatch`, with its pre-image kept for rollback.
+struct WorkingFile {
+    /// Path as the patch named it, for the result and error messages.
+    name: String,
+    path: PathBuf,
+    /// Text after every applied section.
+    text: String,
+    /// Pre-image; `None` when the file did not exist.
+    original: Option<String>,
 }
 
 impl HostTools for BrokerHostTools {
     fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             let path = self.policy.check_read(Path::new(&req.path))?;
-            let metadata = tokio::fs::metadata(&path).await.map_err(|source| {
-                CodeModeError::Core(workbee_core::CoreError::Io {
-                    path: path.clone(),
-                    source,
-                })
-            })?;
-            let stamp = FileStamp::from_metadata(&metadata);
-            let key = FileKey::new(&self.workspace, &path);
-            // The whole file is cached once and sliced in memory, so a second line range of the
-            // same file never re-reads it. The stamp decides whether the resident text is still
-            // the file's text; a write drops the entry outright.
-            let text = match self.cache.file_text(&key, stamp) {
-                Some(text) => {
-                    self.meter.record_cache_hit();
-                    text
-                }
-                None => {
-                    self.meter.record_cache_miss();
-                    let text: Arc<str> =
-                        Arc::from(tokio::fs::read_to_string(&path).await.map_err(|source| {
-                            CodeModeError::Core(workbee_core::CoreError::Io {
-                                path: path.clone(),
-                                source,
-                            })
-                        })?);
-                    if !self.cache.insert_file(key, stamp, Arc::clone(&text)) {
-                        self.cache_rejections.fetch_add(1, Ordering::Relaxed);
-                    }
-                    text
-                }
-            };
+            let text = self.load_file_text(&path).await?;
             let (content, start, end, total_lines) =
                 slice_lines(&text, req.start_line, req.end_line);
             Ok(json!({
@@ -2513,6 +2579,49 @@ impl HostTools for BrokerHostTools {
                 "totalLines": total_lines,
                 "content": content,
             }))
+        })
+    }
+
+    fn read_files(&self, req: ReadFilesRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            // Validate every path up front so one denied read fails the batch before any I/O.
+            let mut planned: Vec<(ReadFileRequest, PathBuf)> =
+                Vec::with_capacity(req.requests.len());
+            for range in req.requests {
+                let path = self.policy.check_read(Path::new(&range.path))?;
+                planned.push((range, path));
+            }
+            // Load each distinct file once, concurrently: several ranges of one file cost one
+            // cache lookup and at most one disk read, and distinct files read in parallel.
+            let mut order: Vec<PathBuf> = Vec::new();
+            for (_, path) in &planned {
+                if !order.contains(path) {
+                    order.push(path.clone());
+                }
+            }
+            let loaded: Vec<Arc<str>> =
+                futures::future::try_join_all(order.iter().map(|path| self.load_file_text(path)))
+                    .await?;
+            let texts: BTreeMap<&Path, Arc<str>> =
+                order.iter().map(PathBuf::as_path).zip(loaded).collect();
+
+            let mut reads = Vec::with_capacity(planned.len());
+            for (range, path) in planned {
+                let text = texts
+                    .get(path.as_path())
+                    .expect("every planned path was loaded");
+                let (content, start, end, total_lines) =
+                    slice_lines(text, range.start_line, range.end_line);
+                reads.push(json!({
+                    "path": range.path,
+                    "startLine": start,
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": content,
+                }));
+            }
+            let total = reads.len();
+            Ok(json!({ "reads": reads, "total": total }))
         })
     }
 
@@ -2819,29 +2928,154 @@ impl HostTools for BrokerHostTools {
 
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
-            let path = self.policy.check_read(Path::new(&req.path))?;
-            self.policy.check_write(Path::new(&req.path))?;
-            let (original, is_new_file) = match tokio::fs::read_to_string(&path).await {
-                Ok(text) => (text, false),
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                    (String::new(), true)
-                }
-                Err(source) => {
-                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
-                        path: path.clone(),
-                        source,
-                    }));
-                }
-            };
-            let updated =
-                apply_unified_patch(&original, &req.patch, is_new_file).map_err(|message| {
-                    CodeModeError::HostToolError {
+            let sections = split_patch_sections(&req.patch);
+            if sections.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.applyPatch".to_string(),
+                    message: "patch is empty".to_string(),
+                });
+            }
+            let pin = req.path.trim();
+
+            // Resolve every section's target and validate each distinct file (read + write,
+            // i.e. scope and sensitive paths) before touching the filesystem.
+            let mut targets: Vec<(PathBuf, String)> = Vec::new();
+            let mut section_target: Vec<usize> = Vec::with_capacity(sections.len());
+            for (index, section) in sections.iter().enumerate() {
+                if section.deletes_file {
+                    return Err(CodeModeError::HostToolError {
                         tool: "tools.applyPatch".to_string(),
-                        message,
+                        message: format!(
+                            "patch section {} deletes a file; use tools.deleteFile",
+                            index + 1
+                        ),
+                    });
+                }
+                if section.target.is_some() && !section.has_hunk {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!(
+                            "patch section {} has file headers but no hunks",
+                            index + 1
+                        ),
+                    });
+                }
+                let name = match (pin, section.target.as_deref()) {
+                    ("", None) => {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!(
+                                "patch section {} has no file header; pass path for a headerless patch",
+                                index + 1
+                            ),
+                        });
                     }
-                })?;
-            self.write_file_atomic(&path, &updated).await?;
-            Ok(json!({ "path": req.path, "bytes": updated.len(), "created": is_new_file }))
+                    ("", Some(target)) => target.to_string(),
+                    (path, Some(target)) if target != path => {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.applyPatch".to_string(),
+                            message: format!(
+                                "patch section {} targets '{target}' but path is '{path}'; omit path for a multi-file patch",
+                                index + 1
+                            ),
+                        });
+                    }
+                    (path, _) => path.to_string(),
+                };
+                let resolved = self.policy.check_read(Path::new(&name))?;
+                self.policy.check_write(Path::new(&name))?;
+                let position = match targets.iter().position(|(path, _)| *path == resolved) {
+                    Some(position) => position,
+                    None => {
+                        targets.push((resolved, name));
+                        targets.len() - 1
+                    }
+                };
+                section_target.push(position);
+            }
+
+            // Load every pre-image and apply all sections in memory. Nothing is written unless
+            // every section applies cleanly to every file.
+            let mut working: Vec<WorkingFile> = Vec::with_capacity(targets.len());
+            for (path, name) in targets {
+                let original = match tokio::fs::read_to_string(&path).await {
+                    Ok(text) => Some(text),
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(source) => {
+                        return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                            path,
+                            source,
+                        }));
+                    }
+                };
+                working.push(WorkingFile {
+                    name,
+                    path,
+                    text: original.clone().unwrap_or_default(),
+                    original,
+                });
+            }
+
+            for (section, position) in sections.iter().zip(&section_target) {
+                let file = &mut working[*position];
+                let is_new_file = file.original.is_none() || section.creates_file;
+                if section.creates_file && file.original.as_deref().is_some_and(|t| !t.is_empty()) {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!(
+                            "{}: file already exists; patch it without a creation header",
+                            file.name
+                        ),
+                    });
+                }
+                let updated = apply_unified_patch(&file.text, &section.text, is_new_file).map_err(
+                    |message| CodeModeError::HostToolError {
+                        tool: "tools.applyPatch".to_string(),
+                        message: format!("{}: {message}", file.name),
+                    },
+                )?;
+                file.text = updated;
+            }
+
+            // Stage every file first, then commit the renames as one unit.
+            let mut staged = Vec::with_capacity(working.len());
+            for file in &working {
+                match self.stage_file(&file.path, &file.text).await {
+                    Ok(temp) => staged.push(StagedWrite {
+                        path: file.path.clone(),
+                        temp,
+                        original: file.original.clone(),
+                    }),
+                    Err(err) => {
+                        for write in staged {
+                            let _ = tokio::fs::remove_file(&write.temp).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            self.commit_staged_writes(staged).await?;
+
+            let total = working.len();
+            let entries: Vec<Value> = working
+                .iter()
+                .map(|file| {
+                    json!({
+                        "path": file.name,
+                        "bytes": file.text.len(),
+                        "created": file.original.is_none(),
+                    })
+                })
+                .collect();
+            let mut value = json!({ "files": entries, "total": total });
+            if total == 1 {
+                // Preserve the single-file result shape older callers rely on.
+                let only = value["files"][0].clone();
+                value["path"] = only["path"].clone();
+                value["bytes"] = only["bytes"].clone();
+                value["created"] = only["created"].clone();
+            }
+            Ok(value)
         })
     }
 
@@ -2862,46 +3096,57 @@ impl HostTools for BrokerHostTools {
                 }
             };
 
-            let (updated, replacements) = if req.old_text.is_empty() {
-                if !is_new_file && !original.is_empty() {
-                    return Err(CodeModeError::HostToolError {
-                        tool: "tools.editFile".to_string(),
-                        message: format!(
-                            "oldText is empty but '{}' already exists and is non-empty; provide oldText to replace",
-                            req.path
-                        ),
-                    });
+            let (updated, replacements, edits_applied) = match &req.edits {
+                Some(edits) => {
+                    if !req.old_text.is_empty()
+                        || !req.new_text.is_empty()
+                        || req.replace_all
+                        || req.expected_line.is_some()
+                    {
+                        return Err(CodeModeError::HostToolError {
+                            tool: "tools.editFile".to_string(),
+                            message: "pass either edits or oldText/newText, not both".to_string(),
+                        });
+                    }
+                    let (text, count) = apply_edit_operations(&original, edits, &req.path)?;
+                    (text, count, edits.len())
                 }
-                (req.new_text.clone(), 1usize)
-            } else {
-                let count = original.matches(&req.old_text).count();
-                if count == 0 {
-                    return Err(CodeModeError::HostToolError {
-                        tool: "tools.editFile".to_string(),
-                        message: format!("oldText not found in '{}'", req.path),
-                    });
-                }
-                if count > 1 && !req.replace_all {
-                    return Err(CodeModeError::HostToolError {
-                        tool: "tools.editFile".to_string(),
-                        message: format!(
-                            "oldText matched {count} times in '{}'; include more surrounding context or pass replaceAll: true",
-                            req.path
-                        ),
-                    });
-                }
-                if req.replace_all {
-                    (original.replace(&req.old_text, &req.new_text), count)
-                } else {
-                    (original.replacen(&req.old_text, &req.new_text, 1), 1)
+                None => {
+                    if req.old_text.is_empty() {
+                        if !is_new_file && !original.is_empty() {
+                            return Err(CodeModeError::HostToolError {
+                                tool: "tools.editFile".to_string(),
+                                message: format!(
+                                    "oldText is empty but '{}' already exists and is non-empty; provide oldText to replace",
+                                    req.path
+                                ),
+                            });
+                        }
+                        (req.new_text.clone(), 1usize, 1usize)
+                    } else {
+                        let operation = EditOperation {
+                            old_text: req.old_text.clone(),
+                            new_text: req.new_text.clone(),
+                            replace_all: req.replace_all,
+                            expected_line: req.expected_line,
+                        };
+                        let (text, count) = apply_edit_operations(
+                            &original,
+                            std::slice::from_ref(&operation),
+                            &req.path,
+                        )?;
+                        (text, count, 1usize)
+                    }
                 }
             };
 
+            // The whole file is written once, so a failing edit never leaves a partial result.
             self.write_file_atomic(&path, &updated).await?;
             Ok(json!({
                 "path": req.path,
                 "bytes": updated.len(),
                 "replacements": replacements,
+                "edits": edits_applied,
                 "created": is_new_file,
             }))
         })
@@ -3876,6 +4121,97 @@ fn apply_unified_patch(original: &str, patch: &str, is_new_file: bool) -> Result
     }
 }
 
+/// Applies `edits` in order to `original`, returning the resulting text and the total number of
+/// replacements.
+///
+/// Each edit runs against the text produced by the edits before it, so later edits may target
+/// text an earlier edit introduced. The caller writes the file once at the end, which makes the
+/// whole batch atomic: any failing edit aborts with the file untouched.
+fn apply_edit_operations(
+    original: &str,
+    edits: &[EditOperation],
+    path: &str,
+) -> Result<(String, usize), CodeModeError> {
+    if edits.is_empty() {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.editFile".to_string(),
+            message: "edits must contain at least one replacement".to_string(),
+        });
+    }
+    let mut current = original.to_string();
+    let mut replacements = 0usize;
+    for (index, edit) in edits.iter().enumerate() {
+        if edit.old_text.is_empty() {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.editFile".to_string(),
+                message: format!(
+                    "edit {} has an empty oldText; use oldText/newText to create a file",
+                    index + 1
+                ),
+            });
+        }
+        let matches: Vec<usize> = current
+            .match_indices(&edit.old_text)
+            .map(|(offset, _)| offset)
+            .collect();
+        if matches.is_empty() {
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.editFile".to_string(),
+                message: format!(
+                    "edit {}: oldText not found in '{path}'{}",
+                    index + 1,
+                    if index == 0 {
+                        String::new()
+                    } else {
+                        format!(" after {} earlier edit(s)", index)
+                    }
+                ),
+            });
+        }
+
+        let offset = if let Some(expected) = edit.expected_line {
+            let line_of = |offset: usize| current[..offset].matches('\n').count() + 1;
+            let anchored: Vec<usize> = matches
+                .iter()
+                .copied()
+                .filter(|offset| line_of(*offset) == expected)
+                .collect();
+            if anchored.is_empty() {
+                let actual: Vec<usize> = matches.iter().map(|offset| line_of(*offset)).collect();
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.editFile".to_string(),
+                    message: format!(
+                        "edit {}: expectedLine {expected} but oldText starts at line(s) {actual:?} in '{path}'",
+                        index + 1
+                    ),
+                });
+            }
+            anchored[0]
+        } else {
+            if matches.len() > 1 && !edit.replace_all {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.editFile".to_string(),
+                    message: format!(
+                        "edit {}: oldText matched {} times in '{path}'; include more surrounding context, pass replaceAll: true, or anchor with expectedLine",
+                        index + 1,
+                        matches.len()
+                    ),
+                });
+            }
+            matches[0]
+        };
+
+        if edit.replace_all {
+            replacements += matches.len();
+            current = current.replace(&edit.old_text, &edit.new_text);
+        } else {
+            replacements += 1;
+            current.replace_range(offset..offset + edit.old_text.len(), &edit.new_text);
+        }
+    }
+    Ok((current, replacements))
+}
+
 fn find_hunk_position(
     source_lines: &[&str],
     min_pos: usize,
@@ -4213,6 +4549,8 @@ mod tests {
                 old_text: "foo".to_string(),
                 new_text: "baz".to_string(),
                 replace_all: false,
+                expected_line: None,
+                edits: None,
             })
             .await
             .expect_err("ambiguous edit must fail");
@@ -4225,6 +4563,8 @@ mod tests {
                 old_text: "foo".to_string(),
                 new_text: "baz".to_string(),
                 replace_all: true,
+                expected_line: None,
+                edits: None,
             })
             .await
             .expect("replace_all should succeed");
@@ -4241,6 +4581,8 @@ mod tests {
                 old_text: String::new(),
                 new_text: "pub const X: u32 = 1;\n".to_string(),
                 replace_all: false,
+                expected_line: None,
+                edits: None,
             })
             .await
             .expect("new file via edit_file");
@@ -4320,5 +4662,250 @@ mod tests {
         let fixed_hits = fixed["hits"].as_array().expect("fixed hits");
         assert_eq!(fixed_hits.len(), 1);
         assert_eq!(fixed_hits[0]["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn split_patch_sections_separates_files_with_and_without_git_headers() {
+        let patch = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,3 @@
+ line one
++inserted
+ line two
+diff --git a/src/b.rs b/src/b.rs
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-old b
++new b
+";
+        let sections = split_patch_sections(patch);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].target.as_deref(), Some("src/a.rs"));
+        assert_eq!(sections[1].target.as_deref(), Some("src/b.rs"));
+        assert!(!sections[1].creates_file);
+    }
+
+    #[test]
+    fn split_patch_sections_handles_multiple_files_without_git_headers() {
+        // A removed line whose content starts with `--` must not be mistaken for a file header:
+        // the `@@` counts say when the first hunk ends.
+        let patch = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,2 +1,2 @@
+ keep
+--- removed-looking
++replacement
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1,2 @@
+ two
++more
+";
+        let sections = split_patch_sections(patch);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].target.as_deref(), Some("one.txt"));
+        assert_eq!(sections[1].target.as_deref(), Some("two.txt"));
+    }
+
+    #[test]
+    fn split_patch_sections_marks_creations_and_keeps_headerless_patches_whole() {
+        let created =
+            split_patch_sections("--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn new() {}\n");
+        assert_eq!(created.len(), 1);
+        assert!(created[0].creates_file);
+        assert_eq!(created[0].target.as_deref(), Some("src/new.rs"));
+
+        let headerless = split_patch_sections("+first\n+second\n");
+        assert_eq!(headerless.len(), 1);
+        assert!(headerless[0].target.is_none());
+
+        let deletion = split_patch_sections("--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n");
+        assert_eq!(deletion.len(), 1);
+        assert!(deletion[0].deletes_file);
+        assert_eq!(deletion[0].target.as_deref(), Some("gone.rs"));
+    }
+
+    #[test]
+    fn apply_edit_operations_are_sequential_anchored_and_all_or_nothing() {
+        let original = "alpha\nbeta\ngamma\nbeta\n";
+        let edits = vec![
+            EditOperation {
+                old_text: "beta".to_string(),
+                new_text: "BETA".to_string(),
+                replace_all: false,
+                expected_line: Some(4),
+            },
+            EditOperation {
+                old_text: "BETA".to_string(),
+                new_text: "delta".to_string(),
+                replace_all: false,
+                expected_line: None,
+            },
+        ];
+        let (updated, replacements) =
+            apply_edit_operations(original, &edits, "f").expect("edits apply");
+        assert_eq!(updated, "alpha\nbeta\ngamma\ndelta\n");
+        assert_eq!(replacements, 2);
+
+        // A wrong anchor names the lines the oldText actually starts on.
+        let err = apply_edit_operations(
+            original,
+            &[EditOperation {
+                old_text: "beta".to_string(),
+                new_text: "x".to_string(),
+                replace_all: false,
+                expected_line: Some(3),
+            }],
+            "f",
+        )
+        .expect_err("anchor mismatch");
+        assert!(err.to_string().contains("expectedLine 3"), "{err}");
+
+        // A failing later edit aborts the whole batch; nothing is returned for a partial apply.
+        let err = apply_edit_operations(
+            original,
+            &[
+                EditOperation {
+                    old_text: "alpha".to_string(),
+                    new_text: "ALPHA".to_string(),
+                    replace_all: false,
+                    expected_line: None,
+                },
+                EditOperation {
+                    old_text: "missing".to_string(),
+                    new_text: "x".to_string(),
+                    replace_all: false,
+                    expected_line: None,
+                },
+            ],
+            "f",
+        )
+        .expect_err("second edit missing");
+        assert!(err.to_string().contains("edit 2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_read_files_reads_each_file_once_for_many_ranges() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/a.txt"), "one\ntwo\nthree\n").expect("a");
+        std::fs::write(ws.path().join("src/b.txt"), "bee\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let first = host
+            .read_files(ReadFilesRequest {
+                requests: vec![
+                    ReadFileRequest {
+                        path: "src/a.txt".to_string(),
+                        start_line: Some(2),
+                        end_line: Some(3),
+                    },
+                    ReadFileRequest {
+                        path: "src/b.txt".to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    ReadFileRequest {
+                        path: "src/a.txt".to_string(),
+                        start_line: Some(1),
+                        end_line: Some(1),
+                    },
+                ],
+            })
+            .await
+            .expect("batch read");
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["reads"][0]["content"], "two\nthree");
+        assert_eq!(first["reads"][1]["content"], "bee");
+        assert_eq!(first["reads"][2]["content"], "one");
+        // Two distinct files were read once each, despite three requested ranges.
+        assert_eq!(host.meter.cache_counts(), (0, 2));
+
+        // A second batch for the same files is served entirely from the whole-file cache.
+        host.read_files(ReadFilesRequest {
+            requests: vec![ReadFileRequest {
+                path: "src/a.txt".to_string(),
+                start_line: Some(3),
+                end_line: Some(3),
+            }],
+        })
+        .await
+        .expect("cached read");
+        assert_eq!(host.meter.cache_counts(), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_apply_patch_writes_several_files_atomically() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/a.rs"), "one\n").expect("a");
+        std::fs::write(ws.path().join("src/b.rs"), "two\n").expect("b");
+        let host = test_host_tools(ws.path(), spills.path());
+
+        let patch = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++alpha
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-two
++beta
+";
+        let applied = host
+            .apply_patch(ApplyPatchRequest {
+                path: String::new(),
+                patch: patch.to_string(),
+            })
+            .await
+            .expect("multi-file patch");
+        assert_eq!(applied["total"], 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/a.rs")).expect("a"),
+            "one\nalpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/b.rs")).expect("b"),
+            "beta\n"
+        );
+
+        // A section that cannot apply leaves every file untouched: the patch is computed in
+        // memory and only written when all sections succeed.
+        let bad = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1,2 @@
+ one
++more
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-not there
++nope
+";
+        host.apply_patch(ApplyPatchRequest {
+            path: String::new(),
+            patch: bad.to_string(),
+        })
+        .await
+        .expect_err("second section mismatches");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/a.rs")).expect("a"),
+            "one\nalpha\n",
+            "the first file must not be written when a later section fails"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/b.rs")).expect("b"),
+            "beta\n"
+        );
     }
 }

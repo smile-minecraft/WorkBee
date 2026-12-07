@@ -3080,3 +3080,212 @@ async fn a_session_that_fails_mid_run_keeps_its_steps_tokens_and_prompt_cache_ra
     );
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_files_batches_several_ranges_from_one_cache_load() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": r#"
+            const batch = await tools.readFiles({ requests: [
+                { path: 'src/lib.rs' },
+                { path: 'src/large.txt', startLine: 1, endLine: 2 },
+                { path: 'src/lib.rs', startLine: 1, endLine: 1 },
+            ] });
+            const again = await tools.readFiles({ requests: [{ path: 'src/large.txt' }] });
+            return JSON.stringify({
+                total: batch.total,
+                lib: batch.reads[0].content,
+                largeLines: batch.reads[1].totalLines,
+                firstLine: batch.reads[2].content,
+                again: again.reads[0].content.length,
+            });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_read_files",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    // Two distinct files load once each (the repeated lib.rs range does not re-read);
+    // the second batch reuses large.txt's resident whole-file text.
+    assert_eq!(record.cache.broker_read_cache_hits, 1);
+    assert_eq!(record.cache.broker_read_cache_misses, 2);
+
+    let outputs = tool_outputs(&harness, "sess_read_files");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(report["total"], 3);
+    assert_eq!(report["lib"], "pub fn answer() -> u32 { 42 }");
+    assert_eq!(report["largeLines"], 1);
+    assert_eq!(report["firstLine"], "pub fn answer() -> u32 { 42 }");
+    assert_eq!(report["again"], 8000);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_edit_file_applies_atomically_with_expected_line_anchors() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": r#"
+            await tools.writeFile({ path: 'src/multi.rs', content: 'alpha\nbeta\ngamma\nbeta\n' });
+            const ok = await tools.editFile({ path: 'src/multi.rs', edits: [
+                { oldText: 'beta', newText: 'BETA', expectedLine: 4 },
+                { oldText: 'BETA', newText: 'delta' },
+            ] });
+            let failed = '';
+            try {
+                await tools.editFile({ path: 'src/multi.rs', edits: [
+                    { oldText: 'alpha', newText: 'ALPHA' },
+                    { oldText: 'missing', newText: 'x' },
+                ] });
+            } catch (err) {
+                failed = String(err);
+            }
+            const after = await tools.readFile({ path: 'src/multi.rs' });
+            return JSON.stringify({ replacements: ok.replacements, edits: ok.edits, failed, after: after.content });
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_multi_edit",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let outputs = tool_outputs(&harness, "sess_multi_edit");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(report["replacements"], 2);
+    assert_eq!(report["edits"], 2);
+    assert!(
+        report["failed"]
+            .as_str()
+            .expect("failure text")
+            .contains("edit 2"),
+        "{report}"
+    );
+    assert_eq!(
+        report["after"], "alpha\nbeta\ngamma\ndelta",
+        "the failing batch must not apply its first edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.root.join("src/multi.rs")).expect("read back"),
+        "alpha\nbeta\ngamma\ndelta\n"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_patch_updates_several_files_before_a_scope_denial() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": r#"
+            await tools.writeFile({ path: 'src/a.rs', content: 'one\n' });
+            await tools.writeFile({ path: 'src/b.rs', content: 'two\n' });
+            const applied = await tools.applyPatch({ patch: '--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-one\n+ONE\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-two\n+TWO\n' });
+            await tools.applyPatch({ patch: '--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-ONE\n+denied\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1 +1 @@\n-x\n+y\n' });
+            return applied.total;
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_multi_patch",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    let outputs = tool_outputs(&harness, "sess_multi_patch");
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.contains("policy denied")),
+        "the out-of-scope section must be reported: {outputs:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.root.join("src/a.rs")).expect("a"),
+        "ONE\n",
+        "the denied patch must not reach its first (in-scope) file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.root.join("src/b.rs")).expect("b"),
+        "TWO\n"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scout_may_batch_reads_but_not_edits() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let denied = json!({
+        "code": "return await tools.editFile({ path: 'src/lib.rs', oldText: 'answer', newText: 'question' });"
+    });
+    let allowed = json!({
+        "code": r#"
+            const batch = await tools.readFiles({ requests: [
+                { path: 'src/lib.rs' },
+                { path: 'src/large.txt', startLine: 1, endLine: 1 },
+            ] });
+            return batch.total;
+        "#
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &denied, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &allowed,
+            "",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_scout_reads",
+        CancellationToken::new(),
+        |task| {
+            task.limits.max_steps = 4;
+            task.limits.profile = PolicyProfile::Scout;
+        },
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(
+        record.code_mode.preflight_rejects, 1,
+        "editFile is not on scout's tool surface"
+    );
+    let outputs = tool_outputs(&harness, "sess_scout_reads");
+    assert!(outputs.iter().any(|output| output == "2"), "{outputs:?}");
+
+    server.stop().await;
+}
