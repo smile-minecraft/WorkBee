@@ -535,12 +535,12 @@ impl Broker {
                             let line = std::mem::take(&mut line);
                             in_flight.spawn(async move {
                                 let response = broker.dispatch_line(line.trim_end()).await;
-                                if response.ok {
-                                    if let Some(ids) = subscribed_ids(&response) {
-                                        let mut filter = filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        filter.session_ids = Some(ids);
-                                        filter.include_sandbox_actions = requested_sandbox_actions;
-                                    }
+                                if response.ok
+                                    && let Some(ids) = subscribed_ids(&response)
+                                {
+                                    let mut filter = filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    filter.session_ids = Some(ids);
+                                    filter.include_sandbox_actions = requested_sandbox_actions;
                                 }
                                 let _ = outbound.send(Outbound::Response(response)).await;
                                 broker.touch_activity();

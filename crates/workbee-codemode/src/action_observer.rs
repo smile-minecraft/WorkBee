@@ -166,11 +166,14 @@ fn json_lines(value: &JsonValue) -> Vec<u32> {
     lines
 }
 
-fn json_text(value: &JsonValue, field: &str) -> Option<String> {
-    value
-        .get(field)
-        .and_then(JsonValue::as_str)
-        .map(|text| bound_text(text).0)
+fn json_text(value: &JsonValue, field: &str) -> (Option<String>, bool) {
+    match value.get(field).and_then(JsonValue::as_str) {
+        Some(text) => {
+            let (text, truncated) = bound_text(text);
+            (Some(text), truncated)
+        }
+        None => (None, false),
+    }
 }
 
 /// Builds the started/finished event pair for one successful or failed host call.
@@ -199,6 +202,7 @@ pub fn action_events(
     let path = per_file
         .and_then(|file| file.get("path"))
         .or_else(|| args.get("path"))
+        .or_else(|| result.and_then(|value| value.get("path")))
         .and_then(JsonValue::as_str)
         .map(PathBuf::from);
     if let Some(path) = path.clone() {
@@ -219,16 +223,25 @@ pub fn action_events(
     let source = per_file.or(result);
     if let Some(source) = source {
         event.lines = json_lines(source);
-        event.old_text = json_text(source, "oldText");
-        event.new_text = json_text(source, "newText");
-        if let Some(entries) = source.get("changes").and_then(JsonValue::as_array) {
-            if event.lines.is_empty() {
-                event.lines = entries
-                    .iter()
-                    .filter_map(|entry| entry.get("startLine").and_then(JsonValue::as_u64))
-                    .map(|line| line.max(1).min(u32::MAX as u64) as u32)
-                    .collect();
-            }
+        // A diff the host tools already cut is not shipped partially: locations plus the
+        // truncation note are enough for a card, and the full text stays in the tool result.
+        let diff_truncated = source
+            .get("diffTruncated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let (old_text, old_truncated) = json_text(source, "oldText");
+        let (new_text, new_truncated) = json_text(source, "newText");
+        event.old_text = if diff_truncated { None } else { old_text };
+        event.new_text = if diff_truncated { None } else { new_text };
+        event.truncated |= diff_truncated || old_truncated || new_truncated;
+        if event.lines.is_empty()
+            && let Some(entries) = source.get("changes").and_then(JsonValue::as_array)
+        {
+            event.lines = entries
+                .iter()
+                .filter_map(|entry| entry.get("startLine").and_then(JsonValue::as_u64))
+                .map(|line| line.max(1).min(u32::MAX as u64) as u32)
+                .collect();
         }
     }
 
@@ -309,6 +322,23 @@ mod tests {
         assert_eq!(events[1].phase, SandboxActionPhase::Finished);
         assert_eq!(events[1].lines, vec![3]);
         assert_eq!(events[1].new_text.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn an_already_truncated_diff_ships_locations_without_text() {
+        let result = json!({
+            "path": "src/big.rs",
+            "oldText": "old",
+            "newText": "new",
+            "diffTruncated": true,
+            "changes": [{ "startLine": 9 }],
+        });
+        let events = action_events("editFile", &json!({}), Some(&result), None, 3, 0, None);
+        let finished = &events[1];
+        assert!(finished.truncated);
+        assert_eq!(finished.old_text, None);
+        assert_eq!(finished.new_text, None);
+        assert_eq!(finished.lines, vec![9]);
     }
 
     #[test]

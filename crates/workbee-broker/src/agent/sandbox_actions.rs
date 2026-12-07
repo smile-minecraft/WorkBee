@@ -264,6 +264,35 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_paths_never_ship_content() {
+        let (emitter, mut rx) = emitter();
+        let result = serde_json::json!({
+            "path": ".env",
+            "oldText": "TOKEN=1",
+            "newText": "TOKEN=2",
+            "changes": [{ "startLine": 1 }],
+        });
+        let events = action_events(
+            "editFile",
+            &serde_json::json!({ "path": ".env" }),
+            Some(&result),
+            None,
+            1,
+            0,
+            None,
+        );
+        emitter.on_action(events[1].clone());
+        let frame = rx.try_recv().expect("sandbox event");
+        let Event::SandboxAction(action) = frame.event else {
+            panic!("expected sandbox action");
+        };
+        assert!(action.action.paths[0].ends_with(".env"));
+        assert_eq!(action.action.old_text, None);
+        assert_eq!(action.action.new_text, None);
+        assert_eq!(action.action.title, "Edit sensitive path");
+    }
+
+    #[test]
     fn oversized_events_are_downgraded_to_locations() {
         let (emitter, mut rx) = emitter();
         let mut event = action_events(

@@ -571,6 +571,7 @@ pub(crate) async fn execute_in_sandbox(
     })?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_quickjs_async(
     code: String,
     config: SandboxConfig,
@@ -878,10 +879,10 @@ fn inject_tools_object<'js>(
                         .check_and_increment_host_calls()
                         .map_err(|err| throw_js_error(&ctx, err.to_string()))?;
                     let step = state.host_calls.load(Ordering::Acquire) as u32;
-                    if is_read_only_builtin(js_name) {
-                        if let Some(observer) = observer.as_ref() {
-                            observer.on_read_only_call();
-                        }
+                    if is_read_only_builtin(js_name)
+                        && let Some(observer) = observer.as_ref()
+                    {
+                        observer.on_read_only_call();
                     }
 
                     let args_json = js_opt_arg_to_json(&ctx, raw_args)
@@ -1102,7 +1103,7 @@ fn emit_sandbox_actions(
         for event in events {
             observer.on_action(event);
         }
-        index += 1;
+        index = index.wrapping_add(1);
     }
 }
 
