@@ -1845,6 +1845,169 @@ async fn inner_read_cache_serves_repeated_reads_and_spills_are_cleaned_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_preset_output_spills_instead_of_flooding_the_context() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.presets.editor.push("cat".to_string());
+    // A single 40 KB line against a 1 KB threshold: the raw stream must never reach the context.
+    let huge = "0123456789".repeat(4_000);
+    std::fs::write(harness.root.join("src/huge.txt"), &huge).expect("huge file");
+    harness.workbee.code_mode.spill_threshold_bytes = 1_024;
+    let code = json!({
+        "code": "const out = await tools.runPreset({ preset: 'cat', args: ['src/huge.txt'] });\n\
+                 const spill = out.spilled[0];\n\
+                 const back = await tools.readSpill({ id: spill.id, startLine: 1, endLine: 1 });\n\
+                 return JSON.stringify({ stdoutBytes: out.stdout.length, spill, hint: out.hint, readBack: { totalLines: back.totalLines, contentLen: back.content.length } });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_preset_spill",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert!(
+        record.code_mode.output_spill_count >= 1,
+        "a spilling runPreset must be reported in telemetry: {:?}",
+        record.code_mode
+    );
+
+    let outputs = tool_outputs(&harness, "sess_preset_spill");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(report["spill"]["stream"], "stdout");
+    assert_eq!(report["spill"]["totalBytes"], huge.len());
+    assert!(
+        report["hint"].is_string(),
+        "the model must be told how to read the rest: {report}"
+    );
+    let inline = report["stdoutBytes"].as_u64().expect("stdoutBytes");
+    assert!(
+        inline <= 8 * 1024 + 64,
+        "preset stdout must stay bounded instead of inlining {inline} bytes"
+    );
+    assert_eq!(report["readBack"]["totalLines"], 1);
+    assert_eq!(
+        report["readBack"]["contentLen"].as_u64(),
+        Some(huge.len() as u64),
+        "the spill file must hold the full stream"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_file_write_keeps_other_files_and_line_ranges_cached() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({
+        "code": "await tools.readFile({ path: 'src/lib.rs' });\n\
+                 await tools.readFile({ path: 'src/large.txt' });\n\
+                 await tools.writeFile({ path: 'src/new_file.txt', content: 'fresh' });\n\
+                 const lib = await tools.readFile({ path: 'src/lib.rs' });\n\
+                 const large = await tools.readFile({ path: 'src/large.txt' });\n\
+                 await tools.writeFile({ path: 'src/multi.txt', content: 'one\\ntwo\\nthree' });\n\
+                 const head = await tools.readFile({ path: 'src/multi.txt', startLine: 1, endLine: 1 });\n\
+                 const tail = await tools.readFile({ path: 'src/multi.txt', startLine: 3, endLine: 3 });\n\
+                 return JSON.stringify({ lib: lib.content, largeLines: large.totalLines, head: head.content, tail: tail.content, totalLines: tail.totalLines });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_single_file_write",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(
+        record.cache.broker_read_cache_hits, 3,
+        "no write may flush unrelated files or a second line range of one file"
+    );
+    assert_eq!(record.cache.broker_read_cache_misses, 3);
+
+    let outputs = tool_outputs(&harness, "sess_single_file_write");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert!(
+        report["lib"]
+            .as_str()
+            .expect("lib contents")
+            .contains("answer"),
+        "{report}"
+    );
+    assert_eq!(report["largeLines"], 1);
+    assert_eq!(report["head"], "one");
+    assert_eq!(report["tail"], "three");
+    assert_eq!(report["totalLines"], 3);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readonly_presets_stay_cache_warm_and_mutating_presets_retire_queries() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    // `ls` is read-only but not part of the default editor allowlist.
+    harness.workbee.presets.editor.push("ls".to_string());
+    let code = json!({
+        "code": "const first = await tools.searchText({ query: 'answer' });\n\
+                 await tools.runPreset({ preset: 'ls', args: ['src'] });\n\
+                 const warm = await tools.searchText({ query: 'answer' });\n\
+                 await tools.runPreset({ preset: 'git commit' });\n\
+                 const retired = await tools.searchText({ query: 'answer' });\n\
+                 await tools.readFile({ path: 'src/lib.rs' });\n\
+                 const cached = await tools.readFile({ path: 'src/lib.rs' });\n\
+                 return JSON.stringify({ first: first.total, warm: warm.total, retired: retired.total, cached: cached.content });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, _, record) = run_once(
+        &harness,
+        &server,
+        "sess_readonly_preset",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = 4,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    // searchText: miss, hit after the read-only preset, miss after the mutating one.
+    // readFile: miss, then a hit because a mutating preset revalidates files by stamp.
+    assert_eq!(record.cache.broker_read_cache_hits, 2);
+    assert_eq!(record.cache.broker_read_cache_misses, 3);
+
+    let outputs = tool_outputs(&harness, "sess_readonly_preset");
+    let report: Value = serde_json::from_str(&outputs[0]).expect("script returned JSON");
+    assert_eq!(
+        report["first"], report["warm"],
+        "ls must not retire queries"
+    );
+    assert_eq!(report["retired"], report["first"]);
+    assert!(
+        report["cached"]
+            .as_str()
+            .expect("cached contents")
+            .contains("answer"),
+        "{report}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wall_clock_timeout_aborts_an_open_stream() {
     let harness = Harness::new(TranscriptsMode::All);
     let server = MockLlmServer::start(vec![MockResponse::Hang]).await;

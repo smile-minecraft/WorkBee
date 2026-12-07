@@ -28,16 +28,18 @@ use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
 use workbee_core::{
     CacheMetrics, CodeModeMetrics, DynamicTaskPrompt, FrozenPrefix, GuardrailMetrics, LoadedRules,
     MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile,
-    PrefixCheckResult, PrefixHashGuard, PresetAllowlist, RulesSource, RunTelemetry,
-    SessionSpillGuard, StepLimit, StopReason, TelemetryWriter, TokenMetrics, TranscriptEntry,
-    TranscriptRole, TranscriptWriter, WorkbeeConfig, error_fingerprint, estimate_tokens,
-    format_blake3_hash, generate_run_id, load_explicit_skills, load_project_rules,
+    PrefixCheckResult, PrefixHashGuard, PresetAllowlist, PresetsConfig, RulesSource, RunTelemetry,
+    SessionSpillGuard, SpillOutcome, StepLimit, StopReason, TelemetryWriter, TokenMetrics,
+    TranscriptEntry, TranscriptRole, TranscriptWriter, WorkbeeConfig, error_fingerprint,
+    estimate_tokens, format_blake3_hash, generate_run_id, load_explicit_skills, load_project_rules,
 };
 use workbee_sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, PresetRequest, SandboxConfig as SandboxRunnerConfig, SandboxRunner,
 };
 
-use crate::cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp, snapshot_stamp};
+use crate::cache::{
+    CacheEntry, CacheKey, FileKey, FileStamp, ReadCache, SnapshotStamp, snapshot_stamp,
+};
 use crate::error::BrokerError;
 use crate::llm::{
     ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage,
@@ -568,8 +570,17 @@ impl AgentLoopRunner {
                     inspect_git_checkout(&workspace)?,
                     GitCheckoutState::GitRepo { .. }
                 ));
-        // Inserts rejected by the shared RAM LRU are attributed to the session that attempted
-        // them, so telemetry can report `brokerReadCacheRejections` per run.
+        // One spill guard per session, shared with the host tools: `execute_code` output and every
+        // `runPreset` stream spill into the same directory, share one sequence, and are deleted
+        // together when the session ends.
+        let spill_guard = SessionSpillGuard::with_limits(
+            session_spills_dir.clone(),
+            self.config.workbee.code_mode.spill_threshold_bytes.max(1),
+            self.config.workbee.code_mode.spill_preview_lines.max(1),
+        );
+        // Inserts rejected by the shared RAM LRU (byte budget or per-file ceiling) are attributed
+        // to the session that attempted them, so telemetry can report
+        // `brokerReadCacheRejections` per run.
         let cache_rejections = Arc::new(AtomicU64::new(0));
         let host = Arc::new(BrokerHostTools {
             workspace: workspace.clone(),
@@ -596,6 +607,7 @@ impl AgentLoopRunner {
             base_commit: task.base_commit.clone(),
             published_pr: Arc::clone(&published_pr),
             spill_read_max_lines: self.config.workbee.code_mode.spill_read_max_lines.max(1),
+            spill_guard: spill_guard.clone(),
         });
         let tools: Vec<Value> = serde_json::from_str(&prefix.tools_schema_json)?;
         let mut llm_config = self
@@ -693,11 +705,7 @@ impl AgentLoopRunner {
             repo_root,
             messages,
             transcript,
-            spill_guard: SessionSpillGuard::with_limits(
-                self.config.storage.spills_dir().join(&task.session_id),
-                self.config.workbee.code_mode.spill_threshold_bytes.max(1),
-                self.config.workbee.code_mode.spill_preview_lines.max(1),
-            ),
+            spill_guard,
             events: self.events.clone(),
             cancel,
             io_cancel,
@@ -774,7 +782,8 @@ struct AgentSession {
     /// Profile plus the MCP tools this session can call; scopes cached `search_tools` results.
     registry_fingerprint: String,
     cache: Arc<ReadCache>,
-    /// Read-cache inserts this session attempted but the byte budget rejected.
+    /// Read-cache inserts this session attempted but the byte budget or per-file ceiling
+    /// rejected.
     cache_rejections: Arc<AtomicU64>,
     scheduler: Arc<Scheduler>,
     storage: workbee_core::StorageLayout,
@@ -1498,7 +1507,7 @@ impl AgentSession {
                     }
                     None => true,
                 };
-                if let Some(entry) = self.cache.get(&cache_key) {
+                if let Some(entry) = self.cache.get_result(&cache_key) {
                     self.meter.record_cache_hit();
                     return Ok((
                         String::from_utf8_lossy(&entry.payload).into_owned(),
@@ -1509,7 +1518,10 @@ impl AgentSession {
                 let response = self.engine.search_tools(&request);
                 let payload = serde_json::to_vec(&response)
                     .map_err(|err| ToolError::Failed(err.to_string()))?;
-                if !self.cache.insert(cache_key, CacheEntry::new(payload)) {
+                if !self
+                    .cache
+                    .insert_result(cache_key, CacheEntry::new(payload))
+                {
                     self.cache_rejections.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok((
@@ -2134,7 +2146,8 @@ struct BrokerHostTools {
     spills_dir: PathBuf,
     policy: Arc<PolicyEngine>,
     cache: Arc<ReadCache>,
-    /// Read-cache inserts this session attempted but the byte budget rejected.
+    /// Read-cache inserts this session attempted but the byte budget or per-file ceiling
+    /// rejected.
     cache_rejections: Arc<AtomicU64>,
     snapshot: SnapshotStamp,
     scheduler: Arc<Scheduler>,
@@ -2155,6 +2168,8 @@ struct BrokerHostTools {
     base_commit: Option<String>,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
     spill_read_max_lines: usize,
+    /// Session spill directory shared with `execute_code`, so `runPreset` output is bounded too.
+    spill_guard: SessionSpillGuard,
 }
 
 /// Outcome of one `rg` invocation, distinguishing "`rg` is unavailable" (go straight to the Rust
@@ -2176,7 +2191,7 @@ impl BrokerHostTools {
     }
 
     fn cached(&self, key: &CacheKey) -> Option<Value> {
-        match self.cache.get(key) {
+        match self.cache.get_result(key) {
             Some(entry) => {
                 self.meter.record_cache_hit();
                 serde_json::from_slice(&entry.payload).ok()
@@ -2190,19 +2205,48 @@ impl BrokerHostTools {
 
     fn remember(&self, key: CacheKey, value: &Value) {
         if let Ok(payload) = serde_json::to_vec(value)
-            && !self.cache.insert(key, CacheEntry::new(payload))
+            && !self.cache.insert_result(key, CacheEntry::new(payload))
         {
             self.cache_rejections.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Drops stale read results after this session mutates the worktree.
+    /// Drops one file's cached text after this session rewrote it.
     ///
-    /// The cache key only stamps `HEAD` and the root mtime, neither of which moves on an
-    /// uncommitted edit, so without this a `readFile` after `applyPatch` would replay pre-edit
-    /// bytes and the model would patch against its own stale view.
-    fn invalidate_after_write(&self) {
-        self.cache.invalidate_repo(&self.workspace);
+    /// Only that file's entry goes away: its stamp already proved whether it changed, while every
+    /// other file of the same worktree keeps its cached text. Query results are retired for the
+    /// whole workspace because a new file name or a changed line can appear in their answers.
+    fn invalidate_path(&self, path: &Path) {
+        self.cache.invalidate_file(&self.workspace, path);
+    }
+
+    /// Spills one `runPreset` stream when it exceeds the session threshold.
+    ///
+    /// Returns the text to hand back: the full stream when it stayed inline, else the bounded
+    /// head/tail preview whose spill id is recorded in `spilled`.
+    fn spill_preset_stream(
+        &self,
+        label: &str,
+        stream: &str,
+        text: &str,
+        spilled: &mut Vec<Value>,
+    ) -> Result<String, CodeModeError> {
+        match self
+            .spill_guard
+            .spill_if_needed_shared(label, text)
+            .map_err(CodeModeError::Core)?
+        {
+            SpillOutcome::Inline(text) => Ok(text),
+            SpillOutcome::Spilled(preview) => {
+                spilled.push(json!({
+                    "stream": stream,
+                    "id": preview.spill_id(),
+                    "totalBytes": preview.total_bytes,
+                    "previewLines": preview.preview_lines,
+                }));
+                Ok(preview.preview)
+            }
+        }
     }
 
     fn walk_files(&self, root: &Path, max_results: usize) -> Result<Vec<PathBuf>, String> {
@@ -2399,7 +2443,7 @@ impl BrokerHostTools {
                 source,
             }));
         }
-        self.invalidate_after_write();
+        self.invalidate_path(path);
         Ok(())
     }
 }
@@ -2407,41 +2451,47 @@ impl BrokerHostTools {
 impl HostTools for BrokerHostTools {
     fn read_file(&self, req: ReadFileRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
-            let args = serde_json::to_value(&req).map_err(|err| CodeModeError::HostToolError {
-                tool: "tools.readFile".to_string(),
-                message: err.to_string(),
-            })?;
-            let key = self
-                .cache_key("readFile", &args)
-                .map_err(CodeModeError::Core)?;
-            if let Some(value) = self.cached(&key) {
-                return Ok(value);
-            }
             let path = self.policy.check_read(Path::new(&req.path))?;
-            let text = tokio::fs::read_to_string(&path).await.map_err(|source| {
+            let metadata = tokio::fs::metadata(&path).await.map_err(|source| {
                 CodeModeError::Core(workbee_core::CoreError::Io {
                     path: path.clone(),
                     source,
                 })
             })?;
-            let lines: Vec<&str> = text.lines().collect();
-            let start = req.start_line.unwrap_or(1).max(1);
-            let end = req.end_line.unwrap_or(lines.len().max(1)).max(start);
-            let selected: Vec<&str> = lines
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| index + 1 >= start && *index < end)
-                .map(|(_, line)| *line)
-                .collect();
-            let value = json!({
+            let stamp = FileStamp::from_metadata(&metadata);
+            let key = FileKey::new(&self.workspace, &path);
+            // The whole file is cached once and sliced in memory, so a second line range of the
+            // same file never re-reads it. The stamp decides whether the resident text is still
+            // the file's text; a write drops the entry outright.
+            let text = match self.cache.file_text(&key, stamp) {
+                Some(text) => {
+                    self.meter.record_cache_hit();
+                    text
+                }
+                None => {
+                    self.meter.record_cache_miss();
+                    let text: Arc<str> =
+                        Arc::from(tokio::fs::read_to_string(&path).await.map_err(|source| {
+                            CodeModeError::Core(workbee_core::CoreError::Io {
+                                path: path.clone(),
+                                source,
+                            })
+                        })?);
+                    if !self.cache.insert_file(key, stamp, Arc::clone(&text)) {
+                        self.cache_rejections.fetch_add(1, Ordering::Relaxed);
+                    }
+                    text
+                }
+            };
+            let (content, start, end, total_lines) =
+                slice_lines(&text, req.start_line, req.end_line);
+            Ok(json!({
                 "path": req.path,
                 "startLine": start,
                 "endLine": end,
-                "totalLines": lines.len(),
-                "content": selected.join("\n"),
-            });
-            self.remember(key, &value);
-            Ok(value)
+                "totalLines": total_lines,
+                "content": content,
+            }))
         })
     }
 
@@ -2854,7 +2904,7 @@ impl HostTools for BrokerHostTools {
             let path = self.policy.check_write(Path::new(&req.path))?;
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
-                    self.invalidate_after_write();
+                    self.invalidate_path(&path);
                     Ok(json!({ "path": req.path, "deleted": true }))
                 }
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -2906,7 +2956,9 @@ impl HostTools for BrokerHostTools {
                     source,
                 })
             })?;
-            self.invalidate_after_write();
+            // Both ends changed identity: the source is gone and the target now has new content.
+            self.invalidate_path(&from);
+            self.invalidate_path(&to);
             Ok(json!({ "from": req.from, "to": req.to, "moved": true }))
         })
     }
@@ -2942,16 +2994,40 @@ impl HostTools for BrokerHostTools {
             if output.cancelled {
                 return Err(CodeModeError::Cancelled);
             }
-            // Presets include mutating commands (`cargo fmt`, codegen); the allowlist does not carry
-            // a read-only flag, so drop this repo's read cache rather than risk stale reads.
-            self.invalidate_after_write();
-            Ok(json!({
+            // Preset output is bounded exactly like `execute_code` output: a 1 MiB `cargo test`
+            // log must never be pasted straight into the model's context.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut spilled = Vec::new();
+            let stdout_text =
+                self.spill_preset_stream("runPreset-stdout", "stdout", &stdout, &mut spilled)?;
+            let stderr_text =
+                self.spill_preset_stream("runPreset-stderr", "stderr", &stderr, &mut spilled)?;
+            // A read-only preset (`git status`, `rg`, `ls`, ...) cannot have changed the worktree,
+            // so it keeps every cached file text and query result warm. Mutating presets (`cargo
+            // fmt`, `git commit`, `make`, ...) may rewrite arbitrary files: file text revalidates
+            // itself through its stamp, only query answers have to be recomputed.
+            if !PresetsConfig::is_readonly_preset(&req.preset) {
+                self.cache.invalidate_search_results(&self.workspace);
+            }
+            let mut value = json!({
                 "preset": req.preset,
                 "exitCode": output.exit_code,
-                "stdout": String::from_utf8_lossy(&output.stdout),
-                "stderr": String::from_utf8_lossy(&output.stderr),
+                "stdout": stdout_text,
+                "stderr": stderr_text,
                 "timedOut": output.timed_out,
-            }))
+                "stdoutTruncated": output.stdout_truncated,
+                "stderrTruncated": output.stderr_truncated,
+            });
+            if !spilled.is_empty() {
+                value["spilled"] = Value::Array(spilled);
+                value["hint"] = json!(
+                    "Long output was written to the session spill directory; call \
+                     tools.readSpill({ id, startLine, endLine }) with one of the spilled stream \
+                     ids to read the rest before the session ends."
+                );
+            }
+            Ok(value)
         })
     }
 
@@ -3014,10 +3090,34 @@ impl HostTools for BrokerHostTools {
             {
                 *slot = Some(url.to_string());
             }
-            self.invalidate_after_write();
+            // Publishing pushes the branch and may move `HEAD`, so nothing this worktree cached
+            // is trusted afterwards.
+            self.cache.invalidate_workspace(&self.workspace);
             Ok(result)
         })
     }
+}
+
+/// Slices `text` to the 1-based inclusive line range `[start_line, end_line]`.
+///
+/// Returns the selected lines joined by `\n`, the clamped start, the clamped end, and the file's
+/// total line count. Out-of-range requests clamp instead of failing, which is what the previous
+/// per-range cache lookups did.
+fn slice_lines(
+    text: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (String, usize, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(lines.len().max(1)).max(start);
+    let selected: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index + 1 >= start && *index < end)
+        .map(|(_, line)| *line)
+        .collect();
+    (selected.join("\n"), start, end, lines.len())
 }
 
 fn validate_publish_text(field: &str, text: &str) -> Result<(), CodeModeError> {
@@ -3853,7 +3953,7 @@ mod tests {
         );
         BrokerHostTools {
             workspace: workspace.clone(),
-            spills_dir,
+            spills_dir: spills_dir.clone(),
             policy,
             cache: Arc::new(ReadCache::new(1024 * 1024)),
             cache_rejections: Arc::new(AtomicU64::new(0)),
@@ -3879,6 +3979,11 @@ mod tests {
             base_commit: None,
             published_pr: Arc::new(std::sync::Mutex::new(None)),
             spill_read_max_lines: 200,
+            spill_guard: SessionSpillGuard::with_limits(
+                spills_dir.join("test_session"),
+                workbee_core::DEFAULT_SPILL_THRESHOLD_BYTES,
+                workbee_core::DEFAULT_PREVIEW_LINES,
+            ),
         }
     }
 
