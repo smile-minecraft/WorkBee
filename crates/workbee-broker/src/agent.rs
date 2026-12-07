@@ -202,20 +202,20 @@ impl AgentLoopRunner {
         let _temp_guard = DirectoryGuard(temp_dir.clone());
 
         let io_cancel = cancel.child_token();
-        let activity = Arc::new(ActivityTracker::new());
-        let stalled = Arc::new(AtomicBool::new(false));
-        let wrapup = Arc::new(WrapupSignal::default());
+        let signals = SessionSignals {
+            cancel: cancel.clone(),
+            io_cancel,
+            activity: Arc::new(ActivityTracker::new()),
+            stalled: Arc::new(AtomicBool::new(false)),
+            wrapup: Arc::new(WrapupSignal::default()),
+        };
 
         let mut session = match self
             .prepare(
                 &task,
                 Arc::clone(&meter),
                 temp_dir,
-                cancel.clone(),
-                io_cancel,
-                Arc::clone(&activity),
-                Arc::clone(&stalled),
-                Arc::clone(&wrapup),
+                signals,
                 run_id.clone(),
                 deadline,
             )
@@ -247,7 +247,7 @@ impl AgentLoopRunner {
         }
 
         let wrapup_timer = (reserve_secs > 0).then(|| {
-            let wrapup = Arc::clone(&wrapup);
+            let wrapup = Arc::clone(&session.wrapup);
             tokio::spawn(async move {
                 let at = deadline - Duration::from_secs(reserve_secs);
                 tokio::time::sleep_until(at).await;
@@ -255,6 +255,8 @@ impl AgentLoopRunner {
             })
         });
         let stall_watchdog = self.spawn_stall_watchdog(&session);
+        // Cloned out of the session: the select below also borrows it mutably for the loop.
+        let stalled = Arc::clone(&session.stalled);
 
         let decision = tokio::select! {
             biased;
@@ -422,20 +424,22 @@ impl AgentLoopRunner {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
         task: &SessionTask,
         meter: Arc<SessionMeter>,
         temp_dir: PathBuf,
-        cancel: CancellationToken,
-        io_cancel: CancellationToken,
-        activity: Arc<ActivityTracker>,
-        stalled: Arc<AtomicBool>,
-        wrapup: Arc<WrapupSignal>,
+        signals: SessionSignals,
         run_id: String,
         deadline: tokio::time::Instant,
     ) -> Result<AgentSession, AgentError> {
+        let SessionSignals {
+            cancel,
+            io_cancel,
+            activity,
+            stalled,
+            wrapup,
+        } = signals;
         let repo_root =
             std::fs::canonicalize(&task.repo_root).map_err(|source| AgentError::Io {
                 path: task.repo_root.clone(),
@@ -834,6 +838,25 @@ impl WrapupSignal {
     fn take(&self) -> bool {
         self.requested.swap(false, Ordering::SeqCst)
     }
+}
+
+/// Session-scoped cancellation and liveness signals.
+///
+/// Bundled so the agent loop, the host tools, the wall-clock timer and the stall watchdog can be
+/// wired together without threading five separate arguments through preparation.
+#[derive(Debug)]
+struct SessionSignals {
+    /// Session-wide cancellation raised by the client, the broker, or the wall clock.
+    cancel: CancellationToken,
+    /// Cancellation of the I/O in flight; the stall watchdog raises this one alone so the
+    /// session can still be wrapped up before it is closed.
+    io_cancel: CancellationToken,
+    /// Last observed progress, shared with the stall watchdog.
+    activity: Arc<ActivityTracker>,
+    /// Raised by the stall watchdog when it cancelled [`Self::io_cancel`].
+    stalled: Arc<AtomicBool>,
+    /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
+    wrapup: Arc<WrapupSignal>,
 }
 
 #[derive(Debug)]
