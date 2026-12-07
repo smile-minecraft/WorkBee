@@ -18,7 +18,12 @@ tokio-util.workspace = true
 workbee-core.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "quickjs"
+harness = false
 
 [lints]
 workspace = true

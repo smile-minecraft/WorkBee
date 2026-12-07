@@ -4,7 +4,7 @@
 //! - `mcp`: Orchestrator MCP over stdio ([`serve::run_mcp`]),
 //! - `--broker`: the local UDS resource broker daemon ([`broker_daemon::run`]),
 //! - operator commands: `status` (TUI), `ps`, `run`, `cancel`, `logs`, `broker`, `config`,
-//!   `worktrees`, `transcripts`, `usage`, `init`, `doctor`, `gc`, `completions`.
+//!   `worktrees`, `transcripts`, `inspect`, `usage`, `init`, `doctor`, `gc`, `completions`.
 //!
 //! Every client mode reaches the broker through the same self-exec spawner, so the single
 //! published binary is enough to run the whole swarm.
@@ -15,6 +15,7 @@ mod doctor;
 mod files;
 mod gc;
 mod init;
+mod inspect;
 mod logging;
 mod ops;
 mod serve;
@@ -268,6 +269,16 @@ enum Commands {
         #[command(subcommand)]
         action: TranscriptCommand,
     },
+    /// Profile one session step by step: tokens, cache hits, tool latency, and spills.
+    ///
+    /// Reads the session's transcript and telemetry records directly; never starts a broker.
+    Inspect {
+        /// Broker session id (`sess_...`).
+        session_id: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Tokens and estimated cost per day and model, from telemetry.jsonl.
     Usage {
         /// Days to include, counting today.
@@ -484,6 +495,7 @@ fn main() -> ExitCode {
                 files::TranscriptAction::Show { session_id, full }
             }
         }),
+        Some(Commands::Inspect { session_id, json }) => inspect::run(session_id, json),
         Some(Commands::Usage { days, json }) => files::usage(days, json),
         Some(Commands::Init {
             data_dir,

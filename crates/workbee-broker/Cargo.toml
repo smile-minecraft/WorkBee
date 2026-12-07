@@ -29,7 +29,16 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "read_cache"
+harness = false
+
+[[bench]]
+name = "prefix"
+harness = false
 
 [lints]
 workspace = true
