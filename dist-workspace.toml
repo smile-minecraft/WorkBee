@@ -12,13 +12,16 @@ members = [
 # allow-listed through `[package.metadata.dist] dist = true` in its `Cargo.toml`.
 #
 # The Homebrew formula (`workbee.rb`) is generated and attached to each GitHub Release
-# (`installers` includes `homebrew`), while the Homebrew tap (`smile-minecraft/homebrew-tap`) is
-# maintained manually after each release. Keeping `tap` and `publish-jobs` unset avoids requiring
-# automated tap-push credentials in CI.
+# (`installers` includes `homebrew`) and then pushed to the Homebrew tap
+# (`smile-minecraft/homebrew-tap`) by the `publish-homebrew-formula` job. That job needs a
+# `HOMEBREW_TAP_TOKEN` Actions secret: a fine-grained token with Contents read/write access to
+# the tap repository only.
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
 installers = ["shell", "homebrew"]
+tap = "smile-minecraft/homebrew-tap"
+publish-jobs = ["homebrew"]
 targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
