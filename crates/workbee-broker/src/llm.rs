@@ -391,6 +391,10 @@ pub struct LlmUsage {
 pub struct ChatCompletion {
     /// Concatenated assistant text.
     pub content: String,
+    /// Concatenated reasoning/thinking text reported by providers that stream it.
+    ///
+    /// Empty for OpenAI-compatible endpoints that keep reasoning out of the stream.
+    pub reasoning: String,
     /// Tool calls assembled from deltas in arrival order.
     pub tool_calls: Vec<ToolCall>,
     /// Provider finish reason (`stop`, `tool_calls`, etc.).
@@ -653,6 +657,8 @@ struct ToolCallBuilder {
 #[derive(Debug, Default)]
 struct StreamState {
     content: String,
+    /// Provider reasoning stream (`reasoning_content` with `reasoning`/`thinking` aliases).
+    reasoning: String,
     tool_calls: BTreeMap<usize, ToolCallBuilder>,
     tool_order: Vec<usize>,
     finish_reason: Option<String>,
@@ -672,6 +678,9 @@ impl StreamState {
         for choice in chunk.choices {
             if let Some(content) = choice.delta.content {
                 self.content.push_str(&content);
+            }
+            if let Some(reasoning) = choice.delta.reasoning_content {
+                self.reasoning.push_str(&reasoning);
             }
             for delta in choice.delta.tool_calls.unwrap_or_default() {
                 if !self.tool_order.contains(&delta.index) {
@@ -736,6 +745,7 @@ impl StreamState {
             .collect();
         ChatCompletion {
             content: self.content,
+            reasoning: self.reasoning,
             tool_calls,
             finish_reason: self.finish_reason,
             usage: self.usage,
@@ -779,6 +789,9 @@ struct StreamChoice {
 #[derive(Debug, Default, Deserialize)]
 struct StreamDelta {
     content: Option<String>,
+    /// Reasoning text under any of the provider spellings; never sent back to the endpoint.
+    #[serde(default, alias = "reasoning", alias = "thinking")]
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
 }
 

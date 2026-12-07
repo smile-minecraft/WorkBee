@@ -1,8 +1,19 @@
 //! Translation between WorkBee's broker vocabulary and ACP v1 wire types.
+//!
+//! The broker streams structured lifecycle events; this module decides which ACP `session/update`
+//! each one becomes, so a client like T3 Code can render tool cards, a thought log, and a context
+//! meter instead of one undifferentiated wall of assistant text.
 
-use agent_client_protocol::v1::schema::{IdleStopReason, Meta, StopReason as AcpStopReason};
+use agent_client_protocol::v1::schema::{
+    Content, ContentBlock, ContentChunk, IdleStopReason, Meta, SessionUpdate,
+    StopReason as AcpStopReason, TextContent, ToolCall as AcpToolCall, ToolCallContent, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+};
 use serde_json::{Map, Value, json};
-use workbee_broker::protocol::SessionStatus as BrokerStatus;
+use workbee_broker::protocol::{
+    AgentProgress, AgentThought, SessionStatus as BrokerStatus, TokenUsageUpdate, ToolCallFinished,
+    ToolCallOutcome, ToolCallStarted,
+};
 use workbee_core::StopReason as BrokerStopReason;
 
 use crate::options::ResolvedSession;
@@ -124,6 +135,149 @@ pub fn telemetry_meta(
     let mut meta = Map::new();
     meta.insert("telemetry".to_string(), Value::Object(telemetry));
     meta
+}
+
+/// Maps one broker step-progress event onto an agent-thought chunk.
+///
+/// Progress is a log, never the answer: everything the broker reports about a running step lands
+/// in `agent_thought_chunk` (with a newline) instead of the assistant message stream.
+pub fn progress_update(progress: &AgentProgress) -> Option<SessionUpdate> {
+    progress_text(progress).map(|text| thought_update(&text))
+}
+
+/// Flattens one broker step-progress event into a single log line.
+///
+/// Returns `None` for events that carry no information; those must not reach a client.
+pub fn progress_text(progress: &AgentProgress) -> Option<String> {
+    if is_noise_progress(progress) {
+        return None;
+    }
+    let message = progress.message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some(if progress.step == 0 {
+        format!("[{}] {message}", progress.phase)
+    } else {
+        format!("[{}] step {}: {message}", progress.phase, progress.step)
+    })
+}
+
+/// Returns `true` when a progress event carries no information worth showing to a user.
+///
+/// `llm_response` only ever announced that the stream ended, which says nothing about the work and
+/// used to flood the transcript of every client.
+pub fn is_noise_progress(progress: &AgentProgress) -> bool {
+    matches!(
+        (progress.phase.as_str(), progress.message.trim()),
+        ("llm_response", "stream completed") | ("llm_response", "stream complete")
+    )
+}
+
+/// Wraps model reasoning, or a progress line, as an agent-thought chunk.
+pub fn thought_update(text: &str) -> SessionUpdate {
+    SessionUpdate::AgentThoughtChunk(chunk(text))
+}
+
+/// Wraps the final answer as an agent-message chunk.
+pub fn message_update(text: &str) -> SessionUpdate {
+    SessionUpdate::AgentMessageChunk(chunk(text))
+}
+
+/// Maps a broker thought event onto an agent-thought chunk, dropping empty text.
+pub fn thought_event_update(thought: &AgentThought) -> Option<SessionUpdate> {
+    let text = thought.text.trim();
+    (!text.is_empty()).then(|| thought_update(text))
+}
+
+/// Maps a broker tool-call start onto an ACP `ToolCall`, opening an in-progress card.
+pub fn tool_call_update(started: &ToolCallStarted) -> SessionUpdate {
+    let call = AcpToolCall::new(
+        ToolCallId::new(started.call_id.clone()),
+        tool_title(&started.tool_name),
+    )
+    .name(started.tool_name.clone())
+    .kind(tool_kind(&started.tool_name))
+    .status(ToolCallStatus::InProgress)
+    .raw_input(tool_arguments(&started.arguments));
+    SessionUpdate::ToolCall(call)
+}
+
+/// Maps a broker tool-call result onto an ACP `ToolCallUpdate`, closing the card.
+pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
+    let status = match finished.status {
+        ToolCallOutcome::Completed => ToolCallStatus::Completed,
+        ToolCallOutcome::Failed => ToolCallStatus::Failed,
+    };
+    let mut fields = ToolCallUpdateFields::new().status(status);
+    if let Some(output) = finished.output.as_deref() {
+        fields = fields
+            .raw_output(json!({ "output": output, "truncated": finished.truncated }))
+            .content(vec![tool_content(output)]);
+    }
+    if let Some(error) = finished.error.as_deref() {
+        fields = fields
+            .raw_output(json!({ "error": error, "truncated": finished.truncated }))
+            .content(vec![tool_content(error)]);
+    }
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        ToolCallId::new(finished.call_id.clone()),
+        fields,
+    ))
+}
+
+/// Maps one token-usage event onto an ACP `UsageUpdate` (context tokens used, window size).
+pub fn usage_update(usage: &TokenUsageUpdate) -> SessionUpdate {
+    SessionUpdate::UsageUpdate(UsageUpdate::new(
+        usage.context_used_tokens,
+        usage.context_size_tokens,
+    ))
+}
+
+/// Human-readable card title for one WorkBee meta-tool.
+fn tool_title(tool_name: &str) -> String {
+    match tool_name {
+        "search_tools" => "Search WorkBee tools".to_string(),
+        "execute_code" => "Run WorkBee sandbox code".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// ACP tool category for one WorkBee meta-tool.
+pub fn tool_kind(tool_name: &str) -> ToolKind {
+    match tool_name {
+        "search_tools" => ToolKind::Search,
+        "execute_code" => ToolKind::Execute,
+        _ => ToolKind::Other,
+    }
+}
+
+/// Parses the broker's argument preview into the raw input a client can expand.
+///
+/// A truncated preview is not valid JSON any more, so it is forwarded as a plain string instead of
+/// being dropped.
+fn tool_arguments(arguments: &str) -> Value {
+    serde_json::from_str(arguments).unwrap_or_else(|_| Value::from(arguments.to_string()))
+}
+
+/// Wraps tool output or error text in a text content block for the tool card body.
+fn tool_content(text: &str) -> ToolCallContent {
+    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+        text.to_string(),
+    ))))
+}
+
+/// Builds a text chunk whose text always ends in exactly one newline.
+///
+/// Clients concatenate chunks verbatim, so two adjacent updates without a newline collapse into a
+/// single line; every chunk this module emits is therefore newline-terminated.
+fn chunk(text: &str) -> ContentChunk {
+    ContentChunk::new(ContentBlock::Text(TextContent::new(terminated(text))))
+}
+
+/// Trims trailing whitespace and appends exactly one newline.
+fn terminated(text: &str) -> String {
+    format!("{}\n", text.trim_end())
 }
 
 #[cfg(test)]
@@ -285,6 +439,255 @@ mod tests {
                     "branchName": "workbee/sess_test"
                 }
             })
+        );
+    }
+    fn tool_started() -> ToolCallStarted {
+        ToolCallStarted {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            step: 2,
+            call_id: "call_1".to_string(),
+            tool_name: "execute_code".to_string(),
+            arguments: json!({ "code": "return await tools.readFile({ path: 'src/lib.rs' });" })
+                .to_string(),
+            truncated: false,
+        }
+    }
+
+    fn tool_finished(
+        status: ToolCallOutcome,
+        output: Option<&str>,
+        error: Option<&str>,
+    ) -> ToolCallFinished {
+        ToolCallFinished {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            step: 2,
+            call_id: "call_1".to_string(),
+            tool_name: "execute_code".to_string(),
+            status,
+            output: output.map(str::to_string),
+            error: error.map(str::to_string),
+            truncated: false,
+        }
+    }
+
+    fn progress(step: u32, phase: &str, message: &str) -> AgentProgress {
+        AgentProgress {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            step,
+            phase: phase.to_string(),
+            message: message.to_string(),
+            stop_reason: None,
+        }
+    }
+
+    fn thought(step: u32, phase: &str, text: &str) -> AgentThought {
+        AgentThought {
+            session_id: "sess_test".to_string(),
+            run_id: "run_test".to_string(),
+            step,
+            phase: phase.to_string(),
+            text: text.to_string(),
+            truncated: false,
+        }
+    }
+
+    /// Text of the single content block inside one chunk-style update.
+    fn chunk_text(update: &SessionUpdate) -> String {
+        let block = match update {
+            SessionUpdate::AgentThoughtChunk(chunk) => &chunk.content,
+            SessionUpdate::AgentMessageChunk(chunk) => &chunk.content,
+            other => panic!("expected a chunk update, got {other:?}"),
+        };
+        match block {
+            ContentBlock::Text(text) => text.text.clone(),
+            other => panic!("expected a text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_call_start_opens_an_in_progress_card_carrying_the_arguments() {
+        let update = tool_call_update(&tool_started());
+        let SessionUpdate::ToolCall(call) = &update else {
+            panic!("expected a tool_call, got {update:?}");
+        };
+        assert_eq!(call.tool_call_id, ToolCallId::new("call_1"));
+        assert_eq!(call.title, "Run WorkBee sandbox code");
+        assert_eq!(call.name.as_deref(), Some("execute_code"));
+        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.status, ToolCallStatus::InProgress);
+        assert_eq!(
+            call.raw_input,
+            Some(json!({ "code": "return await tools.readFile({ path: 'src/lib.rs' });" }))
+        );
+
+        let wire = serde_json::to_value(&update).expect("serialize tool_call");
+        assert_eq!(wire["sessionUpdate"], json!("tool_call"));
+        assert_eq!(wire["toolCallId"], json!("call_1"));
+        assert_eq!(wire["status"], json!("in_progress"));
+        assert_eq!(wire["kind"], json!("execute"));
+    }
+
+    #[test]
+    fn search_tools_calls_use_the_search_card_metadata() {
+        let mut started = tool_started();
+        started.tool_name = "search_tools".to_string();
+        started.arguments = json!({ "query": "tokio" }).to_string();
+        let SessionUpdate::ToolCall(call) = tool_call_update(&started) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.title, "Search WorkBee tools");
+        assert_eq!(call.kind, ToolKind::Search);
+    }
+
+    #[test]
+    fn a_truncated_argument_preview_still_reaches_the_client_as_raw_input() {
+        let mut started = tool_started();
+        started.arguments = "{\"code\":\"return awa".to_string();
+        started.truncated = true;
+        let SessionUpdate::ToolCall(call) = tool_call_update(&started) else {
+            panic!("expected a tool_call");
+        };
+        // Half a JSON document cannot be parsed, so the preview travels as plain text instead of
+        // being dropped from the card.
+        assert_eq!(call.raw_input, Some(json!("{\"code\":\"return awa")));
+    }
+
+    #[test]
+    fn a_settled_tool_call_closes_the_card_with_its_output() {
+        let update = tool_call_finished_update(&tool_finished(
+            ToolCallOutcome::Completed,
+            Some("42 lines"),
+            None,
+        ));
+        let SessionUpdate::ToolCallUpdate(card) = &update else {
+            panic!("expected a tool_call_update, got {update:?}");
+        };
+        assert_eq!(card.tool_call_id, ToolCallId::new("call_1"));
+        assert_eq!(card.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(
+            card.fields.raw_output,
+            Some(json!({ "output": "42 lines", "truncated": false }))
+        );
+        assert_eq!(card.fields.content, Some(vec![tool_content("42 lines")]));
+
+        let wire = serde_json::to_value(&update).expect("serialize tool_call_update");
+        assert_eq!(wire["sessionUpdate"], json!("tool_call_update"));
+        assert_eq!(wire["toolCallId"], json!("call_1"));
+        assert_eq!(wire["status"], json!("completed"));
+    }
+
+    #[test]
+    fn a_failed_tool_call_reports_the_error_on_the_same_card() {
+        let update = tool_call_finished_update(&tool_finished(
+            ToolCallOutcome::Failed,
+            None,
+            Some("policy denied: src/secret"),
+        ));
+        let SessionUpdate::ToolCallUpdate(card) = &update else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(card.fields.status, Some(ToolCallStatus::Failed));
+        assert_eq!(
+            card.fields.raw_output,
+            Some(json!({ "error": "policy denied: src/secret", "truncated": false }))
+        );
+        assert_eq!(
+            card.fields.content,
+            Some(vec![tool_content("policy denied: src/secret")])
+        );
+        assert_eq!(
+            serde_json::to_value(&update).expect("serialize")["status"],
+            json!("failed")
+        );
+    }
+
+    #[test]
+    fn model_reasoning_and_step_progress_both_land_in_the_thought_stream() {
+        let update = thought_event_update(&thought(1, "reasoning", "  check the signature\n"))
+            .expect("reasoning chunk");
+        assert_eq!(chunk_text(&update), "check the signature\n");
+
+        assert!(
+            thought_event_update(&thought(1, "reasoning", "   \n")).is_none(),
+            "blank reasoning is not worth a thought chunk"
+        );
+
+        let tool_progress = progress(3, "tool_result", "execute_code finished");
+        let update = progress_update(&tool_progress).expect("progress chunk");
+        assert_eq!(
+            chunk_text(&update),
+            "[tool_result] step 3: execute_code finished\n"
+        );
+        assert!(
+            matches!(update, SessionUpdate::AgentThoughtChunk(_)),
+            "progress must never enter the assistant message stream"
+        );
+
+        let lifecycle = progress(0, "llm_request", "calling model");
+        assert_eq!(
+            chunk_text(&progress_update(&lifecycle).expect("chunk")),
+            "[llm_request] calling model\n"
+        );
+    }
+
+    #[test]
+    fn information_free_progress_never_reaches_the_client() {
+        for message in ["stream completed", "stream complete", " stream completed "] {
+            let quiet = progress(2, "llm_response", message);
+            assert!(is_noise_progress(&quiet), "{message}");
+            assert!(progress_update(&quiet).is_none(), "{message}");
+        }
+
+        let meaningful = progress(2, "llm_response", "model requested execute_code");
+        assert!(!is_noise_progress(&meaningful));
+        assert!(progress_update(&meaningful).is_some());
+
+        let blank = progress(4, "compaction", "   ");
+        assert!(
+            progress_update(&blank).is_none(),
+            "a phase without a message carries no information"
+        );
+    }
+
+    #[test]
+    fn usage_events_fill_the_context_meter() {
+        let update = usage_update(&TokenUsageUpdate {
+            session_id: "sess_test".to_string(),
+            step: 2,
+            input_tokens: 9_000,
+            cache_read_tokens: 1_500,
+            cache_write_tokens: 300,
+            output_tokens: 400,
+            total_tokens: 9_400,
+            context_used_tokens: 9_400,
+            context_size_tokens: 128_000,
+        });
+        let SessionUpdate::UsageUpdate(meter) = &update else {
+            panic!("expected a usage_update, got {update:?}");
+        };
+        assert_eq!(meter.used, 9_400);
+        assert_eq!(meter.size, 128_000);
+        assert_eq!(
+            serde_json::to_value(&update).expect("serialize usage_update"),
+            json!({ "sessionUpdate": "usage_update", "used": 9_400, "size": 128_000 })
+        );
+    }
+
+    #[test]
+    fn answer_chunks_never_run_together() {
+        let mut answer = String::new();
+        for update in [
+            message_update("3 files changed"),
+            message_update("editor report: cargo test passed  \n"),
+        ] {
+            answer.push_str(&chunk_text(&update));
+        }
+        assert_eq!(
+            answer,
+            "3 files changed\neditor report: cargo test passed\n"
         );
     }
 }

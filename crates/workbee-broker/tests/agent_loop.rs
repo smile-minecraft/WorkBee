@@ -496,6 +496,268 @@ async fn completed_session_writes_v1_telemetry_and_transcript() {
     server.stop().await;
 }
 
+/// Drains every frame the runner pushed before it returned.
+fn drain_events(rx: &mut broadcast::Receiver<EventFrame>) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        events.push(frame.event);
+    }
+    events
+}
+
+fn tool_calls_started(events: &[Event]) -> Vec<workbee_broker::protocol::ToolCallStarted> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCallStarted(started) => Some(started.as_ref().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_calls_finished(events: &[Event]) -> Vec<workbee_broker::protocol::ToolCallFinished> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCallFinished(finished) => Some(finished.as_ref().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn thoughts(events: &[Event]) -> Vec<workbee_broker::protocol::AgentThought> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentThought(thought) => Some(thought.as_ref().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn usage_updates(events: &[Event]) -> Vec<workbee_broker::protocol::TokenUsageUpdate> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::UsageUpdate(usage) => Some(usage.as_ref().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_tool_thought_and_usage_events_reach_subscribers() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/lib.rs' });"});
+    let tool_turn = vec![
+        json!({"choices":[{"index":0,"delta":{"reasoning_content":"one read of a small file is enough"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"reading the library"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_code","arguments":""}}]},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":code.to_string()}}]},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":usage(120, 40, 10, 12)}),
+    ];
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_turn),
+        MockResponse::Chunks(text_chunks("answer() returns 42", usage(200, 120, 0, 9))),
+    ])
+    .await;
+
+    let mut task = harness.task("sess_structured", CancellationToken::new());
+    task.limits.max_steps = 4;
+    let context_size = task.limits.max_context_tokens as u64;
+    let (events, mut rx) = broadcast::channel(256);
+    let runner = harness.runner(&server, events);
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    let events = drain_events(&mut rx);
+
+    assert!(
+        events
+            .iter()
+            .all(|event| event.session_id() == Some("sess_structured")),
+        "every frame must stay scoped to its session"
+    );
+
+    let started = tool_calls_started(&events);
+    assert_eq!(started.len(), 1, "one start per meta-tool call");
+    let started = &started[0];
+    assert_eq!(started.call_id, "call_1");
+    assert_eq!(started.tool_name, "execute_code");
+    assert_eq!(
+        started.step, 0,
+        "the call was issued before any step settled"
+    );
+    assert!(
+        started.arguments.contains("src/lib.rs"),
+        "{}",
+        started.arguments
+    );
+    assert!(!started.truncated);
+
+    let finished = tool_calls_finished(&events);
+    assert_eq!(finished.len(), 1, "one completion per meta-tool call");
+    let finished = &finished[0];
+    assert_eq!(finished.call_id, started.call_id, "the card id is stable");
+    assert_eq!(finished.tool_name, "execute_code");
+    assert_eq!(
+        finished.status,
+        workbee_broker::protocol::ToolCallOutcome::Completed
+    );
+    assert!(finished.error.is_none());
+    let output = finished.output.as_deref().expect("output preview");
+    assert!(output.contains("answer"), "{output}");
+    assert!(!finished.truncated);
+
+    let thoughts = thoughts(&events);
+    assert!(
+        thoughts
+            .iter()
+            .any(|thought| thought.phase == "reasoning" && thought.text.contains("one read")),
+        "{thoughts:?}"
+    );
+    assert!(
+        thoughts
+            .iter()
+            .any(|thought| thought.phase == "intermediate_text"
+                && thought.text.contains("reading the library")),
+        "{thoughts:?}"
+    );
+    assert!(
+        !thoughts
+            .iter()
+            .any(|thought| thought.text.contains("answer() returns 42")),
+        "the final answer is not thought material"
+    );
+
+    let usage_events = usage_updates(&events);
+    assert_eq!(usage_events.len(), 2, "one usage event per LLM response");
+    assert_eq!(usage_events[0].step, 0);
+    assert_eq!(
+        (
+            usage_events[0].input_tokens,
+            usage_events[0].cache_read_tokens,
+            usage_events[0].cache_write_tokens,
+            usage_events[0].output_tokens,
+        ),
+        (120, 40, 10, 12)
+    );
+    assert_eq!(usage_events[0].total_tokens, 132);
+    assert_eq!(usage_events[0].context_used_tokens, 132);
+    assert_eq!(usage_events[0].context_size_tokens, context_size);
+    assert_eq!(usage_events[1].step, 1);
+    assert_eq!(usage_events[1].total_tokens, 209);
+
+    let progress: Vec<&workbee_broker::protocol::AgentProgress> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentProgress(progress) => Some(progress.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !progress.iter().any(|event| event.phase == "tool_result"),
+        "tool completion is a structured event, not progress text"
+    );
+    assert!(
+        progress
+            .iter()
+            .any(|event| event.phase == "finished"
+                && event.stop_reason == Some(StopReason::Completed))
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_tool_calls_close_their_card_with_the_error() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let code = json!({"code": "return await tools.readFile({ path: 'src/missing.rs' });"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("giving up", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let mut task = harness.task("sess_tool_failure", CancellationToken::new());
+    task.limits.max_steps = 4;
+    let (events, mut rx) = broadcast::channel(256);
+    let runner = harness.runner(&server, events);
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    let events = drain_events(&mut rx);
+
+    let started = tool_calls_started(&events);
+    let finished = tool_calls_finished(&events);
+    assert_eq!((started.len(), finished.len()), (1, 1));
+    assert_eq!(
+        finished[0].status,
+        workbee_broker::protocol::ToolCallOutcome::Failed
+    );
+    assert_eq!(finished[0].call_id, started[0].call_id);
+    assert!(
+        finished[0].output.is_none(),
+        "a failed call carries an error, not output"
+    );
+    let error = finished[0].error.as_deref().expect("error preview");
+    assert!(error.contains("missing.rs"), "{error}");
+    assert!(
+        !finished[0].truncated
+            && error.chars().count() <= workbee_broker::protocol::MAX_PREVIEW_CHARS,
+        "a short error arrives whole"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_tool_payloads_are_truncated_before_they_reach_the_event_stream() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let script = format!("/*{}*/ return 'z'.repeat(2000);", "y".repeat(1200));
+    let code = json!({ "code": script });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    let mut task = harness.task("sess_oversized", CancellationToken::new());
+    task.limits.max_steps = 4;
+    let (events, mut rx) = broadcast::channel(256);
+    let runner = harness.runner(&server, events);
+    runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    let events = drain_events(&mut rx);
+
+    let started = tool_calls_started(&events);
+    let finished = tool_calls_finished(&events);
+    assert_eq!((started.len(), finished.len()), (1, 1));
+    assert!(started[0].truncated, "the argument preview must be bounded");
+    assert_eq!(
+        started[0].arguments.chars().count(),
+        workbee_broker::protocol::MAX_PREVIEW_CHARS
+    );
+    assert!(finished[0].truncated, "the output preview must be bounded");
+    assert_eq!(
+        finished[0]
+            .output
+            .as_deref()
+            .expect("output")
+            .chars()
+            .count(),
+        workbee_broker::protocol::MAX_PREVIEW_CHARS
+    );
+
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn five_concurrent_sessions_share_a_frozen_prefix_hash_without_drift() {
     let harness = Harness::new(TranscriptsMode::All);

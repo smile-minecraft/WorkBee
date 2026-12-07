@@ -8,13 +8,12 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
-    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, EmbeddedResourceResource, IdleStateUpdate,
+    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+    PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
     SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
     SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StateUpdate, SubagentUpdate, SystemPrompt, SystemPromptMode,
-    TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -31,7 +30,11 @@ use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
 use crate::config_options::{parse_config_change, session_config_options};
 use crate::delivery::{self, Delivery};
 use crate::error::{AcpError, supported_protocol_versions};
-use crate::mapping::{acp_stop_reason, idle_stop_reason, telemetry_meta};
+use crate::mapping::{
+    acp_stop_reason, idle_stop_reason, message_update, progress_update, telemetry_meta,
+    thought_event_update, thought_update, tool_call_finished_update, tool_call_update,
+    usage_update,
+};
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
 use crate::state::{ConnectionState, SessionRequest};
 use crate::{AGENT_NAME, AGENT_VERSION};
@@ -470,10 +473,10 @@ async fn drive_running_turn(
     if let Some(summary) = status.summary.as_deref()
         && !summary.trim().is_empty()
     {
-        send_text(connection, session_id, summary)?;
+        send_update(connection, session_id, message_update(summary))?;
     }
     if let Some(report) = editor_delivery_report(state, &status, resolved).await {
-        send_text(connection, session_id, &report)?;
+        send_update(connection, session_id, message_update(&report))?;
     }
     if state.subagents_enabled() {
         send_update(
@@ -582,16 +585,38 @@ async fn stream_turn(
                         }
                     }
                     Event::AgentProgress(progress) => {
-                        if progress.session_id == broker_session {
-                            let text = if progress.step == 0 {
-                                format!("[{}] {}", progress.phase, progress.message)
-                            } else {
-                                format!(
-                                    "[{}] step {}: {}",
-                                    progress.phase, progress.step, progress.message
-                                )
-                            };
-                            send_text(connection, session_id, &text)?;
+                        // Step progress is log output: it belongs in the thought stream, and
+                        // information-free phases are dropped instead of flooding the transcript.
+                        if progress.session_id == broker_session
+                            && let Some(update) = progress_update(&progress)
+                        {
+                            send_update(connection, session_id, update)?;
+                        }
+                    }
+                    Event::AgentThought(thought) => {
+                        if thought.session_id == broker_session
+                            && let Some(update) = thought_event_update(&thought)
+                        {
+                            send_update(connection, session_id, update)?;
+                        }
+                    }
+                    Event::ToolCallStarted(started) => {
+                        if started.session_id == broker_session {
+                            send_update(connection, session_id, tool_call_update(&started))?;
+                        }
+                    }
+                    Event::ToolCallFinished(finished) => {
+                        if finished.session_id == broker_session {
+                            send_update(
+                                connection,
+                                session_id,
+                                tool_call_finished_update(&finished),
+                            )?;
+                        }
+                    }
+                    Event::UsageUpdate(usage) => {
+                        if usage.session_id == broker_session {
+                            send_update(connection, session_id, usage_update(&usage))?;
                         }
                     }
                     Event::BrokerShutdown(shutdown) => {
@@ -626,7 +651,13 @@ fn forward_status(
     session_id: &str,
     status: &SessionStatus,
 ) -> Result<(), AcpError> {
-    let text = match status.state {
+    // A lifecycle transition is log output, not the answer: it goes to the thought stream, so the
+    // assistant message stream only ever carries the final summary and the delivery report.
+    send_update(connection, session_id, thought_update(&status_text(status)))
+}
+
+fn status_text(status: &SessionStatus) -> String {
+    match status.state {
         SessionState::Queued => format!("{AGENT_NAME} session {} queued", status.session_id),
         SessionState::Running => format!(
             "{AGENT_NAME} session {} running ({}/{})",
@@ -640,22 +671,7 @@ fn forward_status(
             ),
             None => format!("{AGENT_NAME} session {} finished", status.session_id),
         },
-    };
-    send_text(connection, session_id, &text)
-}
-
-fn send_text(
-    connection: &ConnectionTo<Client>,
-    session_id: &str,
-    text: &str,
-) -> Result<(), AcpError> {
-    send_update(
-        connection,
-        session_id,
-        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
-            text,
-        )))),
-    )
+    }
 }
 
 fn send_update(
@@ -770,6 +786,7 @@ fn reason_label(reason: BrokerStopReason) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol::v1::schema::TextContent;
     use serde_json::json;
 
     use workbee_core::StopReason;
