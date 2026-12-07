@@ -4,7 +4,11 @@
 //! - `LoopBreaker`: normalizes error output, computes `blake3`, and trips `StopReason::LoopBreaker`
 //!   after 3 consecutive identical error fingerprints.
 //! - `NoOpGuard`: blocks the 2nd consecutive identical `(tool_name, canonical_args)` call without
-//!   re-running the underlying tool.
+//!   re-running the underlying tool, and detects cross-turn repeated exploration (re-reading a
+//!   highly overlapping line range or repeating a query) so a weak model is first nudged to
+//!   change direction and only blocked when it keeps looping.
+
+use std::collections::VecDeque;
 
 use serde_json::Value;
 
@@ -16,6 +20,22 @@ pub const DEFAULT_LOOP_BREAKER_THRESHOLD: u32 = 3;
 
 /// Default consecutive identical tool call count blocked by [`NoOpGuard`].
 pub const DEFAULT_NOOP_THRESHOLD: u32 = 2;
+
+/// Repeated overlapping explorations of one target before [`NoOpGuard`] attaches a hint.
+pub const DEFAULT_EXPLORATION_HINT_THRESHOLD: u32 = 2;
+
+/// Repeated overlapping explorations of one target before [`NoOpGuard`] blocks the call.
+pub const DEFAULT_EXPLORATION_BLOCK_THRESHOLD: u32 = 4;
+
+/// How many distinct exploration targets the cross-turn history remembers.
+pub const DEFAULT_EXPLORATION_HISTORY: usize = 32;
+
+/// Minimum overlap, as a percentage of the newly requested range, counted as a repeat.
+pub const EXPLORATION_OVERLAP_PERCENT: u32 = 80;
+
+/// Line range standing for "the whole file", so a range read after a whole-file read still
+/// counts as fully covered.
+pub const WHOLE_FILE_RANGE: (usize, usize) = (1, usize::MAX);
 
 /// Normalizes an error string so volatile elements (ANSI color codes, CRLF, whitespace variance,
 /// hex addresses, and ISO timestamps) do not defeat error fingerprinting.
@@ -160,21 +180,44 @@ impl LoopBreaker {
     }
 }
 
-/// Outcome returned by [`NoOpGuard::check_call`].
+/// Outcome returned by [`NoOpGuard::check_call`] and [`NoOpGuard::check_exploration`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoOpDecision {
     /// Call is permitted to execute.
     Allow,
-    /// Identical call repeated consecutively; do not execute underlying tool.
+    /// The call mostly repeats earlier exploration; it may run, but the model should be steered
+    /// to a different range, file, or approach.
+    Hint { hint: String, repeat_count: u32 },
+    /// Identical call repeated consecutively or exploration repeated too often; do not execute
+    /// the underlying tool.
     Blocked { hint: String, repeat_count: u32 },
 }
 
-/// Blocks repeated identical tool calls with identical canonicalized arguments.
+/// One remembered exploration target of the cross-turn history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplorationRecord {
+    /// Stable identity of what was explored (tool plus path, query, or preset).
+    target: String,
+    /// Union of the explored 1-based inclusive line ranges; `None` for non-range targets.
+    range: Option<(usize, usize)>,
+    /// How many overlapping calls hit this record, including the first one.
+    repeats: u32,
+}
+
+/// Blocks repeated identical tool calls and steers away from repeated exploration.
+///
+/// Exact duplicates are caught per consecutive call ([`Self::check_call`]); overlapping re-reads
+/// are caught across turns ([`Self::check_exploration`]) with a bounded history that a mutation
+/// clears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoOpGuard {
     threshold: u32,
     last_call_hash: Option<String>,
     consecutive_count: u32,
+    hint_threshold: u32,
+    block_threshold: u32,
+    history_capacity: usize,
+    exploration: VecDeque<ExplorationRecord>,
 }
 
 impl Default for NoOpGuard {
@@ -191,7 +234,25 @@ impl NoOpGuard {
             threshold: threshold.max(2),
             last_call_hash: None,
             consecutive_count: 0,
+            hint_threshold: DEFAULT_EXPLORATION_HINT_THRESHOLD,
+            block_threshold: DEFAULT_EXPLORATION_BLOCK_THRESHOLD,
+            history_capacity: DEFAULT_EXPLORATION_HISTORY,
+            exploration: VecDeque::new(),
         }
+    }
+
+    /// Overrides the exploration hint/block thresholds and history capacity (both thresholds
+    /// are clamped to at least 1 and the block threshold at least the hint threshold).
+    pub fn with_exploration_limits(
+        mut self,
+        hint_threshold: u32,
+        block_threshold: u32,
+        history_capacity: usize,
+    ) -> Self {
+        self.hint_threshold = hint_threshold.max(1);
+        self.block_threshold = block_threshold.max(self.hint_threshold);
+        self.history_capacity = history_capacity.max(1);
+        self
     }
 
     /// Evaluates whether `(tool_name, args)` is a consecutive duplicate call.
@@ -219,11 +280,103 @@ impl NoOpGuard {
         }
     }
 
+    /// Records one read-only host call and decides whether it repeats recent exploration.
+    ///
+    /// `target` identifies what was explored (tool plus path, query, or preset) and `range` is the
+    /// 1-based inclusive line interval for range reads ([`WHOLE_FILE_RANGE`] for a whole file).
+    /// A call whose range is at least [`EXPLORATION_OVERLAP_PERCENT`] percent covered by an earlier
+    /// read of the same target counts as a repeat: the second repeat earns a [`NoOpDecision::Hint`]
+    /// and [`Self::block_threshold`] repeats block it. Reading new lines, another file, or the same
+    /// target after [`Self::record_mutation`] always starts a fresh record.
+    pub fn check_exploration(
+        &mut self,
+        target: &str,
+        range: Option<(usize, usize)>,
+    ) -> NoOpDecision {
+        let range = range.map(|(start, end)| {
+            let start = start.max(1);
+            (start, end.max(start))
+        });
+        let mut matched: Option<usize> = None;
+        let mut best_ratio = 0u32;
+        for (index, record) in self.exploration.iter().enumerate() {
+            if record.target != target {
+                continue;
+            }
+            let ratio = match (record.range, range) {
+                (Some(previous), Some(new)) => overlap_percent(previous, new),
+                (None, None) => 100,
+                _ => 0,
+            };
+            if ratio >= EXPLORATION_OVERLAP_PERCENT && ratio > best_ratio {
+                best_ratio = ratio;
+                matched = Some(index);
+            }
+        }
+
+        let Some(index) = matched else {
+            self.exploration.push_back(ExplorationRecord {
+                target: target.to_string(),
+                range,
+                repeats: 1,
+            });
+            while self.exploration.len() > self.history_capacity {
+                self.exploration.pop_front();
+            }
+            return NoOpDecision::Allow;
+        };
+
+        let record = &mut self.exploration[index];
+        record.repeats = record.repeats.saturating_add(1);
+        if let (Some(previous), Some(new)) = (record.range, range) {
+            record.range = Some((previous.0.min(new.0), previous.1.max(new.1)));
+        }
+        let repeats = record.repeats;
+        if repeats >= self.block_threshold {
+            // Deliberately count-free: an identical repeated block keeps one error fingerprint,
+            // so the LoopBreaker can stop a model that ignores it.
+            NoOpDecision::Blocked {
+                hint: format!(
+                    "Repeated exploration of '{target}' with no new information was blocked; move on to a different range, file, or approach."
+                ),
+                repeat_count: repeats,
+            }
+        } else if repeats >= self.hint_threshold {
+            NoOpDecision::Hint {
+                hint: format!(
+                    "This call explores '{target}' again with a mostly overlapping range ({repeats} times); read a different range or file, or act on what you already have."
+                ),
+                repeat_count: repeats,
+            }
+        } else {
+            NoOpDecision::Allow
+        }
+    }
+
+    /// Forgets exploration history after the workspace changed (a write or a mutating command),
+    /// so verifying a fresh edit is never mistaken for a repeated read.
+    pub fn record_mutation(&mut self) {
+        self.exploration.clear();
+    }
+
     /// Resets tracked call history.
     pub fn reset(&mut self) {
         self.last_call_hash = None;
         self.consecutive_count = 0;
+        self.exploration.clear();
     }
+}
+
+/// Percentage of `new` covered by `previous`.
+fn overlap_percent(previous: (usize, usize), new: (usize, usize)) -> u32 {
+    let start = previous.0.max(new.0);
+    let end = previous.1.min(new.1);
+    if start > end {
+        return 0;
+    }
+    let overlap = (end - start) as u128 + 1;
+    let new_len = (new.1 - new.0) as u128 + 1;
+    ((overlap * 100) / new_len) as u32
 }
 
 #[cfg(test)]
@@ -286,6 +439,143 @@ mod tests {
         ));
         assert_eq!(
             guard.check_call("search_tools", &args_c),
+            NoOpDecision::Allow
+        );
+    }
+
+    #[test]
+    fn exploration_guard_hints_then_blocks_overlapping_rereads() {
+        let mut guard = NoOpGuard::default();
+        let target = "readFile:src/lib.rs";
+
+        assert_eq!(
+            guard.check_exploration(target, Some((1, 40))),
+            NoOpDecision::Allow
+        );
+        assert!(matches!(
+            guard.check_exploration(target, Some((1, 45))),
+            NoOpDecision::Hint {
+                repeat_count: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guard.check_exploration(target, Some((1, 50))),
+            NoOpDecision::Hint {
+                repeat_count: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guard.check_exploration(target, Some((1, 55))),
+            NoOpDecision::Blocked {
+                repeat_count: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn exploration_guard_allows_progressive_reads_and_new_targets() {
+        let mut guard = NoOpGuard::default();
+
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((1, 100))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((101, 200))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((201, 300))),
+            NoOpDecision::Allow
+        );
+        // A different file is independent of the first one's history.
+        assert_eq!(
+            guard.check_exploration("readFile:src/b.rs", Some((1, 100))),
+            NoOpDecision::Allow
+        );
+        // A partially overlapping read that mostly adds new lines stays allowed.
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((250, 400))),
+            NoOpDecision::Allow
+        );
+    }
+
+    #[test]
+    fn exploration_guard_treats_whole_file_reads_as_full_coverage() {
+        let mut guard = NoOpGuard::default();
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some(WHOLE_FILE_RANGE)),
+            NoOpDecision::Allow
+        );
+        assert!(matches!(
+            guard.check_exploration("readFile:src/a.rs", Some((10, 20))),
+            NoOpDecision::Hint { .. }
+        ));
+    }
+
+    #[test]
+    fn exploration_guard_repeats_exact_queries_across_turns() {
+        let mut guard = NoOpGuard::default();
+        let target = "searchText:needle|src|";
+
+        assert_eq!(guard.check_exploration(target, None), NoOpDecision::Allow);
+        assert!(matches!(
+            guard.check_exploration(target, None),
+            NoOpDecision::Hint {
+                repeat_count: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guard.check_exploration("searchText:other|src|", None),
+            NoOpDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn exploration_guard_forgets_history_after_a_mutation() {
+        let mut guard = NoOpGuard::default();
+        let target = "readFile:src/lib.rs";
+
+        assert_eq!(
+            guard.check_exploration(target, Some((1, 40))),
+            NoOpDecision::Allow
+        );
+        assert!(matches!(
+            guard.check_exploration(target, Some((1, 40))),
+            NoOpDecision::Hint { .. }
+        ));
+
+        guard.record_mutation();
+        assert_eq!(
+            guard.check_exploration(target, Some((1, 40))),
+            NoOpDecision::Allow,
+            "re-reading a file after a write must not be treated as a loop"
+        );
+    }
+
+    #[test]
+    fn exploration_guard_history_is_bounded() {
+        let mut guard = NoOpGuard::default().with_exploration_limits(2, 4, 2);
+
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((1, 10))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration("readFile:src/b.rs", Some((1, 10))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration("readFile:src/c.rs", Some((1, 10))),
+            NoOpDecision::Allow
+        );
+        // The oldest record (a.rs) fell out of the 2-entry history window.
+        assert_eq!(
+            guard.check_exploration("readFile:src/a.rs", Some((1, 10))),
             NoOpDecision::Allow
         );
     }

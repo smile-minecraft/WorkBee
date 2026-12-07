@@ -82,6 +82,62 @@ pub struct ReadSpillRequest {
     pub end_line: Option<usize>,
 }
 
+/// Arguments for `tools.gitDiff`.
+///
+/// `path` narrows the diff to one workspace path, `staged` compares the index against `base`
+/// (or `HEAD`) instead of the working tree, and `base` is any revision accepted by git.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitDiffRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+/// Arguments for `tools.gitLog`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitLogRequest {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Treats a missing optional object argument (`undefined` / `null`) as `{}`.
+fn optional_object_args(args: Value) -> Value {
+    if args.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        args
+    }
+}
+
+/// Validates a git revision argument that is forwarded as a single positional argument.
+///
+/// A leading `-` would let the value be parsed as a git option (for example
+/// `--output=<file>`), and whitespace or control characters could smuggle extra arguments, so
+/// both are rejected before the revision ever reaches the command line.
+pub fn validate_git_revision(revision: &str) -> Result<(), String> {
+    let trimmed = revision.trim();
+    if trimmed.is_empty() {
+        return Err("base must not be empty".to_string());
+    }
+    if trimmed.len() > 200 {
+        return Err("base is too long (max 200 bytes)".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("base must not start with '-'".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("base must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
 /// Arguments for `tools.applyPatch`.
 ///
 /// `path` pins a headerless or single-file patch to one target. Omit it for a standard multi-file
@@ -451,6 +507,33 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     fn list_files(&self, req: ListFilesRequest) -> HostFuture<'_, Value>;
     fn read_skill(&self, req: ReadSkillRequest) -> HostFuture<'_, Value>;
     fn read_spill(&self, req: ReadSpillRequest) -> HostFuture<'_, Value>;
+    /// Read-only `git status` of the session workspace.
+    fn git_status(&self) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitStatus".to_string(),
+                message: "gitStatus is not implemented by this host".to_string(),
+            })
+        })
+    }
+    /// Read-only `git diff`, never writing to the repository.
+    fn git_diff(&self, _req: GitDiffRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitDiff".to_string(),
+                message: "gitDiff is not implemented by this host".to_string(),
+            })
+        })
+    }
+    /// Read-only `git log`, never writing to the repository.
+    fn git_log(&self, _req: GitLogRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitLog".to_string(),
+                message: "gitLog is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
     fn write_file(&self, _req: WriteFileRequest) -> HostFuture<'_, Value> {
@@ -603,6 +686,53 @@ pub(crate) fn enforce_builtin_policy(
                     tool: format!("tools.{tool_name}"),
                     reason: format!("invalid spill id '{}'", req.id),
                 });
+            }
+            Ok(())
+        }
+        "gitStatus" => {
+            if !args.is_null() && args.as_object().is_none_or(|object| !object.is_empty()) {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "gitStatus takes no arguments".to_string(),
+                });
+            }
+            Ok(())
+        }
+        "gitDiff" => {
+            let req: GitDiffRequest = serde_json::from_value(optional_object_args(args.clone()))
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            if let Some(base) = req.base.as_deref() {
+                validate_git_revision(base).map_err(|message| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message,
+                })?;
+            }
+            Ok(())
+        }
+        "gitLog" => {
+            let req: GitLogRequest = serde_json::from_value(optional_object_args(args.clone()))
+                .map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
             }
             Ok(())
         }
@@ -847,6 +977,27 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.read_spill(req).await
         }
+        "gitStatus" => host_tools.git_status().await,
+        "gitDiff" => {
+            let req: GitDiffRequest =
+                serde_json::from_value(optional_object_args(args)).map_err(|err| {
+                    CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: format!("invalid arguments: {err}"),
+                    }
+                })?;
+            host_tools.git_diff(req).await
+        }
+        "gitLog" => {
+            let req: GitLogRequest =
+                serde_json::from_value(optional_object_args(args)).map_err(|err| {
+                    CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: format!("invalid arguments: {err}"),
+                    }
+                })?;
+            host_tools.git_log(req).await
+        }
         "applyPatch" => {
             let req: ApplyPatchRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -1038,5 +1189,51 @@ mod tests {
             &json!({ "path": "src/a.rs", "edits": [{ "oldText": "a", "newText": "b", "expectedLine": 3 }] }),
         )
         .expect("batch edit");
+    }
+
+    #[test]
+    fn git_tools_check_optional_paths_and_revision_shape() {
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy(dir.path());
+
+        // No-argument calls (or an explicit empty object) are fine.
+        enforce_builtin_policy(&policy, "gitStatus", &json!(null)).expect("status without args");
+        enforce_builtin_policy(&policy, "gitStatus", &json!({})).expect("status with empty object");
+        enforce_builtin_policy(&policy, "gitDiff", &json!(null)).expect("diff without args");
+        enforce_builtin_policy(&policy, "gitLog", &json!({ "limit": 5 })).expect("log limit");
+
+        // A path argument goes through the sensitive/containment check.
+        let err = enforce_builtin_policy(&policy, "gitDiff", &json!({ "path": ".env" }))
+            .expect_err("sensitive path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+        let err = enforce_builtin_policy(&policy, "gitLog", &json!({ "path": "../escape" }))
+            .expect_err("escaping path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+        enforce_builtin_policy(&policy, "gitDiff", &json!({ "path": "src/a.rs" }))
+            .expect("in-scope path");
+
+        // `base` must never be parseable as a git option.
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitDiff",
+            &json!({ "base": "--output=/tmp/pwned" }),
+        )
+        .expect_err("option injection");
+        assert!(err.to_string().contains("must not start with '-'"), "{err}");
+        let err = enforce_builtin_policy(&policy, "gitDiff", &json!({ "base": "HEAD -- x" }))
+            .expect_err("whitespace");
+        assert!(err.to_string().contains("whitespace"), "{err}");
+        enforce_builtin_policy(&policy, "gitDiff", &json!({ "base": "origin/main...HEAD" }))
+            .expect("revision range");
+
+        // Unknown fields are rejected instead of silently ignored.
+        let err = enforce_builtin_policy(&policy, "gitLog", &json!({ "depth": 3 }))
+            .expect_err("unknown field");
+        assert!(err.to_string().contains("invalid arguments"), "{err}");
+
+        // gitStatus takes no arguments at all.
+        let err = enforce_builtin_policy(&policy, "gitStatus", &json!({ "path": "src/a.rs" }))
+            .expect_err("status args");
+        assert!(err.to_string().contains("takes no arguments"), "{err}");
     }
 }
