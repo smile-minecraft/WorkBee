@@ -23,7 +23,7 @@ use crate::error::AcpError;
 pub const META_KEY: &str = "workbee";
 
 /// Every `_meta.workbee` field this agent understands.
-const KNOWN_FIELDS: [&str; 13] = [
+const KNOWN_FIELDS: [&str; 14] = [
     "profile",
     "scopePaths",
     "model",
@@ -37,6 +37,7 @@ const KNOWN_FIELDS: [&str; 13] = [
     "maxSteps",
     "maxContextTokens",
     "timeoutSecs",
+    "allowPublishPr",
 ];
 
 /// Process-wide launch defaults for ACP sessions.
@@ -172,6 +173,8 @@ impl AcpDefaults {
 pub struct SessionSettings {
     /// Profile selected with the `profile` config option.
     pub profile: Option<PolicyProfile>,
+    /// Publishing rights selected with the `allowPublishPr` config option.
+    pub allow_publish_pr: Option<bool>,
     /// Execution budget selected with the `budget` config option (`deep` = full ceilings).
     pub budget: Budget,
 }
@@ -201,6 +204,8 @@ pub struct ResolvedSession {
     pub use_worktree: bool,
     /// Whether the worktree survives the run.
     pub keep_worktree: bool,
+    /// Whether the run may call `tools.publishPr` after ceiling clamping.
+    pub allow_publish_pr: bool,
     /// Branch the session is bound to: an explicit request, the reused linked worktree's branch,
     /// or nothing (the broker derives `workbee/<sessionId>`).
     pub branch_name: Option<String>,
@@ -249,6 +254,7 @@ impl ResolvedSession {
             caller: None,
             system_prompt_append: self.system_prompt_append.clone(),
             additional_directories: self.additional_directories.clone(),
+            allow_publish_pr: Some(self.allow_publish_pr),
         }
     }
 }
@@ -282,6 +288,8 @@ pub struct SessionOptions {
     pub max_context_tokens: Option<usize>,
     /// Requested wall-clock timeout ceiling.
     pub timeout_secs: Option<u64>,
+    /// Requested publishing rights (`tools.publishPr`); absent means the ACP default.
+    pub allow_publish_pr: Option<bool>,
 }
 
 impl SessionOptions {
@@ -335,6 +343,7 @@ impl SessionOptions {
                 .transpose()
                 .map_err(|_| AcpError::Options("`maxContextTokens` is out of range".to_string()))?,
             timeout_secs: optional_positive_u64(object, "timeoutSecs")?,
+            allow_publish_pr: optional_bool(object, "allowPublishPr")?,
         })
     }
 }
@@ -404,6 +413,17 @@ pub fn resolve_session(
         &mut clamped,
     )?
     .max(1);
+
+    // Publishing rights may only narrow: the config option wins over `_meta.workbee`, both
+    // fall back to the ACP default, and the `[permissions] allow_publish_pr` ceiling wins
+    // over every request (reported as clamped when it cuts a `true` request down).
+    let requested_allow_publish_pr = settings.allow_publish_pr.or(options.allow_publish_pr);
+    let allow_publish_pr = config
+        .permissions
+        .acp_allow_publish_pr(requested_allow_publish_pr);
+    if requested_allow_publish_pr == Some(true) && !allow_publish_pr {
+        clamped.push("allowPublishPr".to_string());
+    }
 
     let mut branch_name = options.branch_name.clone();
     if let Some(branch) = branch_name.as_deref() {
@@ -493,6 +513,7 @@ pub fn resolve_session(
         skills: options.skills.clone(),
         use_worktree,
         keep_worktree,
+        allow_publish_pr,
         branch_name,
         max_steps: u32::try_from(max_steps)
             .map_err(|_| AcpError::Options("`maxSteps` is out of range".to_string()))?,
@@ -849,6 +870,67 @@ mod tests {
 
     fn options_with_use_worktree(use_worktree: bool) -> SessionOptions {
         options(json!({ "profile": "editor", "useWorktree": use_worktree }))
+    }
+
+    #[test]
+    fn allow_publish_pr_defaults_on_for_acp_and_only_narrows() {
+        let cwd = std::env::temp_dir();
+
+        // No `_meta.workbee`: the ACP transport default keeps publishing on.
+        let resolved = resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
+        assert!(resolved.allow_publish_pr);
+        assert_eq!(
+            resolved.spawn_task("go".to_string()).allow_publish_pr,
+            Some(true)
+        );
+
+        // `_meta.workbee.allowPublishPr = false` narrows it off.
+        let denied = options(json!({ "allowPublishPr": false }));
+        let resolved = resolve(&cwd, &denied, 0).expect("ok");
+        assert!(!resolved.allow_publish_pr);
+        assert_eq!(
+            resolved.spawn_task("go".to_string()).allow_publish_pr,
+            Some(false)
+        );
+
+        // The session config option wins over `_meta.workbee`, in both directions it may go.
+        let meta_on = options(json!({ "allowPublishPr": true }));
+        let switched_off = SessionSettings {
+            allow_publish_pr: Some(false),
+            ..SessionSettings::default()
+        };
+        let resolved = resolve_session(
+            &cwd,
+            &meta_on,
+            switched_off,
+            0,
+            &strict_config(),
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert!(!resolved.allow_publish_pr);
+
+        // The config.toml ceiling wins over every request and reports the clamp.
+        let mut capped = strict_config();
+        capped.permissions.allow_publish_pr = false;
+        let resolved = resolve_session(
+            &cwd,
+            &meta_on,
+            SessionSettings::default(),
+            0,
+            &capped,
+            &AcpDefaults::default(),
+        )
+        .expect("ok");
+        assert!(!resolved.allow_publish_pr);
+        assert!(resolved.clamped.contains(&"allowPublishPr".to_string()));
+
+        // A non-boolean `_meta.workbee.allowPublishPr` is rejected like every other field.
+        let err = SessionOptions::from_meta(Some(&meta(json!({
+            META_KEY: { "allowPublishPr": "yes" }
+        }))))
+        .expect_err("non-boolean allowPublishPr must be rejected");
+        assert!(err.to_string().contains("allowPublishPr"));
     }
 
     #[test]
@@ -1251,6 +1333,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("engine");
         assert!(engine.check_write(Path::new("pkg/src/new.rs")).is_ok());
@@ -1437,6 +1520,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("engine");
         assert!(engine.check_write(Path::new("app/[id]/page.tsx")).is_ok());

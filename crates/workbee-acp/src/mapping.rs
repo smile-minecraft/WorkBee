@@ -404,6 +404,7 @@ mod tests {
             skills: Vec::new(),
             use_worktree: true,
             keep_worktree: false,
+            allow_publish_pr: true,
             branch_name: None,
             max_steps: 6,
             timeout_secs: 30,

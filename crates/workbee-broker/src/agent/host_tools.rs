@@ -3293,6 +3293,7 @@ mod tests {
                 extra_read_roots: Vec::new(),
                 extra_sensitive_patterns: Vec::new(),
                 allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: true,
             })
             .expect("policy"),
         );

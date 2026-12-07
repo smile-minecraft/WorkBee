@@ -15,12 +15,14 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use workbee_core::{LimitsConfig, PolicyProfile, RulesConfig, StopReason, Tags, TokenMetrics};
+use workbee_core::{
+    LimitsConfig, PermissionsConfig, PolicyProfile, RulesConfig, StopReason, Tags, TokenMetrics,
+};
 
 use crate::error::BrokerError;
 use crate::protocol::{
-    EffectiveLimits, SessionOutcome, SessionState, SessionStatus, SessionTelemetrySummary,
-    SpawnTask,
+    CallerKind, EffectiveLimits, SessionOutcome, SessionState, SessionStatus,
+    SessionTelemetrySummary, SpawnTask,
 };
 
 /// Fully resolved, ceiling-clamped task handed to a [`SessionRunner`].
@@ -384,6 +386,7 @@ pub fn resolve_limits(
     task: &SpawnTask,
     limits: &LimitsConfig,
     rules: &RulesConfig,
+    permissions: &PermissionsConfig,
 ) -> Result<EffectiveLimits, BrokerError> {
     let profile = task.profile.unwrap_or_default();
     if task.skills.len() > rules.max_explicit_skills {
@@ -394,6 +397,18 @@ pub fn resolve_limits(
     }
 
     let use_worktree = profile == PolicyProfile::Editor && task.use_worktree.unwrap_or(true);
+    // `allowPublishPr` may only narrow: the `[permissions] allow_publish_pr` ceiling wins over
+    // any request, and an omitted request falls back to the transport default for the
+    // caller's face. MCP and ACP layers already resolve their own default; this re-clamp
+    // keeps a raw IPC client from widening past the ceiling.
+    let transport_default = match task.caller.as_ref().map(|caller| caller.kind) {
+        Some(CallerKind::Acp) => permissions.acp_allow_publish_pr_default,
+        Some(CallerKind::Mcp) => permissions.mcp_allow_publish_pr_default,
+        // CLI and direct IPC callers predate the field; keep their previous behaviour.
+        Some(CallerKind::Cli) | None => true,
+    };
+    let allow_publish_pr =
+        permissions.resolve_allow_publish_pr(task.allow_publish_pr, transport_default);
     Ok(EffectiveLimits {
         profile,
         max_steps: limits.clamp_max_steps(profile, task.max_steps),
@@ -402,6 +417,7 @@ pub fn resolve_limits(
         skills: task.skills.clone(),
         use_worktree,
         keep_worktree: use_worktree && task.keep_worktree.unwrap_or(false),
+        allow_publish_pr,
     })
 }
 
@@ -461,6 +477,7 @@ mod tests {
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),
+            allow_publish_pr: None,
         }
     }
 
@@ -469,7 +486,8 @@ mod tests {
         let limits = LimitsConfig::default();
         let rules = RulesConfig::default();
 
-        let resolved = resolve_limits(&task(None), &limits, &rules).expect("limits");
+        let resolved = resolve_limits(&task(None), &limits, &rules, &PermissionsConfig::default())
+            .expect("limits");
         assert_eq!(resolved.profile, PolicyProfile::Scout);
         assert_eq!(resolved.max_steps, 96, "scout ceiling applies");
         assert_eq!(resolved.timeout_secs, 600);
@@ -481,7 +499,8 @@ mod tests {
         requested.max_steps = Some(999);
         requested.timeout_secs = Some(9_999);
         requested.max_context_tokens = Some(999_999);
-        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        let resolved = resolve_limits(&requested, &limits, &rules, &PermissionsConfig::default())
+            .expect("limits");
         assert_eq!(resolved.max_steps, 128);
         assert_eq!(resolved.timeout_secs, 600);
         assert_eq!(resolved.max_context_tokens, 128_000);
@@ -498,7 +517,8 @@ mod tests {
         requested.max_steps = Some(4);
         requested.timeout_secs = Some(30);
         requested.max_context_tokens = Some(1_000);
-        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        let resolved = resolve_limits(&requested, &limits, &rules, &PermissionsConfig::default())
+            .expect("limits");
         assert_eq!(resolved.max_steps, 4);
         assert_eq!(resolved.timeout_secs, 30);
         assert_eq!(resolved.max_context_tokens, 1_000);
@@ -506,7 +526,8 @@ mod tests {
         let mut scout = task(Some(PolicyProfile::Scout));
         scout.keep_worktree = Some(true);
         scout.use_worktree = Some(true);
-        let resolved = resolve_limits(&scout, &limits, &rules).expect("limits");
+        let resolved =
+            resolve_limits(&scout, &limits, &rules, &PermissionsConfig::default()).expect("limits");
         assert!(!resolved.use_worktree, "scout can never request a worktree");
         assert!(!resolved.keep_worktree);
     }
@@ -517,7 +538,8 @@ mod tests {
         let rules = RulesConfig::default();
         let mut requested = task(Some(PolicyProfile::Scout));
         requested.skills = (0..9).map(|i| format!("skill-{i}")).collect();
-        let err = resolve_limits(&requested, &limits, &rules).expect_err("too many skills");
+        let err = resolve_limits(&requested, &limits, &rules, &PermissionsConfig::default())
+            .expect_err("too many skills");
         assert!(matches!(
             err,
             BrokerError::TooManySkills {
@@ -527,8 +549,63 @@ mod tests {
         ));
 
         requested.skills = vec!["a".to_string(), "b".to_string()];
-        let resolved = resolve_limits(&requested, &limits, &rules).expect("limits");
+        let resolved = resolve_limits(&requested, &limits, &rules, &PermissionsConfig::default())
+            .expect("limits");
         assert_eq!(resolved.skills, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn allow_publish_pr_applies_transport_defaults_and_the_ceiling() {
+        let limits = LimitsConfig::default();
+        let rules = RulesConfig::default();
+        let permissions = PermissionsConfig::default();
+        let caller = |kind| {
+            Some(crate::protocol::CallerInfo {
+                kind,
+                client_name: None,
+                client_version: None,
+                pid: 1,
+                parent_pid: None,
+                parent_name: None,
+                label: None,
+            })
+        };
+
+        // Omitted request: MCP defaults off, ACP and CLI keep the legacy on.
+        let mut mcp = task(Some(PolicyProfile::Editor));
+        mcp.caller = caller(crate::protocol::CallerKind::Mcp);
+        assert!(
+            !resolve_limits(&mcp, &limits, &rules, &permissions)
+                .expect("limits")
+                .allow_publish_pr
+        );
+        let mut acp = task(Some(PolicyProfile::Editor));
+        acp.caller = caller(crate::protocol::CallerKind::Acp);
+        assert!(
+            resolve_limits(&acp, &limits, &rules, &permissions)
+                .expect("limits")
+                .allow_publish_pr
+        );
+
+        // An explicit request is honoured inside the ceiling.
+        mcp.allow_publish_pr = Some(true);
+        assert!(
+            resolve_limits(&mcp, &limits, &rules, &permissions)
+                .expect("limits")
+                .allow_publish_pr
+        );
+
+        // The ceiling cuts every request down, whatever the transport asked for.
+        let capped = PermissionsConfig {
+            allow_publish_pr: false,
+            ..Default::default()
+        };
+        acp.allow_publish_pr = Some(true);
+        assert!(
+            !resolve_limits(&acp, &limits, &rules, &capped)
+                .expect("limits")
+                .allow_publish_pr
+        );
     }
 
     #[test]
@@ -564,6 +641,7 @@ mod tests {
                 skills: Vec::new(),
                 use_worktree: false,
                 keep_worktree: false,
+                allow_publish_pr: false,
             },
             Some("proj_1".to_string()),
             Some("W-1".to_string()),

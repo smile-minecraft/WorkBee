@@ -19,6 +19,8 @@ use crate::state::ConfigChange;
 pub const PROFILE_OPTION: &str = "profile";
 /// Config option id that selects the execution budget preset.
 pub const BUDGET_OPTION: &str = "budget";
+/// Config option id that toggles `tools.publishPr` for the session.
+pub const ALLOW_PUBLISH_PR_OPTION: &str = "allowPublishPr";
 
 /// Describes the session's configuration options and their current values.
 pub fn session_config_options(
@@ -58,6 +60,17 @@ pub fn session_config_options(
                 "Execution budget preset; always clamped to the local config.toml ceilings."
                     .to_string(),
             ),
+        SessionConfigOption::boolean(
+            ALLOW_PUBLISH_PR_OPTION,
+            "Allow publishing a PR",
+            resolved.allow_publish_pr,
+        )
+        .description(
+            "Whether an editor bee may commit, push, and open a PR itself. Off leaves a clean \
+             branch for the orchestrator to integrate; the [permissions] allow_publish_pr \
+             ceiling in config.toml always wins."
+                .to_string(),
+        ),
     ]
 }
 
@@ -66,6 +79,21 @@ pub fn parse_config_change(
     config_id: &str,
     value: &SessionConfigOptionValue,
 ) -> Result<ConfigChange, AcpError> {
+    if config_id == ALLOW_PUBLISH_PR_OPTION {
+        return match value {
+            SessionConfigOptionValue::Boolean { value } => Ok(ConfigChange::AllowPublishPr(*value)),
+            SessionConfigOptionValue::ValueId { value } => match value.0.as_ref() {
+                "true" => Ok(ConfigChange::AllowPublishPr(true)),
+                "false" => Ok(ConfigChange::AllowPublishPr(false)),
+                other => Err(AcpError::Options(format!(
+                    "config option '{ALLOW_PUBLISH_PR_OPTION}' takes a boolean, not '{other}'"
+                ))),
+            },
+            _ => Err(AcpError::Options(format!(
+                "config option '{ALLOW_PUBLISH_PR_OPTION}' takes a boolean"
+            ))),
+        };
+    }
     let raw = match value {
         SessionConfigOptionValue::ValueId { value } => value.0.as_ref(),
         _ => {
@@ -89,8 +117,8 @@ pub fn parse_config_change(
             .map(ConfigChange::Budget)
             .map_err(|err| AcpError::Options(err.to_string())),
         other => Err(AcpError::Options(format!(
-            "unknown config option '{other}'; this agent supports '{PROFILE_OPTION}' and \
-             '{BUDGET_OPTION}'"
+            "unknown config option '{other}'; this agent supports '{PROFILE_OPTION}', \
+             '{BUDGET_OPTION}' and '{ALLOW_PUBLISH_PR_OPTION}'"
         ))),
     }
 }
@@ -144,6 +172,22 @@ mod tests {
         assert_eq!(
             parse_config_change(BUDGET_OPTION, &"quick".into()).expect("budget"),
             ConfigChange::Budget(Budget::Quick)
+        );
+        assert_eq!(
+            parse_config_change(
+                ALLOW_PUBLISH_PR_OPTION,
+                &SessionConfigOptionValue::boolean(false)
+            )
+            .expect("allowPublishPr"),
+            ConfigChange::AllowPublishPr(false)
+        );
+        assert_eq!(
+            parse_config_change(
+                ALLOW_PUBLISH_PR_OPTION,
+                &SessionConfigOptionValue::boolean(true)
+            )
+            .expect("allowPublishPr"),
+            ConfigChange::AllowPublishPr(true)
         );
         for (id, value) in [
             (PROFILE_OPTION, SessionConfigOptionValue::from("admin")),

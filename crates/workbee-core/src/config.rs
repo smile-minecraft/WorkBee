@@ -505,6 +505,17 @@ pub struct PermissionsConfig {
     /// With `search_tools_consumes_step = false`, how many `search_tools` calls per session are
     /// free; every later call consumes a step so a model cannot search forever.
     pub free_search_tools_calls: u32,
+    /// Hard ceiling for `tools.publishPr`: when `false`, no transport or request field can
+    /// enable publishing, whatever it asks for. Requests may only narrow inside this ceiling.
+    pub allow_publish_pr: bool,
+    /// Default for MCP `bee_spawn` tasks that omit `allowPublishPr`. Off by default so a
+    /// parallel MCP-swarm leaves clean branches for the orchestrator to integrate instead of
+    /// one pull request per bee.
+    pub mcp_allow_publish_pr_default: bool,
+    /// Default for ACP sessions whose client neither sends `_meta.workbee.allowPublishPr` nor
+    /// flips the `allowPublishPr` session config option. On by default because ACP
+    /// orchestrators such as T3 Code expect an `editor` bee to publish its own PR.
+    pub acp_allow_publish_pr_default: bool,
 }
 
 impl Default for PermissionsConfig {
@@ -521,7 +532,36 @@ impl Default for PermissionsConfig {
             max_consecutive_policy_denies: 5,
             search_tools_consumes_step: false,
             free_search_tools_calls: 8,
+            allow_publish_pr: true,
+            mcp_allow_publish_pr_default: false,
+            acp_allow_publish_pr_default: true,
         }
+    }
+}
+
+impl PermissionsConfig {
+    /// Resolves a requested `allowPublishPr` against the hard ceiling.
+    ///
+    /// The ceiling always wins: with `allow_publish_pr = false` every request resolves to
+    /// `false`. Inside the ceiling an explicit request honours narrowing in both directions
+    /// the transport permits; an omitted request falls back to the transport default. No
+    /// request can widen past the ceiling.
+    pub fn resolve_allow_publish_pr(
+        &self,
+        requested: Option<bool>,
+        transport_default: bool,
+    ) -> bool {
+        self.allow_publish_pr && requested.unwrap_or(transport_default)
+    }
+
+    /// Effective `allowPublishPr` for an MCP `bee_spawn` task.
+    pub fn mcp_allow_publish_pr(&self, requested: Option<bool>) -> bool {
+        self.resolve_allow_publish_pr(requested, self.mcp_allow_publish_pr_default)
+    }
+
+    /// Effective `allowPublishPr` for an ACP session.
+    pub fn acp_allow_publish_pr(&self, requested: Option<bool>) -> bool {
+        self.resolve_allow_publish_pr(requested, self.acp_allow_publish_pr_default)
     }
 }
 
@@ -1126,6 +1166,9 @@ mod tests {
         assert!(!cfg.permissions.allow_network);
         assert!(!cfg.permissions.search_tools_consumes_step);
         assert_eq!(cfg.permissions.max_consecutive_policy_denies, 5);
+        assert!(cfg.permissions.allow_publish_pr);
+        assert!(!cfg.permissions.mcp_allow_publish_pr_default);
+        assert!(cfg.permissions.acp_allow_publish_pr_default);
 
         assert_eq!(cfg.code_mode.memory_limit_mb, 64);
         assert_eq!(cfg.code_mode.max_script_bytes, 65_536);
@@ -1170,6 +1213,35 @@ mod tests {
         assert_eq!(cfg.budgets.quick.max_steps, None);
         assert_eq!(cfg.budgets.standard.timeout_secs, None);
         assert_eq!(cfg.budgets.deep.max_context_tokens, None);
+    }
+
+    #[test]
+    fn allow_publish_pr_defaults_differ_per_transport_and_the_ceiling_only_narrows() {
+        let permissions = PermissionsConfig::default();
+        // MCP defaults off, ACP defaults on; an explicit request is honoured under the ceiling.
+        assert!(!permissions.mcp_allow_publish_pr(None));
+        assert!(permissions.mcp_allow_publish_pr(Some(true)));
+        assert!(!permissions.mcp_allow_publish_pr(Some(false)));
+        assert!(permissions.acp_allow_publish_pr(None));
+        assert!(!permissions.acp_allow_publish_pr(Some(false)));
+
+        // The ceiling wins over every request and every transport default.
+        let capped = PermissionsConfig {
+            allow_publish_pr: false,
+            ..Default::default()
+        };
+        assert!(!capped.mcp_allow_publish_pr(Some(true)));
+        assert!(!capped.acp_allow_publish_pr(Some(true)));
+        assert!(!capped.acp_allow_publish_pr(None));
+
+        let parsed: WorkbeeConfig = toml::from_str(
+            "[permissions]\nallow_publish_pr = false\nmcp_allow_publish_pr_default = true\n\
+             acp_allow_publish_pr_default = false\n",
+        )
+        .expect("parse");
+        assert!(!parsed.permissions.allow_publish_pr);
+        assert!(parsed.permissions.mcp_allow_publish_pr_default);
+        assert!(!parsed.permissions.acp_allow_publish_pr_default);
     }
 
     #[test]

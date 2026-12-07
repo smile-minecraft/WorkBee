@@ -38,6 +38,8 @@ pub enum ConfigChange {
     Profile(PolicyProfile),
     /// Switch the execution budget preset.
     Budget(Budget),
+    /// Toggle whether the session may publish through `tools.publishPr`.
+    AllowPublishPr(bool),
 }
 
 /// One ACP session and the broker run it is currently driving.
@@ -308,6 +310,7 @@ impl ConnectionState {
         match change {
             ConfigChange::Profile(profile) => settings.profile = Some(profile),
             ConfigChange::Budget(budget) => settings.budget = budget,
+            ConfigChange::AllowPublishPr(allow) => settings.allow_publish_pr = Some(allow),
         }
         let resolved = self.resolve(&entry.request, settings)?;
         entry.settings = settings;
@@ -444,6 +447,19 @@ impl ConnectionState {
                 Ok(narrowed) => turn.scope_paths = narrowed,
                 Err(reason) => ignored.push(format!("scopePaths: {reason}")),
             }
+        }
+        // Publishing rights only narrow: a directive may turn the session's resolved
+        // permission off for this turn, never on — the session resolution (config option,
+        // `_meta.workbee`, ACP default, `[permissions] allow_publish_pr` ceiling) stands.
+        match directive.allow_publish_pr {
+            Some(false) => turn.allow_publish_pr = false,
+            Some(true) if !turn.allow_publish_pr => {
+                ignored.push(
+                    "allowPublishPr: a prompt directive cannot widen the session permission"
+                        .to_string(),
+                );
+            }
+            Some(true) | None => {}
         }
         turn.ignored_directives = ignored;
         turn
@@ -839,6 +855,52 @@ mod tests {
             );
             state.finish_prompt(&session);
         }
+    }
+
+    #[test]
+    fn directive_may_only_narrow_allow_publish_pr() {
+        let (state, _tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+
+        // Default (ACP) publishing is on; a directive turns it off for this turn only.
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"allowPublishPr\": false} -->\ngo".to_string(),
+            )
+            .expect("begin");
+        assert!(!turn.allow_publish_pr);
+        assert_eq!(task.allow_publish_pr, Some(false));
+        state.finish_prompt(&session);
+
+        // The session default survives the narrowed turn.
+        let (turn, task) = state
+            .begin_prompt(&session, "go again".to_string())
+            .expect("begin");
+        assert!(turn.allow_publish_pr);
+        assert_eq!(task.allow_publish_pr, Some(true));
+        state.finish_prompt(&session);
+
+        // The config option narrows the session; a directive then cannot widen it back.
+        let resolved = state
+            .set_config(&session, ConfigChange::AllowPublishPr(false))
+            .expect("switch off");
+        assert!(!resolved.allow_publish_pr);
+        let (turn, task) = state
+            .begin_prompt(
+                &session,
+                "<!-- workbee: {\"allowPublishPr\": true} -->\ngo".to_string(),
+            )
+            .expect("begin");
+        assert!(!turn.allow_publish_pr);
+        assert_eq!(task.allow_publish_pr, Some(false));
+        assert!(
+            turn.ignored_directives
+                .iter()
+                .any(|entry| entry.starts_with("allowPublishPr: ")),
+            "{:?}",
+            turn.ignored_directives
+        );
     }
 
     #[test]
