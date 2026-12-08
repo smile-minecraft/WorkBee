@@ -1,0 +1,39 @@
+{
+  "name": "magpie-agent-workbee",
+  "version": "0.3.1",
+  "type": "module",
+  "main": "./index.mjs",
+  "license": "MIT",
+  "files": [
+    "workbee.agent.js",
+    "index.mjs",
+    "bridge.mjs",
+    "toml-patch.mjs",
+    "assets/icon.svg",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smile-minecraft/WorkBee.git",
+    "directory": "integrations/magpie-agent-workbee"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-agent",
+    "workbee",
+    "acp",
+    "mcp",
+    "llm-gateway"
+  ],
+  "magpie": {
+    "agent": "./workbee.agent.js",
+    "name": "WorkBee",
+    "summary": {
+      "en": "Route WorkBee through Magpie models with one-click apply and lossless restore.",
+      "zh": "讓 WorkBee 一鍵套用 Magpie 模型，斷開即無損還原原設定。"
+    }
+  },
+  "scripts": {
+    "test": "node --test workbee.test.mjs"
+  }
+}
