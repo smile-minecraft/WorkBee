@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="WorkBee">
+  <rect width="64" height="64" rx="14" fill="#1f2937"/>
+  <g fill="#fbbf24">
+    <ellipse cx="32" cy="36" rx="17" ry="13"/>
+    <path d="M22 30h20" stroke="#1f2937" stroke-width="3"/>
+    <path d="M23 39h18" stroke="#1f2937" stroke-width="3"/>
+  </g>
+  <path d="M25 23c2-5 5-7 7-8s5 3 7-8" fill="none" stroke="#fbbf24" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="14" r="3" fill="#fbbf24"/>
+  <path d="M18 28l-6-4M46 28l6-4" stroke="#fbbf24" stroke-width="3" stroke-linecap="round"/>
+</svg>
