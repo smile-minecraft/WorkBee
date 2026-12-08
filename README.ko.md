@@ -19,41 +19,70 @@ WorkBee는 메인 에이전트(ACP/MCP 오케스트레이터) 아래에서 동�
 
 ## 빠른 시작
 
+### AI 에이전트에게 WorkBee 설치 맡기기
+
+이미 **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Antigravity**, 또는 **T3 Code**를 사용 중이라면 아래 프롬프트를 복사해 붙여넣기만 하세요. 에이전트가 OS를 감지하고 WorkBee를 설치한 뒤 Magpie 또는 기존 LLM 설정을 연결하고 `doctor`로 검증해 스스로 연동까지 마칩니다:
+
+````text
+Install and configure WorkBee on this machine by following https://raw.githubusercontent.com/smile-minecraft/WorkBee/main/docs/agent-install.md:
+1. Detect my OS (macOS, Linux, or Windows via WSL2; block WSL1 and tell me to upgrade) and install `workbee` (Homebrew on macOS, shell installer on Linux, or `install-wsl.ps1` on Windows).
+2. Check for Magpie first (`magpie status` / `127.0.0.1:3425`): if present, install `magpie-agent-workbee` (`magpie plugin add npm:magpie-agent-workbee`, or `./integrations/magpie-agent-workbee` from a local checkout) and wire WorkBee to a Magpie model or `group/*` route; otherwise run `workbee init -y --json` for Ollama/LM Studio or ask me for my endpoint and env-var/file key reference (never paste plaintext API keys or run `sudo` silently).
+3. Verify with `workbee doctor --json`, ask before editing my main-agent config via `workbee connect --write --install-skill` (or print `workbee connect --wsl` JSON on Windows), and run a quick `workbee run --profile scout --json "Summarize this repository in 3 bullets"` smoke check.
+````
+
+에이전트용 전체 설치 명세와 안전 수칙은 [docs/agent-install.md](docs/agent-install.md)를 참고하세요.
+
 ### 설치
 
-WorkBee `v0.3.0`은 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.3.0)에 게시되었으며, macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)도 활성화되어 있습니다.
-
-> **검증 현황**: Homebrew 설치(`brew install smile-minecraft/tap/workbee`) 및 `brew test`는 macOS arm64 실제 환경에서 검증되었습니다. 셸 인스톨러, Intel macOS(`x86_64-apple-darwin`), Linux 릴리스 아티팩트는 `v0.3.0`에 포함되어 배포되었으나 대상 하드웨어에서의 실기 검증은 아직 완료되지 않았습니다.
+WorkBee는 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/latest)에서 macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `install-wsl.ps1`(`v0.3.1`부터 포함), `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)은 macOS arm64 실제 장비에서 검증되었으며, CI(`ubuntu-latest`의 `installer-smoke`)에서도 Linux 릴리스 tarball과 인스톨러(`--version`, `doctor --offline --json`, 설정 없는 ACP `initialize` 핸드셰이크)를 자동 검증하고, `windows-check`(`install-wsl.ps1` 모의 테스트 포함) 및 `magpie-plugin-test`도 함께 실행합니다.
 
 | 설치 경로 | 명령어 | 적합한 경우 |
 | :--- | :--- | :--- |
-| Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | 일반 설치 및 `brew upgrade` (macOS arm64 검증 완료) |
-| 셸 인스톨러 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew가 없는 깨끗한 Linux 또는 macOS 호스트; `$CARGO_HOME/bin`(또는 `~/.cargo/bin`)에 설치 |
+| Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | 일반 설치 및 `brew upgrade workbee` |
+| 셸 인스톨러 (macOS / Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew가 없는 깨끗한 Linux 또는 macOS 호스트; `$CARGO_HOME/bin`(`~/.cargo/bin`)에 설치, 재실행으로 업그레이드 |
+| Windows 10/11 (WSL2) | `irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 \| iex` | PowerShell에서 WSL2로 원스텝 설치(`v0.3.1+` 릴리스에 포함, 또는 로컬 체크아웃에서 `.\scripts\install-wsl.ps1`) |
+| Cargo binstall (`v0.3.1+`) | `cargo binstall workbee` | `cargo-binstall`로 GitHub Release 사전 빌드 `.tar.gz` 설치 |
 | 소스에서 빌드 | `cargo install --path crates/workbee-cli` | 체크아웃된 저장소에서 로컬 빌드 (Rust `>= 1.95` 필요) |
 
-> 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 각 릴리스에는 `workbee.rb`가 첨부되며, `smile-minecraft/homebrew-tap`(`Formula/workbee.rb`)은 릴리스 워크플로의 `publish-homebrew-formula` 작업이 자동으로 업데이트합니다.
+> 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 단일 `workbee` 실행 파일 배포 계약을 유지하기 위해 `install-updater`는 의도적으로 비활성화되어 있으며, 업그레이드는 `brew upgrade workbee` 또는 `workbee-installer.sh` 재실행으로 진행합니다.
 
-### 1단계 — `workbee init`으로 설정하기
+### 1단계 — `workbee init`(또는 Magpie)으로 설정하기
 
 ```sh
-workbee init                      # 터미널: 자동 탐지 후 질문
+workbee init                      # 터미널: Magpie, Ollama, LM Studio 자동 탐지 후 질문
 workbee init --preset local       # 로컬 Ollama/LM Studio 모델, 무료, 키 불필요
 workbee init --preset per-role \
   --llm-scout-model 저렴한-모델 --llm-editor-model 중간-모델 --llm-verifier-model 엄격한-모델
-workbee doctor
+workbee doctor --json
 ```
 
-`workbee init`은 `~/.config/workbee/config.toml`(또는 `$WORKBEE_CONFIG`)에 쓰고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다. 로컬 Ollama(`127.0.0.1:11434`)와 LM Studio(`127.0.0.1:1234`)의 OpenAI 호환 엔드포인트를 탐색해 모델 목록을 표시하고, 어떤 일반적인 API 키 환경 변수가 설정돼 있는지 이름만으로 보고합니다. 키 값 자체는 절대 읽거나 출력하거나 쓰지 않으며, `[llm]`에는 키를 어디서 가져오는지(`api_key_env`, `0600` 파일인 `api_key_file`, 또는 `api_key_command`)만 기록합니다. 프리셋은 `local`, `cloud`(`--llm-*` 플래그의 단일 엔드포인트), `per-role`(`[llm.profiles.scout|editor|verifier]` 작성 — 저렴한 scout, 중간 editor, 엄격한 verifier), 그리고 `custom`입니다. 쓰기 전에 init은 선택한 엔드포인트로 스모크 테스트를 실행합니다. 최소 bee 한 마리가 실제 `execute_code`(QuickJS `tools.*`) 왕복 호출 한 번을 성공해야 합니다. 실패하면 이유를 알려줍니다 — tool calling 미지원, 샌드박스가 거부하는 Code Mode, 또는 시간 초과 — 모델을 바꾸거나 강제 쓰기를 선택할 수 있습니다(`--skip-smoke-test`로 테스트를 건너뛰고, `-y`에서는 프리셋이 묻지 않고 기본값을 채웁니다). 터미널에서 `--llm-*` 플래그 없이 실행하면 엔드포인트를 묻고, 터미널이 없으면 엔드포인트 없는 설정을 쓰지 않고 명확한 오류로 종료합니다. 이어지는 `workbee doctor`는 샌드박스 백엔드, git, 실행 파일, 설정, 데이터 디렉터리, LLM 엔드포인트, 실행 중인 브로커를 검증합니다.
+`workbee init`은 `~/.config/workbee/config.toml`(또는 `$WORKBEE_CONFIG`)에 쓰고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다. 먼저 로컬 **Magpie 게이트웨이**(`127.0.0.1:3425/v1` 또는 `WORKBEE_MAGPIE_URL`)를 최우선으로 탐지하고, 이어서 Ollama(`127.0.0.1:11434`)와 LM Studio(`127.0.0.1:1234`)를 확인해 Magpie 모델과 `group/*` 라우팅 그룹을 구분해 보여주며, 어떤 일반적인 API 키 환경 변수가 설정돼 있는지 이름만으로 보고합니다. 키 값 자체는 절대 읽거나 출력하거나 쓰지 않으며, `[llm]`에는 키 위치(`api_key_env`, `0600` 파일인 `api_key_file`, 또는 `api_key_command`)만 기록합니다. 프리셋은 `local`, `cloud`, `per-role`(`[llm.profiles.scout|editor|verifier]` 작성), `custom`입니다. 비대화형 모드(`-y`)에서는 `--llm-protocol <openai_chat|openai_responses|anthropic_messages|google_gemini>`, `--llm-api-key-file <PATH>`, `--llm-scout-model`, `--llm-editor-model`, `--llm-verifier-model`, `--json`도 지원합니다(평문 키 플래그는 없습니다). 쓰기 전에 init은 선택한 엔드포인트로 실제 `execute_code`(QuickJS `tools.*`) 스모크 테스트를 실행합니다(`--skip-smoke-test`로 건너뛰기 가능). 터미널에서 `--llm-*` 플래그 없이 실행하면(Magpie가 실행 중이면 `magpie plugin add npm:magpie-agent-workbee`를 우선 안내) 엔드포인트를 묻고, 터미널이 없는데 `-y`도 없으면 명확한 오류로 종료합니다. 이어지는 `workbee doctor`는 플랫폼(WSL1 차단), 샌드박스 백엔드, `git`, `rg`, 실행 파일, 설정, 데이터 디렉터리, LLM 엔드포인트(오프라인 Magpie 게이트웨이 진단 포함, `--offline`은 경고로 표시), 실행 중인 브로커를 검증합니다.
+
+### Magpie 에이전트 플러그인 (`magpie-agent-workbee`)
+
+[Magpie](https://usemagpie.ai)를 사용 중이라면 WorkBee에 내장된 무의존성 Magpie Agent 플러그인([`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md))을 바로 쓸 수 있습니다:
+
+```sh
+magpie plugin add npm:magpie-agent-workbee          # npm 패키지 배포 후
+magpie plugin add ./integrations/magpie-agent-workbee # 로컬 저장소 체크아웃에서 설치
+magpie workbee group/default                        # 또는 Magpie Agents 페이지에서 모델/라우트 그룹 선택
+magpie workbee disconnect                           # 기존 [llm] 설정 무손실 복원
+```
+
+- **키 격리 (`0600`)**: 게이트웨이 키를 `~/.config/workbee/magpie.key`(`0600`)에 원자적으로 저장하고 `[llm]`에는 `api_key_file`만 설정합니다(`config.toml`, `state.json`, 로그에는 키가 기록되지 않습니다).
+- **무손실 TOML 패치 및 복원**: `[llm]`(및 선택적 `~/.config/magpie-workbee/profiles.json`의 `scout` / `verifier` 모델)만 갱신해 주석과 다른 섹션을 보존하고, 쓰기 후 `workbee config validate`로 검증(실패 시 즉시 롤백)하며, 유휴 상태인 브로커만 재시작합니다.
+- **WSL2 지원**: Windows에 네이티브 설정이 없으면 `wsl.exe`를 통해 WSL2 내부의 `$HOME/.config/workbee/config.toml`로 자동 브리지합니다(`MAGPIE_WORKBEE_WSL_DISTRO`로 배포판 지정 가능).
 
 ### 2단계 — `workbee connect`로 메인 에이전트 연결하기
 
 ```sh
 workbee connect                        # 미리보기: 대상만 출력, 아무것도 쓰지 않음
 workbee connect --write --install-skill
+workbee connect --wsl                  # WSL2 내부 실행: Windows 측 MCP/ACP 브리지 JSON 출력
 workbee connect --remove               # 항목 다시 제거
 ```
 
-`workbee connect`는 이 장비의 Claude Code, Codex CLI, Cursor를 탐지하고 각 메인 에이전트에 추가할 MCP 항목과 대상 파일(`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`)을 출력합니다. 다른 메인 에이전트에게는 수동 설정을 출력합니다. 파일을 건드리는 것은 `--write`일 때뿐이며, 원본 파일을 먼저 백업하고 `workbee` 항목만 추가해 나머지 설정의 바이트는 바꾸지 않습니다. `--install-skill`을 주면 `workbee-swarm` 디스패치 가이드도 에이전트의 스킬 디렉터리에 설치됩니다 — 언제 bee를 파견하고, 언제 직접 일하고, `bee_status`로 어떻게 수렴하는지를 안내합니다.
+`workbee connect`는 이 장비의 Claude Code, Codex CLI, Cursor를 탐지하고 각 메인 에이전트에 추가할 MCP 항목과 대상 파일(`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`)을 출력합니다. 다른 메인 에이전트(Gemini CLI, OpenCode, Pi, VS Code)에는 수동 설정을 출력합니다. 파일을 건드리는 것은 `--write`일 때뿐이며, 원본 파일을 먼저 백업하고 `workbee` 항목만 추가해 나머지 설정의 바이트는 바꾸지 않습니다. `--install-skill`을 주면 `workbee-swarm` 디스패치 가이드도 에이전트의 스킬 디렉터리에 설치됩니다 — 언제 bee를 파견하고, 언제 직접 일하고, `bee_status`로 어떻게 수렴하는지를 안내합니다. Windows WSL2 환경에서는 WSL2 안에서 `workbee connect --wsl [<DISTRO>]`를 실행하면 `wsl.exe`가 WSL 내부 절대 바이너리 경로를 직접 호출하는 Windows 측 MCP/ACP 브리지 JSON을 출력합니다(`bash -lc` 미사용, 파일 쓰기 없음).
 
 ### 3단계 — 첫 swarm 실행하기
 
@@ -78,10 +107,11 @@ workbee connect --remove               # 항목 다시 제거
 | `workbee config show\|path\|validate` | 적용 중인 설정과 출처, 환경 변수 재정의, 지문을 출력합니다. 검증 시 알 수 없는 키를 거부합니다. |
 | `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee가 남긴 worktree를 검토하고 삭제합니다(`diff`는 커밋되지 않은 파일과 새 파일도 포함하며, 실행 중인 bee의 `drop`은 거부). |
 | `workbee transcripts list\|show <session> [--full]` | 저장된 세션 트랜스크립트를 읽습니다. |
+| `workbee inspect <session> [--json]` | 단일 세션의 토큰, 캐시 적중, 도구 지연, 스필을 단계별로 프로파일링합니다. 브로커를 시작하지 않습니다. |
 | `workbee usage [--days 7] [--json]` | `telemetry.jsonl`에서 일별·모델별 토큰을 집계하고, `[llm.pricing]`이 있으면 예상 비용도 표시합니다. |
-| `workbee init [--preset local\|cloud\|per-role\|custom] [--skip-smoke-test] [-y]` | 설정(위 1단계): 로컬 엔드포인트 자동 탐지, `execute_code` 실측 후 `config.toml` 작성. |
-| `workbee connect [--write] [--remove] [--install-skill]` | 연결(위 2단계): Claude Code, Codex CLI, Cursor의 `workbee` MCP 항목 미리보기/쓰기/제거. |
-| `workbee doctor [--json] [--offline]` | 진단(위 1단계). |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--llm-protocol P] [--llm-api-key-file PATH] [--llm-scout-model M --llm-editor-model M --llm-verifier-model M] [--skip-smoke-test] [--json] [-y]` | 설정(위 1단계): Magpie, Ollama, LM Studio를 우선 탐지하고 `execute_code` 실측 후 `config.toml`을 작성합니다. |
+| `workbee connect [--write] [--remove] [--install-skill] [--wsl [<DISTRO>]]` | 연결(위 2단계): Claude Code, Codex CLI, Cursor의 `workbee` MCP 항목 미리보기/쓰기/제거 또는 Windows WSL2 브리지 JSON 출력. |
+| `workbee doctor [--json] [--offline]` | 진단(위 1단계), Magpie 게이트웨이 점검 포함. |
 | `workbee gc [--dry-run] [--json]` | 오래된 worktree, 남은 스필, 만료된 트랜스크립트를 회수합니다. 실행 중인 브로커가 보유한 세션은 건드리지 않습니다. |
 | `workbee completions <bash\|zsh\|fish\|…>` | 셸 자동 완성 스크립트를 출력합니다. |
 | `workbee` / `workbee mcp` / `workbee --broker` | stdio ACP v1(기본), Orchestrator MCP 서버, 브로커 데몬(보통 필요할 때 자동 시작). |
@@ -188,15 +218,18 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 ### Windows에서는: WSL2 사용
 
-네이티브 Windows는 **아직 지원되지 않습니다**. fail-closed 샌드박스는 macOS Seatbelt와 Linux Landlock뿐이며 네이티브 Windows 빌드는 없습니다. Windows에서는 WorkBee를 **WSL2 안**에 설치하고 실행하세요(Linux 프리빌드 바이너리, 또는 WSL 파일시스템에 체크아웃한 뒤 `cargo install --path crates/workbee-cli`).
+네이티브 Windows 바이너리는 **아직 게시되지 않았습니다**. fail-closed 샌드박스는 macOS Seatbelt와 Linux Landlock뿐입니다. Windows에서는 공식 원스텝 PowerShell 스크립트(`install-wsl.ps1`, `v0.3.1+` 릴리스에 첨부되거나 저장소 체크아웃에서 `.\scripts\install-wsl.ps1` 실행)로 **WSL2 안**에 WorkBee를 설치하고 실행하세요:
 
 ```powershell
-# PowerShell에서 관리자로 한 번 실행: WSL2 설치 후 기본 버전으로 설정
-wsl --install
-wsl --set-default-version 2
+# PowerShell에서 실행 (WSL2가 아직 없으면 먼저 관리자로 실행: wsl --install)
+irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 | iex
 ```
 
-`workbee doctor`는 가장 먼저 플랫폼을 검증합니다. WSL1은 차단 실패입니다(네임스페이스가 없어 Landlock이 동작하지 않음). PowerShell에서 `wsl --set-version <distro> 2`를 실행해 업그레이드하세요. WSL2는 통과합니다.
+`install-wsl.ps1`은 `-Distro`, `-Version`, `-SkipDoctor`, `-NonInteractive`를 지원하며, WSL1 배포판을 차단(`wsl --set-version <distro> 2` 안내)하고 `sudo`를 실행하지 않은 채 `curl`과 `git`을 확인한 뒤 WSL2 안에 Linux 바이너리를 설치하고 `workbee --version`과 `workbee doctor --offline`을 검증합니다.
+
+**Windows 측 메인 에이전트**(Claude Code, Cursor, Codex, T3 Code)를 WSL2 내부 WorkBee에 연결하려면 WSL2 안에서 `workbee connect --wsl [<DISTRO>]`를 실행하세요. `wsl.exe`가 WSL 내부 절대 바이너리 경로를 직접 호출하는 MCP/ACP 브리지 JSON을 출력합니다(`bash -lc`를 거치지 않으므로 `.bashrc` 출력이 stdio JSON-RPC를 깨뜨리지 않으며, 출력만 하고 파일은 쓰지 않습니다). Windows의 Magpie를 WSL2 내부 WorkBee에서 사용하려면 Magpie의 "Share on local network"를 켜거나 `%USERPROFILE%\.wslconfig`에 `networkingMode=mirrored`를 설정하세요.
+
+`workbee doctor`는 가장 먼저 플랫폼을 검증합니다. WSL1은 차단 실패입니다(네임스페이스가 없어 Landlock이 동작하지 않음). WSL2는 통과합니다.
 
 WSL2 내부 제한:
 

@@ -6,11 +6,11 @@ WorkBee is a standalone, zero-dependency Rust ACP v1 agent and Orchestrator MCP 
 
 ## Quick Start: Install → Init → Connect → First Swarm
 
-New users go from zero to a working swarm in three steps (the README carries the same flow in five languages):
+New users—or an AI coding agent setting up WorkBee for you via the [Agent-First Install Spec](agent-install.md)—go from zero to a working swarm in three steps (the README carries the same flow in five languages):
 
-1. **Install** the single binary (Homebrew, the shell installer, or `cargo install --path crates/workbee-cli`).
-2. **Configure with `workbee init`** — on a terminal it auto-detects local Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) OpenAI-compatible endpoints, lists their models, and reports which common API-key environment variables are set (names only; values are never read or written). `--preset local|cloud|per-role|custom` picks a ready-made combination (`per-role` writes `[llm.profiles.scout|editor|verifier]`), and before writing, init smoke-tests the selected endpoint: one minimal bee must complete a real `execute_code` round-trip, or init explains why (no tool calling, rejected Code Mode, timeout) and offers a model switch or a forced write (`--skip-smoke-test`). A non-terminal run without `--llm-*` flags still fails clearly instead of writing an endpoint-less config (`-y` writes as given).
-3. **Connect your main agent with `workbee connect`** — preview by default; `--write` backs up and adds only the `workbee` MCP entry to Claude Code (`~/.claude.json`), Codex CLI (`~/.codex/config.toml`), or Cursor (`~/.cursor/mcp.json`), `--remove` undoes it, and `--install-skill` also installs the `workbee-swarm` dispatch guide (when to fan out bees, when to work yourself, how to converge with `bee_status`).
+1. **Install** the single binary: Homebrew (`brew install smile-minecraft/tap/workbee`), the shell installer (`workbee-installer.sh`), Windows WSL2 one-step PowerShell (`install-wsl.ps1`), `cargo binstall workbee` (`v0.3.1+`), or `cargo install --path crates/workbee-cli`.
+2. **Configure with `workbee init`** — probes the local **Magpie** gateway (`127.0.0.1:3425/v1` or `WORKBEE_MAGPIE_URL`) first, ahead of Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`), lists models and `group/*` route groups, and reports which common API-key environment variables are set (names only; values are never read or written). When Magpie is detected interactively, init recommends installing the `magpie-agent-workbee` plugin or configuring `[llm]` directly. `--preset local|cloud|per-role|custom` picks a ready-made combination (`per-role` writes `[llm.profiles.scout|editor|verifier]`), and non-interactive runs (`-y`) accept `--llm-protocol`, `--llm-api-key-file`, `--llm-scout-model`, `--llm-editor-model`, `--llm-verifier-model`, and `--json` (still no plaintext key flag). Before writing, init smoke-tests the selected endpoint: one minimal bee must complete a real `execute_code` round-trip, or init explains why (no tool calling, rejected Code Mode, timeout) and offers a model switch or a forced write (`--skip-smoke-test`). `workbee doctor` also diagnoses an unreachable Magpie gateway (`--offline` warns instead of failing).
+3. **Connect your main agent with `workbee connect`** — preview by default; `--write` backs up and adds only the `workbee` MCP entry to Claude Code (`~/.claude.json`), Codex CLI (`~/.codex/config.toml`), or Cursor (`~/.cursor/mcp.json`), `--remove` undoes it, and `--install-skill` also installs the `workbee-swarm` dispatch guide. Inside WSL2, `workbee connect --wsl [<DISTRO>]` prints the Windows-side MCP and ACP bridge JSON without writing files across the WSL boundary.
 
 Three 60-second first swarms: three `scout` bees mapping an unfamiliar repository in parallel; one `editor` bee per module fixing independent parts concurrently; `verifier` bees reviewing the same diff from different angles at once.
 
@@ -601,16 +601,100 @@ A bee runs commands only through `tools.runPreset({ preset, args? })`, and `pres
 ---
 
 
-## Windows: Run Inside WSL2
+## Magpie Agent Plugin (`magpie-agent-workbee`)
 
-Native Windows is **not supported yet**: the fail-closed sandbox is macOS Seatbelt / Linux Landlock only, and no native Windows build is published. Windows users install and run WorkBee **inside WSL2** (the prebuilt Linux binaries, or `cargo install --path crates/workbee-cli` from a checkout on the WSL filesystem).
+If you route models through [Magpie](https://usemagpie.ai), WorkBee ships a zero-dependency Magpie Agent plugin in [`integrations/magpie-agent-workbee/`](../integrations/magpie-agent-workbee/README.md). Instead of hand-editing `[llm]` in `config.toml`, you can switch models or `group/*` routing groups directly from Magpie's Agents page or CLI, and disconnecting restores your original configuration losslessly.
 
-```powershell
-wsl --install
-wsl --set-default-version 2
+### Installing and Switching
+
+```sh
+# Install from npm (once v0.3.1 publishes the package):
+magpie plugin add npm:magpie-agent-workbee
+
+# Or install directly from a local WorkBee repository checkout:
+magpie plugin add ./integrations/magpie-agent-workbee
+
+# Switch WorkBee to a Magpie model or routing group:
+magpie workbee group/default
+
+# Disconnect and restore the original [llm] section:
+magpie workbee disconnect
 ```
 
-`workbee doctor` checks the platform first: WSL1 is a blocking failure (no namespaces, so Landlock cannot work) with guidance to run `wsl --set-version <distro> 2` in PowerShell; WSL2 passes. If the data directory or the current repository sits under `/mnt/<drive>/`, doctor warns that git worktrees and file I/O across the 9P bridge are very slow and recommends the WSL native filesystem.
+### How the Two-Layer TOML Bridge Works
+
+Magpie's `moejs` sandbox edits JSON/YAML/`.env` directly and does not mutate TOML directly, so `magpie-agent-workbee` uses Magpie's standard two-layer pattern:
+
+1. **`workbee.agent.js` (`moejs` sandbox)**: Declares the `workbee` agent (`id: "workbee"`, `bin: "workbee"`, `dir: "~/.config/workbee"`, `wsl: true`) and maps `connect({ gateway, model, models })` to `~/.config/magpie-workbee/selection.json`.
+2. **`index.mjs` + `bridge.mjs` + `toml-patch.mjs` (Magpie Bun plugin host)**: Watches `selection.json` and reconciles `config.toml` (`$WORKBEE_CONFIG` or `~/.config/workbee/config.toml`):
+   - **Key isolation (`0600`)**: Writes the gateway key atomically to `~/.config/workbee/magpie.key` (`0600`) and sets `api_key_file = "~/.config/workbee/magpie.key"` in `[llm]`. Keys never appear in `config.toml`, `state.json`, or logs.
+   - **Lossless section patching**: Updates only `[llm]` (and optional `[llm.profiles.scout]` / `[llm.profiles.verifier]` models from `~/.config/magpie-workbee/profiles.json` when present in `catalogIds`), preserving all comments, formatting, and non-managed sections (`[limits]`, `[presets]`, `[permissions]`, `[acp]`, `[mcp.servers]`, `[storage]`).
+   - **Validation and rollback**: Runs `workbee config validate` after writing; any failure immediately rolls back `config.toml`.
+   - **Idle-safe broker restart**: Checks running sessions and runs `workbee broker restart` only when idle (never with `--force` while bees are running).
+   - **Reversible restore**: Saves the pre-takeover managed sections and hash in `~/.config/magpie-workbee/state.json` (`0600`). Disconnecting (`magpie workbee disconnect` or removing the selection) reverts only the managed `[llm]` / `[llm.profiles.*]` sections—keeping any edits you later made to other sections—and deletes `magpie.key`.
+
+---
+
+## Windows: Run Inside WSL2
+
+Native Windows binaries are **not published yet**: the fail-closed sandbox is macOS Seatbelt / Linux Landlock only. Windows users install and run WorkBee **inside WSL2**.
+
+### One-Step WSL2 Installer (`scripts/install-wsl.ps1`)
+
+From a Windows PowerShell prompt:
+
+```powershell
+irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 | iex
+```
+
+`install-wsl.ps1` (attached to `v0.3.1+` GitHub Releases, or run locally from `scripts/install-wsl.ps1`) accepts `-Distro <name>`, `-Version <tag>` (default `latest`), `-SkipDoctor`, and `-NonInteractive`. It:
+
+- Verifies `wsl.exe` and checks `wsl -l -v` (blocking **WSL1** distros with `wsl --set-version <distro> 2`);
+- Checks for `curl` and `git` inside the distro without ever running `sudo`;
+- Runs `workbee-installer.sh` inside WSL2, then verifies `workbee --version` and `workbee doctor --offline`;
+- Warns if the current working directory sits under `/mnt/<drive>/`.
+
+If WSL2 is not installed yet on the machine, run `wsl --install` and `wsl --set-default-version 2` in an elevated PowerShell prompt first and reboot.
+
+### Bridging Windows Main Agents to WSL2 (`workbee connect --wsl`)
+
+When your main agent (Claude Code, Cursor, Codex, T3 Code) runs on **Windows** and WorkBee runs inside **WSL2**, generate the Windows-side bridge JSON from inside WSL2:
+
+```sh
+workbee connect --wsl                 # uses $WSL_DISTRO_NAME, or omits -d for default distro
+workbee connect --wsl Ubuntu-24.04    # pins a specific WSL2 distro
+```
+
+`workbee connect --wsl` is **print-only** (it never modifies files across the WSL boundary) and outputs both MCP and ACP entries:
+
+```json
+{
+  "mcpServers": {
+    "workbee": {
+      "command": "wsl.exe",
+      "args": ["-d", "Ubuntu-24.04", "--", "/home/<user>/.cargo/bin/workbee", "mcp"]
+    }
+  },
+  "agents": {
+    "workbee": {
+      "command": "wsl.exe",
+      "args": ["-d", "Ubuntu-24.04", "--", "/home/<user>/.cargo/bin/workbee"]
+    }
+  }
+}
+```
+
+> **Why absolute paths instead of `bash -lc`**: Interactive login shells source `.bashrc` / `.profile`, and any MOTD or greeting printed to stdout immediately breaks stdio JSON-RPC (both MCP and ACP). Always invoke the resolved WSL binary path directly with `wsl.exe -- <abs-path>`.
+
+### Magpie on Windows with WorkBee in WSL2
+
+When no native `~/.config/workbee/config.toml` exists on Windows, `magpie-agent-workbee` probes the default WSL distro (override via `MAGPIE_WORKBEE_WSL_DISTRO`) and writes `config.toml` and `magpie.key` (`0600`) atomically into WSL over stdin (`wsl.exe -- ...`), validating with `workbee config validate` inside WSL.
+
+If Magpie binds only to `127.0.0.1` on Windows and WSL2 is in default NAT networking mode, `127.0.0.1:3425` inside WSL2 will not reach Windows Magpie. Either enable **"Share on local network"** in Magpie or set `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`.
+
+### WSL2 Host Checks & Limitations
+
+`workbee doctor` checks the platform first: WSL1 is a blocking failure (no namespaces, so Landlock cannot work) with guidance to run `wsl --set-version <distro> 2` in PowerShell; WSL2 passes. If the data directory or the current repository sits under `/mnt/<drive>/`, doctor warns that git worktrees and file I/O across the 9P bridge are very slow and recommends the WSL native filesystem (`~/`).
 
 - Bees run presets only through the Linux sandbox; they cannot launch Windows executables (`.exe`) from inside WSL2.
 - Keep the data directory and repositories on the WSL native filesystem (for example under `~/`).
