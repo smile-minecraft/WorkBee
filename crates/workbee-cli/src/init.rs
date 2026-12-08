@@ -98,7 +98,7 @@ impl ProfileModels {
 }
 
 /// `[llm]` values given to `workbee init`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct LlmSetup {
     /// `[llm] base_url`.
     pub base_url: Option<String>,
@@ -106,6 +106,12 @@ pub struct LlmSetup {
     pub model: Option<String>,
     /// `[llm] api_key_env`.
     pub api_key_env: Option<String>,
+    /// `[llm] api_key_file` (a path only; the file is never read by init).
+    pub api_key_file: Option<PathBuf>,
+    /// `[llm] protocol`.
+    pub protocol: Option<workbee_core::llm_config::LlmProtocol>,
+    /// Print a structured JSON result instead of the human summary (`--json`).
+    pub json: bool,
     /// Preset family selected with `--preset` (`None` keeps the flag-driven behaviour).
     pub preset: Option<InitPreset>,
     /// Per-profile models (`[llm.profiles.*]`).
@@ -116,11 +122,15 @@ pub struct LlmSetup {
 
 impl LlmSetup {
     /// Asks for missing values on the process terminals.
-    fn prompt_missing(self, env: &EnvOverrides) -> std::io::Result<Self> {
+    fn prompt_missing(
+        self,
+        env: &EnvOverrides,
+        detected: &[DetectedEndpoint],
+    ) -> std::io::Result<Self> {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
         let mut output = std::io::stderr().lock();
-        self.prompt_missing_from(&mut input, &mut output, env)
+        self.prompt_missing_from(&mut input, &mut output, env, detected)
     }
 
     /// Asks for missing values from `input`, writing questions to `output`.
@@ -132,11 +142,43 @@ impl LlmSetup {
         input: &mut R,
         output: &mut W,
         env: &EnvOverrides,
+        detected: &[DetectedEndpoint],
     ) -> std::io::Result<Self> {
+        let magpie = detected
+            .iter()
+            .find(|endpoint| endpoint.name == "Magpie" && endpoint.error.is_none());
         writeln!(
             output,
             "workbee init: the LLM endpoint bees talk to (OpenAI-compatible /v1 API)."
         )?;
+        if let Some(magpie) = magpie {
+            writeln!(
+                output,
+                "workbee init: detected Magpie gateway at {}.",
+                magpie.base_url
+            )?;
+            writeln!(
+                output,
+                "  1) recommended: run `magpie plugin add npm:magpie-agent-workbee`, \
+                 then let the plugin register this gateway with WorkBee"
+            )?;
+            writeln!(
+                output,
+                "  2) direct: point [llm] base_url at {}, then choose a model or \
+                 route group below",
+                magpie.base_url
+            )?;
+            if !magpie.route_groups.is_empty() {
+                writeln!(
+                    output,
+                    "     route groups: {}",
+                    magpie.route_groups.join(", ")
+                )?;
+            }
+            if !magpie.models.is_empty() {
+                writeln!(output, "     models: {}", magpie.models.join(", "))?;
+            }
+        }
         let mut ask = |question: &str, default: Option<&str>| -> std::io::Result<Option<String>> {
             match default {
                 Some(default) => write!(output, "{question} [{default}]: "),
@@ -152,6 +194,47 @@ impl LlmSetup {
                 Some(answer.to_string())
             })
         };
+        if let Some(magpie) = magpie {
+            let choice = ask(
+                "  Magpie path (1 = recommended plugin, 2 = direct gateway)",
+                Some(if self.base_url.is_none() { "1" } else { "2" }),
+            )?;
+            if choice.as_deref() == Some("1") {
+                return Ok(self);
+            }
+            if self.base_url.is_none() {
+                self.base_url = Some(magpie.base_url.clone());
+            }
+            if self.model.is_none() {
+                let default_model = magpie
+                    .models
+                    .first()
+                    .map(String::as_str)
+                    .or(env.llm_model.as_deref());
+                self.model = ask("  model or route group (e.g. group/...)", default_model)?;
+            }
+            if self.api_key_env.is_none() && self.api_key_file.is_none() {
+                let source = ask("  API key source (env/file/none)", Some("env"))?;
+                let source_kind = source
+                    .as_deref()
+                    .unwrap_or("env")
+                    .trim()
+                    .to_ascii_lowercase();
+                match source_kind.as_str() {
+                    "file" | "f" => {
+                        self.api_key_file = ask("  API key file path", None)?.map(PathBuf::from);
+                    }
+                    "none" | "n" => {}
+                    _ => {
+                        self.api_key_env = ask(
+                            "  environment variable holding the API key",
+                            Some(workbee_core::ENV_WORKBEE_LLM_API_KEY),
+                        )?;
+                    }
+                }
+            }
+            return Ok(self);
+        }
         if self.base_url.is_none() {
             self.base_url = ask(
                 "  base URL, e.g. http://127.0.0.1:4000/v1 (empty to set later)",
@@ -188,6 +271,12 @@ impl LlmSetup {
         }
         if let Some(name) = &self.api_key_env {
             config.llm.api_key_env = Some(name.trim().to_string());
+        }
+        if let Some(path) = &self.api_key_file {
+            config.llm.api_key_file = Some(path.clone());
+        }
+        if let Some(protocol) = self.protocol {
+            config.llm.protocol = protocol;
         }
         self.profiles.apply(config);
     }
@@ -227,7 +316,10 @@ impl LlmSetup {
         }
         // A cloud-facing preset names the first common key variable that is set (name only);
         // a local preset needs no key at all.
-        if self.api_key_env.is_none() && matches!(self.preset, Some(InitPreset::Cloud)) {
+        if self.api_key_env.is_none()
+            && self.api_key_file.is_none()
+            && matches!(self.preset, Some(InitPreset::Cloud))
+        {
             self.api_key_env = Some(
                 first_present_api_key_env_var()
                     .unwrap_or(workbee_core::ENV_WORKBEE_LLM_API_KEY)
@@ -299,9 +391,13 @@ pub fn run(
     let prompted = gate == PromptGate::Prompt;
     // Detection runs for the terminal-auth prompt flow and whenever a preset was selected;
     // plain flag-driven runs keep their historic, probe-free behaviour.
-    let detected = if prompted || llm.preset.is_some() {
-        let found = detect_local_endpoints_sync(OLLAMA_BASE_URL, LM_STUDIO_BASE_URL);
-        print_detection(&found);
+    let json_requested = llm.json;
+    let detected = if prompted || llm.preset.is_some() || json_requested {
+        let found =
+            detect_local_endpoints_sync(&magpie_base_url(), OLLAMA_BASE_URL, LM_STUDIO_BASE_URL);
+        if !json_requested {
+            print_detection(&found);
+        }
         found
     } else {
         Vec::new()
@@ -312,7 +408,7 @@ pub fn run(
             if llm.preset.is_some() && llm.base_url.is_some() {
                 llm
             } else {
-                match llm.prompt_missing(&env) {
+                match llm.prompt_missing(&env, &detected) {
                     Ok(llm) => llm,
                     Err(err) => {
                         eprintln!("workbee: {err}");
@@ -336,20 +432,26 @@ pub fn run(
         }
     };
     let has_llm = llm.base_url.is_some();
-    if let Some(preset) = llm.preset {
+    if !llm.json
+        && let Some(preset) = llm.preset
+    {
         println!("workbee: using the `{}` preset", preset.as_str());
     }
     // The smoke test guards the flows that chose the endpoint for the user (terminal-auth
     // prompting or a preset). A purely flag-driven run keeps writing as given, and
     // `--skip-smoke-test` is the explicit escape hatch in every flow.
     let smoke_required = !llm.skip_smoke_test && has_llm && (prompted || llm.preset.is_some());
+    let mut smoke_verdict_value: Option<String> = None;
     if smoke_required {
         match run_smoke_sync(&env, &llm) {
             SmokeVerdict::Passed { host_calls } => {
-                println!(
-                    "workbee: smoke test passed (execute_code completed a tools.* call, \
-                     {host_calls} host call(s))"
-                );
+                smoke_verdict_value = Some(format!("passed ({host_calls} host call(s))"));
+                if !llm.json {
+                    println!(
+                        "workbee: smoke test passed (execute_code completed a tools.* call, \
+                         {host_calls} host call(s))"
+                    );
+                }
             }
             SmokeVerdict::Failed { reason } => {
                 eprintln!("workbee: smoke test failed: {reason}");
@@ -372,46 +474,120 @@ pub fn run(
                     }
                     return ExitCode::FAILURE;
                 }
-                println!("workbee: writing the configuration anyway, as requested");
+                if !llm.json {
+                    println!("workbee: writing the configuration anyway, as requested");
+                }
             }
         }
     }
+    let smoke_verdict = if smoke_required {
+        smoke_verdict_value.clone()
+    } else {
+        None
+    };
     match initialise_with_llm(&env, data_dir, force, &llm) {
         Ok(outcome) => {
-            if outcome.replaced_existing {
-                println!(
-                    "workbee: replaced the existing configuration at {}",
-                    outcome.config_path.display()
-                );
+            if llm.json {
+                print_init_json(&outcome, &llm, &detected, smoke_verdict.as_deref());
             } else {
-                println!(
-                    "workbee: wrote configuration to {}",
-                    outcome.config_path.display()
-                );
+                if outcome.replaced_existing {
+                    println!(
+                        "workbee: replaced the existing configuration at {}",
+                        outcome.config_path.display()
+                    );
+                } else {
+                    println!(
+                        "workbee: wrote configuration to {}",
+                        outcome.config_path.display()
+                    );
+                }
+                if outcome.ephemeral_fallback {
+                    println!(
+                        "workbee: data_dir fell back to {} because the configured volume is not mounted",
+                        outcome.data_dir.display()
+                    );
+                } else {
+                    println!("workbee: data_dir is {}", outcome.data_dir.display());
+                }
+                if !has_llm {
+                    println!(
+                        "workbee: no LLM endpoint configured yet; set [llm] base_url in {} \
+                         (or re-run with --llm-base-url) before spawning bees",
+                        outcome.config_path.display()
+                    );
+                }
+                println!("workbee: run `workbee doctor` to verify the host");
             }
-            if outcome.ephemeral_fallback {
-                println!(
-                    "workbee: data_dir fell back to {} because the configured volume is not mounted",
-                    outcome.data_dir.display()
-                );
-            } else {
-                println!("workbee: data_dir is {}", outcome.data_dir.display());
-            }
-            if !has_llm {
-                println!(
-                    "workbee: no LLM endpoint configured yet; set [llm] base_url in {} \
-                     (or re-run with --llm-base-url) before spawning bees",
-                    outcome.config_path.display()
-                );
-            }
-            println!("workbee: run `workbee doctor` to verify the host");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("workbee: {err}");
+            if llm.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("workbee: {err}");
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints the structured `--json` result for a successful init (never any key value).
+fn print_init_json(
+    outcome: &InitOutcome,
+    llm: &LlmSetup,
+    detected: &[DetectedEndpoint],
+    smoke_verdict: Option<&str>,
+) {
+    let endpoints: Vec<serde_json::Value> = detected
+        .iter()
+        .map(|endpoint| {
+            serde_json::json!({
+                "name": endpoint.name,
+                "base_url": endpoint.base_url,
+                "models": endpoint.models,
+                "route_groups": endpoint.route_groups,
+                "reachable": endpoint.error.is_none(),
+                "error": endpoint.error,
+            })
+        })
+        .collect();
+    let mut config = WorkbeeConfig::default();
+    llm.apply(&mut config);
+    let key_source = if config.llm.api_key_file.is_some() {
+        serde_json::json!({ "kind": "file", "path": config.llm.api_key_file })
+    } else if let Some(name) = &config.llm.api_key_env {
+        serde_json::json!({ "kind": "env", "env": name })
+    } else {
+        serde_json::json!({ "kind": "none" })
+    };
+    let body = serde_json::json!({
+        "ok": true,
+        "config_path": outcome.config_path,
+        "data_dir": outcome.data_dir,
+        "replaced_existing": outcome.replaced_existing,
+        "ephemeral_fallback": outcome.ephemeral_fallback,
+        "preset": llm.preset.map(|preset| preset.as_str()),
+        "llm": {
+            "base_url": config.llm.base_url,
+            "model": config.llm.model,
+            "protocol": config.llm.protocol.as_str(),
+            "key_source": key_source,
+            "profiles": {
+                "scout": config.llm.profiles.scout.as_ref().and_then(|over| over.model.clone()),
+                "editor": config.llm.profiles.editor.as_ref().and_then(|over| over.model.clone()),
+                "verifier": config.llm.profiles.verifier.as_ref().and_then(|over| over.model.clone()),
+            },
+        },
+        "smoke_test": smoke_verdict,
+        "detected_endpoints": endpoints,
+    });
+    println!("{body}");
 }
 
 /// Writes the configuration and prepares the data directory.
@@ -559,6 +735,15 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
 // Local endpoint detection (names and model ids only; key values are never read or printed)
 // ---------------------------------------------------------------------------------------------
 
+/// Default Magpie gateway base URL probed first by `workbee init`.
+pub const MAGPIE_BASE_URL: &str = "http://127.0.0.1:3425/v1";
+/// Short timeout for the Magpie gateway probe so a missing gateway never slows init.
+pub const MAGPIE_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Environment variable overriding the Magpie gateway base URL (used by tests).
+pub const ENV_WORKBEE_MAGPIE_URL: &str = "WORKBEE_MAGPIE_URL";
+/// Recommended Magpie plugin command shown when a gateway is detected.
+pub const MAGPIE_PLUGIN_COMMAND: &str = "magpie plugin add npm:magpie-agent-workbee";
+
 /// Default Ollama OpenAI-compatible base URL probed by `workbee init`.
 pub const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 /// Default LM Studio OpenAI-compatible base URL probed by `workbee init`.
@@ -592,12 +777,14 @@ pub const COMMON_API_KEY_ENV_VARS: &[&str] = &[
 /// One local endpoint found (or missed) by detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedEndpoint {
-    /// Human-readable endpoint name (`Ollama`, `LM Studio`).
+    /// Human-readable endpoint name (`Magpie`, `Ollama`, `LM Studio`).
     pub name: &'static str,
     /// OpenAI-compatible base URL that was probed.
     pub base_url: String,
     /// Model ids the endpoint listed (empty when unreachable or unlisted).
     pub models: Vec<String>,
+    /// Route-group ids (`group/*`) the endpoint listed; only Magpie populates this.
+    pub route_groups: Vec<String>,
     /// Secret-free reason the probe failed, when it did.
     pub error: Option<String>,
 }
@@ -629,6 +816,14 @@ pub fn first_present_api_key_env_var() -> Option<&'static str> {
 /// [`LlmClient::probe`] the doctor uses. Host and port are parameters so tests can point
 /// detection at a fake loopback server.
 pub async fn probe_endpoint_models(base_url: &str) -> Result<Vec<String>, String> {
+    probe_endpoint_models_timeout(base_url, Duration::from_secs(3)).await
+}
+
+/// [`probe_endpoint_models`] with an explicit probe timeout (Magpie uses 800ms).
+pub async fn probe_endpoint_models_timeout(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
     let llm = LlmConfig {
         base_url: Some(base_url.to_string()),
         model: "workbee-probe".to_string(),
@@ -639,28 +834,121 @@ pub async fn probe_endpoint_models(base_url: &str) -> Result<Vec<String>, String
         .resolve(PolicyProfile::Scout, None)
         .ok_or_else(|| format!("no endpoint resolved for {base_url}"))?;
     let mut config = LlmClientConfig::from_resolved(&endpoint);
-    config.connect_timeout = Duration::from_secs(2);
-    config.stream_idle_timeout = Duration::from_secs(3);
+    config.connect_timeout = timeout.min(Duration::from_secs(2));
+    config.stream_idle_timeout = timeout;
     let client = LlmClient::new(config).map_err(|err| err.to_string())?;
     let report = client.probe().await.map_err(|err| err.to_string())?;
     Ok(report.models)
 }
 
-/// Probes the Ollama and LM Studio base URLs (injectable for tests) and lists their models.
-pub async fn detect_endpoints(ollama_base: &str, lm_studio_base: &str) -> Vec<DetectedEndpoint> {
-    let mut found = Vec::with_capacity(2);
-    for (name, base_url) in [("Ollama", ollama_base), ("LM Studio", lm_studio_base)] {
-        match probe_endpoint_models(base_url).await {
+/// Splits listed model ids into plain models and Magpie `group/*` route groups.
+pub fn split_route_groups(models: &[String]) -> (Vec<String>, Vec<String>) {
+    let (groups, plain): (Vec<_>, Vec<_>) = models.iter().partition(|id| id.starts_with("group/"));
+    (
+        plain.into_iter().cloned().collect(),
+        groups.into_iter().cloned().collect(),
+    )
+}
+
+/// Runs `magpie status` when the CLI is on `PATH`, with a short timeout.
+///
+/// Returns `Some(output)` only when the command ran and exited successfully; a missing
+/// binary, a timeout, or a non-zero exit is simply `None` so detection can fall back to
+/// the HTTP probe. The output is a human status line and may name model ids; it never
+/// carries a secret WorkBee asked for, and callers must not echo it blindly.
+pub fn magpie_status_output(timeout: Duration) -> Option<String> {
+    let program = workbee_sandbox::resolve_executable("magpie")?;
+    let mut child = std::process::Command::new(program)
+        .arg("status")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                use std::io::Read;
+                let mut text = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut text);
+                }
+                return Some(text);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Detected Magpie base URL: `WORKBEE_MAGPIE_URL` when set, else the default gateway.
+pub fn magpie_base_url() -> String {
+    match std::env::var(ENV_WORKBEE_MAGPIE_URL) {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => MAGPIE_BASE_URL.to_string(),
+    }
+}
+
+/// Probes every local endpoint concurrently, Magpie first, and lists their models.
+///
+/// The Magpie probe uses the short [`MAGPIE_PROBE_TIMEOUT`]; the other endpoints keep
+/// their longer probe timeouts. Running them concurrently keeps the no-gateway case
+/// bounded by the slowest single probe instead of the sum of all of them.
+pub async fn detect_endpoints(
+    magpie_base: &str,
+    ollama_base: &str,
+    lm_studio_base: &str,
+) -> Vec<DetectedEndpoint> {
+    let (magpie_result, ollama_result, lm_result) = tokio::join!(
+        probe_endpoint_models_timeout(magpie_base, MAGPIE_PROBE_TIMEOUT),
+        probe_endpoint_models(ollama_base),
+        probe_endpoint_models(lm_studio_base),
+    );
+    let mut found = Vec::with_capacity(3);
+    match magpie_result {
+        Ok(models) => {
+            let (plain, groups) = split_route_groups(&models);
+            found.push(DetectedEndpoint {
+                name: "Magpie",
+                base_url: magpie_base.to_string(),
+                models: plain,
+                route_groups: groups,
+                error: None,
+            });
+        }
+        Err(error) => found.push(DetectedEndpoint {
+            name: "Magpie",
+            base_url: magpie_base.to_string(),
+            models: Vec::new(),
+            route_groups: Vec::new(),
+            error: Some(format!("{error}; run `magpie status` to check the gateway")),
+        }),
+    }
+    for (name, base_url, result) in [
+        ("Ollama", ollama_base, ollama_result),
+        ("LM Studio", lm_studio_base, lm_result),
+    ] {
+        match result {
             Ok(models) => found.push(DetectedEndpoint {
                 name,
                 base_url: base_url.to_string(),
                 models,
+                route_groups: Vec::new(),
                 error: None,
             }),
             Err(error) => found.push(DetectedEndpoint {
                 name,
                 base_url: base_url.to_string(),
                 models: Vec::new(),
+                route_groups: Vec::new(),
                 error: Some(error),
             }),
         }
@@ -669,13 +957,22 @@ pub async fn detect_endpoints(ollama_base: &str, lm_studio_base: &str) -> Vec<De
 }
 
 /// Synchronous [`detect_endpoints`] for the operator command.
-fn detect_local_endpoints_sync(ollama_base: &str, lm_studio_base: &str) -> Vec<DetectedEndpoint> {
-    match crate::ops::block_on(detect_endpoints(ollama_base, lm_studio_base)) {
+///
+/// `magpie status` runs first (best effort, short timeout, skipped when the CLI is
+/// absent); its result never replaces the HTTP probe, it only warms the diagnostic.
+fn detect_local_endpoints_sync(
+    magpie_base: &str,
+    ollama_base: &str,
+    lm_studio_base: &str,
+) -> Vec<DetectedEndpoint> {
+    let _ = magpie_status_output(MAGPIE_PROBE_TIMEOUT);
+    match crate::ops::block_on(detect_endpoints(magpie_base, ollama_base, lm_studio_base)) {
         Ok(found) => found,
         Err(err) => vec![DetectedEndpoint {
             name: "local endpoint detection",
             base_url: ollama_base.to_string(),
             models: Vec::new(),
+            route_groups: Vec::new(),
             error: Some(err.to_string()),
         }],
     }
@@ -684,6 +981,23 @@ fn detect_local_endpoints_sync(ollama_base: &str, lm_studio_base: &str) -> Vec<D
 fn print_detection(detected: &[DetectedEndpoint]) {
     for endpoint in detected {
         match &endpoint.error {
+            None if endpoint.name == "Magpie" => {
+                println!(
+                    "workbee: detected Magpie gateway at {}: models {}; route groups {}; \
+                     recommended: `{MAGPIE_PLUGIN_COMMAND}`",
+                    endpoint.base_url,
+                    if endpoint.models.is_empty() {
+                        "(none listed)".to_string()
+                    } else {
+                        endpoint.models.join(", ")
+                    },
+                    if endpoint.route_groups.is_empty() {
+                        "(none listed)".to_string()
+                    } else {
+                        endpoint.route_groups.join(", ")
+                    }
+                );
+            }
             None if !endpoint.models.is_empty() => {
                 let shown: Vec<&str> = endpoint.models.iter().take(5).map(String::as_str).collect();
                 let extra = endpoint.models.len().saturating_sub(shown.len());
@@ -1081,7 +1395,7 @@ mod tests {
         let mut input = std::io::Cursor::new(b"http://127.0.0.1:4000/v1\n\n\n".to_vec());
         let mut output = Vec::new();
         let llm = LlmSetup::default()
-            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default())
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default(), &[])
             .expect("prompt from a scripted terminal");
         assert_eq!(llm.base_url.as_deref(), Some("http://127.0.0.1:4000/v1"));
         assert_eq!(llm.model.as_deref(), Some(workbee_core::DEFAULT_LLM_MODEL));
@@ -1102,7 +1416,7 @@ mod tests {
         let mut input = std::io::Cursor::new(b"\n".to_vec());
         let mut output = Vec::new();
         let llm = LlmSetup::default()
-            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default())
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default(), &[])
             .expect("empty answer");
         assert_eq!(llm.base_url, None);
         assert_eq!(llm.model, None);
@@ -1426,16 +1740,28 @@ mod tests {
             http_response("application/json", r#"{"data":[{"id":"lm-model"}]}"#),
             1,
         );
+        let (magpie_base, _rx0) = serve_canned(
+            http_response(
+                "application/json",
+                r#"{"data":[{"id":"group/fast"},{"id":"magpie-model"},{"id":"group/strong"}]}"#,
+            ),
+            1,
+        );
         let detected = crate::ops::block_on(detect_endpoints(
+            &format!("{magpie_base}/v1"),
             &format!("{ollama_base}/v1"),
             &format!("{lm_base}/v1"),
         ))
         .expect("runtime");
-        assert_eq!(detected.len(), 2);
-        assert_eq!(detected[0].name, "Ollama");
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected[0].name, "Magpie");
         assert!(detected[0].error.is_none(), "{:?}", detected[0].error);
-        assert_eq!(detected[0].models, ["llama3.1", "qwen2.5-coder"]);
-        assert_eq!(detected[1].models, ["lm-model"]);
+        assert_eq!(detected[0].models, ["magpie-model"]);
+        assert_eq!(detected[0].route_groups, ["group/fast", "group/strong"]);
+        assert_eq!(detected[1].name, "Ollama");
+        assert!(detected[1].error.is_none(), "{:?}", detected[1].error);
+        assert_eq!(detected[1].models, ["llama3.1", "qwen2.5-coder"]);
+        assert_eq!(detected[2].models, ["lm-model"]);
     }
 
     #[test]
@@ -1573,6 +1899,114 @@ mod tests {
         }
         let head = rx.recv().expect("captured request");
         assert!(head.contains("/v1/chat/completions"), "{head}");
+    }
+
+    #[test]
+    fn a_missing_magpie_gateway_is_probed_with_a_short_timeout() {
+        // A closed loopback port: no listener accepts, so every probe fails fast; the
+        // Magpie leg must still be the first entry and the whole detection stay short.
+        let dead = "http://127.0.0.1:1/v1";
+        let started = std::time::Instant::now();
+        let detected = crate::ops::block_on(detect_endpoints(dead, dead, dead)).expect("runtime");
+        let elapsed = started.elapsed();
+        assert_eq!(detected[0].name, "Magpie");
+        assert!(detected.iter().all(|endpoint| endpoint.error.is_some()));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "detection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_magpie_clis_status_probe_is_skipped_quietly() {
+        // `magpie` is not expected on the test host; when it is absent the helper is None.
+        // When it is present the call still returns promptly instead of hanging init.
+        let started = std::time::Instant::now();
+        let _ = magpie_status_output(Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn non_interactive_llm_flags_write_a_valid_config_without_a_key_value() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let env = env_for(&home);
+        let key_file = tmp.path().join("llm.key");
+        std::fs::write(&key_file, "dummy-key-value-must-not-leak\n").expect("write key file");
+        let llm = LlmSetup {
+            base_url: Some("http://127.0.0.1:3425/v1".to_string()),
+            model: Some("group/fast".to_string()),
+            api_key_file: Some(key_file.clone()),
+            protocol: Some(workbee_core::llm_config::LlmProtocol::OpenAiResponses),
+            profiles: ProfileModels {
+                scout: Some("group/fast".to_string()),
+                editor: None,
+                verifier: Some("group/strong".to_string()),
+            },
+            json: true,
+            ..LlmSetup::default()
+        };
+        let outcome =
+            initialise_with_llm(&env, Some(tmp.path().join("data")), false, &llm).expect("init");
+        let raw = std::fs::read_to_string(&outcome.config_path).expect("config");
+        assert!(raw.contains("protocol = \"openai_responses\""), "{raw}");
+        assert!(raw.contains("[llm.profiles.scout]"), "{raw}");
+        assert!(raw.contains("[llm.profiles.verifier]"), "{raw}");
+        assert!(!raw.contains("dummy-key-value-must-not-leak"), "{raw}");
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("config validate on reload");
+        assert_eq!(
+            loaded.config.llm.protocol_for(PolicyProfile::Scout),
+            workbee_core::llm_config::LlmProtocol::OpenAiResponses
+        );
+        let scout = loaded
+            .config
+            .llm
+            .resolve(PolicyProfile::Scout, Some(&home))
+            .expect("scout endpoint");
+        assert_eq!(scout.model, "group/fast");
+        let verifier = loaded
+            .config
+            .llm
+            .resolve(PolicyProfile::Verifier, Some(&home))
+            .expect("verifier endpoint");
+        assert_eq!(verifier.model, "group/strong");
+    }
+
+    #[test]
+    fn magpie_prompt_offers_the_plugin_and_direct_paths_in_order() {
+        let detected = vec![DetectedEndpoint {
+            name: "Magpie",
+            base_url: "http://127.0.0.1:3425/v1".to_string(),
+            models: vec!["magpie-model".to_string()],
+            route_groups: vec!["group/fast".to_string()],
+            error: None,
+        }];
+        // Path 1 (recommended plugin): accepted as-is, no endpoint written by init.
+        let mut input = std::io::Cursor::new(b"1\n".to_vec());
+        let mut output = Vec::new();
+        let llm = LlmSetup::default()
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default(), &detected)
+            .expect("plugin path");
+        assert_eq!(llm.base_url, None);
+        let questions = String::from_utf8(output).expect("questions are utf-8");
+        assert!(
+            questions.contains("magpie plugin add npm:magpie-agent-workbee"),
+            "{questions}"
+        );
+        assert!(questions.contains("group/fast"), "{questions}");
+
+        // Path 2 (direct gateway): base URL, model / route group, and the env key source.
+        let mut input = std::io::Cursor::new(b"2\ngroup/strong\n\n\n".to_vec());
+        let mut output = Vec::new();
+        let llm = LlmSetup::default()
+            .prompt_missing_from(&mut input, &mut output, &EnvOverrides::default(), &detected)
+            .expect("direct path");
+        assert_eq!(llm.base_url.as_deref(), Some("http://127.0.0.1:3425/v1"));
+        assert_eq!(llm.model.as_deref(), Some("group/strong"));
+        assert_eq!(
+            llm.api_key_env.as_deref(),
+            Some(workbee_core::ENV_WORKBEE_LLM_API_KEY)
+        );
     }
 
     #[test]

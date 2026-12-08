@@ -109,6 +109,13 @@ pub trait HostProbe: std::fmt::Debug {
         None
     }
 
+    /// `true` when a Magpie WorkBee selection file exists under `home`.
+    ///
+    /// Injectable so doctor tests can point at a throwaway home instead of the real one.
+    fn magpie_selection_exists(&self, _home: Option<&Path>) -> bool {
+        false
+    }
+
     /// Reads `broker_info` from a running daemon without starting one (`Ok(None)`: not running).
     fn broker_info(&self, _runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
         Ok(None)
@@ -186,6 +193,10 @@ impl HostProbe for SystemProbe {
                 .map_err(|err| err.to_string())
         });
         Some(result.unwrap_or_else(|err| Err(err.to_string())))
+    }
+
+    fn magpie_selection_exists(&self, home: Option<&Path>) -> bool {
+        home.is_some_and(|home| magpie_selection_path(home).exists())
     }
 
     fn broker_info(&self, runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
@@ -297,6 +308,9 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
     match loaded {
         Ok(state) => {
             let (osrelease, proc_version, distro_name) = probe.platform_signals();
+            if let Some(check) = magpie_check(probe, &state.llm) {
+                checks.push(check);
+            }
             let wsl = classify_wsl(
                 osrelease.as_deref(),
                 proc_version.as_deref(),
@@ -325,6 +339,76 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
     }
 
     Report { checks }
+}
+
+/// `true` when `url` points at the default local Magpie gateway (any loopback host, port 3425).
+fn is_magpie_gateway_url(url: &str) -> bool {
+    let Some(rest) = url.split("://").nth(1) else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => (host.trim_matches(['[', ']']), port),
+        None => (host_port, ""),
+    };
+    port == "3425" && matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Path of the Magpie plugin selection file under a home directory.
+fn magpie_selection_path(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join("magpie-workbee")
+        .join("selection.json")
+}
+
+/// Magpie-specific diagnosis: the gateway is configured (or selected) but unreachable.
+///
+/// Fires only when `[llm] base_url` points at the loopback Magpie gateway or a
+/// `~/.config/magpie-workbee/selection.json` exists, and the endpoint probe fails.
+/// The generic `llm` check already reports the failure; this check names the remedy.
+fn magpie_check(probe: &dyn HostProbe, llm: &LlmConfig) -> Option<Check> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let configured = llm.base_url.as_deref().is_some_and(is_magpie_gateway_url);
+    let selected = match home.as_deref() {
+        Some(home_dir) => probe.magpie_selection_exists(Some(home_dir)),
+        None => false,
+    };
+    if !configured && !selected {
+        return None;
+    }
+    let unreachable = match llm.base_url.as_deref() {
+        Some(base_url) => {
+            let probe_llm = LlmConfig {
+                base_url: Some(base_url.to_string()),
+                model: "workbee-probe".to_string(),
+                max_retries: 0,
+                ..LlmConfig::default()
+            };
+            match probe_llm.resolve(PolicyProfile::Scout, home.as_deref()) {
+                Some(endpoint) => matches!(probe.probe_llm(&endpoint), Some(Err(_))),
+                None => true,
+            }
+        }
+        None => selected,
+    };
+    if !unreachable {
+        return None;
+    }
+    let where_hint = if configured {
+        "[llm] base_url points at the local Magpie gateway"
+    } else {
+        "a Magpie WorkBee selection exists"
+    };
+    Some(Check {
+        name: "magpie",
+        level: Level::Fail,
+        detail: format!(
+            "{where_hint} but the Magpie gateway is unreachable; confirm the Magpie App \
+             is running, then run `magpie status` to check the gateway; WorkBee bees \
+             cannot reach their model until it answers"
+        ),
+    })
 }
 
 /// One check per distinct endpoint: the key source, reachability and whether the model is listed.
@@ -1068,6 +1152,110 @@ mod tests {
         let report = diagnose(&down, &state());
         assert_eq!(find(&report, "llm").level, Level::Fail);
         assert!(find(&report, "broker").detail.contains("not running"));
+    }
+
+    #[derive(Debug)]
+    struct MagpieProbe {
+        llm: Result<ProbeReport, String>,
+        selection: bool,
+    }
+
+    impl HostProbe for MagpieProbe {
+        fn sandbox_capabilities(&self) -> SandboxCapabilities {
+            FakeProbe::healthy().capabilities
+        }
+        fn command_version(&self, program: &str) -> Result<String, String> {
+            FakeProbe::healthy().command_version(program)
+        }
+        fn current_executable(&self) -> Result<PathBuf, String> {
+            Ok(PathBuf::from("/usr/local/bin/workbee"))
+        }
+        fn probe_llm(
+            &self,
+            _endpoint: &ResolvedLlmEndpoint,
+        ) -> Option<Result<ProbeReport, String>> {
+            Some(self.llm.clone())
+        }
+        fn magpie_selection_exists(&self, _home: Option<&Path>) -> bool {
+            self.selection
+        }
+    }
+
+    #[test]
+    fn an_offline_magpie_gateway_gets_a_status_diagnosis() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:3425/v1".to_string()),
+            model: "group/fast".to_string(),
+            ..LlmConfig::default()
+        };
+        let probe = MagpieProbe {
+            llm: Err("connection refused".to_string()),
+            selection: false,
+        };
+        let report = diagnose(&probe, &Ok(state));
+        let check = find(&report, "magpie");
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.detail.contains("Magpie App"), "{}", check.detail);
+        assert!(check.detail.contains("magpie status"), "{}", check.detail);
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        let body = serde_json::json!({ "checks": report.checks });
+        let text = serde_json::to_string(&body).expect("serialize");
+        assert!(text.contains("\"name\":\"magpie\""), "{text}");
+        assert!(text.contains("magpie status"), "{text}");
+    }
+
+    #[test]
+    fn a_magpie_selection_without_a_gateway_endpoint_is_diagnosed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: "fast".to_string(),
+            ..LlmConfig::default()
+        };
+        let probe = MagpieProbe {
+            llm: Err("connection refused".to_string()),
+            selection: true,
+        };
+        let report = diagnose(&probe, &Ok(state));
+        let check = find(&report, "magpie");
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.detail.contains("magpie status"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_reachable_magpie_gateway_needs_no_extra_check() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:3425/v1".to_string()),
+            model: "group/fast".to_string(),
+            ..LlmConfig::default()
+        };
+        let probe = MagpieProbe {
+            llm: Ok(ProbeReport {
+                protocol: LlmProtocol::OpenAiChat,
+                key_found: true,
+                models: vec!["group/fast".to_string()],
+                model_listed: Some(true),
+            }),
+            selection: false,
+        };
+        let report = diagnose(&probe, &Ok(state));
+        assert!(report.checks.iter().all(|check| check.name != "magpie"));
+    }
+
+    #[test]
+    fn magpie_gateway_url_matches_only_the_local_gateway_port() {
+        assert!(is_magpie_gateway_url("http://127.0.0.1:3425/v1"));
+        assert!(is_magpie_gateway_url(
+            "http://localhost:3425/v1/chat/completions"
+        ));
+        assert!(!is_magpie_gateway_url("http://127.0.0.1:3426/v1"));
+        assert!(!is_magpie_gateway_url("https://api.example.com:3425/v1"));
+        assert!(!is_magpie_gateway_url("http://127.0.0.1/v1"));
     }
 
     fn find<'a>(report: &'a Report, name: &str) -> &'a Check {

@@ -52,6 +52,10 @@ path = "../../tests/storage_gc.rs"
 name = "swarm_stress"
 path = "../../tests/swarm_stress.rs"
 
+[[test]]
+name = "init_doctor_magpie"
+path = "tests/init_doctor_magpie.rs"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

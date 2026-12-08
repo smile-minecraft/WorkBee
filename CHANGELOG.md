@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **`workbee init` detects the Magpie gateway first and gained a complete non-interactive flag set.** Detection probes Magpie (`127.0.0.1:3425/v1`, overridable with `WORKBEE_MAGPIE_URL`) ahead of Ollama and LM Studio with an 800 ms timeout, optionally runs `magpie status` first, and splits listed ids into models and `group/*` route groups; interactive runs offer the recommended `magpie plugin add npm:magpie-agent-workbee` path or a direct `[llm]` gateway setup (model / route group plus `api_key_env` or `api_key_file`). `workbee init -y` now accepts `--llm-protocol <openai_chat|openai_responses|anthropic_messages|google_gemini>`, `--llm-api-key-file <PATH>`, `--llm-scout-model`, `--llm-verifier-model`, and `--json` (a structured result with the written paths, detected endpoints, and chosen models — never a key value; there is still no plaintext `--llm-api-key` flag).
+- **`workbee doctor` diagnoses an offline Magpie gateway.** When `[llm] base_url` points at the loopback gateway (`127.0.0.1`/`localhost:3425`) or `~/.config/magpie-workbee/selection.json` exists and the endpoint is unreachable, doctor adds a `magpie` failure telling the operator to confirm the Magpie App is running and run `magpie status`; the check is included in `--json` output as well.
+
 ## [0.3.0] - 2026-12-08
 
 ### Behavior changes / Upgrade notes

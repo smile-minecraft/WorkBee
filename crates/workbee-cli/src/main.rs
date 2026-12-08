@@ -167,6 +167,34 @@ impl From<ProfileFlag> for PolicyProfile {
     }
 }
 
+/// Wire protocol accepted by `workbee init --llm-protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LlmProtocolFlag {
+    /// OpenAI Chat Completions (`openai_chat`).
+    #[value(name = "openai_chat")]
+    OpenAiChat,
+    /// OpenAI Responses API (`openai_responses`).
+    #[value(name = "openai_responses")]
+    OpenAiResponses,
+    /// Anthropic Messages API (`anthropic_messages`).
+    #[value(name = "anthropic_messages")]
+    AnthropicMessages,
+    /// Google Gemini API (`google_gemini`).
+    #[value(name = "google_gemini")]
+    GoogleGemini,
+}
+
+impl From<LlmProtocolFlag> for workbee_core::llm_config::LlmProtocol {
+    fn from(value: LlmProtocolFlag) -> Self {
+        match value {
+            LlmProtocolFlag::OpenAiChat => Self::OpenAiChat,
+            LlmProtocolFlag::OpenAiResponses => Self::OpenAiResponses,
+            LlmProtocolFlag::AnthropicMessages => Self::AnthropicMessages,
+            LlmProtocolFlag::GoogleGemini => Self::GoogleGemini,
+        }
+    }
+}
+
 impl Cli {
     /// ACP launch flags; each one overrides the matching `[acp]` key of config.toml.
     fn acp_overrides(&self) -> AcpOverrides {
@@ -335,12 +363,21 @@ enum Commands {
         /// Environment variable holding the API key (`[llm] api_key_env`).
         #[arg(long)]
         llm_api_key_env: Option<String>,
+        /// File holding the API key (`[llm] api_key_file`; the file is never read by init).
+        #[arg(long)]
+        llm_api_key_file: Option<PathBuf>,
+        /// Wire protocol for `[llm] protocol`.
+        #[arg(long, value_enum)]
+        llm_protocol: Option<LlmProtocolFlag>,
         /// Never prompt: write the configuration as given, even without an LLM endpoint.
         ///
         /// Without this flag, a run without `--llm-base-url` prompts on a terminal and
         /// fails with a named remedy when no terminal is attached.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Print a structured JSON result instead of the human summary (never includes a key).
+        #[arg(long)]
+        json: bool,
         /// Preset family: `local` (detected Ollama/LM Studio, no key), `cloud` (one endpoint
         /// from `--llm-*`), `per-role` (a different model per `[llm.profiles.*]`), or `custom`
         /// (the `--llm-*` flags as given). Preset runs probe the local endpoints first.
@@ -569,7 +606,10 @@ fn main() -> ExitCode {
             llm_base_url,
             llm_model,
             llm_api_key_env,
+            llm_api_key_file,
+            llm_protocol,
             yes,
+            json,
             preset,
             llm_scout_model,
             llm_editor_model,
@@ -582,6 +622,8 @@ fn main() -> ExitCode {
                 base_url: llm_base_url,
                 model: llm_model,
                 api_key_env: llm_api_key_env,
+                api_key_file: llm_api_key_file,
+                protocol: llm_protocol.map(Into::into),
                 preset: preset.map(Into::into),
                 profiles: init::ProfileModels {
                     scout: llm_scout_model,
@@ -589,6 +631,7 @@ fn main() -> ExitCode {
                     verifier: llm_verifier_model,
                 },
                 skip_smoke_test,
+                json,
             },
             !yes,
         ),
