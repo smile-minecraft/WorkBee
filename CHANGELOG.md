@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Windows WSL2 onboarding: one-step installer and bridge config.** `scripts/install-wsl.ps1` installs WorkBee inside a WSL2 distro from Windows (checks `wsl.exe`, blocks WSL1 distros with the `wsl --set-version <distro> 2` upgrade hint, requires `curl`/`git` inside the distro without ever running sudo, installs through the official installer, and verifies with `workbee --version` plus `workbee doctor --offline`). `workbee connect --wsl [DISTRO]` prints the MCP and ACP bridge JSON for a Windows-side main agent (`wsl.exe` invoking the in-distro `workbee` by absolute path, never through `bash -lc`), and only prints — it writes nothing on either side of the WSL boundary.
+
 ## [0.3.0] - 2026-12-08
 
 ### Behavior changes / Upgrade notes

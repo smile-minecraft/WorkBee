@@ -376,6 +376,13 @@ enum Commands {
         /// directory (`--write` only; without `--write` the paths are only printed).
         #[arg(long)]
         install_skill: bool,
+        /// Print the Windows-side bridge config instead of the local report: MCP and ACP
+        /// JSON entries whose command is `wsl.exe` launching this binary (by absolute
+        /// path) inside the given distro. Without a value the distro comes from
+        /// `WSL_DISTRO_NAME`, and when that is unset the entries omit `-d` so Windows
+        /// uses its default distro. Print-only; never writes a file.
+        #[arg(long = "wsl", value_name = "DISTRO", num_args = 0..=1, require_equals = false, conflicts_with_all = ["write", "remove", "install_skill"])]
+        wsl: Option<Option<String>>,
     },
     /// Diagnose the host: sandbox, git, rg, config, data directory, LLM endpoint, broker.
     Doctor {
@@ -596,10 +603,12 @@ fn main() -> ExitCode {
             write,
             remove,
             install_skill,
+            wsl,
         }) => connect::run(connect::ConnectOptions {
             write,
             remove,
             install_skill,
+            wsl_distro: wsl,
         }),
         Some(Commands::Doctor { json, offline }) => doctor::run(json, offline),
         Some(Commands::Gc { dry_run, json }) => gc::run(dry_run, json),
