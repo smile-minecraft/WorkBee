@@ -1,0 +1,85 @@
+# Publishes the Magpie Agent plugin (integrations/magpie-agent-workbee) to npm.
+#
+# Runs on the same `vX.Y.Z` tags as the cargo-dist release, and can be started
+# by hand (dry run by default). The tag version must equal the plugin's
+# package.json version, and a version that is already on npm is skipped, so
+# re-running the workflow is safe.
+#
+# Authentication: an `NPM_TOKEN` repository secret (automation token), or npm
+# trusted publishing configured for this repository and workflow (no secret).
+
+name: Release Magpie plugin
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Pack and verify only, do not publish"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-magpie-plugin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: integrations/magpie-agent-workbee
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Use an npm that supports trusted publishing
+        run: npm install -g npm@11.6.2
+      - name: Syntax-check the plugin
+        run: |
+          set -euo pipefail
+          for f in *.mjs *.js; do
+            node --check "$f"
+          done
+      - name: Run the plugin tests
+        run: node --test .
+      - name: Resolve and check the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $REF_NAME does not match $name version $version"
+            exit 1
+          fi
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already on npm; nothing to publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Pack and list the tarball
+        run: npm pack --dry-run
+      - name: Publish to npm
+        if: >-
+          steps.version.outputs.published == 'false' &&
+          (github.event_name == 'push' || inputs.dry-run == false)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

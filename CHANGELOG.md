@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.3.1] - 2026-12-08
 
 ### Added
 
@@ -11,6 +11,7 @@
 - **Linux installer smoke test in CI.** The new `installer-smoke` job builds the `x86_64-unknown-linux-gnu` tarball and `workbee-installer.sh` with cargo-dist on `ubuntu-latest`, installs the tarball into an isolated `$HOME`, and verifies `workbee --version`, the `workbee doctor --offline --json` report, and a config-free ACP `initialize` handshake.
 - **Magpie Agent plugin (`integrations/magpie-agent-workbee/`, zero runtime dependencies).** Selecting a model or route group for WorkBee on the Magpie Agent page losslessly patches only `[llm]` (and optional `[llm.profiles.scout]` / `[llm.profiles.verifier]` models) in `config.toml`: the gateway key goes to a separate `0600` `magpie.key` referenced by `api_key_file`, comments and every other section are preserved, `workbee config validate` gates the write (failure rolls back), and an idle broker is restarted without `--force` while bees run. Disconnecting restores the managed sections exactly while keeping later edits to other sections. Includes a `magpie-plugin-test` CI job.
 - **Agent-First installation guide (`docs/agent-install.md`) and refreshed multilingual documentation.** Added the machine-friendly `docs/agent-install.md` spec (OS detection decision tree, Homebrew/shell/`install-wsl.ps1`/`cargo binstall`/source routes, Magpie-first discovery, `init -y --json`, `doctor --json`, `connect` / `--wsl`, `workbee run --profile scout` smoke test, and safety redlines), added a copy-pasteable AI-agent onboarding prompt at the top of Quick Start across all five README translations (`README.md`, `README.zh-TW.md`, `README.zh-CN.md`, `README.ja.md`, `README.ko.md`) alongside updated cross-platform install tables, WSL2, and Magpie plugin sections, removed stale version/verification notices, and updated `llms.txt` and `docs/integration.md`.
+- **npm release workflow for the Magpie plugin.** `.github/workflows/release-magpie-plugin.yml` runs on the same `vX.Y.Z` tags as the binary release (or by hand as a dry run), re-runs the plugin syntax check and tests, requires the tag to match the plugin's `package.json` version, skips a version already on npm, and publishes `magpie-agent-workbee` with provenance using an `NPM_TOKEN` secret or npm trusted publishing.
 
 ### Notes
 
