@@ -1205,6 +1205,103 @@ mod tests {
     }
 
     #[test]
+    fn parallel_create_and_remove_on_same_repo_all_succeed() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, _layout) = manager(tmp.path());
+
+        const COUNT: usize = 16;
+        // Pre-create one set sequentially; its members are removed by remover threads
+        // starting at the same barrier as the creator threads, so `git worktree add`,
+        // `git worktree remove`, and `git worktree prune` all contend on the same
+        // repository's `.git/worktrees` admin area at once.
+        let mut precreated = Vec::new();
+        for i in 0..COUNT {
+            precreated.push(
+                manager
+                    .create(
+                        &repo,
+                        &format!("sess_PRE{i:02}"),
+                        &format!("workbee/pre-{i}"),
+                    )
+                    .expect("pre-create worktree"),
+            );
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2 * COUNT));
+        let mut handles = Vec::new();
+        for i in 0..COUNT {
+            let manager = manager.clone();
+            let repo = repo.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let worktree = manager
+                    .create(
+                        &repo,
+                        &format!("sess_PAR{i:02}"),
+                        &format!("workbee/par-{i}"),
+                    )
+                    .map_err(|err| format!("create sess_PAR{i:02}: {err}"))?;
+                manager
+                    .remove(&worktree)
+                    .map_err(|err| format!("remove sess_PAR{i:02}: {err}"))
+            }));
+        }
+        for worktree in precreated {
+            let manager = manager.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let session_id = worktree.session_id.clone();
+                manager
+                    .remove(&worktree)
+                    .map_err(|err| format!("remove {session_id}: {err}"))
+            }));
+        }
+
+        let mut failures = Vec::new();
+        for handle in handles {
+            match handle.join().expect("worker thread panicked") {
+                Ok(()) => {}
+                Err(err) => failures.push(err),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "parallel worktree operations must all succeed: {failures:?}"
+        );
+
+        let list = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("list worktrees");
+        assert!(list.status.success(), "git worktree list failed");
+        let listed = String::from_utf8_lossy(&list.stdout);
+        let remaining = listed
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count();
+        assert_eq!(
+            remaining, 1,
+            "only the primary worktree may remain: {listed}"
+        );
+
+        let admin_root = repo.join(".git/worktrees");
+        if admin_root.exists() {
+            let mut entries = std::fs::read_dir(&admin_root).expect("read admin dir");
+            assert!(
+                entries.next().is_none(),
+                ".git/worktrees must have no residue"
+            );
+        }
+    }
+
+    #[test]
     fn external_linked_worktree_requires_a_linked_non_protected_attached_branch() {
         let tmp = tempdir().expect("tmp");
         let repo = tmp.path().join("repo");
