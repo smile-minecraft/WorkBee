@@ -116,6 +116,14 @@ pub trait HostProbe: std::fmt::Debug {
         false
     }
 
+    /// `true` when network probes are being skipped (`--offline`).
+    ///
+    /// Diagnostics that cannot probe must not report an endpoint as unreachable
+    /// just because nothing was asked; at most they warn that it was not checked.
+    fn is_offline(&self) -> bool {
+        false
+    }
+
     /// Reads `broker_info` from a running daemon without starting one (`Ok(None)`: not running).
     fn broker_info(&self, _runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
         Ok(None)
@@ -197,6 +205,10 @@ impl HostProbe for SystemProbe {
 
     fn magpie_selection_exists(&self, home: Option<&Path>) -> bool {
         home.is_some_and(|home| magpie_selection_path(home).exists())
+    }
+
+    fn is_offline(&self) -> bool {
+        self.offline
     }
 
     fn broker_info(&self, runtime: &RuntimePaths) -> Result<Option<BrokerInfoResult>, String> {
@@ -341,8 +353,18 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
     Report { checks }
 }
 
-/// `true` when `url` points at the default local Magpie gateway (any loopback host, port 3425).
-fn is_magpie_gateway_url(url: &str) -> bool {
+/// `true` when `url` points at the local Magpie gateway: the loopback default
+/// on port 3425, or equal to an explicit `WORKBEE_MAGPIE_URL` override.
+///
+/// The override lets an operator (or a test) point doctor at a gateway on a
+/// non-default port: a configured `base_url` equal to the validated override
+/// is treated as the local Magpie gateway even when its port is not 3425.
+fn is_magpie_gateway_url_with_override(url: &str, override_url: Option<&str>) -> bool {
+    if let Some(override_url) = override_url
+        && url.trim().trim_end_matches('/') == override_url.trim().trim_end_matches('/')
+    {
+        return true;
+    }
     let Some(rest) = url.split("://").nth(1) else {
         return false;
     };
@@ -364,12 +386,22 @@ fn magpie_selection_path(home: &Path) -> PathBuf {
 
 /// Magpie-specific diagnosis: the gateway is configured (or selected) but unreachable.
 ///
-/// Fires only when `[llm] base_url` points at the loopback Magpie gateway or a
-/// `~/.config/magpie-workbee/selection.json` exists, and the endpoint probe fails.
-/// The generic `llm` check already reports the failure; this check names the remedy.
+/// Fires only when `[llm] base_url` points at the local Magpie gateway (the
+/// loopback default on port 3425, or the validated `WORKBEE_MAGPIE_URL`
+/// override) or a `~/.config/magpie-workbee/selection.json` exists, and the
+/// endpoint probe actually fails. The generic `llm` check already reports the
+/// failure; this check names the remedy.
+///
+/// When nothing was probed — `--offline`, or a leftover selection with no
+/// Magpie `base_url` to ask — the gateway is not proven unreachable, so the
+/// check warns instead of failing.
 fn magpie_check(probe: &dyn HostProbe, llm: &LlmConfig) -> Option<Check> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let configured = llm.base_url.as_deref().is_some_and(is_magpie_gateway_url);
+    let override_url = crate::init::magpie_url_override();
+    let configured = llm
+        .base_url
+        .as_deref()
+        .is_some_and(|url| is_magpie_gateway_url_with_override(url, override_url.as_deref()));
     let selected = match home.as_deref() {
         Some(home_dir) => probe.magpie_selection_exists(Some(home_dir)),
         None => false,
@@ -377,7 +409,14 @@ fn magpie_check(probe: &dyn HostProbe, llm: &LlmConfig) -> Option<Check> {
     if !configured && !selected {
         return None;
     }
-    let unreachable = match llm.base_url.as_deref() {
+    let where_hint = if configured {
+        "[llm] base_url points at the local Magpie gateway"
+    } else {
+        "a Magpie WorkBee selection exists"
+    };
+    // `None` means no probe could be run: `--offline` skipped it, the endpoint
+    // did not resolve while offline, or there is no `base_url` to probe at all.
+    let probe_outcome: Option<Result<ProbeReport, String>> = match llm.base_url.as_deref() {
         Some(base_url) => {
             let probe_llm = LlmConfig {
                 base_url: Some(base_url.to_string()),
@@ -386,29 +425,44 @@ fn magpie_check(probe: &dyn HostProbe, llm: &LlmConfig) -> Option<Check> {
                 ..LlmConfig::default()
             };
             match probe_llm.resolve(PolicyProfile::Scout, home.as_deref()) {
-                Some(endpoint) => matches!(probe.probe_llm(&endpoint), Some(Err(_))),
-                None => true,
+                Some(endpoint) => probe.probe_llm(&endpoint),
+                None if probe.is_offline() => None,
+                None => Some(Err(format!("no endpoint resolved for {base_url}"))),
             }
         }
-        None => selected,
+        None => None,
     };
-    if !unreachable {
-        return None;
+    match probe_outcome {
+        Some(Ok(_)) => None,
+        Some(Err(_)) => Some(Check {
+            name: "magpie",
+            level: Level::Fail,
+            detail: format!(
+                "{where_hint} but the Magpie gateway is unreachable; confirm the Magpie App \
+                 is running, then run `magpie status` to check the gateway; WorkBee bees \
+                 cannot reach their model until it answers"
+            ),
+        }),
+        None if probe.is_offline() => Some(Check {
+            name: "magpie",
+            level: Level::Warn,
+            detail: format!(
+                "{where_hint} but the Magpie gateway was not probed (--offline); confirm \
+                 the Magpie App is running and run `magpie status` to check the gateway \
+                 before spawning bees"
+            ),
+        }),
+        None if llm.base_url.is_none() => Some(Check {
+            name: "magpie",
+            level: Level::Warn,
+            detail: format!(
+                "{where_hint} but no Magpie base_url is configured, so the gateway was \
+                 not probed; run `magpie status` to check the gateway and configure \
+                 [llm] base_url before spawning bees"
+            ),
+        }),
+        None => None,
     }
-    let where_hint = if configured {
-        "[llm] base_url points at the local Magpie gateway"
-    } else {
-        "a Magpie WorkBee selection exists"
-    };
-    Some(Check {
-        name: "magpie",
-        level: Level::Fail,
-        detail: format!(
-            "{where_hint} but the Magpie gateway is unreachable; confirm the Magpie App \
-             is running, then run `magpie status` to check the gateway; WorkBee bees \
-             cannot reach their model until it answers"
-        ),
-    })
 }
 
 /// One check per distinct endpoint: the key source, reachability and whether the model is listed.
@@ -1158,6 +1212,7 @@ mod tests {
     struct MagpieProbe {
         llm: Result<ProbeReport, String>,
         selection: bool,
+        offline: bool,
     }
 
     impl HostProbe for MagpieProbe {
@@ -1179,6 +1234,9 @@ mod tests {
         fn magpie_selection_exists(&self, _home: Option<&Path>) -> bool {
             self.selection
         }
+        fn is_offline(&self) -> bool {
+            self.offline
+        }
     }
 
     #[test]
@@ -1193,6 +1251,7 @@ mod tests {
         let probe = MagpieProbe {
             llm: Err("connection refused".to_string()),
             selection: false,
+            offline: false,
         };
         let report = diagnose(&probe, &Ok(state));
         let check = find(&report, "magpie");
@@ -1218,6 +1277,7 @@ mod tests {
         let probe = MagpieProbe {
             llm: Err("connection refused".to_string()),
             selection: true,
+            offline: false,
         };
         let report = diagnose(&probe, &Ok(state));
         let check = find(&report, "magpie");
@@ -1242,20 +1302,71 @@ mod tests {
                 model_listed: Some(true),
             }),
             selection: false,
+            offline: false,
         };
         let report = diagnose(&probe, &Ok(state));
         assert!(report.checks.iter().all(|check| check.name != "magpie"));
     }
 
     #[test]
+    fn a_leftover_selection_alone_offline_warns_instead_of_failing() {
+        // Only a residual selection.json, `--offline`, and no Magpie base_url:
+        // nothing was probed, so the magpie check must not claim the gateway is
+        // unreachable (the generic llm check still reports the missing endpoint).
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: None,
+            model: "group/fast".to_string(),
+            ..LlmConfig::default()
+        };
+        let probe = MagpieProbe {
+            llm: Err("connection refused".to_string()),
+            selection: true,
+            offline: true,
+        };
+        let report = diagnose(&probe, &Ok(state));
+        let check = find(&report, "magpie");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("--offline"), "{}", check.detail);
+        assert!(check.detail.contains("magpie status"), "{}", check.detail);
+    }
+
+    #[test]
     fn magpie_gateway_url_matches_only_the_local_gateway_port() {
-        assert!(is_magpie_gateway_url("http://127.0.0.1:3425/v1"));
-        assert!(is_magpie_gateway_url(
-            "http://localhost:3425/v1/chat/completions"
+        assert!(is_magpie_gateway_url_with_override(
+            "http://127.0.0.1:3425/v1",
+            None
         ));
-        assert!(!is_magpie_gateway_url("http://127.0.0.1:3426/v1"));
-        assert!(!is_magpie_gateway_url("https://api.example.com:3425/v1"));
-        assert!(!is_magpie_gateway_url("http://127.0.0.1/v1"));
+        assert!(is_magpie_gateway_url_with_override(
+            "http://localhost:3425/v1/chat/completions",
+            None
+        ));
+        assert!(!is_magpie_gateway_url_with_override(
+            "http://127.0.0.1:3426/v1",
+            None
+        ));
+        assert!(!is_magpie_gateway_url_with_override(
+            "https://api.example.com:3425/v1",
+            None
+        ));
+        assert!(!is_magpie_gateway_url_with_override(
+            "http://127.0.0.1/v1",
+            None
+        ));
+        // A validated WORKBEE_MAGPIE_URL override also counts as the gateway,
+        // whatever its port, so tests can use a dead loopback port.
+        let dead = "http://127.0.0.1:59999/v1";
+        assert!(!is_magpie_gateway_url_with_override(dead, None));
+        assert!(is_magpie_gateway_url_with_override(dead, Some(dead)));
+        assert!(is_magpie_gateway_url_with_override(
+            "http://127.0.0.1:59999/v1/",
+            Some(dead)
+        ));
+        assert!(!is_magpie_gateway_url_with_override(
+            dead,
+            Some("http://127.0.0.1:3425/v1")
+        ));
     }
 
     fn find<'a>(report: &'a Report, name: &str) -> &'a Check {

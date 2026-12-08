@@ -376,6 +376,25 @@ fn prompt_gate(base_url_missing: bool, interactive: bool, can_prompt: bool) -> P
     }
 }
 
+/// Reports a failed `workbee init` without ever mixing formats on stdout.
+///
+/// With `--json`, stdout carries one `{"ok":false,"error":...}` object so a
+/// script (or an AI agent) can parse every failure path the same way; otherwise
+/// the message goes to stderr exactly as before.
+fn print_init_error(json: bool, message: &str) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "error": message,
+            })
+        );
+    } else {
+        eprintln!("workbee: {message}");
+    }
+}
+
 /// Runs `workbee init` against the process environment.
 ///
 /// `interactive` allows prompting for the LLM endpoint when stdin and stderr are terminals.
@@ -411,7 +430,7 @@ pub fn run(
                 match llm.prompt_missing(&env, &detected) {
                     Ok(llm) => llm,
                     Err(err) => {
-                        eprintln!("workbee: {err}");
+                        print_init_error(json_requested, &err.to_string());
                         return ExitCode::FAILURE;
                     }
                 }
@@ -422,11 +441,12 @@ pub fn run(
             llm
         }
         PromptGate::RefuseNonTerminal => {
-            eprintln!(
-                "workbee: no LLM endpoint configured and stdin is not a terminal, so \
+            print_init_error(
+                llm.json,
+                "no LLM endpoint configured and stdin is not a terminal, so \
                  `workbee init` cannot ask for one; pass --llm-base-url (optionally \
                  --llm-model and --llm-api-key-env), run `workbee init` in a terminal, or \
-                 pass -y to write a configuration without an endpoint"
+                 pass -y to write a configuration without an endpoint",
             );
             return ExitCode::FAILURE;
         }
@@ -470,6 +490,12 @@ pub fn run(
                         eprintln!(
                             "workbee: configuration was not written; choose another model \
                              or re-run with --skip-smoke-test to write it anyway"
+                        );
+                    }
+                    if llm.json {
+                        print_init_error(
+                            true,
+                            &format!("smoke test failed: {reason}; configuration was not written"),
                         );
                     }
                     return ExitCode::FAILURE;
@@ -521,17 +547,7 @@ pub fn run(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            if llm.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "error": err.to_string(),
-                    })
-                );
-            } else {
-                eprintln!("workbee: {err}");
-            }
+            print_init_error(llm.json, &err.to_string());
             ExitCode::FAILURE
         }
     }
@@ -739,6 +755,11 @@ pub fn render_config(config: &WorkbeeConfig) -> Result<String, InitError> {
 pub const MAGPIE_BASE_URL: &str = "http://127.0.0.1:3425/v1";
 /// Short timeout for the Magpie gateway probe so a missing gateway never slows init.
 pub const MAGPIE_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Overall deadline for the concurrent loopback detection in `workbee init`.
+///
+/// Every probe leg is individually capped as well; this bounds the parallel join
+/// so a gateway that answers headers and then stalls the body cannot hang init.
+pub const DETECT_OVERALL_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Environment variable overriding the Magpie gateway base URL (used by tests).
 pub const ENV_WORKBEE_MAGPIE_URL: &str = "WORKBEE_MAGPIE_URL";
 /// Recommended Magpie plugin command shown when a gateway is detected.
@@ -824,21 +845,31 @@ pub async fn probe_endpoint_models_timeout(
     base_url: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
-    let llm = LlmConfig {
-        base_url: Some(base_url.to_string()),
-        model: "workbee-probe".to_string(),
-        max_retries: 0,
-        ..LlmConfig::default()
+    // The broker's probe reads the whole response body (`response.json().await`)
+    // with no deadline of its own, so a server that sends headers and then stalls
+    // the body would hang past the connect/idle timeouts configured below. Bound
+    // the *entire* request — connect, headers and body — here instead.
+    let probe = async {
+        let llm = LlmConfig {
+            base_url: Some(base_url.to_string()),
+            model: "workbee-probe".to_string(),
+            max_retries: 0,
+            ..LlmConfig::default()
+        };
+        let endpoint = llm
+            .resolve(PolicyProfile::Scout, None)
+            .ok_or_else(|| format!("no endpoint resolved for {base_url}"))?;
+        let mut config = LlmClientConfig::from_resolved(&endpoint);
+        config.connect_timeout = timeout.min(Duration::from_secs(2));
+        config.stream_idle_timeout = timeout;
+        let client = LlmClient::new(config).map_err(|err| err.to_string())?;
+        let report = client.probe().await.map_err(|err| err.to_string())?;
+        Ok::<Vec<String>, String>(report.models)
     };
-    let endpoint = llm
-        .resolve(PolicyProfile::Scout, None)
-        .ok_or_else(|| format!("no endpoint resolved for {base_url}"))?;
-    let mut config = LlmClientConfig::from_resolved(&endpoint);
-    config.connect_timeout = timeout.min(Duration::from_secs(2));
-    config.stream_idle_timeout = timeout;
-    let client = LlmClient::new(config).map_err(|err| err.to_string())?;
-    let report = client.probe().await.map_err(|err| err.to_string())?;
-    Ok(report.models)
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("probe of {base_url} timed out after {timeout:?}")),
+    }
 }
 
 /// Splits listed model ids into plain models and Magpie `group/*` route groups.
@@ -850,68 +881,86 @@ pub fn split_route_groups(models: &[String]) -> (Vec<String>, Vec<String>) {
     )
 }
 
-/// Runs `magpie status` when the CLI is on `PATH`, with a short timeout.
+/// Validates a candidate Magpie base URL from `WORKBEE_MAGPIE_URL`.
 ///
-/// Returns `Some(output)` only when the command ran and exited successfully; a missing
-/// binary, a timeout, or a non-zero exit is simply `None` so detection can fall back to
-/// the HTTP probe. The output is a human status line and may name model ids; it never
-/// carries a secret WorkBee asked for, and callers must not echo it blindly.
-pub fn magpie_status_output(timeout: Duration) -> Option<String> {
-    let program = workbee_sandbox::resolve_executable("magpie")?;
-    let mut child = std::process::Command::new(program)
-        .arg("status")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                use std::io::Read;
-                let mut text = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut text);
-                }
-                return Some(text);
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Err(_) => return None,
+/// Only `http`/`https` URLs with a non-empty authority are accepted; anything
+/// else (a bare host, another scheme, whitespace) is rejected so the caller can
+/// ignore the override and warn instead of probing a URL WorkBee never meant.
+pub fn validated_magpie_base_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() || host.starts_with(':') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// The validated `WORKBEE_MAGPIE_URL` override, when one is set.
+///
+/// An invalid value is ignored with a warning on stderr instead of silently
+/// changing which gateway gets probed.
+pub fn magpie_url_override() -> Option<String> {
+    let value = std::env::var(ENV_WORKBEE_MAGPIE_URL).ok()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    match validated_magpie_base_url(&value) {
+        Some(url) => Some(url),
+        None => {
+            eprintln!(
+                "workbee: ignoring invalid {ENV_WORKBEE_MAGPIE_URL} value (expected an \
+                 http:// or https:// URL); falling back to {MAGPIE_BASE_URL}"
+            );
+            None
         }
     }
 }
 
-/// Detected Magpie base URL: `WORKBEE_MAGPIE_URL` when set, else the default gateway.
+/// Detected Magpie base URL: the validated `WORKBEE_MAGPIE_URL` override when
+/// set, else the default gateway.
 pub fn magpie_base_url() -> String {
-    match std::env::var(ENV_WORKBEE_MAGPIE_URL) {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
-        _ => MAGPIE_BASE_URL.to_string(),
-    }
+    magpie_url_override().unwrap_or_else(|| MAGPIE_BASE_URL.to_string())
 }
 
 /// Probes every local endpoint concurrently, Magpie first, and lists their models.
 ///
-/// The Magpie probe uses the short [`MAGPIE_PROBE_TIMEOUT`]; the other endpoints keep
-/// their longer probe timeouts. Running them concurrently keeps the no-gateway case
-/// bounded by the slowest single probe instead of the sum of all of them.
+/// The Magpie probe uses the short [`MAGPIE_PROBE_TIMEOUT`]; the other endpoints
+/// keep their longer per-leg probe timeouts. The whole join is additionally
+/// bounded by [`DETECT_OVERALL_TIMEOUT`]: when it fires, every leg is reported
+/// unreachable instead of letting one stalled endpoint hold `init` open.
 pub async fn detect_endpoints(
     magpie_base: &str,
     ollama_base: &str,
     lm_studio_base: &str,
 ) -> Vec<DetectedEndpoint> {
-    let (magpie_result, ollama_result, lm_result) = tokio::join!(
-        probe_endpoint_models_timeout(magpie_base, MAGPIE_PROBE_TIMEOUT),
-        probe_endpoint_models(ollama_base),
-        probe_endpoint_models(lm_studio_base),
-    );
+    let joined = tokio::time::timeout(DETECT_OVERALL_TIMEOUT, async {
+        tokio::join!(
+            probe_endpoint_models_timeout(magpie_base, MAGPIE_PROBE_TIMEOUT),
+            probe_endpoint_models(ollama_base),
+            probe_endpoint_models(lm_studio_base),
+        )
+    })
+    .await;
+    let (magpie_result, ollama_result, lm_result) = match joined {
+        Ok(results) => results,
+        Err(_) => {
+            let timed_out = |base_url: &str| {
+                Err(format!(
+                    "probe of {base_url} timed out after {DETECT_OVERALL_TIMEOUT:?}"
+                ))
+            };
+            (
+                timed_out(magpie_base),
+                timed_out(ollama_base),
+                timed_out(lm_studio_base),
+            )
+        }
+    };
     let mut found = Vec::with_capacity(3);
     match magpie_result {
         Ok(models) => {
@@ -957,15 +1006,11 @@ pub async fn detect_endpoints(
 }
 
 /// Synchronous [`detect_endpoints`] for the operator command.
-///
-/// `magpie status` runs first (best effort, short timeout, skipped when the CLI is
-/// absent); its result never replaces the HTTP probe, it only warms the diagnostic.
 fn detect_local_endpoints_sync(
     magpie_base: &str,
     ollama_base: &str,
     lm_studio_base: &str,
 ) -> Vec<DetectedEndpoint> {
-    let _ = magpie_status_output(MAGPIE_PROBE_TIMEOUT);
     match crate::ops::block_on(detect_endpoints(magpie_base, ollama_base, lm_studio_base)) {
         Ok(found) => found,
         Err(err) => vec![DetectedEndpoint {
@@ -1725,6 +1770,36 @@ mod tests {
         (format!("http://{addr}"), rx)
     }
 
+    /// One-shot server that sends response headers promising a body, then stalls
+    /// it for far longer than any probe timeout (the regression case for a
+    /// gateway that answers `200` and never finishes the body).
+    fn serve_hanging_headers() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            // Drain the request head so the write below is not racing a reset.
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 1024\r\nconnection: close\r\n\r\n",
+            );
+            let _ = socket.flush();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        format!("http://{addr}")
+    }
+
     fn http_response(content_type: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1918,12 +1993,42 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_magpie_clis_status_probe_is_skipped_quietly() {
-        // `magpie` is not expected on the test host; when it is absent the helper is None.
-        // When it is present the call still returns promptly instead of hanging init.
+    fn detection_times_out_when_a_gateway_stalls_after_headers() {
+        // Regression: a gateway that sends 200 headers and then never completes
+        // the body used to hang detection indefinitely, because only the
+        // connect/idle timeouts were set and the body read had no deadline.
+        let hanging = serve_hanging_headers();
+        let dead = "http://127.0.0.1:1/v1";
         let started = std::time::Instant::now();
-        let _ = magpie_status_output(Duration::from_millis(200));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let detected = crate::ops::block_on(detect_endpoints(&format!("{hanging}/v1"), dead, dead))
+            .expect("runtime");
+        let elapsed = started.elapsed();
+        assert_eq!(detected[0].name, "Magpie");
+        let error = detected[0]
+            .error
+            .as_deref()
+            .expect("stalled leg is unreachable");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "detection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn magpie_url_override_requires_an_http_scheme() {
+        assert_eq!(
+            validated_magpie_base_url("http://127.0.0.1:3425/v1").as_deref(),
+            Some("http://127.0.0.1:3425/v1")
+        );
+        assert_eq!(
+            validated_magpie_base_url("https://gateway.example.com/v1").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+        assert_eq!(validated_magpie_base_url("ftp://127.0.0.1:3425/v1"), None);
+        assert_eq!(validated_magpie_base_url("127.0.0.1:3425/v1"), None);
+        assert_eq!(validated_magpie_base_url("http://"), None);
+        assert_eq!(validated_magpie_base_url(""), None);
     }
 
     #[test]
