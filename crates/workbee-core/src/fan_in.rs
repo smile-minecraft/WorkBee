@@ -420,12 +420,42 @@ pub fn extract_json_candidate(text: &str) -> &str {
 
 /// Parses and validates the final summary text as structured output.
 ///
+/// The whole answer (after fence stripping) is tried first; models that wrap the JSON in a
+/// sentence (`here you go: {…}`) get one embedded-object/array attempt per opening bracket.
+/// A value that parses as JSON but fails the schema never falls through to a nested candidate,
+/// so a wrapper object cannot smuggle an inner match past `required`/`additionalProperties`.
+///
 /// Returns the validated JSON value, or a human-readable reason the text cannot be used. The
 /// caller keeps the session alive either way: an unusable answer only loses the structured form.
 pub fn parse_structured_output(text: &str, schema: &Value) -> Result<Value, String> {
     let candidate = extract_json_candidate(text);
-    let value: Value = serde_json::from_str(candidate)
-        .map_err(|err| format!("the final answer is not valid JSON ({err})"))?;
+    match serde_json::from_str::<Value>(candidate) {
+        Ok(value) => return validated(value, schema),
+        Err(parse_err) => {
+            let mut validation_error: Option<String> = None;
+            for (start, _) in candidate
+                .char_indices()
+                .filter(|(_, ch)| matches!(ch, '{' | '['))
+            {
+                let mut stream =
+                    serde_json::Deserializer::from_str(&candidate[start..]).into_iter::<Value>();
+                let Some(Ok(value)) = stream.next() else {
+                    continue;
+                };
+                match validated(value, schema) {
+                    Ok(value) => return Ok(value),
+                    Err(reason) => validation_error.get_or_insert(reason),
+                };
+            }
+            if let Some(reason) = validation_error {
+                return Err(reason);
+            }
+            Err(format!("the final answer is not valid JSON ({parse_err})"))
+        }
+    }
+}
+
+fn validated(value: Value, schema: &Value) -> Result<Value, String> {
     validate_json(schema, &value)
         .map_err(|err| format!("the final answer does not match outputSchema: {err}"))?;
     let bytes = serde_json::to_vec(&value)
@@ -573,6 +603,16 @@ mod tests {
         let value =
             parse_structured_output("```json\n{\"ok\": true}\n```", &schema).expect("fenced json");
         assert_eq!(value, json!({ "ok": true }));
+
+        // Prose around exactly one JSON value is presentation noise, not a mismatch.
+        let value = parse_structured_output("here you go: {\"ok\": true} — done", &schema)
+            .expect("embedded json");
+        assert_eq!(value, json!({ "ok": true }));
+        // A wrapper object that parses but fails the schema must not fall through to its inner
+        // object: `required`/`additionalProperties` are the caller's contract.
+        let err =
+            parse_structured_output("{\"wrap\": {\"ok\": true}}", &schema).expect_err("wrapped");
+        assert!(err.contains("outputSchema"), "{err}");
 
         let err = parse_structured_output("done!", &schema).expect_err("prose");
         assert!(err.contains("not valid JSON"), "{err}");

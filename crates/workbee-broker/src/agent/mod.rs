@@ -489,7 +489,22 @@ impl AgentLoopRunner {
                 .clone()
                 .unwrap_or_else(|| task.working_dir.clone()),
             skills,
-            extra_instructions: task.system_prompt_append.clone(),
+            // The bee cannot satisfy a schema it never sees: when the caller asked for
+            // structured output, the contract rides along in the session instructions.
+            extra_instructions: match &task.output_schema {
+                Some(schema) => {
+                    let contract = format!(
+                        "Your final answer — the turn where you stop calling tools — must be only a JSON value matching this JSON Schema: {schema}. No prose before or after it."
+                    );
+                    Some(match &task.system_prompt_append {
+                        Some(append) if !append.trim().is_empty() => {
+                            format!("{contract}\n{append}")
+                        }
+                        _ => contract,
+                    })
+                }
+                None => task.system_prompt_append.clone(),
+            },
             head_sha: head,
             objective: task.prompt.clone(),
             acceptance: task.acceptance.clone(),

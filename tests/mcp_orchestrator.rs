@@ -516,6 +516,7 @@ async fn tools_list_exposes_exactly_the_four_orchestrator_tools() {
         "tags",
         "batchId",
         "allowPublishPr",
+        "outputSchema",
     ]
     .into_iter()
     .collect();

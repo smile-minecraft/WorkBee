@@ -4645,9 +4645,9 @@ async fn output_schema_accepts_a_matching_answer_without_a_retry() {
 async fn output_schema_mismatch_gets_exactly_one_corrective_retry() {
     let harness = Harness::new(TranscriptsMode::All);
     let server = MockLlmServer::start(vec![
-        MockResponse::Chunks(text_chunks("the answer is forty-two", usage(10, 0, 0, 1))),
+        // Valid JSON, wrong types: a schema mismatch that earns the one corrective retry.
         MockResponse::Chunks(text_chunks(
-            "{\"answer\": 42, \"extra\": true}",
+            "{\"answer\": \"forty-two\"}",
             usage(10, 0, 0, 1),
         )),
         MockResponse::Chunks(text_chunks("{\"answer\": 42}", usage(10, 0, 0, 1))),
@@ -4668,10 +4668,10 @@ async fn output_schema_mismatch_gets_exactly_one_corrective_retry() {
     assert_eq!(outcome.structured_output_error, None);
 
     let requests = server.requests();
-    assert_eq!(requests.len(), 3, "first answer, one retry, then the final answer");
+    assert_eq!(requests.len(), 2, "first answer plus exactly one retry");
     let retry = requests[1]["messages"].to_string();
     assert!(retry.contains("did not satisfy"), "{retry}");
-    assert!(retry.contains("additionalProperties"), "{retry}");
+    assert!(retry.contains("expected type integer"), "{retry}");
     server.stop().await;
 }
 
@@ -4681,7 +4681,10 @@ async fn output_schema_never_retries_twice_and_degrades_the_summary() {
     let long = "x".repeat(workbee_core::MAX_STRUCTURED_FALLBACK_CHARS * 2);
     let server = MockLlmServer::start(vec![
         MockResponse::Chunks(text_chunks("not json", usage(10, 0, 0, 1))),
-        MockResponse::Chunks(text_chunks(&format!("still not json {long}"), usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            &format!("still not json {long}"),
+            usage(10, 0, 0, 1),
+        )),
         MockResponse::Chunks(text_chunks("would never be asked", usage(10, 0, 0, 1))),
     ])
     .await;
@@ -4695,17 +4698,29 @@ async fn output_schema_never_retries_twice_and_degrades_the_summary() {
         .await
         .expect("session runs");
 
-    assert_eq!(outcome.stop_reason, StopReason::Completed, "a mismatch never fails the session");
+    assert_eq!(
+        outcome.stop_reason,
+        StopReason::Completed,
+        "a mismatch never fails the session"
+    );
     assert_eq!(outcome.structured_output, None);
     let error = outcome.structured_output_error.expect("error recorded");
     assert!(error.contains("not valid JSON"), "{error}");
     let summary = outcome.summary.expect("summary");
-    assert!(summary.starts_with("structured output unavailable"), "{summary}");
+    assert!(
+        summary.starts_with("structured output unavailable"),
+        "{summary}"
+    );
     assert!(
         summary.chars().count()
-            <= workbee_core::MAX_STRUCTURED_FALLBACK_CHARS + "structured output unavailable (); raw answer: ".len() + 8,
+            <= workbee_core::MAX_STRUCTURED_FALLBACK_CHARS + error.chars().count() + 64,
         "the fallback is truncated: {} chars",
         summary.chars().count()
+    );
+    assert!(
+        summary.chars().filter(|ch| *ch == 'x').count()
+            <= workbee_core::MAX_STRUCTURED_FALLBACK_CHARS,
+        "the raw answer is cut at the fallback ceiling: {summary}"
     );
     assert_eq!(server.requests().len(), 2, "only one retry is allowed");
     server.stop().await;
@@ -4737,7 +4752,11 @@ async fn loop_breaker_reports_cause_and_failure_summary() {
     assert_eq!(outcome.stop_reason, StopReason::LoopBreaker);
     let detail = outcome.stop_detail.expect("stop detail");
     assert_eq!(detail.cause, "loop_breaker");
-    assert!(detail.reason.contains("identical tool errors"), "{}", detail.reason);
+    assert!(
+        detail.reason.contains("identical tool errors"),
+        "{}",
+        detail.reason
+    );
     assert!(
         detail
             .failure_summary

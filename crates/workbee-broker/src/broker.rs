@@ -671,6 +671,10 @@ impl Broker {
         // raw IPC client cannot admit a run with invalid tags or a protected/malformed branch.
         workbee_core::validate_tags(&task.tags)
             .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+        if let Some(schema) = &task.output_schema {
+            workbee_core::validate_output_schema(schema)
+                .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+        }
         if let Some(branch) = task.branch_name.as_deref() {
             workbee_core::validate_branch_name(branch).map_err(|err| {
                 BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))

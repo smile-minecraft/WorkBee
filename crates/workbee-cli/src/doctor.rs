@@ -1259,6 +1259,32 @@ mod tests {
     }
 
     #[test]
+    fn git_older_than_merge_tree_support_warns_that_merge_conflicts_will_be_null() {
+        let probe = FakeProbe {
+            git: Ok("git version 2.37.9".to_string()),
+            ..FakeProbe::healthy()
+        };
+        let check = git_version_check(&probe).expect("git version check");
+        assert_eq!(check.name, "git version");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("2.38"), "{}", check.detail);
+        assert!(
+            check.detail.contains("mergeConflicts: null"),
+            "{}",
+            check.detail
+        );
+        // A current git reports the dry run as available, and a missing git leaves the
+        // failing `git` command check to speak for itself.
+        let current = git_version_check(&FakeProbe::healthy()).expect("current git");
+        assert_eq!(current.level, Level::Ok);
+        let missing = FakeProbe {
+            git: Err("no git".to_string()),
+            ..FakeProbe::healthy()
+        };
+        assert!(git_version_check(&missing).is_none());
+    }
+
+    #[test]
     fn a_writable_data_dir_is_reported_as_ok() {
         let tmp = tempfile::tempdir().expect("tmp");
         let report = diagnose(
