@@ -52,7 +52,7 @@ jobs:
             node --check "$f"
           done
       - name: Run the plugin tests
-        run: node --test .
+        run: npm test
       - name: Resolve and check the version
         id: version
         env:
