@@ -4,7 +4,13 @@
 
 ### Added
 
+- **`cargo binstall workbee` support.** `crates/workbee-cli/Cargo.toml` now carries `[package.metadata.binstall]` pointing at the cargo-dist `.tar.gz` release assets on GitHub Releases, so Rust developers can install the prebuilt binary with cargo-binstall instead of compiling from source.
+- **Linux installer smoke test in CI.** The new `installer-smoke` job builds the `x86_64-unknown-linux-gnu` tarball and `workbee-installer.sh` with cargo-dist on `ubuntu-latest`, installs the tarball into an isolated `$HOME`, and verifies `workbee --version`, the `workbee doctor --offline --json` report, and a config-free ACP `initialize` handshake.
 - **Magpie Agent plugin (`integrations/magpie-agent-workbee/`, zero runtime dependencies).** Selecting a model or route group for WorkBee on the Magpie Agent page losslessly patches only `[llm]` (and optional `[llm.profiles.scout]` / `[llm.profiles.verifier]` models) in `config.toml`: the gateway key goes to a separate `0600` `magpie.key` referenced by `api_key_file`, comments and every other section are preserved, `workbee config validate` gates the write (failure rolls back), and an idle broker is restarted without `--force` while bees run. Disconnecting restores the managed sections exactly while keeping later edits to other sections. Includes a `magpie-plugin-test` CI job.
+
+### Notes
+
+- **cargo-dist `install-updater` evaluated and deferred.** Enabling it would ship a second executable (`workbee-update`) next to `workbee`, breaking the single-binary release contract enforced by the CI `release-config` job, so it stays disabled. Upgrades continue through `brew upgrade` (Homebrew) or re-running `workbee-installer.sh` (shell installer).
 
 ## [0.3.0] - 2026-12-08
 
