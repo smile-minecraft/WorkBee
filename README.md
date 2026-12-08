@@ -21,9 +21,9 @@ WorkBee is the parallel worker-bee execution layer that runs under a main agent 
 
 ### Install
 
-WorkBee `v0.1.6` is published on [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.6) with prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), along with `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`. The Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) is live.
+WorkBee `v0.3.0` is published on [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.3.0) with prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), along with `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`. The Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) is live.
 
-> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.1.6`, but have not yet been verified on target hardware.
+> **Verification status**: Homebrew installation (`brew install smile-minecraft/tap/workbee`) and `brew test` have been verified on macOS arm64. The shell installer, Intel macOS (`x86_64-apple-darwin`), and Linux release artifacts are published in `v0.3.0`, but have not yet been verified on target hardware.
 
 | Route | Command | When it fits |
 | :--- | :--- | :--- |

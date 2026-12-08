@@ -2,12 +2,12 @@
 
 > Parallel worker-bee execution layer under a main agent (not an interactive chat agent): single-binary Rust ACP v1 agent and Orchestrator MCP server for high-concurrency subagent swarms, featuring fail-closed OS sandboxing (macOS Seatbelt, Linux Landlock/rlimit), embedded QuickJS-NG Code Mode, KV-cache prefix governance, and bounded external storage.
 
-WorkBee is shipped as one executable (`workbee`) whose client modes auto-start and share a single local Unix Domain Socket resource broker (`workbee --broker`) arbitrated by `broker.lock`. Release `v0.1.6` is published on GitHub Releases, and the Homebrew tap (`smile-minecraft/homebrew-tap`) is live and verified on macOS arm64 (shell installer, Intel macOS, and Linux release artifacts are published but not yet verified on target hardware).
+WorkBee is shipped as one executable (`workbee`) whose client modes auto-start and share a single local Unix Domain Socket resource broker (`workbee --broker`) arbitrated by `broker.lock`. Release `v0.3.0` is published on GitHub Releases, and the Homebrew tap (`smile-minecraft/homebrew-tap`) is live and verified on macOS arm64 (shell installer, Intel macOS, and Linux release artifacts are published but not yet verified on target hardware).
 
 ## Install & Setup
 
 - Install via Homebrew (verified on macOS arm64): `brew install smile-minecraft/tap/workbee`
-- Install via shell installer (published in v0.1.6): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh | sh`
+- Install via shell installer (published in v0.3.0): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh | sh`
 - Build from source (Rust >= 1.95): `cargo install --path crates/workbee-cli`
 - Initialize configuration and verify the host: `workbee init` (auto-detects local Ollama/LM Studio endpoints and which common API-key env vars are set — names only; `--preset local|cloud|per-role|custom` picks a combination, `per-role` writing `[llm.profiles.scout|editor|verifier]`; smoke-tests one real `execute_code` round-trip before writing, `--skip-smoke-test` forces) writing `~/.config/workbee/config.toml` or `$WORKBEE_CONFIG` (verifies macOS `/Volumes/...` mountpoints first), then `workbee connect` (preview by default; `--write` adds the `workbee` MCP entry with backup to Claude Code/Codex CLI/Cursor, `--install-skill` installs the dispatch guide, `--remove` undoes), then `workbee doctor`
 
@@ -42,7 +42,7 @@ WorkBee is shipped as one executable (`workbee`) whose client modes auto-start a
 - [Simplified Chinese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.zh-CN.md): Full documentation in Simplified Chinese.
 - [Japanese README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ja.md): Full documentation in Japanese.
 - [Korean README](https://github.com/smile-minecraft/WorkBee/blob/main/README.ko.md): Full documentation in Korean.
-- [WorkBee v0.1.6 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.1.6): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
+- [WorkBee v0.3.0 Release](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.3.0): Prebuilt macOS and Linux binaries, `workbee-installer.sh`, `workbee.rb`, and `sha256.sum`.
 - [Homebrew Tap](https://github.com/smile-minecraft/homebrew-tap): Manually maintained Homebrew tap serving `brew install smile-minecraft/tap/workbee`.
 
 - Windows: Native Windows is not supported yet (sandbox = macOS Seatbelt / Linux Landlock). Run WorkBee inside WSL2; `workbee doctor` blocks WSL1 with upgrade guidance, passes WSL2, and warns when the data directory or repository sits under `/mnt/<drive>/`. Bees cannot launch Windows executables from inside WSL2.
