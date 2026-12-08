@@ -253,6 +253,10 @@ impl SessionRunner for SwarmRunner {
                     summary: Some("cancelled by the client".to_string()),
                     telemetry_summary: None,
                     pr_url: None,
+
+                    stop_detail: None,
+                    structured_output: None,
+                    structured_output_error: None,
                 }
             }
             "slow" => {
@@ -265,6 +269,10 @@ impl SessionRunner for SwarmRunner {
                         summary: Some("cancelled while running".to_string()),
                         telemetry_summary: None,
                         pr_url: None,
+
+                        stop_detail: None,
+                        structured_output: None,
+                        structured_output_error: None,
                     }
                 } else {
                     SessionOutcome::completed(1, "done: slow".to_string())
@@ -620,6 +628,9 @@ async fn one_connection_serves_a_cancel_while_a_status_wait_is_pending() {
         wait: true,
         wait_mode: WaitMode::All,
         wait_timeout_secs: Some(STEP.as_secs()),
+
+        batch_id: None,
+        detail: None,
     });
     tokio::pin!(waiting);
     assert!(
@@ -741,6 +752,9 @@ async fn acp_and_mcp_share_one_broker_without_interfering() {
             wait: true,
             wait_mode: WaitMode::All,
             wait_timeout_secs: Some(STEP.as_secs()),
+
+            batch_id: None,
+            detail: None,
         })
         .await
         .expect("get_status")
@@ -900,6 +914,7 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         system_prompt_append: None,
         additional_directories: Vec::new(),
         allow_publish_pr: None,
+        output_schema: None,
     }
 }
 

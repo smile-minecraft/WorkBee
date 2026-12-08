@@ -329,6 +329,7 @@ mod tests {
             branch_name: None,
             base_commit: None,
             batch_id: None,
+            output_schema: None,
             cost: std::sync::Arc::new(workbee_broker::cost::CostLedger::default()),
             cancel: CancellationToken::new(),
         }

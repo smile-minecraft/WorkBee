@@ -12,7 +12,7 @@ use rmcp::model::{Tool, ToolAnnotations};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use workbee_broker::protocol::{EffectiveLimits, SessionState, WaitMode};
+use workbee_broker::protocol::{DetailLevel, EffectiveLimits, SessionState, WaitMode};
 use workbee_core::{PolicyProfile, Tags};
 
 use crate::ORCHESTRATOR_TOOLS;
@@ -67,6 +67,26 @@ impl From<WaitModeArg> for WaitMode {
         match value {
             WaitModeArg::All => WaitMode::All,
             WaitModeArg::Any => WaitMode::Any,
+        }
+    }
+}
+
+/// Detail level accepted by `bee_status`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailArg {
+    /// One summary line plus deterministic fields per bee.
+    Compact,
+    /// Everything: full summary, telemetry, prompt preview, dependency notes.
+    #[default]
+    Full,
+}
+
+impl From<DetailArg> for DetailLevel {
+    fn from(value: DetailArg) -> Self {
+        match value {
+            DetailArg::Compact => DetailLevel::Compact,
+            DetailArg::Full => DetailLevel::Full,
         }
     }
 }
@@ -154,6 +174,14 @@ pub struct BeeSpawnTaskInput {
     /// `[permissions] allow_publish_pr` ceiling in `config.toml` always wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_publish_pr: Option<bool>,
+    /// Optional JSON Schema the bee's final answer must satisfy.
+    ///
+    /// The broker validates the final summary turn against it, retries once on a mismatch, and
+    /// reports the validated JSON as `structuredOutput` (or `structuredOutputError`). The schema
+    /// must be a JSON object of at most 16 KiB and 32 levels deep; unknown keywords are
+    /// annotations, and the documented keyword subset is enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// Non-blocking admission receipt returned per task by `bee_spawn`.
@@ -216,11 +244,20 @@ pub enum BeeSpawnResultItem {
 }
 
 /// Input arguments for `bee_status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeeStatusInput {
-    /// Session identifiers to query.
+    /// Session identifiers to query. May be omitted when `batchId` is given.
+    #[serde(default)]
     pub session_ids: Vec<String>,
+    /// Batch identifier whose retained sessions are all reported. Mutually exclusive with
+    /// `sessionIds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    /// `"compact"` (one summary line plus deterministic fields) or `"full"` (everything).
+    /// Defaults to `"compact"` when querying a `batchId` and `"full"` for a `sessionIds` query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailArg>,
     /// When `true`, wait until `waitMode` is satisfied or `waitTimeoutSecs` elapses.
     #[serde(default)]
     pub wait: bool,
@@ -258,7 +295,9 @@ pub fn orchestrator_tools() -> Vec<Tool> {
         Tool::new(
             ORCHESTRATOR_TOOLS[0],
             "Spawn one or more WorkBee subagent sessions asynchronously via the local broker. \
-             All task parameters are strictly clamped to or rejected against local config.toml ceilings.",
+             All task parameters are strictly clamped to or rejected against local config.toml ceilings. \
+             Each task may carry an optional outputSchema; the bee's final answer is then validated \
+             against it and reported as structuredOutput.",
             schema_object::<BeeSpawnInput>(),
         )
         .with_annotations(
@@ -270,8 +309,11 @@ pub fn orchestrator_tools() -> Vec<Tool> {
         ),
         Tool::new(
             ORCHESTRATOR_TOOLS[1],
-            "Inspect live status, steps, stopReason, worktreePath, branchName, summary, telemetrySummary, \
-             and broker queue state for WorkBee sessions, with optional all/any blocking wait.",
+            "Inspect live status, steps, stopReason, stopDetail, worktreePath, branchName, summary, \
+             changedFiles, presetRuns, structuredOutput, telemetrySummary, mergeConflicts, and broker \
+             queue state for WorkBee sessions, with optional all/any blocking wait. Query by \
+             sessionIds or by batchId (never both); detail defaults to compact for a batch query \
+             and full for a sessionIds query.",
             schema_object::<BeeStatusInput>(),
         )
         .with_annotations(

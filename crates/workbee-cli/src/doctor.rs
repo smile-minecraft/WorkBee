@@ -290,6 +290,9 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
         command_check(probe, "rg", REQUIRED_RG),
         executable_check(probe),
     ];
+    if let Some(check) = git_version_check(probe) {
+        checks.push(check);
+    }
 
     match loaded {
         Ok(state) => {
@@ -601,6 +604,40 @@ fn command_check(probe: &dyn HostProbe, program: &'static str, why: &str) -> Che
             detail: format!("{err} ({why})"),
         },
     }
+}
+
+/// Reports whether git is new enough for the `mergeConflicts` dry run.
+///
+/// `git merge-tree --write-tree` landed in git 2.38; older hosts still run every bee, they
+/// only get `mergeConflicts: null` with a reason from `bee_status`. Returns `None` when git
+/// itself is missing, because the `git` command check already fails in that case.
+fn git_version_check(probe: &dyn HostProbe) -> Option<Check> {
+    let line = probe.command_version("git").ok()?;
+    let (min_major, min_minor) = workbee_core::MIN_GIT_MERGE_TREE_VERSION;
+    Some(match workbee_core::parse_git_version(&line) {
+        Some(version) if workbee_core::git_supports_merge_tree(version) => Check {
+            name: "git version",
+            level: Level::Ok,
+            detail: format!("{line}: mergeConflicts is available"),
+        },
+        Some(version) => Check {
+            name: "git version",
+            level: Level::Warn,
+            detail: format!(
+                "git {}.{}.{} is older than {min_major}.{min_minor}: `bee_status` will report \
+                 mergeConflicts: null (upgrade git to compare editor branches)",
+                version.0, version.1, version.2
+            ),
+        },
+        None => Check {
+            name: "git version",
+            level: Level::Warn,
+            detail: format!(
+                "could not read a version from '{line}': `bee_status` will report \
+                 mergeConflicts: null unless git is >= {min_major}.{min_minor}"
+            ),
+        },
+    })
 }
 
 /// One warning per executable that an allowlisted preset needs but the host does not have.
@@ -1219,6 +1256,32 @@ mod tests {
                 .iter()
                 .all(|check| check.name != "windows_mount")
         );
+    }
+
+    #[test]
+    fn git_older_than_merge_tree_support_warns_that_merge_conflicts_will_be_null() {
+        let probe = FakeProbe {
+            git: Ok("git version 2.37.9".to_string()),
+            ..FakeProbe::healthy()
+        };
+        let check = git_version_check(&probe).expect("git version check");
+        assert_eq!(check.name, "git version");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("2.38"), "{}", check.detail);
+        assert!(
+            check.detail.contains("mergeConflicts: null"),
+            "{}",
+            check.detail
+        );
+        // A current git reports the dry run as available, and a missing git leaves the
+        // failing `git` command check to speak for itself.
+        let current = git_version_check(&FakeProbe::healthy()).expect("current git");
+        assert_eq!(current.level, Level::Ok);
+        let missing = FakeProbe {
+            git: Err("no git".to_string()),
+            ..FakeProbe::healthy()
+        };
+        assert!(git_version_check(&missing).is_none());
     }
 
     #[test]

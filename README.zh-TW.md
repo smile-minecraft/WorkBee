@@ -109,7 +109,7 @@ T3 Code 透過 stdio 以 ACP v1 溝通。在自訂代理設定中指向不帶任
 
 ### Claude Code / OpenCode / Codex / Pi（Orchestrator MCP）
 
-主代理透過四個 MCP 工具（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）調度蜂群。每個 `bee_spawn` 任務以 `allowPublishPr` 決定工蜂能否自行發 PR：省略時預設 `false`，MCP 的 `editor` 工蜂只留下乾淨的 worktree 與分支，由主代理自行 commit、push 並開 PR（需要工蜂自行發 PR 時才設 `true`）；`config.toml` 的 `[permissions] allow_publish_pr = false` 則是所有傳輸的硬上限，ACP 工作階段預設可發 PR，可用 `_meta.workbee.allowPublishPr`、session config option 或 prompt directive 收窄為關閉。請掛載 `workbee mcp`：
+主代理透過四個 MCP 工具（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）調度蜂群。每個 `bee_spawn` 任務以 `allowPublishPr` 決定工蜂能否自行發 PR：省略時預設 `false`，MCP 的 `editor` 工蜂只留下乾淨的 worktree 與分支，由主代理自行 commit、push 並開 PR（需要工蜂自行發 PR 時才設 `true`）；`config.toml` 的 `[permissions] allow_publish_pr = false` 則是所有傳輸的硬上限，ACP 工作階段預設可發 PR，可用 `_meta.workbee.allowPublishPr`、session config option 或 prompt directive 收窄為關閉。收斂整批工蜂成果時，以 `batchId` 查詢 `bee_status`：預設回傳每隻一行的 compact 摘要（由 broker 計算的 `changedFiles`、`presetRuns`、停止原因與 pairwise `mergeConflicts` 乾跑結果），`sessionIds` 查詢則維持 full 詳細程度；任務可帶選用的 `outputSchema`，讓工蜂的最終回答成為經驗證的 JSON（`structuredOutput`）。請掛載 `workbee mcp`：
 
 ```json
 {

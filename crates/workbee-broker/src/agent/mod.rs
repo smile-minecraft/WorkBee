@@ -282,6 +282,9 @@ impl AgentLoopRunner {
                         summary: Some(reason.summary),
                         telemetry_summary: None,
                         pr_url: None,
+                        structured_output: None,
+                        structured_output_error: None,
+                        stop_detail: None,
                     },
                 });
             }
@@ -303,7 +306,7 @@ impl AgentLoopRunner {
         // Cloned out of the session: the select below also borrows it mutably for the loop.
         let stalled = Arc::clone(&session.stalled);
 
-        let decision = tokio::select! {
+        let mut decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => LoopDecision {
                 stop_reason: if stalled.load(Ordering::SeqCst) {
@@ -312,12 +315,16 @@ impl AgentLoopRunner {
                     StopReason::Cancelled
                 },
                 summary: "session cancelled by broker".to_string(),
+
+                stop_detail: None,
             },
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.cancel();
                 LoopDecision {
                     stop_reason: StopReason::Timeout,
                     summary: format!("session exceeded {timeout_secs}s wall-clock budget"),
+
+                    stop_detail: None,
                 }
             }
             result = session.loop_until_stop() => match result {
@@ -333,11 +340,13 @@ impl AgentLoopRunner {
             watchdog.abort();
         }
 
+        session.finalize_structured_output(&mut decision).await;
         session
             .finish(
                 started_at,
                 decision.stop_reason,
                 decision.summary,
+                decision.stop_detail,
                 temp_root,
             )
             .await
@@ -480,7 +489,22 @@ impl AgentLoopRunner {
                 .clone()
                 .unwrap_or_else(|| task.working_dir.clone()),
             skills,
-            extra_instructions: task.system_prompt_append.clone(),
+            // The bee cannot satisfy a schema it never sees: when the caller asked for
+            // structured output, the contract rides along in the session instructions.
+            extra_instructions: match &task.output_schema {
+                Some(schema) => {
+                    let contract = format!(
+                        "Your final answer — the turn where you stop calling tools — must be only a JSON value matching this JSON Schema: {schema}. No prose before or after it."
+                    );
+                    Some(match &task.system_prompt_append {
+                        Some(append) if !append.trim().is_empty() => {
+                            format!("{contract}\n{append}")
+                        }
+                        _ => contract,
+                    })
+                }
+                None => task.system_prompt_append.clone(),
+            },
             head_sha: head,
             objective: task.prompt.clone(),
             acceptance: task.acceptance.clone(),
@@ -719,6 +743,9 @@ impl AgentLoopRunner {
             summary_requested: None,
             summary_tools_omitted: false,
             wrapup_hinted: false,
+            structured_output: None,
+            structured_output_error: None,
+            structured_retry_done: false,
             published_pr,
         })
     }
@@ -738,6 +765,9 @@ impl SessionRunner for AgentLoopRunner {
                 summary: Some("agent loop failed before execution".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+                structured_output: None,
+                structured_output_error: None,
+                stop_detail: None,
             }),
         }
     }
@@ -818,6 +848,12 @@ struct AgentSession {
     summary_tools_omitted: bool,
     /// `true` once the proactive wrap-up hint was attached to a tool result.
     wrapup_hinted: bool,
+    /// Validated JSON answer for the requested `outputSchema`, once produced.
+    structured_output: Option<Value>,
+    /// Why no valid structured answer exists, after the one allowed retry.
+    structured_output_error: Option<String>,
+    /// `true` once the corrective retry for a mismatched structured answer was spent.
+    structured_retry_done: bool,
     published_pr: Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -909,6 +945,8 @@ struct SessionSignals {
 struct LoopDecision {
     stop_reason: StopReason,
     summary: String,
+    /// Cause and failure summary behind a non-happy stop, reported in the session status.
+    stop_detail: Option<crate::protocol::StopDetail>,
 }
 
 #[derive(Debug)]
@@ -1012,6 +1050,8 @@ impl AgentSession {
                     } else {
                         completion.content
                     },
+
+                    stop_detail: None,
                 });
             }
 
@@ -1025,6 +1065,8 @@ impl AgentSession {
                     } else {
                         completion.content
                     },
+
+                    stop_detail: None,
                 });
             }
 
@@ -1098,6 +1140,8 @@ impl AgentSession {
                                     "{} policy denials in a row; last: {message}",
                                     self.max_consecutive_policy_denies
                                 ),
+
+                                stop_detail: None,
                             });
                         }
                         self.emit(steps, "policy_deny", "tool call denied by policy", None);
@@ -1120,6 +1164,8 @@ impl AgentSession {
                                     "{} presets outside the allowlist in a row; last: {message}",
                                     self.max_consecutive_preset_denies
                                 ),
+
+                                stop_detail: None,
                             });
                         }
                         self.emit(steps, "policy_deny", "preset outside the allowlist", None);
@@ -1156,11 +1202,18 @@ impl AgentSession {
                             ToolCallOutcome::Failed,
                             &message,
                         );
-                        if let workbee_core::LoopBreakerDecision::Trip { .. } = decision {
+                        if let workbee_core::LoopBreakerDecision::Trip { count, .. } = decision {
                             self.emit(steps, "loop_breaker", "identical error repeated", None);
                             return Ok(LoopDecision {
                                 stop_reason: StopReason::LoopBreaker,
                                 summary: format!("repeated tool error: {message}"),
+                                stop_detail: Some(crate::protocol::StopDetail {
+                                    cause: "loop_breaker".to_string(),
+                                    reason: format!("{count} consecutive identical tool errors"),
+                                    failure_summary: Some(
+                                        crate::protocol::truncate_preview(&message, 480).0,
+                                    ),
+                                }),
                             });
                         }
                     }
@@ -1352,11 +1405,13 @@ impl AgentSession {
                     "session stalled: no progress for {}s ({summary})",
                     idle.as_secs()
                 ),
+                stop_detail: None,
             };
         }
         LoopDecision {
             stop_reason: StopReason::Cancelled,
             summary: summary.to_string(),
+            stop_detail: None,
         }
     }
 
@@ -1374,6 +1429,8 @@ impl AgentSession {
                     summary: format!(
                         "context exhausted: {reason}; the final report request failed: {err}"
                     ),
+
+                    stop_detail: None,
                 });
             }
             return Err(err);
@@ -1429,6 +1486,7 @@ impl AgentSession {
         LoopDecision {
             stop_reason: StopReason::Stalled,
             summary,
+            stop_detail: None,
         }
     }
 
@@ -1713,11 +1771,83 @@ impl AgentSession {
         self.activity.touch();
         let _ = self.events.send(EventFrame::new(event));
     }
+    /// Validates the final answer against the requested `outputSchema`, retrying once.
+    ///
+    /// A mismatch never fails the session: the first invalid answer earns one corrective turn
+    /// (only for a normally completed run that was not cancelled), and a second mismatch is
+    /// recorded as `structuredOutputError` so the broker can fall back to a deterministic,
+    /// truncated summary.
+    async fn finalize_structured_output(&mut self, decision: &mut LoopDecision) {
+        let Some(schema) = self.task.output_schema.clone() else {
+            return;
+        };
+        let mut reason = match workbee_core::parse_structured_output(&decision.summary, &schema) {
+            Ok(value) => {
+                self.structured_output = Some(value);
+                return;
+            }
+            Err(reason) => reason,
+        };
+        if decision.stop_reason != StopReason::Completed
+            || self.cancel.is_cancelled()
+            || self.structured_retry_done
+        {
+            self.structured_output_error = Some(reason);
+            return;
+        }
+
+        self.structured_retry_done = true;
+        self.messages.push(ChatMessage::Assistant {
+            content: Some(decision.summary.clone()),
+            tool_calls: Vec::new(),
+        });
+        self.messages.push(ChatMessage::User {
+            content: format!(
+                "The final answer did not satisfy the requested JSON Schema: {reason}. Reply \
+                 again with only a JSON value that matches this schema:\n{}",
+                serde_json::to_string(&schema).unwrap_or_default()
+            ),
+        });
+        let steps = self.meter.steps();
+        let completion = match self.stream_turn(steps).await {
+            Ok(completion) => completion,
+            Err(err) => {
+                self.structured_output_error =
+                    Some(format!("{reason}; the retry request failed: {err}"));
+                return;
+            }
+        };
+        self.tokens.input = self.tokens.input.saturating_add(completion.usage.input);
+        self.tokens.cache_read = self
+            .tokens
+            .cache_read
+            .saturating_add(completion.usage.cache_read);
+        self.tokens.cache_write = self
+            .tokens
+            .cache_write
+            .saturating_add(completion.usage.cache_write);
+        self.tokens.output = self.tokens.output.saturating_add(completion.usage.output);
+        self.record_assistant(&completion, steps);
+        self.emit_usage(steps, &completion);
+        self.record_turn_spend(steps, completion.usage);
+        if !completion.content.trim().is_empty() {
+            decision.summary = completion.content;
+        }
+        match workbee_core::parse_structured_output(&decision.summary, &schema) {
+            Ok(value) => self.structured_output = Some(value),
+            Err(err) => {
+                reason = err;
+                self.structured_output_error = Some(reason);
+            }
+        }
+    }
+
     async fn finish(
         self,
         started_at: DateTime<Utc>,
         stop_reason: StopReason,
         summary: String,
+        stop_detail: Option<crate::protocol::StopDetail>,
         temp_root: PathBuf,
     ) -> Result<SessionCompletion, AgentError> {
         self.mcp_bridge.shutdown().await;
@@ -1731,6 +1861,19 @@ impl AgentSession {
         );
 
         let pr_url = self.published_pr.lock().ok().and_then(|g| g.clone());
+        // An unusable structured answer degrades to a deterministic note plus truncated text
+        // instead of dumping the model's whole prose into the orchestrator's context.
+        let summary = match self.structured_output_error.as_deref() {
+            Some(reason) => format!(
+                "structured output unavailable ({reason}); raw answer: {}",
+                crate::protocol::truncate_preview(
+                    &summary,
+                    workbee_core::MAX_STRUCTURED_FALLBACK_CHARS
+                )
+                .0
+            ),
+            None => summary,
+        };
         let outcome = SessionOutcome {
             stop_reason,
             steps: self.meter.steps(),
@@ -1751,6 +1894,9 @@ impl AgentSession {
                 },
             }),
             pr_url,
+            structured_output: self.structured_output,
+            structured_output_error: self.structured_output_error,
+            stop_detail,
         };
 
         let session_dir = temp_root.join(&self.task.session_id);
@@ -1832,6 +1978,7 @@ fn decision_from_error(err: AgentError) -> LoopDecision {
     LoopDecision {
         stop_reason,
         summary: err.to_string(),
+        stop_detail: None,
     }
 }
 

@@ -494,6 +494,7 @@ impl Harness {
             branch_name: None,
             base_commit: None,
             batch_id: None,
+            output_schema: None,
             cost: Arc::new(workbee_broker::cost::CostLedger::default()),
             cancel,
         }
@@ -4603,4 +4604,166 @@ async fn the_side_channel_never_enters_the_llm_request() {
     let serialized = second_requests[0].to_string();
     assert!(!serialized.contains("parentToolCallId"));
     assert!(!serialized.contains("sandbox-"));
+}
+
+/// A schema demanding one integer field, so prose and extra keys are both rejected.
+fn answer_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "answer": { "type": "integer" } },
+        "required": ["answer"],
+        "additionalProperties": false,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_schema_accepts_a_matching_answer_without_a_retry() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "here you go: {\"answer\": 42}",
+        usage(10, 0, 0, 1),
+    ))])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_schema_ok", CancellationToken::new());
+    task.output_schema = Some(answer_schema());
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.structured_output, Some(json!({"answer": 42})));
+    assert_eq!(outcome.structured_output_error, None);
+    assert_eq!(server.requests().len(), 1, "a valid answer needs no retry");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_schema_mismatch_gets_exactly_one_corrective_retry() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![
+        // Valid JSON, wrong types: a schema mismatch that earns the one corrective retry.
+        MockResponse::Chunks(text_chunks(
+            "{\"answer\": \"forty-two\"}",
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("{\"answer\": 42}", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_schema_retry", CancellationToken::new());
+    task.output_schema = Some(answer_schema());
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.structured_output, Some(json!({"answer": 42})));
+    assert_eq!(outcome.structured_output_error, None);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "first answer plus exactly one retry");
+    let retry = requests[1]["messages"].to_string();
+    assert!(retry.contains("did not satisfy"), "{retry}");
+    assert!(retry.contains("expected type integer"), "{retry}");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_schema_never_retries_twice_and_degrades_the_summary() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let long = "x".repeat(workbee_core::MAX_STRUCTURED_FALLBACK_CHARS * 2);
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(text_chunks("not json", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            &format!("still not json {long}"),
+            usage(10, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("would never be asked", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_schema_fail", CancellationToken::new());
+    task.output_schema = Some(answer_schema());
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+
+    assert_eq!(
+        outcome.stop_reason,
+        StopReason::Completed,
+        "a mismatch never fails the session"
+    );
+    assert_eq!(outcome.structured_output, None);
+    let error = outcome.structured_output_error.expect("error recorded");
+    assert!(error.contains("not valid JSON"), "{error}");
+    let summary = outcome.summary.expect("summary");
+    assert!(
+        summary.starts_with("structured output unavailable"),
+        "{summary}"
+    );
+    assert!(
+        summary.chars().count()
+            <= workbee_core::MAX_STRUCTURED_FALLBACK_CHARS + error.chars().count() + 64,
+        "the fallback is truncated: {} chars",
+        summary.chars().count()
+    );
+    assert!(
+        summary.chars().filter(|ch| *ch == 'x').count()
+            <= workbee_core::MAX_STRUCTURED_FALLBACK_CHARS,
+        "the raw answer is cut at the fallback ceiling: {summary}"
+    );
+    assert_eq!(server.requests().len(), 2, "only one retry is allowed");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loop_breaker_reports_cause_and_failure_summary() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // Different scripts defeat the No-op Guard while the underlying tool failure stays identical.
+    let scripts: Vec<MockResponse> = (1..=4)
+        .map(|n| {
+            let code = json!({
+                "code": format!("await tools.readSpill({{ id: 'missing-spill' }}); return {n};")
+            });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1)))
+        })
+        .collect();
+    let server = MockLlmServer::start(scripts).await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_breaker_detail", CancellationToken::new());
+    task.limits.max_steps = 8;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+
+    assert_eq!(outcome.stop_reason, StopReason::LoopBreaker);
+    let detail = outcome.stop_detail.expect("stop detail");
+    assert_eq!(detail.cause, "loop_breaker");
+    assert!(
+        detail.reason.contains("identical tool errors"),
+        "{}",
+        detail.reason
+    );
+    assert!(
+        detail
+            .failure_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("missing-spill")),
+        "{:?}",
+        detail.failure_summary
+    );
+    server.stop().await;
 }

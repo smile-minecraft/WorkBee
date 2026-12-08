@@ -23,11 +23,12 @@ use crate::cost::{Admission, CostCaps, CostLedger};
 use crate::error::BrokerError;
 use crate::protocol::{
     self, BrokerInfoResult, BrokerShutdown, CacheStatus, CancelSessionParams, CancelSessionResult,
-    CancellationOutcome, DailyTokens, DataDirStatus, Event, EventFrame, GetStatusParams,
-    GetStatusResult, ListSessionsParams, ListSessionsResult, LlmEndpointInfo, LlmInfo,
-    ProfilePresets, QueueStatus, Request, RequestBody, Response, SessionOutcome, SessionState,
-    ShutdownParams, ShutdownReason, ShutdownResult, SpawnSessionParams, SpawnSessionResult,
-    SubscribeEventsResult, WaitMode, WorktreeStatus, error_code, worktree_branch_name,
+    CancellationOutcome, DailyTokens, DataDirStatus, DetailLevel, Event, EventFrame,
+    GetStatusParams, GetStatusResult, ListSessionsParams, ListSessionsResult, LlmEndpointInfo,
+    LlmInfo, ProfilePresets, QueueStatus, Request, RequestBody, Response, SessionOutcome,
+    SessionState, ShutdownParams, ShutdownReason, ShutdownResult, SpawnSessionParams,
+    SpawnSessionResult, SubscribeEventsResult, WaitMode, WorktreeStatus, error_code,
+    worktree_branch_name,
 };
 use crate::runtime::RuntimePaths;
 use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Scheduler, SysinfoProbe};
@@ -670,6 +671,10 @@ impl Broker {
         // raw IPC client cannot admit a run with invalid tags or a protected/malformed branch.
         workbee_core::validate_tags(&task.tags)
             .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+        if let Some(schema) = &task.output_schema {
+            workbee_core::validate_output_schema(schema)
+                .map_err(|err| BrokerError::InvalidRequest(err.to_string()))?;
+        }
         if let Some(branch) = task.branch_name.as_deref() {
             workbee_core::validate_branch_name(branch).map_err(|err| {
                 BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))
@@ -840,6 +845,7 @@ impl Broker {
         record.meter = Arc::clone(&meter);
         record.caller = task.caller.clone();
         record.batch_id = Some(batch_id.clone());
+        record.working_dir = working_dir.clone();
         record.prompt_preview = crate::session::prompt_preview(&task.prompt, 120);
         record.model = task
             .model
@@ -882,6 +888,7 @@ impl Broker {
             system_prompt_append: task.system_prompt_append.clone(),
             additional_directories: task.additional_directories.clone(),
             batch_id: Some(batch_id.clone()),
+            output_schema: task.output_schema.clone(),
             cost: Arc::clone(&self.cost),
             cancel: cancel.clone(),
         };
@@ -954,6 +961,10 @@ impl Broker {
                 summary: Some(err.to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+
+                stop_detail: None,
+                structured_output: None,
+                structured_output_error: None,
             },
         };
         self.finalize_session(&session_id, outcome).await;
@@ -1050,13 +1061,9 @@ impl Broker {
     }
 
     async fn get_status(&self, params: GetStatusParams) -> Result<GetStatusResult, BrokerError> {
-        if params.session_ids.is_empty() {
-            return Err(BrokerError::InvalidRequest(
-                "sessionIds must contain at least one id".to_string(),
-            ));
-        }
+        let ids = self.resolve_status_ids(&params)?;
+        let detail = params.resolved_detail();
 
-        let mut receiver = self.status_receiver();
         if params.wait {
             let budget = params
                 .wait_timeout_secs
@@ -1064,22 +1071,90 @@ impl Broker {
                 .map(|requested| {
                     requested.min(Duration::from_secs(self.config.limits.default_timeout_secs))
                 });
-            let ids = params.session_ids.clone();
+            let mut receiver = self.status_receiver();
             let mode = params.wait_mode;
             let check = || self.wait_condition(&ids, mode);
             let _ = wait_until(&mut receiver, budget, check).await?;
         }
 
-        let sessions = self.sessions();
-        let statuses = params
-            .session_ids
-            .iter()
-            .filter_map(|id| sessions.get(id).map(|entry| entry.record.status()))
-            .collect();
+        let (statuses, merge_targets) = {
+            let sessions = self.sessions();
+            let statuses: Vec<_> = ids
+                .iter()
+                .filter_map(|id| sessions.get(id).map(|entry| entry.record.status()))
+                .collect();
+            // Editor sessions with a branch are the only ones a merge dry run can compare.
+            let merge_targets: Vec<MergeTarget> = ids
+                .iter()
+                .filter_map(|id| {
+                    let record = &sessions.get(id)?.record;
+                    if record.profile != PolicyProfile::Editor {
+                        return None;
+                    }
+                    let branch = record.branch_name.clone()?;
+                    Some((record.session_id.clone(), branch, record.repo_root.clone()))
+                })
+                .collect();
+            (statuses, merge_targets)
+        };
+        let statuses = match detail {
+            DetailLevel::Compact => statuses
+                .into_iter()
+                .map(protocol::SessionStatus::into_compact)
+                .collect(),
+            DetailLevel::Full => statuses,
+        };
+        // The dry run shells out to git per pair, so it never blocks a runtime worker.
+        let (merge_conflicts, merge_conflicts_note) =
+            tokio::task::spawn_blocking(move || compute_merge_conflicts(merge_targets))
+                .await
+                .unwrap_or_else(|err| {
+                    (
+                        None,
+                        Some(format!(
+                            "merge-conflict dry run could not be scheduled: {err}"
+                        )),
+                    )
+                });
+
         Ok(GetStatusResult {
             sessions: statuses,
             queue: self.queue_status(),
+            detail,
+            merge_conflicts,
+            merge_conflicts_note,
         })
+    }
+
+    /// Session ids a `get_status` request selects.
+    ///
+    /// `sessionIds` and `batchId` are mutually exclusive: silently intersecting them would hide
+    /// a caller's typo, so passing both is an explicit error.
+    fn resolve_status_ids(&self, params: &GetStatusParams) -> Result<Vec<String>, BrokerError> {
+        match (&params.batch_id, params.session_ids.is_empty()) {
+            (Some(_), false) => Err(BrokerError::InvalidRequest(
+                "pass either sessionIds or batchId, not both".to_string(),
+            )),
+            (None, true) => Err(BrokerError::InvalidRequest(
+                "sessionIds must contain at least one id (or pass batchId)".to_string(),
+            )),
+            (Some(batch_id), true) => Ok(self.batch_session_ids(batch_id)),
+            (None, false) => Ok(params.session_ids.clone()),
+        }
+    }
+
+    /// Retained sessions of one batch, in admission order.
+    fn batch_session_ids(&self, batch_id: &str) -> Vec<String> {
+        let sessions = self.sessions();
+        let mut entries: Vec<_> = sessions
+            .values()
+            .filter(|entry| entry.record.batch_id.as_deref() == Some(batch_id))
+            .collect();
+        entries.sort_by_key(|entry| (entry.record.created_at, entry.record.session_id.clone()));
+        entries
+            .into_iter()
+            .map(|entry| entry.record.session_id.clone())
+            .collect()
     }
 
     fn cost(&self) -> &CostLedger {
@@ -1235,6 +1310,10 @@ impl Broker {
                             summary: Some("cancelled after grace period".to_string()),
                             telemetry_summary: None,
                             pr_url: None,
+
+                            stop_detail: None,
+                            structured_output: None,
+                            structured_output_error: None,
                         });
                         entry.record.task = None;
                     }
@@ -1582,6 +1661,69 @@ pub fn runtime_paths_from_env() -> RuntimePaths {
     }
 }
 
+/// One editor branch a merge dry run can compare: `(session_id, branch, repository root)`.
+type MergeTarget = (String, String, PathBuf);
+
+/// Upper bound on pairwise merge dry runs per status call.
+const MAX_MERGE_CONFLICT_PAIRS: usize = 100;
+
+/// Pairwise merge dry runs for the editor branches of one status report.
+///
+/// Returns `(Some(pairs), note)` when git supports `merge-tree --write-tree`, or
+/// `(None, reason)` when it does not. Branches in different repositories or the same branch are
+/// never compared. A failing pair is reported in `note` instead of failing the whole status.
+fn compute_merge_conflicts(
+    targets: Vec<MergeTarget>,
+) -> (Option<Vec<protocol::MergeConflict>>, Option<String>) {
+    let Some(version) = crate::worktree::git_version() else {
+        return (
+            None,
+            Some("git is not runnable, so merge conflicts cannot be computed".to_string()),
+        );
+    };
+    if !workbee_core::git_supports_merge_tree(version) {
+        let (min_major, min_minor) = workbee_core::MIN_GIT_MERGE_TREE_VERSION;
+        return (
+            None,
+            Some(format!(
+                "git {}.{}.{} is older than {min_major}.{min_minor}, which \
+                 `merge-tree --write-tree` (mergeConflicts) requires",
+                version.0, version.1, version.2
+            )),
+        );
+    }
+
+    let mut conflicts = Vec::new();
+    let mut notes = Vec::new();
+    let mut pairs = 0usize;
+    'outer: for (index, first) in targets.iter().enumerate() {
+        for second in targets.iter().skip(index + 1) {
+            if first.2 != second.2 || first.1 == second.1 {
+                continue;
+            }
+            if pairs >= MAX_MERGE_CONFLICT_PAIRS {
+                notes.push(format!(
+                    "stopped after {MAX_MERGE_CONFLICT_PAIRS} branch pairs; the rest were not compared"
+                ));
+                break 'outer;
+            }
+            pairs += 1;
+            match crate::worktree::merge_tree_conflicts(&first.2, &first.1, &second.1) {
+                Ok(files) if files.is_empty() => {}
+                Ok(files) => conflicts.push(protocol::MergeConflict {
+                    sessions: [first.0.clone(), second.0.clone()],
+                    files,
+                }),
+                Err(err) => notes.push(format!("{} x {}: {err}", first.0, second.0)),
+            }
+        }
+    }
+    (
+        Some(conflicts),
+        (!notes.is_empty()).then(|| notes.join("; ")),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1621,6 +1763,10 @@ mod tests {
                     summary: Some("cancelled by test".to_string()),
                     telemetry_summary: None,
                     pr_url: None,
+
+                    stop_detail: None,
+                    structured_output: None,
+                    structured_output_error: None,
                 });
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1631,10 +1777,37 @@ mod tests {
                     summary: Some("cancelled while running".to_string()),
                     telemetry_summary: None,
                     pr_url: None,
+
+                    stop_detail: None,
+                    structured_output: None,
+                    structured_output_error: None,
                 });
             }
             if task.prompt == "commit" {
                 commit_all(&task.working_dir);
+            }
+            match task.prompt.as_str() {
+                // Two bees editing the same line of the same file, committed on their own
+                // branches, so a pairwise merge dry run must report README.md as conflicted.
+                "conflict-left" => commit_file(&task.working_dir, "README.md", "hello left\n"),
+                "conflict-right" => commit_file(&task.working_dir, "README.md", "hello right\n"),
+                // Two bees editing different files: the same dry run must find no conflict.
+                "distinct-a" => commit_file(&task.working_dir, "a.txt", "a\n"),
+                "distinct-b" => commit_file(&task.working_dir, "b.txt", "b\n"),
+                // One edit plus two preset executions, recorded from the real results.
+                "preset-and-edit" => {
+                    commit_file(&task.working_dir, "bee.txt", "one\ntwo\nthree\n");
+                    meter.record_preset_run("cargo check", 0);
+                    meter.record_preset_run("cargo test", 101);
+                }
+                // A multi-line answer long enough that a compact status must trim it.
+                "long-summary" => {
+                    return Ok(SessionOutcome::completed(
+                        2,
+                        format!("first line\n{}", "x".repeat(500)),
+                    ));
+                }
+                _ => {}
             }
             if task.prompt == "tamper-lockfile" {
                 std::fs::write(
@@ -1758,6 +1931,7 @@ mod tests {
             system_prompt_append: None,
             additional_directories: Vec::new(),
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 
@@ -1834,6 +2008,59 @@ mod tests {
         run(&["commit", "--quiet", "-m", "session work"]);
     }
 
+    /// Writes `contents` to `name` inside `dir` and commits it.
+    fn commit_file(dir: &Path, name: &str, contents: &str) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::write(dir.join(name), contents).expect("write file");
+        run(&["add", name]);
+        run(&["commit", "--quiet", "-m", "bee edit"]);
+    }
+
+    /// Raw `git diff --numstat <base>` lines of `dir`, parsed independently of the broker.
+    fn numstat(dir: &Path, base: &str) -> Vec<(String, u64, u64)> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["diff", "--numstat", base])
+            .output()
+            .expect("run git diff");
+        assert!(output.status.success(), "git diff --numstat failed");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let added = fields.next().expect("added");
+                let removed = fields.next().expect("removed");
+                let path = fields.next().expect("path");
+                (
+                    path.to_string(),
+                    added.parse().unwrap_or(0),
+                    removed.parse().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// Raw `git <args>` stdout of one repository, for ref and worktree invariance checks.
+    fn git_text(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     #[tokio::test]
     async fn status_wait_modes_and_timeout_work_over_ipc() {
         let mut test = TestBroker::start().await;
@@ -1853,6 +2080,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::Any,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("wait any");
@@ -1876,6 +2105,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("wait all");
@@ -1893,6 +2124,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(1),
+
+                ..Default::default()
             })
             .await
             .expect("wait timeout");
@@ -1981,6 +2214,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(30),
+
+                ..Default::default()
             });
             tokio::pin!(waiting);
             assert!(
@@ -2177,6 +2412,8 @@ mod tests {
                 wait: false,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: None,
+
+                ..Default::default()
             })
             .await
             .expect("status after cancel");
@@ -2210,6 +2447,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("status")
@@ -2248,6 +2487,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("status")
@@ -2301,6 +2542,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("status")
@@ -2357,6 +2600,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("status")
@@ -2445,6 +2690,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("status");
@@ -2497,6 +2744,8 @@ mod tests {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(5),
+
+                ..Default::default()
             })
             .await
             .expect("scout status");
@@ -2692,5 +2941,285 @@ mod tests {
             "unexpected error: {err}"
         );
         strict.stop().await;
+    }
+
+    /// Spawns one session in `batch` and returns its admission receipt.
+    async fn spawn_batch_bee(
+        client: &mut BrokerClient,
+        batch: &str,
+        prompt: &str,
+        cwd: &Path,
+        keep_worktree: bool,
+    ) -> SpawnSessionResult {
+        let mut task = spawn_task(prompt, cwd, Some(PolicyProfile::Editor));
+        task.batch_id = Some(batch.to_string());
+        task.keep_worktree = Some(keep_worktree);
+        client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn batch bee")
+    }
+
+    #[tokio::test]
+    async fn batch_status_answers_compact_fan_in_with_deterministic_diffs() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+        let batch = "batch_fan_in";
+        let first = spawn_batch_bee(
+            &mut test.client,
+            batch,
+            "preset-and-edit",
+            repo.path(),
+            true,
+        )
+        .await;
+        let second =
+            spawn_batch_bee(&mut test.client, batch, "long-summary", repo.path(), false).await;
+
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: Vec::new(),
+                batch_id: Some(batch.to_string()),
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("batch status");
+
+        assert_eq!(
+            status.detail,
+            DetailLevel::Compact,
+            "a batch query is compact by default"
+        );
+        assert_eq!(status.sessions.len(), 2);
+        assert!(
+            status.merge_conflicts.is_some(),
+            "git on this host is new enough"
+        );
+
+        let edited = status
+            .sessions
+            .iter()
+            .find(|session| session.session_id == first.session_id)
+            .expect("edited bee");
+        assert_eq!(edited.stop_reason, Some(StopReason::Completed));
+        assert_eq!(
+            edited.preset_runs,
+            vec![
+                protocol::PresetRun {
+                    preset: "cargo check".to_string(),
+                    exit_code: 0
+                },
+                protocol::PresetRun {
+                    preset: "cargo test".to_string(),
+                    exit_code: 101
+                },
+            ]
+        );
+        // The broker's diff is exactly what git reports in the kept worktree.
+        let worktree = edited.worktree_path.as_deref().expect("kept worktree");
+        let base = edited.base_commit.as_deref().expect("base commit");
+        let expected: Vec<(String, u64, u64)> = numstat(worktree, base);
+        let reported: Vec<(String, u64, u64)> = edited
+            .changed_files
+            .iter()
+            .map(|file| (file.path.clone(), file.added, file.removed))
+            .collect();
+        assert_eq!(reported, expected);
+        assert_eq!(expected, vec![("bee.txt".to_string(), 3, 0)]);
+
+        // Compact keeps deterministic fields and drops prose.
+        for session in &status.sessions {
+            assert!(session.prompt_preview.is_none());
+            assert!(session.telemetry_summary.is_none());
+            assert!(session.caller.is_none());
+            assert!(session.dependency_notes.is_empty());
+            let summary = session.summary.as_deref().expect("summary kept");
+            assert!(!summary.contains('\n'), "{summary}");
+            assert!(summary.chars().count() <= 161, "{summary}");
+        }
+        let long = status
+            .sessions
+            .iter()
+            .find(|session| session.session_id == second.session_id)
+            .expect("long-summary bee");
+        assert!(
+            long.summary
+                .as_deref()
+                .is_some_and(|summary| summary.ends_with('…'))
+        );
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_ids_keep_the_full_detail_and_batch_queries_never_mix_selectors() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+        let spawned = spawn_batch_bee(
+            &mut test.client,
+            "batch_selector",
+            "fast",
+            repo.path(),
+            false,
+        )
+        .await;
+
+        let full = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id.clone()],
+                ..Default::default()
+            })
+            .await
+            .expect("session query");
+        assert_eq!(full.detail, DetailLevel::Full, "legacy queries stay full");
+        assert_eq!(full.sessions.len(), 1);
+
+        let err = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id.clone()],
+                batch_id: Some("batch_selector".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("both selectors");
+        assert!(err.to_string().contains("not both"), "{err}");
+
+        let unknown = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: Vec::new(),
+                batch_id: Some("batch_unknown".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("unknown batch is an empty report");
+        assert!(unknown.sessions.is_empty());
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn merge_conflicts_are_dry_run_without_touching_refs_or_worktrees() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+
+        let conflicting = "batch_conflicting";
+        spawn_batch_bee(
+            &mut test.client,
+            conflicting,
+            "conflict-left",
+            repo.path(),
+            false,
+        )
+        .await;
+        spawn_batch_bee(
+            &mut test.client,
+            conflicting,
+            "conflict-right",
+            repo.path(),
+            false,
+        )
+        .await;
+
+        let clean = "batch_distinct";
+        spawn_batch_bee(&mut test.client, clean, "distinct-a", repo.path(), false).await;
+        spawn_batch_bee(&mut test.client, clean, "distinct-b", repo.path(), false).await;
+
+        // Both batches are finished before the dry runs, so any later ref change would be ours.
+        let wait_all = |batch: &str| GetStatusParams {
+            session_ids: Vec::new(),
+            batch_id: Some(batch.to_string()),
+            wait: true,
+            wait_mode: WaitMode::All,
+            wait_timeout_secs: Some(10),
+            ..Default::default()
+        };
+        test.client
+            .get_status(wait_all(conflicting))
+            .await
+            .expect("wait conflicting");
+        test.client
+            .get_status(wait_all(clean))
+            .await
+            .expect("wait clean");
+
+        let refs_before = git_text(repo.path(), &["for-each-ref"]);
+        let head_before = git_text(repo.path(), &["rev-parse", "HEAD"]);
+        let worktrees_before = git_text(repo.path(), &["worktree", "list", "--porcelain"]);
+
+        let conflicts = test
+            .client
+            .get_status(wait_all(conflicting))
+            .await
+            .expect("conflicting status");
+        let pairs = conflicts.merge_conflicts.expect("merge dry run available");
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].sessions.len(), 2);
+        assert_eq!(pairs[0].files, vec!["README.md".to_string()]);
+
+        let distinct = test
+            .client
+            .get_status(wait_all(clean))
+            .await
+            .expect("distinct status");
+        assert_eq!(
+            distinct.merge_conflicts,
+            Some(Vec::new()),
+            "different files never conflict"
+        );
+
+        assert_eq!(
+            git_text(repo.path(), &["for-each-ref"]),
+            refs_before,
+            "no ref written"
+        );
+        assert_eq!(git_text(repo.path(), &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            git_text(repo.path(), &["worktree", "list", "--porcelain"]),
+            worktrees_before,
+            "no worktree touched"
+        );
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_breaker_stop_detail_reaches_the_status() {
+        let mut test = TestBroker::start().await;
+        let batch = "batch_breaker";
+        let spawned =
+            spawn_batch_bee(&mut test.client, batch, "fast", Path::new("/repo"), false).await;
+
+        // The runner's real loop breaker fills `stopDetail`; the broker only carries it over.
+        let record = {
+            let mut sessions = test.broker.sessions();
+            let entry = sessions.get_mut(&spawned.session_id).expect("session");
+            entry.record.finish(SessionOutcome {
+                stop_reason: StopReason::LoopBreaker,
+                steps: 2,
+                summary: Some("repeated tool error".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+                structured_output: None,
+                structured_output_error: None,
+                stop_detail: Some(protocol::StopDetail {
+                    cause: "loop_breaker".to_string(),
+                    reason: "3 consecutive identical tool errors".to_string(),
+                    failure_summary: Some("cargo test failed".to_string()),
+                }),
+            });
+            entry.record.status()
+        };
+        assert_eq!(record.stop_reason, Some(StopReason::LoopBreaker));
+        let detail = record.stop_detail.expect("stop detail");
+        assert_eq!(detail.cause, "loop_breaker");
+        assert_eq!(detail.failure_summary.as_deref(), Some("cargo test failed"));
+        test.stop().await;
     }
 }

@@ -255,6 +255,7 @@ impl ResolvedSession {
             system_prompt_append: self.system_prompt_append.clone(),
             additional_directories: self.additional_directories.clone(),
             allow_publish_pr: Some(self.allow_publish_pr),
+            output_schema: None,
         }
     }
 }

@@ -8,6 +8,7 @@ pub mod branch;
 pub mod budget;
 pub mod config;
 pub mod error;
+pub mod fan_in;
 pub mod guard;
 pub mod llm_config;
 pub mod mcp_config;
@@ -32,6 +33,12 @@ pub use config::{
     WorktreeConfig, expand_tilde,
 };
 pub use error::CoreError;
+pub use fan_in::{
+    MAX_OUTPUT_SCHEMA_BYTES, MAX_OUTPUT_SCHEMA_DEPTH, MAX_STRUCTURED_FALLBACK_CHARS,
+    MAX_STRUCTURED_OUTPUT_BYTES, MIN_GIT_MERGE_TREE_VERSION, extract_json_candidate,
+    git_supports_merge_tree, parse_git_version, parse_structured_output, validate_json,
+    validate_output_schema,
+};
 pub use guard::{
     DEFAULT_LOOP_BREAKER_THRESHOLD, DEFAULT_NOOP_THRESHOLD, LoopBreaker, LoopBreakerDecision,
     NoOpDecision, NoOpGuard, error_fingerprint, normalize_error,

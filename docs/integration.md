@@ -56,13 +56,21 @@ Spending is accounted per completed LLM turn instead of at session end:
 
 | Surface | New fields |
 | :--- | :--- |
-| `SessionStatus` (`bee_status`, `list_sessions`, `workbee ps`/`status --json`) | `batchId`, `costUsd` (estimated USD so far; absent until the first priced turn) |
+| `SessionStatus` (`bee_status`, `list_sessions`, `workbee ps`/`status --json`) | `batchId`, `costUsd` (estimated USD so far; absent until the first priced turn), `changedFiles`, `presetRuns`, `structuredOutput`, `structuredOutputError`, `stopDetail` |
 | `BrokerInfoResult.dailyTokens` | `usdUsed`, `usdBudget` |
 | `BrokerInfoResult` | `batches` (`batchId`, `sessions`, `running`, `tokens`, `usd`) and `aimdBuckets` (`endpoint`, `keyFingerprint`, `model`, `cwnd`, `maxCwnd`, `inFlight`, `cooldownMsRemaining`, `halvings`, `admitted`) |
 
 `[limits]` gains three optional USD ceilings: `session_usd_budget`, `batch_usd_budget`, and `daily_usd_budget`. When a turn crosses one (or `daily_token_budget`), the bee is asked for its wrap-up summary first and cancelled only if it is still running after the grace period; with no ceiling set nothing changes. Prices come from the endpoint's resolved `LlmPricing` (`[llm.pricing]` or `[llm.profiles.<profile>].pricing`), fall back to the dated built-in table (`builtin_pricing = true` by default), and degrade to token-only accounting when the model has no price at all.
 
 The broker keeps one **AIMD window per (endpoint, key fingerprint, model)** bucket. A 429/529 halves that bucket's `cwnd` once per rate-limit wave and shares the `Retry-After` cooldown across it; consecutive successes raise `cwnd` linearly back towards `max_io_concurrency`, and a cooling bucket waits without holding an I/O permit so other buckets keep sending. Only an irreversible fingerprint of the API key is ever reported, never the key itself.
+
+### Fan-in Summaries: `batchId`, `detail`, and `outputSchema`
+
+`bee_status` can collect a finished swarm in one call. Pass `batchId` instead of `sessionIds` (the two selectors are mutually exclusive — passing both is an error, never a silent intersection) and the response carries one entry per retained session of that batch. `detail: "compact"` keeps only the deterministic fields plus a one-line summary; `detail: "full"` keeps everything. The default depends on the selector: a `batchId` query defaults to compact, a `sessionIds` query keeps the previous full output, so no existing caller's response shrinks.
+
+The new per-session fields are computed by the broker, never taken from the model's own report: `changedFiles` comes from `git diff --numstat <baseCommit>` captured at finalization, `presetRuns` records each executed preset with its real exit code, and `stopDetail` (`cause`, `reason`, bounded `failureSummary`) explains circuit-breaker stops. A task may also carry `outputSchema` (a JSON Schema capped at 16 KiB and 32 levels deep): the bee's final answer must be JSON matching it, the broker validates the documented keyword subset, retries once with the mismatch named, and otherwise reports `structuredOutput: null` with `structuredOutputError` — the session itself never fails for a bad structured answer.
+
+At the batch level, `mergeConflicts` lists editor pairs whose branches conflict: each pair is dry-run with `git merge-tree --write-tree`, which writes no ref and checks nothing out (git ≥ 2.38; `workbee doctor`'s `git version` check reports hosts that are too old, and those hosts get `mergeConflicts: null` with the reason in `mergeConflictsNote`).
 
 ### The Broker Outlives the Client That Started It
 
@@ -516,7 +524,7 @@ Each finished run appends a single JSON line (`schemaVersion: 1`) to `<data_dir>
 
 **Live/response surfaces**:
 
-- **MCP `bee_status`** echoes `sessionId`, `state`, `stopReason`, `profile`, `steps`, `maxSteps`, `createdAt`, `startedAt`, `endedAt`, `elapsedMs`, `queueWaitMs`, `worktreePath`, `branchName`, `baseCommit`, `completedCommit`, `summary`, `telemetrySummary` (including `tokens`), `cancelRequested`, plus `workId`, `projectId`, and `tags` (omitted when absent/empty).
+- **MCP `bee_status`** echoes `sessionId`, `state`, `stopReason`, `stopDetail`, `profile`, `changedFiles`, `presetRuns`, `structuredOutput`, `structuredOutputError`, `steps`, `maxSteps`, `createdAt`, `startedAt`, `endedAt`, `elapsedMs`, `queueWaitMs`, `worktreePath`, `branchName`, `baseCommit`, `completedCommit`, `summary`, `telemetrySummary` (including `tokens`), `mergeConflicts`, `detail`, `cancelRequested`, plus `workId`, `projectId`, and `tags` (omitted when absent/empty).
 - **ACP `session/prompt` `_meta.telemetry`** echoes `sessionId` (broker `sess_<ULID>`), `profile`, `stopReason`, `acpStopReason`, `steps`, `maxSteps`, `timeoutSecs`, `maxContextTokens`, `durationMs`, `execQueueWaitMs`, `ramThrottleMs`, `cacheHits`, `cacheMisses`, `tokens`, `budget`, `clampedFields`, `ignoredDirectives`, `mcpServers`, plus optional `workId`, `projectId`, `tags`, `baseCommit`, `completedCommit`, `worktreePath`, and `branchName`.
 
 ---

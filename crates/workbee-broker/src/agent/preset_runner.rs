@@ -85,6 +85,10 @@ pub(super) fn run_preset<'a>(
         if output.cancelled {
             return Err(CodeModeError::Cancelled);
         }
+        // Recorded from the real process result, never from the model's claim: `bee_status`
+        // reports exactly which presets ran and how they exited.
+        host.meter
+            .record_preset_run(request.preset.clone(), output.exit_code.unwrap_or(-1));
         // Preset output is bounded exactly like `execute_code` output: a 1 MiB `cargo test`
         // log must never be pasted straight into the model's context.
         let stdout = String::from_utf8_lossy(&output.stdout);

@@ -59,6 +59,7 @@ mod tests {
             tags: workbee_core::Tags::new(),
             batch_id: None,
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 
@@ -473,6 +474,8 @@ mod tests {
         let ceiling = config.limits.default_timeout_secs;
         let status = |wait, wait_timeout_secs| BeeStatusInput {
             session_ids: vec!["sess_x".to_string()],
+            batch_id: None,
+            detail: None,
             wait,
             wait_mode: WaitModeArg::Any,
             wait_timeout_secs,
@@ -500,5 +503,84 @@ mod tests {
         )
         .expect_err("empty ids");
         assert!(matches!(err, McpServerError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn status_accepts_a_batch_id_or_session_ids_but_never_both() {
+        let config = WorkbeeConfig::default();
+        let batch = |batch_id: &str| BeeStatusInput {
+            session_ids: Vec::new(),
+            batch_id: Some(batch_id.to_string()),
+            detail: None,
+            wait: false,
+            wait_mode: WaitModeArg::All,
+            wait_timeout_secs: None,
+        };
+
+        let by_batch =
+            validate_and_clamp_status(batch("batch_01JABCDEFGHJKMNPQRSTVWXYZ00"), &config)
+                .expect("batch query");
+        assert_eq!(by_batch.session_ids, Vec::<String>::new());
+        assert_eq!(
+            by_batch.batch_id.as_deref(),
+            Some("batch_01JABCDEFGHJKMNPQRSTVWXYZ00")
+        );
+        assert_eq!(by_batch.detail, None, "the broker resolves the default");
+
+        let both = validate_and_clamp_status(
+            BeeStatusInput {
+                session_ids: vec!["sess_x".to_string()],
+                ..batch("batch_01JABCDEFGHJKMNPQRSTVWXYZ00")
+            },
+            &config,
+        )
+        .expect_err("both selectors");
+        assert!(both.to_string().contains("not both"), "{both}");
+
+        let neither = validate_and_clamp_status(
+            BeeStatusInput {
+                session_ids: Vec::new(),
+                batch_id: None,
+                detail: None,
+                wait: false,
+                wait_mode: WaitModeArg::All,
+                wait_timeout_secs: None,
+            },
+            &config,
+        )
+        .expect_err("no selector");
+        assert!(neither.to_string().contains("batchId"), "{neither}");
+
+        let malformed =
+            validate_and_clamp_status(batch("bad batch!"), &config).expect_err("bad batch id");
+        assert!(matches!(malformed, McpServerError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn detail_is_mapped_and_an_oversized_output_schema_is_rejected() {
+        let config = WorkbeeConfig::default();
+        let params = validate_and_clamp_status(
+            BeeStatusInput {
+                session_ids: vec!["sess_x".to_string()],
+                batch_id: None,
+                detail: Some(crate::schema::DetailArg::Compact),
+                wait: false,
+                wait_mode: WaitModeArg::All,
+                wait_timeout_secs: None,
+            },
+            &config,
+        )
+        .expect("status");
+        assert_eq!(
+            params.detail,
+            Some(workbee_broker::protocol::DetailLevel::Compact)
+        );
+
+        let dir = tempdir().expect("tmp");
+        let mut task = base_task(dir.path());
+        task.output_schema =
+            Some(json!({ "description": "x".repeat(workbee_core::MAX_OUTPUT_SCHEMA_BYTES) }));
+        let err = validate_and_clamp_spawn_task(task, &config).expect_err("oversized schema");
+        assert!(err.to_string().contains("ceiling"), "{err}");
     }
 }
