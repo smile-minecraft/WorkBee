@@ -12,9 +12,11 @@
 //! `<data_dir>/worktrees/` that are registered git linked worktrees of a real repository, so it can
 //! never delete unrelated user directories.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -644,32 +646,32 @@ impl WorktreeManager {
 
         // Newly `git init`ed repositories have an unborn `HEAD` with no commit yet; use
         // `git worktree add --orphan` so editor sessions work without requiring a dummy commit.
+        // Only the `git worktree add` itself runs under the per-repository lock: dependency
+        // pre-warming below copies whole trees and must stay free to run in parallel.
         let base_commit = head_sha(&repo)?;
-        if base_commit.is_some() {
-            run_git(
-                &repo,
-                [
-                    "worktree",
-                    "add",
-                    "-b",
-                    branch,
-                    path.to_string_lossy().as_ref(),
-                    "HEAD",
-                ],
-            )?;
-        } else {
-            run_git(
-                &repo,
-                [
-                    "worktree",
-                    "add",
-                    "--orphan",
-                    "-b",
-                    branch,
-                    path.to_string_lossy().as_ref(),
-                ],
-            )?;
-        }
+        let path_arg = path.to_string_lossy().into_owned();
+        with_repo_worktree_lock(&repo, || {
+            // Re-check under the lock so two racing creates of the same session cannot both
+            // pass the existence check above.
+            if path.exists() {
+                return Err(BrokerError::Worktree(format!(
+                    "worktree path {} already exists",
+                    path.display()
+                )));
+            }
+            if base_commit.is_some() {
+                run_git_locked_with_retry(
+                    &repo,
+                    &["worktree", "add", "-b", branch, &path_arg, "HEAD"],
+                )?;
+            } else {
+                run_git_locked_with_retry(
+                    &repo,
+                    &["worktree", "add", "--orphan", "-b", branch, &path_arg],
+                )?;
+            }
+            Ok(())
+        })?;
 
         let env = self.build_cache_env();
         for key in ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"] {
@@ -763,18 +765,18 @@ impl WorktreeManager {
             ))
         })?;
 
-        if path.exists() {
-            run_git(
-                &repo,
-                [
-                    "worktree",
-                    "remove",
-                    "--force",
-                    path.to_string_lossy().as_ref(),
-                ],
-            )?;
-        }
-        run_git(&repo, ["worktree", "prune"])?;
+        // `remove` and `prune` run as one locked unit: releasing the lock between them would
+        // let a concurrent `add` register its admin entry only for this removal's `prune` (or
+        // a concurrent `remove`) to race it. The filesystem fallback below stays outside the
+        // lock so a large leftover tree is not deleted while holding it.
+        let path_arg = path.to_string_lossy().into_owned();
+        with_repo_worktree_lock(&repo, || {
+            if path.exists() {
+                run_git_locked_with_retry(&repo, &["worktree", "remove", "--force", &path_arg])?;
+            }
+            run_git_locked_with_retry(&repo, &["worktree", "prune"])?;
+            Ok(())
+        })?;
 
         if path.exists() {
             std::fs::remove_dir_all(path).map_err(|source| BrokerError::io(path, source))?;
@@ -849,6 +851,9 @@ impl WorktreeManager {
     ///
     /// Only directory entries directly under `worktrees_root` whose names start with `sess_` and
     /// that are registered linked git worktrees are considered, so unrelated directories are safe.
+    /// Serialization against concurrent creates/removals of the same repository comes from
+    /// [`Self::remove_path`], which takes the per-repository lock around `remove` + `prune`;
+    /// `plan_stale` above only reads filesystem state and needs no lock.
     pub fn gc_stale(
         &self,
         layout: &StorageLayout,
@@ -926,6 +931,123 @@ pub fn git_toplevel(path: &Path) -> Result<Option<PathBuf>, BrokerError> {
     root.canonicalize()
         .map(Some)
         .map_err(|source| BrokerError::io(root, source))
+}
+
+/// Process-wide registry of per-repository worktree locks.
+///
+/// `git worktree add/remove/prune` all mutate the shared `.git/worktrees` admin area (and
+/// `.git/config.lock`), so concurrent operations against one repository race each other: a
+/// `prune` can delete a half-registered admin entry, and adds can fail on lock files. A single
+/// broker process serves the whole swarm, so an in-process lock keyed by repository mutualizes
+/// those operations without any cross-process file locking; distinct repositories get distinct
+/// locks and never block each other.
+static REPO_WORKTREE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// Retries granted to a git command refused on a lock file while the repository lock is held.
+const GIT_LOCK_CONFLICT_MAX_RETRIES: usize = 5;
+
+/// Unit of the bounded backoff between lock-conflict retries (multiplied by the attempt number).
+const GIT_LOCK_CONFLICT_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Returns the canonical absolute `git rev-parse --git-common-dir` of `path`, when inside a repo.
+///
+/// Resolved from any worktree of the repository (primary checkout or linked worktree) this
+/// always yields the main `.git` directory, which makes it the stable identity of a repository
+/// for [`repo_worktree_lock`].
+fn git_common_dir(path: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(&raw);
+    let candidate = if candidate.is_absolute() {
+        candidate
+    } else {
+        path.join(candidate)
+    };
+    candidate.canonicalize().ok().or_else(|| {
+        std::env::current_dir().ok().map(|cwd| {
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                cwd.join(candidate)
+            }
+        })
+    })
+}
+
+/// Returns the shared lock serializing worktree admin mutations for `repo`'s repository.
+///
+/// The key is the canonical git common dir, so the primary checkout and every linked worktree
+/// of one repository map to the same lock while unrelated repositories use different locks.
+/// Falls back to the canonicalized `repo` path when the common dir cannot be resolved.
+fn repo_worktree_lock(repo: &Path) -> Arc<Mutex<()>> {
+    let key = git_common_dir(repo)
+        .unwrap_or_else(|| repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf()));
+    let registry = REPO_WORKTREE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Runs `operation` while holding `repo`'s worktree lock.
+///
+/// Callers must keep the locked section limited to the git commands that mutate the shared
+/// admin area; anything slow (dependency pre-warming, copying or deleting whole trees) belongs
+/// outside the lock so parallel sessions stay parallel. Operations performed under the lock
+/// must not acquire it again (the mutex is not reentrant).
+fn with_repo_worktree_lock<R>(
+    repo: &Path,
+    operation: impl FnOnce() -> Result<R, BrokerError>,
+) -> Result<R, BrokerError> {
+    let lock = repo_worktree_lock(repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    operation()
+}
+
+/// `true` when a `git worktree` failure is a lock-file conflict worth retrying.
+///
+/// Git's wording around the failure is localized (`無法開啟 …/locked …`), but the file name
+/// itself (`index.lock`, `config.lock`, or a worktree's `locked` marker) is not, so the token
+/// check works in any locale. Every other failure is returned to the caller immediately.
+fn is_git_lock_conflict(err: &BrokerError) -> bool {
+    let BrokerError::Worktree(message) = err else {
+        return false;
+    };
+    message.contains(".lock") || message.contains("/locked") || message.contains("\\locked")
+}
+
+/// Runs a git command expected to run under [`with_repo_worktree_lock`], retrying only
+/// lock-file conflicts a bounded number of times with a short backoff.
+///
+/// The in-process lock already serializes this broker's own worktree operations; a conflict
+/// here can therefore only come from a git process outside the broker, which is transient.
+fn run_git_locked_with_retry(repo: &Path, args: &[&str]) -> Result<String, BrokerError> {
+    let mut retries = 0usize;
+    loop {
+        match run_git(repo, args.iter().copied()) {
+            Err(err) if retries < GIT_LOCK_CONFLICT_MAX_RETRIES && is_git_lock_conflict(&err) => {
+                retries += 1;
+                std::thread::sleep(GIT_LOCK_CONFLICT_BACKOFF * retries as u32);
+            }
+            result => return result,
+        }
+    }
 }
 
 fn run_git<I, S>(repo: &Path, args: I) -> Result<String, BrokerError>
@@ -1202,6 +1324,184 @@ mod tests {
             !listed.contains("sess_01JTESTA"),
             "prune must drop the admin entry: {listed}"
         );
+    }
+
+    #[test]
+    fn parallel_create_and_remove_on_same_repo_all_succeed() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let (manager, _layout) = manager(tmp.path());
+
+        const COUNT: usize = 16;
+        // Pre-create one set sequentially; its members are removed by remover threads
+        // starting at the same barrier as the creator threads, so `git worktree add`,
+        // `git worktree remove`, and `git worktree prune` all contend on the same
+        // repository's `.git/worktrees` admin area at once.
+        let mut precreated = Vec::new();
+        for i in 0..COUNT {
+            precreated.push(
+                manager
+                    .create(
+                        &repo,
+                        &format!("sess_PRE{i:02}"),
+                        &format!("workbee/pre-{i}"),
+                    )
+                    .expect("pre-create worktree"),
+            );
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2 * COUNT));
+        let mut handles = Vec::new();
+        for i in 0..COUNT {
+            let manager = manager.clone();
+            let repo = repo.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let worktree = manager
+                    .create(
+                        &repo,
+                        &format!("sess_PAR{i:02}"),
+                        &format!("workbee/par-{i}"),
+                    )
+                    .map_err(|err| format!("create sess_PAR{i:02}: {err}"))?;
+                manager
+                    .remove(&worktree)
+                    .map_err(|err| format!("remove sess_PAR{i:02}: {err}"))
+            }));
+        }
+        for worktree in precreated {
+            let manager = manager.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let session_id = worktree.session_id.clone();
+                manager
+                    .remove(&worktree)
+                    .map_err(|err| format!("remove {session_id}: {err}"))
+            }));
+        }
+
+        let mut failures = Vec::new();
+        for handle in handles {
+            match handle.join().expect("worker thread panicked") {
+                Ok(()) => {}
+                Err(err) => failures.push(err),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "parallel worktree operations must all succeed: {failures:?}"
+        );
+
+        let list = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("list worktrees");
+        assert!(list.status.success(), "git worktree list failed");
+        let listed = String::from_utf8_lossy(&list.stdout);
+        let remaining = listed
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count();
+        assert_eq!(
+            remaining, 1,
+            "only the primary worktree may remain: {listed}"
+        );
+
+        let admin_root = repo.join(".git/worktrees");
+        if admin_root.exists() {
+            let mut entries = std::fs::read_dir(&admin_root).expect("read admin dir");
+            assert!(
+                entries.next().is_none(),
+                ".git/worktrees must have no residue"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_worktree_lock_keys_on_common_dir_and_scopes_per_repository() {
+        let tmp = tempdir().expect("tmp");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+        std::fs::create_dir_all(&repo_b).expect("mkdir repo-b");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+        let (manager, _layout) = manager(tmp.path());
+        let linked = manager
+            .create(&repo_a, "sess_01JLOCKKEY", "workbee/lock-key")
+            .expect("create linked worktree");
+
+        // The primary checkout and a linked worktree of the same repository resolve to the
+        // same common dir, hence the same lock.
+        let common_a = git_common_dir(&repo_a).expect("common dir of repo-a");
+        assert_eq!(common_a.file_name().expect("common dir name"), ".git");
+        assert_eq!(
+            git_common_dir(&linked.path).expect("common dir of linked worktree"),
+            common_a
+        );
+        let lock_a = repo_worktree_lock(&repo_a);
+        assert!(Arc::ptr_eq(&lock_a, &repo_worktree_lock(&linked.path)));
+
+        // A different repository gets a different lock.
+        let lock_b = repo_worktree_lock(&repo_b);
+        assert!(!Arc::ptr_eq(&lock_a, &lock_b));
+        assert_ne!(
+            git_common_dir(&repo_b).expect("common dir of repo-b"),
+            common_a
+        );
+
+        // While repo-a's lock is held, repo-b's lock is still granted immediately (no
+        // cross-repository blocking), and repo-a itself reports the lock as taken.
+        let _guard_a = lock_a
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let linked_path = linked.path.clone();
+        std::thread::spawn(move || {
+            let other_repo_granted = repo_worktree_lock(&repo_b).try_lock().is_ok();
+            let same_repo_granted = repo_worktree_lock(&linked_path).try_lock().is_ok();
+            let _ = tx.send(other_repo_granted && !same_repo_granted);
+        });
+        let scoped_right = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("lock probe thread must report back");
+        assert!(
+            scoped_right,
+            "repo-b lock must be free while repo-a is held, and repo-a (via its linked \
+             worktree) must be taken"
+        );
+    }
+
+    #[test]
+    fn git_lock_conflict_detection_only_matches_lock_files() {
+        let conflict =
+            |message: &str| is_git_lock_conflict(&BrokerError::Worktree(message.to_string()));
+        assert!(conflict(
+            "git command failed in /repo: fatal: Unable to create '/repo/.git/config.lock': File exists."
+        ));
+        assert!(conflict(
+            "git command failed in /repo: fatal: Unable to create '/repo/.git/worktrees/sess_X/index.lock': File exists."
+        ));
+        // Localized git output still names the `locked` marker file.
+        assert!(conflict(
+            "git command failed in /repo: 無法開啟「.git/worktrees/sess_X/locked」進行寫入"
+        ));
+        // Ordinary failures are never retried.
+        assert!(!conflict(
+            "git command failed in /repo: fatal: a branch named 'workbee/x' already exists"
+        ));
+        assert!(!conflict(
+            "git command failed in /repo: fatal: '/somewhere/else' is not a working tree"
+        ));
+        assert!(!is_git_lock_conflict(&BrokerError::InvalidRequest(
+            "mentions .lock but is not a git failure".to_string()
+        )));
     }
 
     #[test]
