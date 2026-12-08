@@ -109,7 +109,7 @@ T3 Code는 stdio 기반 ACP v1으로 통신합니다. 인자 없이 `workbee`를
 
 ### Claude Code / OpenCode / Codex / Pi (Orchestrator MCP)
 
-오케스트레이터 에이전트는 4개의 MCP 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 통해 스웜을 디스패치합니다. 각 `bee_spawn` 작업은 `allowPublishPr`로 비가 직접 PR을 발행할 권리를 정합니다. 생략하면 기본값 `false`라 MCP `editor` 비는 깨끗한 worktree와 브랜치만 남기고, 오케스트레이터가 직접 commit, push, PR 생성을 수행합니다(비가 직접 발행해야 할 때만 `true`로 설정하세요). `config.toml`의 `[permissions] allow_publish_pr = false`는 모든 전송의 상한이며, ACP 세션은 기본적으로 발행할 수 있지만 `_meta.workbee.allowPublishPr`, 세션 설정 옵션, 프롬프트 디렉티브로 끌 수 있습니다. `workbee mcp`를 설정하세요:
+오케스트레이터 에이전트는 4개의 MCP 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 통해 스웜을 디스패치합니다. 각 `bee_spawn` 작업은 `allowPublishPr`로 비가 직접 PR을 발행할 권리를 정합니다. 생략하면 기본값 `false`라 MCP `editor` 비는 깨끗한 worktree와 브랜치만 남기고, 오케스트레이터가 직접 commit, push, PR 생성을 수행합니다(비가 직접 발행해야 할 때만 `true`로 설정하세요). `config.toml`의 `[permissions] allow_publish_pr = false`는 모든 전송의 상한이며, ACP 세션은 기본적으로 발행할 수 있지만 `_meta.workbee.allowPublishPr`, 세션 설정 옵션, 프롬프트 디렉티브로 끌 수 있습니다. 완료된 스웜을 모으려면 `bee_status`를 `batchId`로 조회하세요. 기본값은 비마다 한 줄인 compact 요약(broker가 계산한 `changedFiles`, `presetRuns`, 중단 이유, 쌍별 `mergeConflicts` 드라이런)을 반환하고, `sessionIds` 조회는 기존처럼 full을 유지합니다. 작업에 선택 사항인 `outputSchema`를 지정하면 비의 최종 답변이 검증된 JSON(`structuredOutput`)이 됩니다. `workbee mcp`를 설정하세요:
 
 ```json
 {
