@@ -46,6 +46,23 @@ jobs:
   # `dist-workspace.toml` generates, and a second crate opting into `dist` so the release stops
   # being a single program. Both are checked on every push so they fail review instead of the
   # first tag.
+  magpie-plugin-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax-check the Magpie WorkBee plugin
+        run: |
+          set -euo pipefail
+          for f in integrations/magpie-agent-workbee/*.mjs integrations/magpie-agent-workbee/*.js; do
+            echo "node --check $f"
+            node --check "$f"
+          done
+      - name: Run the Magpie WorkBee plugin tests
+        run: node --test integrations/magpie-agent-workbee/
+
   release-config:
     runs-on: ubuntu-latest
     steps:
@@ -84,4 +101,89 @@ jobs:
           expected = ["workbee-installer.sh", "workbee.rb"]
           if installers != expected:
               sys.exit(f"expected installers {expected}, got {installers}")
+          PY
+
+  # Linux installer smoke test: prove the shipped artifacts actually install and run on a
+  # clean host. The shell installer normally downloads the tarball from a GitHub Release,
+  # which does not exist for an unreleased commit, so this job installs the locally built
+  # tarball into an isolated $HOME instead of executing the downloaded-installer path; the
+  # tarball layout, binary name and permissions exercised here are exactly what the
+  # installer downloads. On top of that it checks the three things a fresh install must
+  # survive: `--version`, a machine-readable `doctor` report, and the config-free ACP
+  # `initialize` handshake (no config file, no broker start).
+  installer-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-dist
+        shell: bash
+        run: |
+          version="$(sed -n 's/^cargo-dist-version = "\(.*\)"/\1/p' dist-workspace.toml)"
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/axodotdev/cargo-dist/releases/download/v${version}/cargo-dist-installer.sh" | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dist --version
+      - name: Build the Linux tarball and shell installer
+        shell: bash
+        run: |
+          tag="v$(awk '/^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
+          echo "building release artifacts for $tag"
+          dist build --tag="$tag" --artifacts=local --target x86_64-unknown-linux-gnu --no-local-paths
+          dist build --tag="$tag" --artifacts=global --no-local-paths
+          ls -la target/distrib/
+          test -f target/distrib/workbee-x86_64-unknown-linux-gnu.tar.gz
+          test -f target/distrib/workbee-installer.sh
+      - name: Install into an isolated HOME and smoke-test the binary
+        shell: bash
+        run: |
+          smoke_home="$(mktemp -d)"
+          echo "isolated HOME: $smoke_home"
+          mkdir -p "$smoke_home/.cargo/bin"
+          tar -xzf target/distrib/workbee-x86_64-unknown-linux-gnu.tar.gz -C "$smoke_home"
+          install -m 0755 \
+            "$smoke_home/workbee-x86_64-unknown-linux-gnu/workbee" \
+            "$smoke_home/.cargo/bin/workbee"
+          export HOME="$smoke_home"
+          export CARGO_HOME="$smoke_home/.cargo"
+          export PATH="$smoke_home/.cargo/bin:$PATH"
+          hash -r
+          command -v workbee
+
+          echo "--- workbee --version ---"
+          workbee --version
+
+          echo "--- workbee doctor --offline --json ---"
+          # A host without `workbee init` reports blocking checks (no LLM endpoint yet), so
+          # doctor exits non-zero by design; what this smoke test pins down is that the
+          # report is still well-formed JSON a tool can parse.
+          workbee doctor --offline --json > doctor.json || true
+          cat doctor.json
+          python3 -m json.tool doctor.json > /dev/null
+          python3 - <<'PY'
+          import json
+
+          report = json.load(open("doctor.json"))
+          assert report.get("version"), report
+          assert report.get("checks"), report
+          print(f"doctor report OK: version={report['version']} checks={len(report['checks'])} level={report.get('level')}")
+          PY
+
+          echo "--- ACP initialize handshake (no config) ---"
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"installer-smoke","version":"0"}}}' \
+            | timeout 30 workbee > acp-response.jsonl 2> acp-stderr.log || true
+          cat acp-response.jsonl
+          python3 - <<'PY'
+          import json
+
+          lines = [line for line in open("acp-response.jsonl") if line.strip()]
+          assert lines, "workbee printed no ACP response"
+          response = json.loads(lines[0])
+          assert response.get("id") == 1, response
+          result = response.get("result")
+          assert result is not None, response
+          assert str(result.get("protocolVersion")) == "1", result
+          assert result.get("agentInfo", {}).get("name") == "workbee", result
+          print("ACP initialize handshake OK")
           PY
