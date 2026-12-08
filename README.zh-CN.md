@@ -19,41 +19,70 @@ WorkBee 是挂在主代理（ACP/MCP 编排者）之下的平行工蜂执行层�
 
 ## 快速开始
 
+### 让你的 AI 代理帮你安装 WorkBee
+
+如果你正在使用 **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Antigravity** 或 **T3 Code**，直接复制粘贴以下提示词，即可让代理自动检测操作系统、安装 WorkBee、优先接入 Magpie 或现有 LLM 配置、运行 `doctor` 校验并完成连接：
+
+````text
+Install and configure WorkBee on this machine by following https://raw.githubusercontent.com/smile-minecraft/WorkBee/main/docs/agent-install.md:
+1. Detect my OS (macOS, Linux, or Windows via WSL2; block WSL1 and tell me to upgrade) and install `workbee` (Homebrew on macOS, shell installer on Linux, or `install-wsl.ps1` on Windows).
+2. Check for Magpie first (`magpie status` / `127.0.0.1:3425`): if present, install `magpie-agent-workbee` (`magpie plugin add npm:magpie-agent-workbee`, or `./integrations/magpie-agent-workbee` from a local checkout) and wire WorkBee to a Magpie model or `group/*` route; otherwise run `workbee init -y --json` for Ollama/LM Studio or ask me for my endpoint and env-var/file key reference (never paste plaintext API keys or run `sudo` silently).
+3. Verify with `workbee doctor --json`, ask before editing my main-agent config via `workbee connect --write --install-skill` (or print `workbee connect --wsl` JSON on Windows), and run a quick `workbee run --profile scout --json "Summarize this repository in 3 bullets"` smoke check.
+````
+
+完整代理规范与安全红线请参阅 [docs/agent-install.md](docs/agent-install.md)。
+
 ### 安装
 
-WorkBee `v0.3.0` 已在 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/tag/v0.3.0) 发布，提供 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）预编译二进制包，以及 `workbee-installer.sh`、`workbee.rb` 和 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 也已上线。
-
-> **验证状态说明**：目前已在 macOS arm64 真机验证通过 Homebrew 安装（`brew install smile-minecraft/tap/workbee`）与 `brew test`。Shell 安装脚本、Intel macOS（`x86_64-apple-darwin`）及 Linux 发布包均已随 `v0.3.0` 发布，但尚未在对应目标硬件上完成实机验证。
+WorkBee 在 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/latest) 发布 macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）预编译二进制包，以及 `workbee-installer.sh`、`workbee.rb`、`install-wsl.ps1`（`v0.3.1` 起随版本附带）和 `sha256.sum`。Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap) 已上线并在 macOS arm64 真机验证通过；CI（`ubuntu-latest` 的 `installer-smoke`）也会自动实测 Linux tarball 与安装脚本（`--version`、`doctor --offline --json` 与无配置文件 ACP `initialize` 握手），同时运行 `windows-check`（含 `install-wsl.ps1` 模拟测试）与 `magpie-plugin-test`。
 
 | 安装方式 | 命令 | 适用场景 |
 | :--- | :--- | :--- |
-| Homebrew（macOS / Linuxbrew） | `brew install smile-minecraft/tap/workbee` | 日常安装与 `brew upgrade`（已在 macOS arm64 验证通过） |
-| Shell 安装脚本 | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | 未安装 Homebrew 的纯净 Linux 或 macOS 主机；安装到 `$CARGO_HOME/bin`（或 `~/.cargo/bin`） |
+| Homebrew（macOS / Linuxbrew） | `brew install smile-minecraft/tap/workbee` | 日常安装与 `brew upgrade workbee` |
+| Shell 安装脚本（macOS / Linux） | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | 未安装 Homebrew 的纯净 Linux 或 macOS 主机；安装到 `$CARGO_HOME/bin`（`~/.cargo/bin`），重跑即可升级 |
+| Windows 10/11（WSL2） | `irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 \| iex` | PowerShell 一键安装到 WSL2（`v0.3.1+` 随版本发布，或在 repo checkout 运行 `.\scripts\install-wsl.ps1`） |
+| Cargo binstall（`v0.3.1+`） | `cargo binstall workbee` | 通过 `cargo-binstall` 下载 GitHub Release 预编译 `.tar.gz` |
 | 从源码安装 | `cargo install --path crates/workbee-cli` | 从本地仓库编译安装（需要 Rust `>= 1.95`） |
 
-> 发布产物由 `.github/workflows/release.yml` 生成，该工作流由 `cargo-dist`（`0.34.0`）根据 `dist-workspace.toml` 自动生成，CI 会通过 `dist generate --mode=ci --check` 校验配置一致性。每次发布均附带 `workbee.rb`，`smile-minecraft/homebrew-tap`（`Formula/workbee.rb`）由发布工作流的 `publish-homebrew-formula` job 自动更新。
+> 发布产物由 `.github/workflows/release.yml` 生成，该工作流由 `cargo-dist`（`0.34.0`）根据 `dist-workspace.toml` 自动生成，CI 会通过 `dist generate --mode=ci --check` 校验配置一致性。为保持单一 `workbee` 可执行文件发布契约，`install-updater` 刻意保持关闭；升级请使用 `brew upgrade workbee` 或重新运行 `workbee-installer.sh`。
 
-### 步骤 1 — 用 `workbee init` 配置
+### 步骤 1 — 用 `workbee init`（或 Magpie）配置
 
 ```sh
-workbee init                      # 终端：自动侦测后再询问
+workbee init                      # 终端：自动侦测 Magpie、Ollama、LM Studio 后询问
 workbee init --preset local       # 本机 Ollama/LM Studio 模型，免费免密钥
 workbee init --preset per-role \
   --llm-scout-model 便宜模型 --llm-editor-model 中档模型 --llm-verifier-model 严格模型
-workbee doctor
+workbee doctor --json
 ```
 
-`workbee init` 会写入 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径），并准备数据目录（默认 `~/.workbee`，也可通过 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定；在 macOS 上，任何 `/Volumes/...` 路径都会先验证是否为真实挂载点，硬盘未挂载时直接失败，不会误写系统盘）。它会侦测本机 Ollama（`127.0.0.1:11434`）与 LM Studio（`127.0.0.1:1234`）的 OpenAI 兼容端点、列出模型，并报告哪些常见 API 密钥环境变量已设置——只看名称：密钥值永远不会被读取、打印或写入；`[llm]` 只记录密钥来源（`api_key_env`、`0600` 的 `api_key_file` 或 `api_key_command`）。预设组合：`local`、`cloud`（用你的 `--llm-*` 参数指定单一端点）、`per-role`（写入 `[llm.profiles.scout|editor|verifier]`——便宜的 scout、中档的 editor、严格的 verifier），以及 `custom`。写入前，init 会对选定端点跑冒烟测试：一只最小工蜂必须成功完成一次真实的 `execute_code`（QuickJS `tools.*`）调用。失败时 init 会说明原因——不支持 tool calling、Code Mode 被沙箱拒绝、或超时——并让你换模型或强制写入（`--skip-smoke-test` 可跳过实测；加上 `-y` 时预设组合会补齐默认值而不询问）。在终端且省略 `--llm-*` 参数时会交互询问端点；在非终端则以明确错误结束，不写入没有端点的配置。接着 `workbee doctor` 会验证沙箱后端、`git`、`rg`、可执行文件、`config.toml`、`data_dir`、LLM 端点与正在运行的 broker。
+`workbee init` 会写入 `~/.config/workbee/config.toml`（或 `WORKBEE_CONFIG` 指定的路径），并准备数据目录（默认 `~/.workbee`，也可通过 `WORKBEE_DATA_DIR` 或 `--data-dir` 指定；在 macOS 上，任何 `/Volumes/...` 路径都会先验证是否为真实挂载点，硬盘未挂载时直接失败，不会误写系统盘）。它会**优先侦测本地 Magpie 网关**（`127.0.0.1:3425/v1` 或 `WORKBEE_MAGPIE_URL`），再侦测 Ollama（`127.0.0.1:11434`）与 LM Studio（`127.0.0.1:1234`），将 Magpie 列表拆分为模型与 `group/*` 路由组，并报告哪些常见 API 密钥环境变量已设置——只看名称：密钥值永远不会被读取、打印或写入；`[llm]` 只记录密钥来源（`api_key_env`、`0600` 的 `api_key_file` 或 `api_key_command`）。预设组合：`local`、`cloud`（用 `--llm-*` 参数指定单一端点）、`per-role`（写入 `[llm.profiles.scout|editor|verifier]`——便宜的 scout、中档的 editor、严格的 verifier），以及 `custom`。非交互模式（`-y`）还支持 `--llm-protocol <openai_chat|openai_responses|anthropic_messages|google_gemini>`、`--llm-api-key-file <PATH>`、`--llm-scout-model`、`--llm-editor-model`、`--llm-verifier-model` 与 `--json`（依然没有明文密钥参数）。写入前，init 会对选定端点跑冒烟测试：一只最小工蜂必须成功完成一次真实的 `execute_code`（QuickJS `tools.*`）调用（`--skip-smoke-test` 可跳过实测）。在终端且省略 `--llm-*` 参数时会交互询问端点（检测到 Magpie 时优先推荐 `magpie plugin add npm:magpie-agent-workbee`）；在非终端未带 `-y` 则以明确错误结束。接着 `workbee doctor` 会验证平台（拦截 WSL1）、沙箱后端、`git`、`rg`、可执行文件、`config.toml`、`data_dir`、LLM 端点（含诊断离线 Magpie 网关；`--offline` 改报警告）与正在运行的 broker。
+
+### Magpie Agent 插件（`magpie-agent-workbee`）
+
+如果你使用 [Magpie](https://usemagpie.ai)，WorkBee 在 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md) 内置了零依赖的 Magpie Agent 插件：
+
+```sh
+magpie plugin add npm:magpie-agent-workbee          # npm 包发布后使用
+magpie plugin add ./integrations/magpie-agent-workbee # 从本地 repo checkout 安装
+magpie workbee group/default                        # 或在 Magpie Agent 页面选择模型／路由组
+magpie workbee disconnect                           # 无损还原原来的 [llm] 配置
+```
+
+- **密钥隔离（`0600`）**：把网关密钥以原子写入存至 `~/.config/workbee/magpie.key`（`0600`），并在 `[llm]` 设置 `api_key_file`——密钥绝不会写入 `config.toml`、`state.json` 或日志。
+- **无损 TOML 修补与还原**：仅修改 `[llm]`（以及可选的 `~/.config/magpie-workbee/profiles.json` 中 `scout`／`verifier` 模型），完整保留所有注释与其他区段，写入后执行 `workbee config validate` 校验（失败立即回滚），并仅在空闲时重启 broker。
+- **WSL2 支持**：在 Windows 无原生配置文件时自动通过 `wsl.exe` 桥接至 WSL2 内的 `$HOME/.config/workbee/config.toml`（可用 `MAGPIE_WORKBEE_WSL_DISTRO` 指定发行版）。
 
 ### 步骤 2 — 用 `workbee connect` 接入主代理
 
 ```sh
 workbee connect                        # 预览：只打印目标，不写任何文件
 workbee connect --write --install-skill
+workbee connect --wsl                  # 在 WSL2 内运行：打印 Windows 侧 MCP／ACP 桥接 JSON
 workbee connect --remove               # 撤销已加入的条目
 ```
 
-`workbee connect` 会侦测本机的 Claude Code、Codex CLI 与 Cursor，并打印每个主代理需要加入的 MCP 配置与目标文件（`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`）；其他主代理会打印手动设置说明。只有 `--write` 才会动文件：写入前先备份原文件，且只新增 `workbee` 条目，其他设置字节不变。`--install-skill` 还会把 `workbee-swarm` 派工指南安装到主代理的 skill 目录——何时派工蜂、何时自己做，以及如何用 `bee_status` 收敛。
+`workbee connect` 会侦测本机的 Claude Code、Codex CLI 与 Cursor，并打印每个主代理需要加入的 MCP 配置与目标文件（`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`）；其他主代理（Gemini CLI、OpenCode、Pi、VS Code）会打印手动设置说明。只有 `--write` 才会动文件：写入前先备份原文件，且只新增 `workbee` 条目，其他设置字节不变。`--install-skill` 还会把 `workbee-swarm` 派工指南安装到主代理的 skill 目录——何时派工蜂、何时自己做，以及如何用 `bee_status` 收敛。在 Windows WSL2 环境下，`workbee connect --wsl [<DISTRO>]` 会直接输出通过 `wsl.exe` 调用 WSL 内绝对路径可执行文件的 Windows 侧 MCP 与 ACP 桥接 JSON（不经过 `bash -lc`，只打印不写文件）。
 
 ### 步骤 3 — 跑第一次 swarm
 
@@ -78,10 +107,11 @@ workbee connect --remove               # 撤销已加入的条目
 | `workbee config show\|path\|validate` | 打印实际生效的配置、来源、环境变量覆盖与指纹；校验时拒绝未知字段。 |
 | `workbee worktrees list\|diff <session>\|drop <session>` | 查看并删除 `editor` bee 保留的 worktree（`diff` 包含未提交与新建的文件；bee 运行中时 `drop` 会拒绝）。 |
 | `workbee transcripts list\|show <session> [--full]` | 阅读已保存的 session 对话记录。 |
+| `workbee inspect <session> [--json]` | 逐步剖析单个 session 的 tokens、缓存命中、工具延迟与溢写记录。不会启动 broker。 |
 | `workbee usage [--days 7] [--json]` | 从 `telemetry.jsonl` 统计每天、每个模型的 tokens，配置 `[llm.pricing]` 时附带费用估算。 |
-| `workbee init [--preset local\|cloud\|per-role\|custom] [--skip-smoke-test] [-y]` | 配置（见上文步骤 1）：自动侦测本机端点、实测一次 `execute_code` 后写入 `config.toml`。 |
-| `workbee connect [--write] [--remove] [--install-skill]` | 接入（见上文步骤 2）：预览/写入/撤销 Claude Code、Codex CLI、Cursor 中的 `workbee` MCP 条目。 |
-| `workbee doctor [--json] [--offline]` | 诊断（见上文步骤 1）。 |
+| `workbee init [--preset local\|cloud\|per-role\|custom] [--llm-protocol P] [--llm-api-key-file PATH] [--llm-scout-model M --llm-editor-model M --llm-verifier-model M] [--skip-smoke-test] [--json] [-y]` | 配置（见上文步骤 1）：优先侦测 Magpie、Ollama 与 LM Studio，实测一次 `execute_code` 后写入 `config.toml`。 |
+| `workbee connect [--write] [--remove] [--install-skill] [--wsl [<DISTRO>]]` | 接入（见上文步骤 2）：预览／写入／撤销 Claude Code、Codex CLI、Cursor 中的 `workbee` MCP 条目，或打印 Windows WSL2 桥接 JSON。 |
+| `workbee doctor [--json] [--offline]` | 诊断（见上文步骤 1），含 Magpie 网关检查。 |
 | `workbee gc [--dry-run] [--json]` | 回收过期 worktree、残留溢写文件与过期对话记录。正在运行的 broker 仍持有的 session 不会被动到。 |
 | `workbee completions <bash\|zsh\|fish\|…>` | 打印 shell 补全脚本。 |
 | `workbee` / `workbee mcp` / `workbee --broker` | 通过 stdio 提供 ACP v1（默认）、Orchestrator MCP 服务器，以及 broker 守护进程（通常按需自动启动）。 |
@@ -188,15 +218,18 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 
 ### 在 Windows 上：使用 WSL2
 
-原生 Windows **尚未支持**：fail-closed 沙箱只有 macOS Seatbelt 与 Linux Landlock，没有原生 Windows 构建。在 Windows 上，请在 **WSL2 内**安装与运行 WorkBee（使用 Linux 预编译二进制，或在 WSL 文件系统签出后运行 `cargo install --path crates/workbee-cli`）。
+原生 Windows 可执行文件**尚未发布**：fail-closed 沙箱只有 macOS Seatbelt 与 Linux Landlock。在 Windows 上，请通过 PowerShell 一键脚本在 **WSL2 内**安装与运行 WorkBee（`install-wsl.ps1` 自 `v0.3.1` 起随 Release 附带，或在 repo checkout 运行 `.\scripts\install-wsl.ps1`）：
 
 ```powershell
-# 在 PowerShell 中以管理员身份运行一次：安装 WSL2 并设为默认版本
-wsl --install
-wsl --set-default-version 2
+# 在 PowerShell 运行（若尚未安装 WSL2，请先以管理员身份运行：wsl --install）
+irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 | iex
 ```
 
-`workbee doctor` 会先验证平台：WSL1 是阻断性失败（没有 namespaces，Landlock 无法运行）；请在 PowerShell 运行 `wsl --set-version <distro> 2` 升级。WSL2 通过检查。
+`install-wsl.ps1` 支持 `-Distro`、`-Version`、`-SkipDoctor` 与 `-NonInteractive`；它会拦截 WSL1 发行版（提示 `wsl --set-version <distro> 2`）、在不调用 `sudo` 的前提下检查 `curl` 与 `git`、在 WSL2 内安装 Linux 二进制，并验证 `workbee --version` 与 `workbee doctor --offline`。
+
+若要把 **Windows 侧主代理**（Claude Code、Cursor、Codex、T3 Code）接入 WSL2 内的 WorkBee，请在 WSL2 内运行 `workbee connect --wsl [<DISTRO>]`。它会打印直接指向 WSL 内绝对可执行文件路径的 `wsl.exe` MCP 与 ACP 桥接 JSON（绝不经过 `bash -lc`，以免 `.bashrc` 输出破坏 stdio JSON-RPC；只打印不写文件）。若在 Windows 运行 Magpie 并让 WSL2 内的 WorkBee 连接，请开启 Magpie 的「Share on local network」，或在 `%USERPROFILE%\.wslconfig` 设置 `networkingMode=mirrored`。
+
+`workbee doctor` 会先验证平台：WSL1 是阻断性失败（没有 namespaces，Landlock 无法运行）；WSL2 通过检查。
 
 WSL2 内的限制：
 
