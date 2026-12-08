@@ -430,7 +430,7 @@ pub fn extract_json_candidate(text: &str) -> &str {
 pub fn parse_structured_output(text: &str, schema: &Value) -> Result<Value, String> {
     let candidate = extract_json_candidate(text);
     match serde_json::from_str::<Value>(candidate) {
-        Ok(value) => return validated(value, schema),
+        Ok(value) => validated(value, schema),
         Err(parse_err) => {
             let mut validation_error: Option<String> = None;
             for (start, _) in candidate
