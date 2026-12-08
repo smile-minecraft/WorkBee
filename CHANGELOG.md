@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-08
+
+### Behavior changes / Upgrade notes
+
+- **MCP-spawned `editor` bees no longer publish PRs by default.** `bee_spawn.tasks[].allowPublishPr` defaults to `false` over MCP, so a swarm leaves one clean worktree/branch per bee for the orchestrator to integrate instead of one pull request per bee. Pass `allowPublishPr: true` per task when a bee should publish its own PR — still subject to the `[permissions] allow_publish_pr` hard ceiling in `config.toml` (default `true`), which every transport can only narrow. ACP sessions keep publishing by default. See the Changed entry below for the full per-transport defaults.
+- **`bee_status` with `batchId` now defaults to compact output.** A `batchId` query returns `detail: "compact"` summaries (one line per bee plus the deterministic fan-in fields) unless `detail: "full"` is passed explicitly; a `sessionIds`-only query keeps the previous full output, so no existing caller's response shrinks. Passing both `batchId` and `sessionIds` remains an error.
+- **Unix release artifacts are `.tar.gz` now.** All six Unix targets ship as `.tar.gz` archives instead of cargo-dist's `.tar.xz` default, because the ACP Registry only accepts `.zip`/`.tar.gz`/`.tgz`/`.tar.bz2` archives. Installer and Homebrew artifact names are unchanged.
+
 ### Added
 
 - **Sandbox action child cards for ACP clients.** While a model only sees the outer `execute_code` meta-tool, broker IPC clients can now follow what the script did: `editFile`, `applyPatch` (per file), `writeFile`, `deleteFile`, `moveFile`, `runPreset`, and `publishPr` each broadcast started/finished side-channel events, and read-only calls are counted onto the outer card. The events never enter the model request or transcript; `subscribe_events` gains an `includeSandboxActions` opt-in (default `false`), clients skip unknown event types instead of disconnecting, and ACP maps them to `edit`/`delete`/`move`/`execute`/`other` child cards with absolute `locations`, `Diff` content, and `_meta.workbee.parentToolCallId`. Diffs are capped at 64 KiB, frames near 1 MiB degrade to locations, sensitive paths carry no content, and action floods collapse into one summary card.
