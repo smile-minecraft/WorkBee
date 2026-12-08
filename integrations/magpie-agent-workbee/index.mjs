@@ -9,6 +9,7 @@ import {
   STATE_DIR_NAME,
   SELECTION_FILE_NAME,
   applySelection,
+  hasPendingState,
   restoreSelection,
   isSelectionDisconnected,
 } from "./bridge.mjs";
@@ -50,7 +51,12 @@ export function watchSelection(options = {}) {
     const sel = readSelection(fsImpl, selectionPath);
     try {
       if (isSelectionDisconnected(sel)) {
-        if (lastAppliedKey !== null) {
+        // 以 state.json 是否存在判斷是否需要還原，而非本次行程是否套用過：
+        // host 重啟後 lastAppliedKey 已歸零，但接管前的備份仍在 state.json，
+        // selection 已斷開時必須照樣還原並消費 state。
+        const effectiveHomeDir = applyOpts.homeDir ?? homeDir;
+        const effectiveFs = applyOpts.fs ?? fsImpl;
+        if (lastAppliedKey !== null || hasPendingState(effectiveHomeDir, effectiveFs)) {
           lastAppliedKey = null;
           await restoreSelection({ homeDir, fs: fsImpl, ...applyOpts });
           log("info", "selection disconnected; restored original WorkBee [llm] section");

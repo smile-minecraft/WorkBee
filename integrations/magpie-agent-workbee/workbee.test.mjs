@@ -16,9 +16,13 @@ import {
   detectWslConfigPath,
   buildWslNetworkWarning,
   checkWslMirrored,
+  validateWslPath,
+  validateWslDistro,
+  hasPendingState,
   isSelectionDisconnected,
 } from "./bridge.mjs";
-import { getSectionText, getSectionValue, setKeyInSection } from "./toml-patch.mjs";
+import { getSectionText, getSectionValue, setKeyInSection, assertSupportedManagedForms, replaceSectionText } from "./toml-patch.mjs";
+import { watchSelection } from "./index.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SECRET_KEY = "sk-magpie-SECRET-do-not-leak-123456";
@@ -82,12 +86,76 @@ function fakeExecFactory(opts = {}) {
     if (cmd === "wsl.exe" && args.includes("test")) {
       return { code: opts.wslExists === false ? 1 : 0, stdout: "", stderr: "" };
     }
+    if (joined.includes("wslinfo")) {
+      return opts.wslNetworkingMode === undefined
+        ? { code: 1, stdout: "", stderr: "no wslinfo" }
+        : { code: 0, stdout: opts.wslNetworkingMode + "\n", stderr: "" };
+    }
     if (cmd === "wsl.exe" && joined.includes("ip route")) {
       return { code: 0, stdout: opts.wslRoute ?? "default via 172.20.0.1 dev eth0", stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
   };
   return { exec, calls };
+}
+
+// 模擬 WSL 內檔案系統的 wsl.exe：以 Map 存放 Linux 路徑內容，
+// 解析 bridge 的 sh -c 原子寫入腳本（tmp + chmod + mv），內容只經 stdin。
+function fakeWslExecFactory(opts = {}) {
+  const files = new Map(Object.entries(opts.files ?? {}));
+  const modes = new Map();
+  const calls = [];
+  const exec = async (cmd, args, execOpts = {}) => {
+    calls.push({ cmd, args: [...args], input: execOpts.input });
+    const joined = args.join(" ");
+    if (cmd === "wsl.exe" && joined.includes("$HOME/.config/workbee/config.toml")) {
+      return { code: 0, stdout: opts.wslHomePath ?? "/home/tester/.config/workbee/config.toml", stderr: "" };
+    }
+    if (joined.includes("wslinfo")) {
+      return opts.wslNetworkingMode === undefined
+        ? { code: 1, stdout: "", stderr: "no wslinfo" }
+        : { code: 0, stdout: opts.wslNetworkingMode + "\n", stderr: "" };
+    }
+    if (cmd === "wsl.exe" && args.includes("-e")) {
+      const p = args[args.length - 1];
+      return { code: files.has(p) ? 0 : 1, stdout: "", stderr: "" };
+    }
+    const sep = args.indexOf("--");
+    if (cmd === "wsl.exe" && sep >= 0) {
+      const rest = args.slice(sep + 1);
+      if (rest[0] === "test" && rest[1] === "-f") return { code: files.has(rest[2]) ? 0 : 1, stdout: "", stderr: "" };
+      if (rest[0] === "cat") {
+        const p = rest[1];
+        return files.has(p)
+          ? { code: 0, stdout: files.get(p), stderr: "" }
+          : { code: 1, stdout: "", stderr: "cat: " + p + ": No such file or directory" };
+      }
+      if (rest[0] === "rm") {
+        const p = rest[rest.length - 1];
+        files.delete(p);
+        modes.delete(p);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (rest[0] === "sh" && rest[1] === "-c") {
+        const script = rest[2];
+        const target = /mv "\$tmp" '([^']+)'/.exec(script)?.[1];
+        const mode = /chmod (\d+)/.exec(script)?.[1];
+        if (!target) return { code: 1, stdout: "", stderr: "fake wsl: cannot parse mv target" };
+        files.set(target, String(execOpts.input ?? ""));
+        if (mode) modes.set(target, mode);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (rest[0] === "workbee") {
+        if (joined.includes("config validate")) {
+          return opts.validateFails ? { code: 1, stdout: "", stderr: "invalid" } : { code: 0, stdout: "valid", stderr: "" };
+        }
+        if (joined.includes("broker status")) return { code: 0, stdout: JSON.stringify({ running: false }), stderr: "" };
+        if (joined.includes("broker restart")) return { code: 0, stdout: "restarted", stderr: "" };
+      }
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  return { exec, calls, files, modes };
 }
 
 function baseSelection(extra = {}) {
@@ -231,6 +299,106 @@ describe("toml patch primitives", () => {
     assert.ok(next.includes("[presets]"));
     assert.equal(getSectionValue(next, "llm", "model"), '"new-model"');
     assert.ok(getSectionText(next, "llm").startsWith("[llm]"));
+  });
+
+  test("multiline basic string containing a fake [llm] header is not patched", () => {
+    const content = [
+      "[rules]",
+      'prompt = """',
+      "[llm]",
+      'model = "inside-string"',
+      'say \\"hi\\" then [llm] again',
+      '"""',
+      "[llm]",
+      'model = "real-old"',
+      "",
+    ].join("\n");
+    const next = setKeyInSection(content, "llm", "model", "new-model");
+    assert.ok(next.includes('model = "inside-string"'), "fake header inside string untouched");
+    assert.ok(next.includes('model = "new-model"'), "real [llm] patched");
+    assert.equal(getSectionValue(next, "rules", "prompt").includes("[llm]"), true);
+    assert.equal(getSectionValue(next, "llm", "model"), '"new-model"');
+  });
+
+  test("multiline literal string containing a fake header is not patched", () => {
+    const content = "[rules]\nprompt = '''\n[llm]\nmodel = \"inside\"\n'''\n[llm]\nmodel = \"real-old\"\n";
+    const next = setKeyInSection(content, "llm", "model", "new-model");
+    assert.ok(next.includes('model = "inside"'));
+    assert.ok(next.includes('model = "new-model"'));
+  });
+
+  test("multiline array value: get, remove whole span, and replace leave no orphans", () => {
+    const content = [
+      "[llm]",
+      'model = "old"',
+      "api_key_command = [",
+      '  "pass", # inline comment with ] bracket',
+      '  "show ] # not comment",',
+      "] # trailing comment",
+      'api_key_env = "KEEP_AFTER"',
+      "[other]",
+      "x = 1",
+      "",
+    ].join("\n");
+    const raw = getSectionValue(content, "llm", "api_key_command");
+    assert.ok(raw.startsWith("["));
+    assert.ok(raw.includes('"show ] # not comment"'));
+    const removed = setKeyInSection(content, "llm", "api_key_command", null);
+    assert.equal(removed.includes("pass"), false, "no orphan array lines");
+    assert.equal(removed.includes("api_key_command"), false);
+    assert.ok(removed.includes('api_key_env = "KEEP_AFTER"'), "following key preserved");
+    const replaced = setKeyInSection(content, "llm", "api_key_command", "single");
+    assert.ok(replaced.includes('api_key_command = "single" # trailing comment'));
+    assert.equal(replaced.includes('"pass"'), false);
+  });
+
+  test("multiline string value removal deletes the whole span", () => {
+    const content = '[llm]\napi_key_env = """\nPLACEHOLDER\n"""\nmodel = "old"\n';
+    const next = setKeyInSection(content, "llm", "api_key_env", null);
+    assert.equal(next.includes("PLACEHOLDER"), false);
+    assert.ok(next.includes('model = "old"'));
+  });
+
+  test("quoted section headers are recognized without creating duplicates", () => {
+    for (const header of ['["llm"]', '[ "llm" ]', "['llm']"]) {
+      const content = header + '\nmodel = "old"\n';
+      const next = setKeyInSection(content, "llm", "model", "new-model");
+      assert.equal((next.match(/model = "new-model"/g) ?? []).length, 1, header);
+      assert.ok(next.includes(header), "original quoted header preserved: " + header);
+      assert.equal(next.includes("\n[llm]\n"), false, "no duplicate [llm] created");
+    }
+    const prof = '[llm]\n[ "llm" . "profiles" . \'scout\' ]\nmodel = "old-scout"\n';
+    const nextProf = setKeyInSection(prof, "llm.profiles.scout", "model", "new-scout");
+    assert.ok(nextProf.includes('model = "new-scout"'));
+    assert.equal(nextProf.includes("[llm.profiles.scout]"), false);
+  });
+
+  test("[[...]] array-of-tables is a section boundary, not swallowed by [llm]", () => {
+    const content = '[llm]\nmodel = "old"\n[[mcp.servers]]\nname = "srv1"\n';
+    assert.equal(getSectionText(content, "llm"), '[llm]\nmodel = "old"');
+    const restored = replaceSectionText(content, "llm", '[llm]\nmodel = "backup"');
+    assert.ok(restored.includes('name = "srv1"'), "array section content preserved");
+    assert.ok(restored.includes('model = "backup"'));
+  });
+
+  test("unsupported managed forms are rejected; unrelated dotted keys allowed", () => {
+    const bad = [
+      'llm = { model = "x" }\n',
+      'llm.model = "x"\n',
+      '[llm]\nprofiles.scout.model = "x"\n',
+      '[llm]\nprofiles = { scout = { model = "x" } }\n',
+      '[llm]\nprofiles.scout = { model = "x" }\n',
+      '"llm" = { model = "x" }\n',
+    ];
+    for (const content of bad) {
+      assert.throws(() => assertSupportedManagedForms(content), /unsupported TOML form/, JSON.stringify(content));
+      assert.throws(() => setKeyInSection(content, "llm", "model", "new"), /unsupported TOML form/);
+    }
+    // 非受管範圍的點鍵（[llm] 內的 pricing）不應被拒絕
+    assert.doesNotThrow(() => assertSupportedManagedForms('[llm]\npricing.input = 1\n'));
+    const ok = setKeyInSection('[llm]\npricing.input = 1\nmodel = "old"\n', "llm", "model", "new");
+    assert.ok(ok.includes("pricing.input = 1"));
+    assert.ok(ok.includes('model = "new"'));
   });
 });
 
@@ -408,6 +576,137 @@ describe("apply / restore", () => {
     assert.equal(fs.existsSync(keyPathOf(home)), false);
   });
 
+  test("multiline prompt with fake [llm]: real section patched, user prompt edits survive restore", async (t) => {
+    const home = tmpHome(t);
+    const original = [
+      "[rules]",
+      'system_prompt_append = """',
+      "Here is an example:",
+      "[llm]",
+      'model = "example-only"',
+      '"""',
+      "[llm]",
+      'base_url = "https://old.example/v1"',
+      'model = "old-model"',
+      "",
+    ].join("\n");
+    writeConfig(home, original);
+    const { exec } = fakeExecFactory({});
+    await applySelection(baseSelection(), baseOptions(home, exec));
+    const applied = readConfig(home);
+    assert.ok(applied.includes('model = "example-only"'), "prompt string content untouched");
+    assert.ok(applied.includes('model = "gpt-test-1"'), "real [llm] patched");
+    assert.ok(applied.includes('base_url = "http://127.0.0.1:8319/model"'));
+    // 接管期間使用者編輯該字串，Restore 不得覆蓋
+    const userEdited = applied.replace("Here is an example:", "Here is my edited example:");
+    fs.writeFileSync(configPathOf(home), userEdited, "utf8");
+    await restoreSelection(baseOptions(home, exec));
+    const restored = readConfig(home);
+    assert.ok(restored.includes("Here is my edited example:"));
+    assert.ok(restored.includes('model = "old-model"'));
+  });
+
+  test("multiline api_key_command array: apply removes whole value, restore brings it back", async (t) => {
+    const home = tmpHome(t);
+    const original = [
+      "[llm]",
+      'base_url = "https://old.example/v1"',
+      'model = "old-model"',
+      "api_key_command = [",
+      '  "pass",',
+      '  "show",',
+      "]",
+      "",
+      "[limits]",
+      "max_context_tokens = 1",
+      "",
+    ].join("\n");
+    writeConfig(home, original);
+    const { exec } = fakeExecFactory({});
+    await applySelection(baseSelection(), baseOptions(home, exec));
+    const applied = readConfig(home);
+    assert.equal(applied.includes("api_key_command"), false);
+    assert.equal(applied.includes('"pass"'), false, "no orphan array lines after apply");
+    assert.equal(applied.includes('"show"'), false);
+    assert.ok(applied.includes('api_key_file = "~/.config/workbee/magpie.key"'));
+    const state = readState(home);
+    assert.ok(state.sections.llm.includes("api_key_command = ["), "backup keeps original multiline value");
+    await restoreSelection(baseOptions(home, exec));
+    assert.equal(readConfig(home), original, "restore is byte-identical incl. multiline array");
+  });
+
+  test("quoted [\"llm\"] header: apply patches in place without duplicate definition", async (t) => {
+    const home = tmpHome(t);
+    const original = '["llm"]\nbase_url = "https://old.example/v1"\nmodel = "old-model"\n';
+    writeConfig(home, original);
+    const { exec } = fakeExecFactory({});
+    await applySelection(baseSelection(), baseOptions(home, exec));
+    const applied = readConfig(home);
+    assert.equal(applied.includes("\n[llm]\n"), false, "no duplicate [llm] header");
+    assert.ok(applied.startsWith('["llm"]'));
+    assert.ok(applied.includes('model = "gpt-test-1"'));
+    await restoreSelection(baseOptions(home, exec));
+    assert.equal(readConfig(home), original);
+  });
+
+  test("inline table / dotted managed forms: rejected before any file is written", async (t) => {
+    const cases = [
+      'llm = { model = "x", base_url = "https://old.example/v1" }\n[limits]\nmax_context_tokens = 1\n',
+      'llm.model = "x"\n[limits]\nmax_context_tokens = 1\n',
+      '[llm]\nmodel = "old"\nprofiles.scout.model = "x"\n',
+      '[llm]\nmodel = "old"\nprofiles = { scout = { model = "x" } }\n',
+    ];
+    for (const content of cases) {
+      const home = tmpHome(t);
+      writeConfig(home, content);
+      const { exec } = fakeExecFactory({});
+      await assert.rejects(() => applySelection(baseSelection(), baseOptions(home, exec)), /unsupported TOML form/);
+      assert.equal(readConfig(home), content, "config untouched");
+      assert.equal(fs.existsSync(keyPathOf(home)), false, "no key file written");
+      assert.equal(fs.existsSync(statePathOf(home)), false, "no state written");
+    }
+  });
+
+  test("[[mcp.servers]] after [llm]: user edits there survive restore", async (t) => {
+    const home = tmpHome(t);
+    const original = '[llm]\nmodel = "old-model"\nbase_url = "https://old.example/v1"\n\n[[mcp.servers]]\nname = "srv1"\n';
+    writeConfig(home, original);
+    const { exec } = fakeExecFactory({});
+    await applySelection(baseSelection(), baseOptions(home, exec));
+    assert.ok(readConfig(home).includes('model = "gpt-test-1"'));
+    const userEdited = readConfig(home).replace('name = "srv1"', 'name = "srv1-USEREDIT"');
+    fs.writeFileSync(configPathOf(home), userEdited, "utf8");
+    await restoreSelection(baseOptions(home, exec));
+    const restored = readConfig(home);
+    assert.ok(restored.includes('name = "srv1-USEREDIT"'), "[[mcp.servers]] edit kept");
+    assert.ok(restored.includes('model = "old-model"'), "[llm] reverted");
+  });
+
+  test("host restart: fresh watcher with disconnected selection restores from state.json", async (t) => {
+    const home = tmpHome(t);
+    writeConfig(home, RICH_CONFIG);
+    const { exec } = fakeExecFactory({});
+    await applySelection(baseSelection(), baseOptions(home, exec));
+    assert.equal(hasPendingState(home), true);
+    assert.ok(readConfig(home).includes('model = "gpt-test-1"'));
+    // 模擬 host 重啟：新 watcher 實例（lastAppliedKey 為 null），selection 檔不存在（已斷開）
+    const watcher = watchSelection({
+      homeDir: home,
+      fs,
+      applyOptions: { env: {}, platform: "linux", exec, log: () => {} },
+      log: () => {},
+    });
+    try {
+      await watcher.reconcile();
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      watcher.close();
+    }
+    assert.ok(readConfig(home).includes('model = "old-model"'), "restored after host restart");
+    assert.equal(fs.existsSync(statePathOf(home)), false, "state consumed");
+    assert.equal(fs.existsSync(keyPathOf(home)), false);
+  });
+
   test("disconnected selection detection", () => {
     assert.equal(isSelectionDisconnected(null), true);
     assert.equal(isSelectionDisconnected({}), true);
@@ -436,10 +735,91 @@ describe("WSL bridging", () => {
     assert.equal(buildWslNetworkWarning("http://192.168.1.5:8319/v1"), null);
   });
 
-  test("checkWslMirrored reports unknown without explicit marker", async () => {
-    const { exec } = fakeExecFactory({ wslRoute: "default via 172.20.0.1 dev eth0 proto dhcp" });
-    assert.equal(await checkWslMirrored({ exec, env: {} }), "unknown");
-    const { exec: exec2 } = fakeExecFactory({ wslRoute: "default via 10.0.0.1 dev eth0 mirrored" });
-    assert.equal(await checkWslMirrored({ exec: exec2, env: {} }), "mirrored");
+  test("checkWslMirrored prefers .wslconfig, then wslinfo, else unknown", async (t) => {
+    const home = tmpHome(t);
+    fs.writeFileSync(path.join(home, ".wslconfig"), "[wsl2]\nnetworkingMode=mirrored\n", "utf8");
+    const { exec: execNat } = fakeExecFactory({ wslNetworkingMode: "nat" });
+    assert.equal(await checkWslMirrored({ exec: execNat, env: {}, homeDir: home }), "mirrored", ".wslconfig wins");
+    fs.writeFileSync(path.join(home, ".wslconfig"), "[wsl2]\nnetworkingMode=NAT\n", "utf8");
+    assert.equal(await checkWslMirrored({ exec: execNat, env: {}, homeDir: home }), "nat");
+    const emptyHome = tmpHome(t);
+    const { exec: execMirrored } = fakeExecFactory({ wslNetworkingMode: "mirrored" });
+    assert.equal(await checkWslMirrored({ exec: execMirrored, env: {}, homeDir: emptyHome }), "mirrored", "wslinfo fallback");
+    const { exec: execNone } = fakeExecFactory({});
+    assert.equal(await checkWslMirrored({ exec: execNone, env: {}, homeDir: emptyHome }), "unknown", "conservative unknown");
+  });
+
+  test("WSL path/distro validation rejects shell-unsafe values", () => {
+    assert.throws(() => validateWslPath("relative/path.toml"));
+    assert.throws(() => validateWslPath("/home/tester/bad'path.toml"));
+    assert.throws(() => validateWslPath("/home/tester/bad\npath.toml"));
+    assert.equal(validateWslPath("/home/tester/.config/workbee/config.toml"), "/home/tester/.config/workbee/config.toml");
+    assert.throws(() => validateWslDistro("Ubuntu; rm -rf /"));
+    assert.equal(validateWslDistro("Ubuntu-24.04"), "Ubuntu-24.04");
+    assert.equal(validateWslDistro(null), null);
+  });
+
+  test("WSL bridge: apply/restore read, write, validate and broker via wsl.exe", async (t) => {
+    const home = tmpHome(t);
+    const wslConfigPath = "/home/tester/.config/workbee/config.toml";
+    const wslKeyPath = "/home/tester/.config/workbee/magpie.key";
+    const { exec, calls, files, modes } = fakeWslExecFactory({
+      files: { [wslConfigPath]: RICH_CONFIG },
+      wslNetworkingMode: "mirrored",
+    });
+    const wslOptions = { homeDir: home, env: {}, platform: "win32", exec, workbeeBin: "workbee", log: () => {} };
+    const res = await applySelection(baseSelection(), wslOptions);
+    assert.equal(res.wsl.wslPath, wslConfigPath);
+    const wslWritten = files.get(wslConfigPath);
+    assert.ok(wslWritten.includes('model = "gpt-test-1"'), "patched inside WSL");
+    assert.ok(wslWritten.includes('api_key_file = "~/.config/workbee/magpie.key"'));
+    assert.equal(wslWritten.includes(SECRET_KEY), false, "secret not in WSL config");
+    assert.equal(files.get(wslKeyPath), SECRET_KEY + "\n", "key written inside WSL");
+    assert.equal(modes.get(wslKeyPath), "0600", "magpie.key chmod 0600 in WSL");
+    assert.equal(modes.get(wslConfigPath), "0600");
+    // 原生 Windows 側不得寫檔；state 只留本機且不含金鑰
+    assert.equal(fs.existsSync(configPathOf(home)), false);
+    assert.equal(fs.readFileSync(statePathOf(home), "utf8").includes(SECRET_KEY), false);
+    // 橋接指令形狀：cat 讀取、sh -c 原子寫入、workbee 經 wsl.exe；金鑰只走 stdin
+    assert.ok(calls.some((c) => c.cmd === "wsl.exe" && c.args.includes("cat") && c.args.includes(wslConfigPath)));
+    const writeCalls = calls.filter((c) => c.args.includes("sh") && c.args.join(" ").includes("cat >"));
+    assert.ok(writeCalls.length >= 2, "config and key both written via sh -c");
+    assert.ok(writeCalls.some((c) => c.args.join(" ").includes('mv "$tmp"')));
+    assert.ok(calls.some((c) => c.cmd === "wsl.exe" && c.args.includes("--") && c.args.includes("workbee") && c.args.join(" ").includes("config validate")));
+    assert.ok(calls.some((c) => c.cmd === "wsl.exe" && c.args.join(" ").includes("broker status")));
+    for (const c of calls) {
+      assert.equal(c.args.join(" ").includes(SECRET_KEY), false, "secret must never appear in argv");
+    }
+    // 接管期間編輯 WSL 內其他區段，Restore 經橋接還原且保留該編輯
+    files.set(wslConfigPath, wslWritten.replace('default = "editor"', 'default = "scout" # user edit'));
+    const restored = await restoreSelection(wslOptions);
+    assert.equal(restored.restored, true);
+    const wslRestored = files.get(wslConfigPath);
+    assert.ok(wslRestored.includes('model = "old-model"'), "[llm] reverted inside WSL");
+    assert.ok(wslRestored.includes('default = "scout" # user edit'), "user edit kept inside WSL");
+    assert.equal(files.has(wslKeyPath), false, "magpie.key removed inside WSL");
+    assert.equal(fs.existsSync(statePathOf(home)), false, "native state consumed");
+  });
+
+  test("WSL bridge: explicit POSIX configPath works; unsafe path rejected before writes", async (t) => {
+    const home = tmpHome(t);
+    const wslConfigPath = "/home/tester/custom/workbee.toml";
+    const { exec, files } = fakeWslExecFactory({ files: { [wslConfigPath]: RICH_CONFIG } });
+    const res = await applySelection(baseSelection(), {
+      homeDir: home, env: {}, platform: "win32", exec, configPath: wslConfigPath, log: () => {},
+    });
+    assert.equal(res.configPath, wslConfigPath);
+    assert.ok(files.get(wslConfigPath).includes('model = "gpt-test-1"'));
+    assert.equal(files.has("/home/tester/custom/magpie.key"), true);
+
+    const home2 = tmpHome(t);
+    const badPath = "/home/tester/bad'path/config.toml";
+    const fake2 = fakeWslExecFactory({ files: {} });
+    await assert.rejects(
+      () => applySelection(baseSelection(), { homeDir: home2, env: {}, platform: "win32", exec: fake2.exec, configPath: badPath, log: () => {} }),
+      /invalid WSL config path/,
+    );
+    assert.equal(fs.existsSync(statePathOf(home2)), false, "nothing written on unsafe WSL path");
+    assert.equal(fake2.files.size, 0);
   });
 });

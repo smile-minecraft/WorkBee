@@ -7,6 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   MANAGED_SECTIONS,
+  assertSupportedManagedForms,
   getSectionText,
   getSectionValue,
   replaceSectionText,
@@ -131,7 +132,13 @@ function writeFileWithModeSync(fsImpl, targetPath, content, mode) {
 }
 
 function defaultExec(cmd, args, opts = {}) {
-  return execFileAsync(cmd, args, { timeout: opts.timeoutMs ?? 15000, windowsHide: true })
+  const execOpts = {
+    timeout: opts.timeoutMs ?? 15000,
+    windowsHide: true,
+    maxBuffer: 10 * 1024 * 1024,
+  };
+  if (opts.input !== undefined) execOpts.input = opts.input;
+  return execFileAsync(cmd, args, execOpts)
     .then((r) => ({ code: 0, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }))
     .catch((err) => ({
       code: typeof err.code === "number" ? err.code : 1,
@@ -140,12 +147,52 @@ function defaultExec(cmd, args, opts = {}) {
     }));
 }
 
-function runWorkbee(exec, binPath, args) {
-  return exec(binPath, args, {});
-}
-
 function parseJsonLoose(text) {
   try { return JSON.parse(text); } catch { return null; }
+}
+
+// ---------------------------------------------------------------------------
+// WSL2 橋接（win32 → wsl.exe）
+// ---------------------------------------------------------------------------
+
+export function validateWslDistro(distro) {
+  if (distro === null || distro === undefined || distro === "") return null;
+  const d = String(distro);
+  if (!/^[A-Za-z0-9._-]+$/.test(d)) {
+    throw new Error("Magpie WorkBee bridge: invalid WSL distro name: " + JSON.stringify(distro));
+  }
+  return d;
+}
+
+// WSL 內路徑嚴格驗證：絕對 POSIX 路徑、無控制字元／換行／單引號（腳本內以單引號包覆）。
+export function validateWslPath(p, label = "path") {
+  if (
+    typeof p !== "string" ||
+    !p.startsWith("/") ||
+    p.startsWith("//") ||
+    /[\u0000-\u001f\u007f'\r\n]/.test(p)
+  ) {
+    throw new Error("Magpie WorkBee bridge: invalid WSL " + label + ": " + JSON.stringify(p));
+  }
+  return p;
+}
+
+function wslPrefix(distro) {
+  const d = validateWslDistro(distro);
+  return d ? ["-d", d] : [];
+}
+
+function wslDirname(p) {
+  const idx = p.lastIndexOf("/");
+  return idx <= 0 ? "/" : p.slice(0, idx);
+}
+
+function wslJoin(dir, name) {
+  return dir === "/" ? "/" + name : dir.replace(/\/+$/, "") + "/" + name;
+}
+
+function isPosixAbsolutePath(p) {
+  return typeof p === "string" && p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 }
 
 export async function detectWslConfigPath(options = {}) {
@@ -153,13 +200,15 @@ export async function detectWslConfigPath(options = {}) {
   if (platform !== "win32") return null;
   const exec = options.exec ?? defaultExec;
   const env = options.env ?? process.env;
-  const distro = options.distro ?? env.MAGPIE_WORKBEE_WSL_DISTRO ?? null;
+  const distro = validateWslDistro(options.distro ?? env.MAGPIE_WORKBEE_WSL_DISTRO ?? null);
   const wslArgs = distro ? ["-d", distro] : [];
   try {
     const probe = await exec("wsl.exe", [...wslArgs, "-e", "sh", "-c", 'printf %s "$HOME/.config/workbee/config.toml"'], {});
     if (!probe || probe.code !== 0) return null;
     const wslPath = String(probe.stdout ?? "").trim();
     if (!wslPath.startsWith("/")) return null;
+    validateWslPath(wslPath, "config path");
+    if (options.requireExists === false) return { distro, wslPath };
     const exists = await exec("wsl.exe", [...wslArgs, "-e", "test", "-f", wslPath], {});
     if (!exists || exists.code !== 0) return null;
     return { distro, wslPath };
@@ -176,24 +225,170 @@ export function buildWslNetworkWarning(baseUrl) {
   return "Warning: the gateway binds to " + hostname + " on Windows; inside WSL2 without mirrored networking mode that address is not reachable. Enable Magpie 'Share on local network' or switch WSL to mirrored networking mode (.wslconfig: networkingMode=mirrored).";
 }
 
+// mirrored 判斷的可靠來源（依序）：
+// 1) Windows 端 %USERPROFILE%\.wslconfig 的 networkingMode；
+// 2) WSL 內 wslinfo --networking-mode；
+// 都無法判斷時回傳 "unknown"，呼叫端維持保守警告。
 export async function checkWslMirrored(options = {}) {
   const exec = options.exec ?? defaultExec;
   const env = options.env ?? process.env;
-  const distro = options.distro ?? env.MAGPIE_WORKBEE_WSL_DISTRO ?? null;
-  const wslArgs = distro ? ["-d", distro] : [];
+  const fsImpl = options.fs ?? fs;
+  const homeDir = options.homeDir ?? env.USERPROFILE ?? os.homedir();
   try {
-    const r = await exec("wsl.exe", [...wslArgs, "-e", "sh", "-c", "ip route show default 2>/dev/null | head -1"], {});
-    const out = String(r?.stdout ?? "");
-    if (/\bmirrored\b/i.test(out)) return "mirrored";
-    return "unknown";
-  } catch {
-    return "unknown";
+    const wslconfigPath = path.join(homeDir, ".wslconfig");
+    if (fsImpl.existsSync(wslconfigPath)) {
+      const text = fsImpl.readFileSync(wslconfigPath, "utf8");
+      const m = /networkingMode\s*=\s*([A-Za-z]+)/i.exec(text);
+      if (m) {
+        const v = m[1].toLowerCase();
+        if (v === "mirrored") return "mirrored";
+        if (/^[a-z]+$/.test(v)) return v;
+      }
+    }
+  } catch {}
+  let distro = null;
+  try { distro = validateWslDistro(options.distro ?? env.MAGPIE_WORKBEE_WSL_DISTRO ?? null); } catch { return "unknown"; }
+  try {
+    const r = await exec("wsl.exe", [...wslPrefix(distro), "--", "wslinfo", "--networking-mode"], {});
+    if (r && r.code === 0) {
+      const out = String(r.stdout ?? "").trim().toLowerCase();
+      if (/\bmirrored\b/.test(out)) return "mirrored";
+      if (/\bnat\b/.test(out)) return "nat";
+      if (out) return out.split(/\s+/)[0];
+    }
+  } catch {}
+  return "unknown";
+}
+
+async function wslReadFileOrNull(exec, distro, wslPath) {
+  validateWslPath(wslPath, "config path");
+  const prefix = wslPrefix(distro);
+  const exists = await exec("wsl.exe", [...prefix, "--", "test", "-f", wslPath], {});
+  if (!exists || exists.code !== 0) return null;
+  const r = await exec("wsl.exe", [...prefix, "--", "cat", wslPath], {});
+  if (!r || r.code !== 0) {
+    throw new Error(
+      "Magpie WorkBee bridge: failed to read WSL config via wsl.exe: " +
+      String(r?.stderr ?? r?.stdout ?? "").trim().slice(0, 500),
+    );
   }
+  return String(r.stdout ?? "");
+}
+
+// 原子寫入：同目錄 tmp + chmod + mv，內容經 stdin 傳遞（不進 argv／行程列表）。
+async function wslWriteFileAtomic(exec, distro, wslPath, content, mode = 0o600) {
+  validateWslPath(wslPath, "path");
+  const dir = wslDirname(wslPath);
+  const suffix = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const tmpPath = validateWslPath(wslJoin(dir, ".magpie-workbee-tmp-" + process.pid + "-" + suffix), "temporary path");
+  const modeStr = "0" + (mode & 0o777).toString(8).padStart(3, "0");
+  const script =
+    "umask 077; tmp='" + tmpPath + "'; trap 'rm -f \"$tmp\"' EXIT; " +
+    "mkdir -p '" + dir + "'; cat > \"$tmp\" && chmod " + modeStr + " \"$tmp\" && mv \"$tmp\" '" + wslPath + "'";
+  const r = await exec("wsl.exe", [...wslPrefix(distro), "--", "sh", "-c", script], { input: content });
+  if (!r || r.code !== 0) {
+    throw new Error(
+      "Magpie WorkBee bridge: failed to write WSL file via wsl.exe: " +
+      String(r?.stderr ?? r?.stdout ?? "").trim().slice(0, 500),
+    );
+  }
+}
+
+async function wslUnlinkFile(exec, distro, wslPath) {
+  try {
+    validateWslPath(wslPath, "path");
+    await exec("wsl.exe", [...wslPrefix(distro), "--", "rm", "-f", "--", wslPath], {});
+  } catch {}
+}
+
+// 設定檔存取抽象：原生模式走 fs，WSL 模式走 wsl.exe。金鑰與設定同規則。
+function makeNativeStorage(fsImpl, configPath) {
+  const keyFilePath = path.join(path.dirname(configPath), KEY_FILE_NAME);
+  return {
+    wsl: null,
+    configPath,
+    keyFilePath,
+    async read() {
+      return fsImpl.existsSync(configPath) ? fsImpl.readFileSync(configPath, "utf8") : null;
+    },
+    async writeConfig(content) {
+      writeFileWithModeSync(fsImpl, configPath, content, 0o600);
+    },
+    async writeKey(content) {
+      atomicWriteFileSync(fsImpl, keyFilePath, content, 0o600);
+    },
+    async removeConfig() {
+      try { fsImpl.unlinkSync(configPath); } catch {}
+    },
+    async removeKey() {
+      try { fsImpl.unlinkSync(keyFilePath); } catch {}
+    },
+  };
+}
+
+function makeWslStorage(exec, wsl) {
+  const configPath = wsl.wslPath;
+  const keyFilePath = wslJoin(wslDirname(configPath), KEY_FILE_NAME);
+  return {
+    wsl,
+    configPath,
+    keyFilePath,
+    async read() {
+      return wslReadFileOrNull(exec, wsl.distro, configPath);
+    },
+    async writeConfig(content) {
+      await wslWriteFileAtomic(exec, wsl.distro, configPath, content, 0o600);
+    },
+    async writeKey(content) {
+      await wslWriteFileAtomic(exec, wsl.distro, keyFilePath, content, 0o600);
+    },
+    async removeConfig() {
+      await wslUnlinkFile(exec, wsl.distro, configPath);
+    },
+    async removeKey() {
+      await wslUnlinkFile(exec, wsl.distro, keyFilePath);
+    },
+  };
+}
+
+// 解析目標：win32 且未指定 configPath 時，原生檔不存在才探測 WSL；
+// 明確指定的 POSIX 絕對路徑（win32）視為 WSL 內路徑；其餘為原生路徑。
+async function resolveConfigStorage(options, { requireWslExists }) {
+  const fsImpl = options.fs;
+  const env = options.env;
+  const homeDir = options.homeDir;
+  const platform = options.platform;
+  const exec = options.exec;
+  if (platform === "win32" && options.configPath && isPosixAbsolutePath(options.configPath) && !fsImpl.existsSync(options.configPath)) {
+    const distro = validateWslDistro(options.wslDistro ?? env.MAGPIE_WORKBEE_WSL_DISTRO ?? null);
+    validateWslPath(options.configPath, "config path");
+    return makeWslStorage(exec, { distro, wslPath: options.configPath });
+  }
+  const nativePath = options.configPath ?? resolveWorkbeeConfigPath({ env, homeDir });
+  if (platform === "win32" && !options.configPath && !fsImpl.existsSync(nativePath)) {
+    const wsl = await detectWslConfigPath({ platform, exec, env, distro: options.wslDistro, requireExists: requireWslExists });
+    if (wsl) return makeWslStorage(exec, wsl);
+  }
+  return makeNativeStorage(fsImpl, nativePath);
+}
+
+// workbee 指令執行抽象：WSL 模式經 wsl.exe -- <bin> ...，原生模式直接執行。
+function makeWorkbeeRunner(exec, workbeeBin, wsl) {
+  if (!wsl) return (args) => exec(workbeeBin, args, {});
+  if (!/^[A-Za-z0-9._\/-]+$/.test(workbeeBin)) {
+    throw new Error("Magpie WorkBee bridge: invalid workbee binary for WSL execution: " + JSON.stringify(workbeeBin));
+  }
+  const distro = wsl.distro;
+  return (args) => exec("wsl.exe", [...wslPrefix(distro), "--", workbeeBin, ...args], {});
 }
 
 function stateDirPath(homeDir) { return path.join(homeDir, STATE_DIR_NAME); }
 function stateFilePath(homeDir) { return path.join(stateDirPath(homeDir), STATE_FILE_NAME); }
 function profilesFilePath(homeDir) { return path.join(stateDirPath(homeDir), PROFILES_FILE_NAME); }
+
+export function hasPendingState(homeDir, fsImpl = fs) {
+  try { return fsImpl.existsSync(stateFilePath(homeDir)); } catch { return false; }
+}
 
 function readJsonFile(fsImpl, filePath) {
   try {
@@ -283,9 +478,9 @@ function applyManaged(content, resolved, profiles, keyFileRef, log) {
   return out;
 }
 
-async function maybeRestartIdleBroker(exec, workbeeBin, log) {
+async function maybeRestartIdleBroker(runWorkbee, log) {
   try {
-    const statusRes = await runWorkbee(exec, workbeeBin, ["broker", "status", "--json"]);
+    const statusRes = await runWorkbee(["broker", "status", "--json"]);
     if (!statusRes || statusRes.code !== 0) {
       log("warn", "workbee broker status failed; broker restart skipped");
       return { restarted: false, reason: "status-unavailable" };
@@ -296,7 +491,7 @@ async function maybeRestartIdleBroker(exec, workbeeBin, log) {
       log("info", "workbee broker is not running; no restart needed");
       return { restarted: false, reason: "not-running" };
     }
-    const psRes = await runWorkbee(exec, workbeeBin, ["ps", "--json"]);
+    const psRes = await runWorkbee(["ps", "--json"]);
     let activeCount = 0;
     if (psRes && psRes.code === 0) {
       const list = parseJsonLoose(psRes.stdout);
@@ -311,7 +506,7 @@ async function maybeRestartIdleBroker(exec, workbeeBin, log) {
       log("warn", "workbee bees are still running (" + activeCount + "); broker restart skipped - run workbee broker restart after they finish");
       return { restarted: false, reason: "bees-running", activeCount };
     }
-    const restartRes = await runWorkbee(exec, workbeeBin, ["broker", "restart"]);
+    const restartRes = await runWorkbee(["broker", "restart"]);
     if (restartRes && restartRes.code === 0) {
       log("info", "workbee broker restarted (idle)");
       return { restarted: true };
@@ -334,45 +529,38 @@ export async function applySelection(selection, options = {}) {
   const workbeeBin = options.workbeeBin ?? "workbee";
 
   const resolved = resolveSelection(selection);
+  const storageOptions = { fs: fsImpl, env, homeDir, platform, exec, configPath: options.configPath, wslDistro: options.wslDistro };
+  const storage = await resolveConfigStorage(storageOptions, { requireWslExists: true });
+  const wsl = storage.wsl;
+  // runner 先建立：WSL 模式下 workbeeBin 不合法時在任何寫入前拒絕。
+  const runWorkbee = makeWorkbeeRunner(exec, workbeeBin, wsl);
+  const configPath = storage.configPath;
+  const keyFilePath = storage.keyFilePath;
 
-  let configPath = options.configPath ?? resolveWorkbeeConfigPath({ env, homeDir });
-  let wsl = null;
-  if (!options.configPath && platform === "win32") {
-    const nativeExists = fsImpl.existsSync(configPath);
-    if (!nativeExists) {
-      wsl = await detectWslConfigPath({ platform, exec, env, distro: options.wslDistro });
-      if (wsl) {
-        const mirrored = await checkWslMirrored({ exec, env, distro: wsl.distro });
-        const warning = buildWslNetworkWarning(resolved.baseURL);
-        if (warning && mirrored !== "mirrored") log("warn", warning);
-        configPath = wsl.wslPath;
-      }
-    }
+  if (wsl) {
+    const mirrored = await checkWslMirrored({ exec, env, distro: wsl.distro, homeDir, fs: fsImpl, platform });
+    const warning = buildWslNetworkWarning(resolved.baseURL);
+    if (warning && mirrored !== "mirrored") log("warn", warning);
   }
 
-  const readConfig = () => {
-    if (wsl) throw new Error("Magpie WorkBee bridge: WSL file access requires the WSL bridge");
-    return fsImpl.existsSync(configPath) ? fsImpl.readFileSync(configPath, "utf8") : null;
-  };
-  const writeConfigAtomic = (content) => { writeFileWithModeSync(fsImpl, configPath, content, 0o600); };
-
-  const originalContent = readConfig();
+  const originalContent = await storage.read();
   const existedBefore = originalContent !== null;
 
-  const loaded = loadOrCreateState(fsImpl, homeDir, originalContent ?? "", existedBefore);
-  const state = loaded.state;
-
-  const keyFilePath = path.join(path.dirname(configPath), KEY_FILE_NAME);
-  atomicWriteFileSync(fsImpl, keyFilePath, resolved.key + "\n", 0o600);
+  // 寫入前偵測不支援形式並拒絕：不寫 config、不寫 state、不寫金鑰檔。
+  assertSupportedManagedForms(originalContent ?? "");
 
   const profiles = readProfiles(fsImpl, homeDir, options);
   const patched = applyManaged(originalContent ?? "", resolved, profiles, KEY_FILE_REF, log);
 
-  writeConfigAtomic(patched);
+  const loaded = loadOrCreateState(fsImpl, homeDir, originalContent ?? "", existedBefore);
+  const state = loaded.state;
+
+  await storage.writeKey(resolved.key + "\n");
+  await storage.writeConfig(patched);
 
   let validated = false;
   try {
-    const v = await runWorkbee(exec, workbeeBin, ["config", "validate"]);
+    const v = await runWorkbee(["config", "validate"]);
     if (v && v.code === 0) {
       validated = true;
     } else {
@@ -387,15 +575,15 @@ export async function applySelection(selection, options = {}) {
       rolled = replaceSectionText(rolled, name, state.sections?.[name] ?? null);
     }
     if (!existedBefore) {
-      try { fsImpl.unlinkSync(configPath); } catch {}
+      await storage.removeConfig();
     } else {
-      writeConfigAtomic(rolled);
+      await storage.writeConfig(rolled);
     }
-    try { fsImpl.unlinkSync(keyFilePath); } catch {}
+    await storage.removeKey();
     throw new Error("Magpie WorkBee bridge: workbee config validate failed; rolled back. See log above for the reason.");
   }
 
-  const broker = await maybeRestartIdleBroker(exec, workbeeBin, log);
+  const broker = await maybeRestartIdleBroker(runWorkbee, log);
   return { applied: true, configPath, keyFilePath, state: { existedBefore }, broker, wsl };
 }
 
@@ -408,21 +596,22 @@ export async function restoreSelection(options = {}) {
   const log = options.log ?? ((level, msg) => { try { (level === "warn" ? console.warn : console.log)("[magpie-workbee] " + msg); } catch {} });
   const workbeeBin = options.workbeeBin ?? "workbee";
 
-  let configPath = options.configPath ?? resolveWorkbeeConfigPath({ env, homeDir });
-  if (!options.configPath && platform === "win32" && !fsImpl.existsSync(configPath)) {
-    const wsl = await detectWslConfigPath({ platform, exec, env, distro: options.wslDistro });
-    if (wsl) configPath = wsl.wslPath;
-  }
+  // Restore 與 Apply 共用同一套 WSL 守衛與路徑解析（requireExists=false：
+  // 設定檔在接管期間被刪時仍須能還原備份區段）。
+  const storageOptions = { fs: fsImpl, env, homeDir, platform, exec, configPath: options.configPath, wslDistro: options.wslDistro };
+  const storage = await resolveConfigStorage(storageOptions, { requireWslExists: false });
+  const runWorkbee = makeWorkbeeRunner(exec, workbeeBin, storage.wsl);
+  const configPath = storage.configPath;
+  const keyFilePath = storage.keyFilePath;
 
   const state = readJsonFile(fsImpl, stateFilePath(homeDir));
-  const keyFilePath = path.join(path.dirname(configPath), KEY_FILE_NAME);
 
   if (!state || !state.sections) {
-    try { fsImpl.unlinkSync(keyFilePath); } catch {}
+    await storage.removeKey();
     return { restored: false, reason: "no-state" };
   }
 
-  const current = fsImpl.existsSync(configPath) ? fsImpl.readFileSync(configPath, "utf8") : null;
+  const current = await storage.read();
   let out = current ?? "";
   for (const name of MANAGED_SECTIONS) {
     out = replaceSectionText(out, name, state.sections[name] ?? null);
@@ -430,13 +619,13 @@ export async function restoreSelection(options = {}) {
   if (out.length > 0 && !out.endsWith("\n")) out += "\n";
   const stripped = out.replace(/\s/g, "");
   if (!state.existedBefore && stripped.length === 0) {
-    try { fsImpl.unlinkSync(configPath); } catch {}
+    await storage.removeConfig();
   } else if (current !== null || out.length > 0) {
-    writeFileWithModeSync(fsImpl, configPath, out, 0o600);
+    await storage.writeConfig(out);
   }
-  try { fsImpl.unlinkSync(keyFilePath); } catch {}
+  await storage.removeKey();
 
-  const broker = await maybeRestartIdleBroker(exec, workbeeBin, log);
+  const broker = await maybeRestartIdleBroker(runWorkbee, log);
   try { fsImpl.unlinkSync(stateFilePath(homeDir)); } catch {}
   return { restored: true, configPath, broker };
 }
