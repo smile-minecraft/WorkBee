@@ -63,6 +63,10 @@ pub enum CoreError {
     #[error("invalid tags: {0}")]
     InvalidTags(String),
 
+    /// `bee_spawn.tasks[].outputSchema` is not a usable, bounded JSON Schema.
+    #[error("invalid output schema: {0}")]
+    InvalidOutputSchema(String),
+
     /// Underlying filesystem I/O error.
     #[error("I/O error at {path}: {source}")]
     Io {
