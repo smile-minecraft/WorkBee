@@ -237,6 +237,10 @@ impl SessionRunner for ScriptedRunner {
                     summary: Some("cancelled while running".to_string()),
                     telemetry_summary: None,
                     pr_url: None,
+
+                    stop_detail: None,
+                    structured_output: None,
+                    structured_output_error: None,
                 });
             }
             return Ok(SessionOutcome::completed(1, "done: slow".to_string()));
@@ -250,6 +254,10 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("cancelled by the ACP client".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+
+                stop_detail: None,
+                structured_output: None,
+                structured_output_error: None,
             });
         }
         if task.prompt == MAX_STEPS {
@@ -261,6 +269,10 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("report: 4 of 6 steps used, 2 acceptance items remain".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+
+                stop_detail: None,
+                structured_output: None,
+                structured_output_error: None,
             });
         }
         if task.prompt == EDIT_FILES {
@@ -342,6 +354,10 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("cancelled while running".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+
+                stop_detail: None,
+                structured_output: None,
+                structured_output_error: None,
             });
         }
         meter.set_steps(3);
@@ -542,6 +558,9 @@ impl Harness {
                 wait: true,
                 wait_mode: WaitMode::All,
                 wait_timeout_secs: Some(STEP.as_secs()),
+
+                batch_id: None,
+                detail: None,
             })
             .await
             .expect("get_status")

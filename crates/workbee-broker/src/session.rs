@@ -63,6 +63,8 @@ pub struct SessionTask {
     pub additional_directories: Vec<std::path::PathBuf>,
     /// Batch this session belongs to; every bee spawned under one `bee_spawn` call shares it.
     pub batch_id: Option<String>,
+    /// Optional JSON Schema the final summary turn must satisfy.
+    pub output_schema: Option<serde_json::Value>,
     /// Broker-wide spending ledger shared by every session.
     pub cost: Arc<crate::cost::CostLedger>,
     /// Cooperative cancellation signal.
@@ -79,6 +81,8 @@ pub struct SessionMeter {
     cache_misses: AtomicU64,
     /// Estimated LLM cost of this session, in micro-USD, so status views can read it atomically.
     cost_micro_usd: AtomicU64,
+    /// Presets the session actually executed, in order, with their exit codes.
+    preset_runs: std::sync::Mutex<Vec<crate::protocol::PresetRun>>,
 }
 
 impl SessionMeter {
@@ -94,6 +98,7 @@ impl SessionMeter {
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cost_micro_usd: AtomicU64::new(0),
+            preset_runs: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -155,6 +160,24 @@ impl SessionMeter {
             self.cache_misses.load(Ordering::Relaxed),
         )
     }
+
+    /// Records one executed preset and its exit code.
+    pub fn record_preset_run(&self, preset: impl Into<String>, exit_code: i32) {
+        if let Ok(mut runs) = self.preset_runs.lock() {
+            runs.push(crate::protocol::PresetRun {
+                preset: preset.into(),
+                exit_code,
+            });
+        }
+    }
+
+    /// Presets executed so far, in execution order.
+    pub fn preset_runs(&self) -> Vec<crate::protocol::PresetRun> {
+        self.preset_runs
+            .lock()
+            .map(|runs| runs.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Default for SessionMeter {
@@ -215,7 +238,11 @@ pub(crate) struct SessionRecord {
     pub(crate) ended_at: Option<DateTime<Utc>>,
     pub(crate) state: SessionState,
     pub(crate) stop_reason: Option<StopReason>,
+    pub(crate) stop_detail: Option<crate::protocol::StopDetail>,
     pub(crate) summary: Option<String>,
+    pub(crate) changed_files: Vec<crate::protocol::ChangedFile>,
+    pub(crate) structured_output: Option<serde_json::Value>,
+    pub(crate) structured_output_error: Option<String>,
     pub(crate) queue_wait: Duration,
     pub(crate) cancel_requested: bool,
     pub(crate) meter: Arc<SessionMeter>,
@@ -223,6 +250,7 @@ pub(crate) struct SessionRecord {
     pub(crate) cancel: CancellationToken,
     pub(crate) task: Option<JoinHandle<()>>,
     pub(crate) repo_root: std::path::PathBuf,
+    pub(crate) working_dir: std::path::PathBuf,
     pub(crate) caller: Option<crate::protocol::CallerInfo>,
     pub(crate) prompt_preview: Option<String>,
     pub(crate) model: Option<String>,
@@ -258,14 +286,19 @@ impl SessionRecord {
             ended_at: None,
             state: SessionState::Queued,
             stop_reason: None,
+            stop_detail: None,
             summary: None,
+            changed_files: Vec::new(),
+            structured_output: None,
+            structured_output_error: None,
             queue_wait: Duration::ZERO,
             cancel_requested: false,
             meter: Arc::new(SessionMeter::new()),
             tokens: TokenMetrics::default(),
             cancel,
             task: None,
-            repo_root,
+            repo_root: repo_root.clone(),
+            working_dir: repo_root,
             caller: None,
             prompt_preview: None,
             model: None,
@@ -301,6 +334,7 @@ impl SessionRecord {
             session_id: self.session_id.clone(),
             state: self.state,
             stop_reason: self.stop_reason,
+            stop_detail: self.stop_detail.clone(),
             profile: self.profile,
             steps: self.meter.steps(),
             max_steps: self.limits.max_steps,
@@ -316,6 +350,10 @@ impl SessionRecord {
             base_commit: self.base_commit.clone(),
             completed_commit: self.completed_commit.clone(),
             pr_url: self.pr_url.clone(),
+            changed_files: self.changed_files.clone(),
+            preset_runs: self.meter.preset_runs(),
+            structured_output: self.structured_output.clone(),
+            structured_output_error: self.structured_output_error.clone(),
             dependency_notes: self.dependency_notes.clone(),
             tags: self.tags.clone(),
             summary: self.summary.clone(),
@@ -345,6 +383,9 @@ impl SessionRecord {
         self.state = SessionState::Finished;
         self.ended_at = Some(Utc::now());
         self.stop_reason = Some(outcome.stop_reason);
+        self.stop_detail = outcome.stop_detail;
+        self.structured_output = outcome.structured_output;
+        self.structured_output_error = outcome.structured_output_error;
         self.meter.set_steps(outcome.steps);
         if let Some(summary) = outcome.summary {
             self.summary = Some(summary);
@@ -354,12 +395,18 @@ impl SessionRecord {
             self.meter.add_ram_throttle(telemetry.ram_throttle_ms);
             self.tokens = telemetry.tokens;
         }
-        // Worktrees are removed right after finalization, so the settled `HEAD` has to be captured
-        // here while the worktree still exists.
+        // Worktrees are removed right after finalization, so the settled `HEAD` and the diff
+        // against the base commit have to be captured here while the worktree still exists.
+        let inspected_dir = self.worktree_path.as_deref().unwrap_or(&self.working_dir);
         self.completed_commit = self
             .worktree_path
             .as_deref()
             .and_then(|path| crate::worktree::completed_commit(path, self.base_commit.as_deref()));
+        self.changed_files = self
+            .base_commit
+            .as_deref()
+            .map(|base| crate::worktree::diff_numstat(inspected_dir, base))
+            .unwrap_or_default();
         if outcome.pr_url.is_some() {
             self.pr_url = outcome.pr_url;
         }
@@ -478,6 +525,7 @@ mod tests {
             system_prompt_append: None,
             additional_directories: Vec::new(),
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 

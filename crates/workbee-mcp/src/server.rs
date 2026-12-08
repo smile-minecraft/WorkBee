@@ -347,6 +347,9 @@ mod tests {
                 summary: Some("ok".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+                structured_output: None,
+                structured_output_error: None,
+                stop_detail: None,
             })
         }
     }
@@ -371,6 +374,7 @@ mod tests {
             tags: workbee_core::Tags::new(),
             batch_id: None,
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 

@@ -35,8 +35,9 @@ pub use config::{
 pub use error::CoreError;
 pub use fan_in::{
     MAX_OUTPUT_SCHEMA_BYTES, MAX_OUTPUT_SCHEMA_DEPTH, MAX_STRUCTURED_FALLBACK_CHARS,
-    MIN_GIT_MERGE_TREE_VERSION, extract_json_candidate, git_supports_merge_tree, parse_git_version,
-    parse_structured_output, validate_json, validate_output_schema,
+    MAX_STRUCTURED_OUTPUT_BYTES, MIN_GIT_MERGE_TREE_VERSION, extract_json_candidate,
+    git_supports_merge_tree, parse_git_version, parse_structured_output, validate_json,
+    validate_output_schema,
 };
 pub use guard::{
     DEFAULT_LOOP_BREAKER_THRESHOLD, DEFAULT_NOOP_THRESHOLD, LoopBreaker, LoopBreakerDecision,

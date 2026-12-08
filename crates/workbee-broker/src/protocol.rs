@@ -632,6 +632,14 @@ pub struct SpawnTask {
     /// widen past `config.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_publish_pr: Option<bool>,
+    /// Optional JSON Schema the session's final summary turn must satisfy.
+    ///
+    /// Bounded by `workbee_core::MAX_OUTPUT_SCHEMA_BYTES` / `MAX_OUTPUT_SCHEMA_DEPTH`; the
+    /// validated JSON is reported as `structuredOutput` in the status, and an answer that still
+    /// does not match after one retry is reported as `structuredOutputError` without failing
+    /// the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// Protocol face a session was requested through.
@@ -741,8 +749,15 @@ pub struct EffectiveLimits {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetStatusParams {
-    /// Sessions to report.
+    /// Sessions to report. May be empty when `batch_id` selects the batch instead.
+    #[serde(default)]
     pub session_ids: Vec<String>,
+    /// Batch whose retained sessions are reported. Mutually exclusive with `session_ids`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    /// How much prose each session carries. `None` uses [`Self::resolved_detail`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailLevel>,
     /// Block until the wait condition is met or the timeout elapses.
     #[serde(default)]
     pub wait: bool,
@@ -752,6 +767,32 @@ pub struct GetStatusParams {
     /// Optional wait timeout; capped by `limits.default_timeout_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_timeout_secs: Option<u64>,
+}
+
+impl GetStatusParams {
+    /// Detail level this request resolves to.
+    ///
+    /// Batch fan-in (`batch_id` set) defaults to [`DetailLevel::Compact`]: the orchestrator is
+    /// collecting ten bees at once and wants one line each. A legacy `sessionIds`-only call
+    /// keeps [`DetailLevel::Full`], so no existing caller's output shrinks.
+    pub fn resolved_detail(&self) -> DetailLevel {
+        self.detail.unwrap_or(if self.batch_id.is_some() {
+            DetailLevel::Compact
+        } else {
+            DetailLevel::Full
+        })
+    }
+}
+
+/// Amount of prose `bee_status` returns per session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailLevel {
+    /// One-line summary plus deterministic fields; long text is trimmed.
+    Compact,
+    /// Everything: the full summary, telemetry, prompt preview, and dependency notes.
+    #[default]
+    Full,
 }
 
 /// Wait condition used by [`method::GET_STATUS`].
@@ -773,6 +814,64 @@ pub struct GetStatusResult {
     pub sessions: Vec<SessionStatus>,
     /// Live broker queue state so the caller can judge host load.
     pub queue: QueueStatus,
+    /// Detail level this response was rendered with.
+    #[serde(default)]
+    pub detail: DetailLevel,
+    /// Pairwise branch dry-runs for the reported editor sessions.
+    ///
+    /// `None` when git is too old for `merge-tree --write-tree` (or the dry run itself could
+    /// not run); `merge_conflicts_note` then carries the reason. `Some([])` means every pair
+    /// merges cleanly (or there were fewer than two comparable editor branches).
+    #[serde(default)]
+    pub merge_conflicts: Option<Vec<MergeConflict>>,
+    /// Why `merge_conflicts` is `None`, or a partial-failure note when it is `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_conflicts_note: Option<String>,
+}
+
+/// One pair of sessions whose branches conflict when merged in a dry run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeConflict {
+    /// The two session ids of the pair, in report order.
+    pub sessions: [String; 2],
+    /// Files both branches changed in conflicting ways.
+    pub files: Vec<String>,
+}
+
+/// One file changed by a session, as `git diff --numstat` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    /// Repository-relative path.
+    pub path: String,
+    /// Added lines (`0` for binary files).
+    pub added: u64,
+    /// Removed lines (`0` for binary files).
+    pub removed: u64,
+}
+
+/// One `tools.runPreset` execution recorded for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetRun {
+    /// Preset name exactly as the model requested it.
+    pub preset: String,
+    /// Process exit code.
+    pub exit_code: i32,
+}
+
+/// Machine-readable detail attached to a non-happy stop reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDetail {
+    /// Short cause tag (`loop_breaker`, `policy_denied`, ...).
+    pub cause: String,
+    /// Human-readable reason.
+    pub reason: String,
+    /// Last failure output that triggered the stop, bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<String>,
 }
 
 /// Point-in-time session snapshot.
@@ -786,6 +885,9 @@ pub struct SessionStatus {
     /// Why the session stopped, once finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    /// Cause and failure summary behind `stop_reason`, when one was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<StopDetail>,
     /// Effective policy profile.
     pub profile: PolicyProfile,
     /// Steps consumed so far.
@@ -825,6 +927,18 @@ pub struct SessionStatus {
     /// Pull request URL published by this session, when `tools.publishPr` succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// Files the session changed, computed by the broker from git (`git diff --numstat`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<ChangedFile>,
+    /// Presets the session actually executed, with their exit codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_runs: Vec<PresetRun>,
+    /// Validated JSON answer when `outputSchema` was requested and satisfied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
+    /// Why no valid `structuredOutput` exists, after the one allowed retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output_error: Option<String>,
     /// Hand-off notes about dependency pre-warming: trees that could not be pre-warmed and
     /// lockfiles changed since the worktree was created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -858,6 +972,41 @@ pub struct SessionStatus {
     pub telemetry_summary: Option<SessionTelemetrySummary>,
     /// Whether cancellation was requested.
     pub cancel_requested: bool,
+}
+
+impl SessionStatus {
+    /// Bounded fan-in view of this snapshot.
+    ///
+    /// Keeps every deterministic field (state, stop reason and detail, diff stats, preset runs,
+    /// structured output) and reduces the prose to one line: the summary is collapsed and cut,
+    /// and the prompt preview, caller, tags, telemetry, dependency notes, model and repo root
+    /// are dropped. Used by `bee_status` with `detail: "compact"`.
+    pub fn into_compact(mut self) -> Self {
+        self.summary = self.summary.as_deref().and_then(one_line_summary);
+        self.prompt_preview = None;
+        self.caller = None;
+        self.tags.clear();
+        self.telemetry_summary = None;
+        self.dependency_notes.clear();
+        self.repo_root = None;
+        self.model = None;
+        self
+    }
+}
+
+/// Longest summary kept per session by [`SessionStatus::into_compact`].
+pub const COMPACT_SUMMARY_CHARS: usize = 160;
+
+fn one_line_summary(text: &str) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut summary: String = collapsed.chars().take(COMPACT_SUMMARY_CHARS).collect();
+    if collapsed.chars().count() > COMPACT_SUMMARY_CHARS {
+        summary.push('…');
+    }
+    Some(summary)
 }
 
 /// Lifecycle phase of a session.
@@ -919,6 +1068,15 @@ pub struct SessionOutcome {
     /// Pull request URL published by this session, when `tools.publishPr` succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// Validated JSON answer produced for the requested `outputSchema`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
+    /// Why no valid `structured_output` exists, after the one allowed retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output_error: Option<String>,
+    /// Cause and failure summary behind a non-happy `stop_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<StopDetail>,
 }
 
 impl SessionOutcome {
@@ -930,6 +1088,9 @@ impl SessionOutcome {
             summary: Some(summary.into()),
             telemetry_summary: None,
             pr_url: None,
+            structured_output: None,
+            structured_output_error: None,
+            stop_detail: None,
         }
     }
 }
@@ -1300,6 +1461,7 @@ mod tests {
             system_prompt_append: None,
             additional_directories: Vec::new(),
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 
@@ -1354,12 +1516,16 @@ mod tests {
         assert!(err.to_string().contains(error_code::SESSION_NOT_FOUND));
     }
 
-    #[test]
-    fn event_frame_is_distinguishable_from_response() {
-        let status = SessionStatus {
+    fn sample_status() -> SessionStatus {
+        SessionStatus {
             session_id: "sess_01J".to_string(),
             state: SessionState::Running,
-            stop_reason: None,
+            stop_reason: Some(StopReason::MaxSteps),
+            stop_detail: Some(StopDetail {
+                cause: "max_steps".to_string(),
+                reason: "step ceiling reached".to_string(),
+                failure_summary: None,
+            }),
             profile: PolicyProfile::Scout,
             steps: 1,
             max_steps: 10,
@@ -1368,25 +1534,41 @@ mod tests {
             ended_at: None,
             elapsed_ms: 5,
             queue_wait_ms: 0,
-            work_id: None,
+            work_id: Some("W-1".to_string()),
             project_id: None,
             worktree_path: None,
             branch_name: None,
             base_commit: None,
             completed_commit: None,
             pr_url: None,
-            dependency_notes: Vec::new(),
-            tags: Tags::new(),
-            summary: None,
-            telemetry_summary: None,
+            changed_files: vec![ChangedFile {
+                path: "src/lib.rs".to_string(),
+                added: 2,
+                removed: 1,
+            }],
+            preset_runs: vec![PresetRun {
+                preset: "cargo check".to_string(),
+                exit_code: 0,
+            }],
+            structured_output: None,
+            structured_output_error: None,
+            dependency_notes: vec!["dependencies need reinstalling".to_string()],
+            tags: Tags::from([("pr".to_string(), "42".to_string())]),
+            summary: Some(format!("first line\n{}", "x".repeat(400))),
+            telemetry_summary: Some(SessionTelemetrySummary::default()),
             cancel_requested: false,
             caller: None,
             repo_root: None,
-            prompt_preview: None,
-            model: None,
-            batch_id: None,
-            cost_usd: None,
-        };
+            prompt_preview: Some("do the thing".to_string()),
+            model: Some("mock-model".to_string()),
+            batch_id: Some("batch_01J".to_string()),
+            cost_usd: Some(0.01),
+        }
+    }
+
+    #[test]
+    fn event_frame_is_distinguishable_from_response() {
+        let status = sample_status();
         let frame = EventFrame::new(Event::SessionUpdate(Box::new(status)));
         let line = serde_json::to_string(&frame).expect("serialize event");
         match decode_server_frame(&line).expect("decode frame") {
@@ -1400,6 +1582,45 @@ mod tests {
             ServerFrame::Response(_) => {}
             ServerFrame::Event(other) => panic!("expected response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn batch_status_defaults_to_compact_and_legacy_ids_stay_full() {
+        let mut params = GetStatusParams::default();
+        assert_eq!(params.resolved_detail(), DetailLevel::Full);
+        params.batch_id = Some("batch_01J".to_string());
+        assert_eq!(params.resolved_detail(), DetailLevel::Compact);
+        params.detail = Some(DetailLevel::Full);
+        assert_eq!(params.resolved_detail(), DetailLevel::Full);
+
+        // Omitting the new fields keeps the legacy wire shape decodable.
+        let legacy: GetStatusParams =
+            serde_json::from_value(json!({ "sessionIds": ["sess_1"] })).expect("legacy params");
+        assert_eq!(legacy.session_ids, vec!["sess_1".to_string()]);
+        assert_eq!(legacy.batch_id, None);
+        assert_eq!(legacy.detail, None);
+    }
+
+    #[test]
+    fn compact_status_keeps_deterministic_fields_and_one_summary_line() {
+        let compact = sample_status().into_compact();
+        let summary = compact.summary.as_deref().expect("summary kept");
+        assert!(!summary.contains('\n'), "{summary}");
+        assert!(
+            summary.chars().count() <= COMPACT_SUMMARY_CHARS + 1,
+            "{summary}"
+        );
+        assert_eq!(compact.prompt_preview, None);
+        assert_eq!(compact.caller, None);
+        assert!(compact.tags.is_empty());
+        assert_eq!(compact.telemetry_summary, None);
+        assert!(compact.dependency_notes.is_empty());
+        assert_eq!(compact.model, None);
+        assert_eq!(compact.stop_reason, Some(StopReason::MaxSteps));
+        assert!(compact.stop_detail.is_some());
+        assert_eq!(compact.changed_files.len(), 1);
+        assert_eq!(compact.preset_runs.len(), 1);
+        assert_eq!(compact.batch_id.as_deref(), Some("batch_01J"));
     }
 
     fn tool_call_started() -> ToolCallStarted {

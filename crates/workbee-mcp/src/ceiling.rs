@@ -185,6 +185,13 @@ pub fn validate_and_clamp_spawn_task(
         clamped.push("allowPublishPr".to_string());
     }
 
+    // The schema is checked here so an oversized or malformed one is rejected before any
+    // session exists; the broker re-checks because a raw IPC client bypasses this layer.
+    if let Some(schema) = &input.output_schema {
+        workbee_core::validate_output_schema(schema)
+            .map_err(|err| McpServerError::InvalidInput(err.to_string()))?;
+    }
+
     let spawn_task = SpawnTask {
         project_id,
         work_id,
@@ -207,6 +214,7 @@ pub fn validate_and_clamp_spawn_task(
         system_prompt_append: None,
         additional_directories: Vec::new(),
         allow_publish_pr: Some(allow_publish_pr),
+        output_schema: input.output_schema,
     };
 
     Ok(ValidatedSpawnTask {
@@ -264,7 +272,30 @@ pub fn validate_and_clamp_status(
     input: BeeStatusInput,
     config: &WorkbeeConfig,
 ) -> Result<GetStatusParams, McpServerError> {
-    validate_session_ids(&input.session_ids)?;
+    let batch_id = input
+        .batch_id
+        .map(|batch| batch.trim().to_string())
+        .filter(|batch| !batch.is_empty());
+    match (input.session_ids.is_empty(), batch_id.is_some()) {
+        (false, true) => {
+            return Err(McpServerError::InvalidInput(
+                "pass either sessionIds or batchId, not both".to_string(),
+            ));
+        }
+        (true, false) => {
+            return Err(McpServerError::InvalidInput(
+                "bee_status needs at least one sessionId or a batchId".to_string(),
+            ));
+        }
+        _ => {}
+    }
+    if !input.session_ids.is_empty() {
+        validate_session_ids(&input.session_ids)?;
+    }
+    if let Some(batch) = &batch_id {
+        workbee_core::validate_batch_id(batch)
+            .map_err(|err| McpServerError::InvalidInput(err.to_string()))?;
+    }
 
     // A blocking wait is always bounded: without an explicit timeout the broker would wait
     // forever on a session whose runner never settles, pinning the MCP request.
@@ -282,6 +313,8 @@ pub fn validate_and_clamp_status(
 
     Ok(GetStatusParams {
         session_ids: input.session_ids,
+        batch_id,
+        detail: input.detail.map(Into::into),
         wait: input.wait,
         wait_mode: input.wait_mode.into(),
         wait_timeout_secs,

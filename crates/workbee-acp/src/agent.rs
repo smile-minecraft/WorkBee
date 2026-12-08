@@ -604,6 +604,8 @@ async fn stream_turn(
     let snapshot = control
         .get_status(GetStatusParams {
             session_ids: vec![broker_session.to_string()],
+            batch_id: None,
+            detail: None,
             wait: false,
             wait_mode: WaitMode::All,
             wait_timeout_secs: None,

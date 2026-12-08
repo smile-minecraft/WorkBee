@@ -494,6 +494,7 @@ impl Harness {
             branch_name: None,
             base_commit: None,
             batch_id: None,
+            output_schema: None,
             cost: Arc::new(workbee_broker::cost::CostLedger::default()),
             cancel,
         }

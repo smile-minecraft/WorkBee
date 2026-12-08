@@ -117,6 +117,10 @@ impl ScriptedRunner {
                 tokens,
             }),
             pr_url: None,
+
+            stop_detail: None,
+            structured_output: None,
+            structured_output_error: None,
         })
     }
 }
@@ -140,6 +144,10 @@ impl SessionRunner for ScriptedRunner {
                 summary: Some("cancelled by orchestrator".to_string()),
                 telemetry_summary: None,
                 pr_url: None,
+
+                stop_detail: None,
+                structured_output: None,
+                structured_output_error: None,
             });
         }
         if task.prompt == "telemetry" {

@@ -32,6 +32,12 @@ pub const MAX_OUTPUT_SCHEMA_DEPTH: usize = 32;
 /// Maximum characters of model text kept when a structured answer is unusable.
 pub const MAX_STRUCTURED_FALLBACK_CHARS: usize = 2_000;
 
+/// Maximum serialized size of a validated `structuredOutput` kept in a status.
+///
+/// The schema bounds shape, not size: a permissive schema (`{"type": "object"}`) would otherwise
+/// let one bee carry an arbitrarily large answer into every `bee_status` response.
+pub const MAX_STRUCTURED_OUTPUT_BYTES: usize = 64 * 1024;
+
 /// Oldest git release supporting `git merge-tree --write-tree`.
 pub const MIN_GIT_MERGE_TREE_VERSION: (u32, u32) = (2, 38);
 
@@ -404,10 +410,10 @@ pub fn extract_json_candidate(text: &str) -> &str {
     let Some(inner) = trimmed.strip_prefix("```") else {
         return trimmed;
     };
-    if let Some((_tag, rest)) = inner.split_once('\n') {
-        if let Some(inner) = rest.trim_end().strip_suffix("```") {
-            return inner.trim();
-        }
+    if let Some((_tag, rest)) = inner.split_once('\n')
+        && let Some(inner) = rest.trim_end().strip_suffix("```")
+    {
+        return inner.trim();
     }
     trimmed
 }
@@ -422,6 +428,15 @@ pub fn parse_structured_output(text: &str, schema: &Value) -> Result<Value, Stri
         .map_err(|err| format!("the final answer is not valid JSON ({err})"))?;
     validate_json(schema, &value)
         .map_err(|err| format!("the final answer does not match outputSchema: {err}"))?;
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|err| format!("the final answer could not be measured ({err})"))?
+        .len();
+    if bytes > MAX_STRUCTURED_OUTPUT_BYTES {
+        return Err(format!(
+            "the final answer is {bytes} bytes, over the {MAX_STRUCTURED_OUTPUT_BYTES}-byte \
+             structuredOutput ceiling"
+        ));
+    }
     Ok(value)
 }
 

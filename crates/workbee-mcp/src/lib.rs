@@ -59,6 +59,7 @@ mod tests {
             tags: workbee_core::Tags::new(),
             batch_id: None,
             allow_publish_pr: None,
+            output_schema: None,
         }
     }
 
@@ -473,6 +474,8 @@ mod tests {
         let ceiling = config.limits.default_timeout_secs;
         let status = |wait, wait_timeout_secs| BeeStatusInput {
             session_ids: vec!["sess_x".to_string()],
+            batch_id: None,
+            detail: None,
             wait,
             wait_mode: WaitModeArg::Any,
             wait_timeout_secs,

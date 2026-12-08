@@ -907,6 +907,113 @@ pub fn completed_commit(worktree_path: &Path, base_commit: Option<&str>) -> Opti
     Some(head)
 }
 
+/// Files changed between `base_commit` and the working tree, as `git diff --numstat` reports them.
+///
+/// Computed by the broker at finalization (never self-reported by the model). Binary files
+/// report `-` in numstat and are recorded as `0`/`0`. Untracked files are not part of the diff,
+/// exactly like the underlying git command. A missing directory or a git failure yields an
+/// empty list instead of failing the session.
+pub fn diff_numstat(worktree_path: &Path, base_commit: &str) -> Vec<crate::protocol::ChangedFile> {
+    if !worktree_path.is_dir() {
+        return Vec::new();
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .args(["diff", "--numstat", base_commit])
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_numstat_line)
+        .collect()
+}
+
+fn parse_numstat_line(line: &str) -> Option<crate::protocol::ChangedFile> {
+    let mut fields = line.splitn(3, '\t');
+    let added = fields.next()?;
+    let removed = fields.next()?;
+    let path = fields.next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(crate::protocol::ChangedFile {
+        path: path.to_string(),
+        added: added.parse().unwrap_or(0),
+        removed: removed.parse().unwrap_or(0),
+    })
+}
+
+/// `git --version` of the host, parsed, or `None` when git does not answer.
+pub fn git_version() -> Option<(u32, u32, u32)> {
+    let output = Command::new("git").arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    workbee_core::parse_git_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Files that conflict when `branch_a` and `branch_b` are merged, without touching any
+/// worktree or ref.
+///
+/// Runs `git merge-tree --write-tree <a> <b>` (git 2.38+, [`git_version`] tells callers whether
+/// the host supports it): the command writes tree objects to the object database but checks
+/// nothing out, updates no index and moves no ref. Exit code 1 means conflicts; their paths come
+/// from the stage entries git prints after the tree id.
+pub fn merge_tree_conflicts(
+    repo_root: &Path,
+    branch_a: &str,
+    branch_b: &str,
+) -> Result<Vec<String>, BrokerError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-tree", "--write-tree", branch_a, branch_b])
+        .output()
+        .map_err(|source| BrokerError::io(repo_root, source))?;
+    match output.status.code() {
+        Some(0) => Ok(Vec::new()),
+        Some(1) => Ok(parse_merge_tree_conflict_files(&String::from_utf8_lossy(
+            &output.stdout,
+        ))),
+        _ => Err(BrokerError::Worktree(format!(
+            "git merge-tree failed in {}: {}",
+            repo_root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+fn parse_merge_tree_conflict_files(stdout: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        // Stage entries look like `<mode> <object> <stage> <path>`; the first line is a bare tree id.
+        let mut fields = line.splitn(4, ' ');
+        let Some(mode) = fields.next() else { continue };
+        if mode.len() != 6 || !mode.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Some(_object) = fields.next() else {
+            continue;
+        };
+        let Some(stage) = fields.next() else { continue };
+        if !matches!(stage, "1" | "2" | "3") {
+            continue;
+        }
+        let Some(path) = fields.next() else { continue };
+        let path = path.trim();
+        if !path.is_empty() && !files.iter().any(|known| known == path) {
+            files.push(path.to_string());
+        }
+    }
+    files
+}
+
 /// Returns the canonical repository root for `path` when it lives inside a git work tree.
 pub fn git_toplevel(path: &Path) -> Result<Option<PathBuf>, BrokerError> {
     let output = Command::new("git")
