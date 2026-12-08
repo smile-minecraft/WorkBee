@@ -992,26 +992,40 @@ pub fn merge_tree_conflicts(
 fn parse_merge_tree_conflict_files(stdout: &str) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for line in stdout.lines() {
-        // Stage entries look like `<mode> <object> <stage> <path>`; the first line is a bare tree id.
-        let mut fields = line.splitn(4, ' ');
-        let Some(mode) = fields.next() else { continue };
+        // Stage entries look like `<mode> <object> <stage>\t<path>`; the first line is a bare tree
+        // id. The path is everything after the stage token, so it may contain spaces itself.
+        let Some((mode, stage, path)) = split_stage_entry(line) else {
+            continue;
+        };
         if mode.len() != 6 || !mode.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let Some(_object) = fields.next() else {
-            continue;
-        };
-        let Some(stage) = fields.next() else { continue };
         if !matches!(stage, "1" | "2" | "3") {
             continue;
         }
-        let Some(path) = fields.next() else { continue };
         let path = path.trim();
         if !path.is_empty() && !files.iter().any(|known| known == path) {
             files.push(path.to_string());
         }
     }
     files
+}
+
+/// Splits one merge-tree stage line into `(mode, stage, rest)`, where `rest` starts at the path.
+fn split_stage_entry(line: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = [""; 3];
+    let mut rest = line;
+    for slot in &mut fields {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        *slot = &rest[..end];
+        rest = &rest[end..];
+    }
+    let [mode, _object, stage] = fields;
+    Some((mode, stage, rest))
 }
 
 /// Returns the canonical repository root for `path` when it lives inside a git work tree.
@@ -1862,5 +1876,82 @@ mod tests {
             !trees.iter().any(|rel| rel.components().count() > 3),
             "depth bounded: {trees:?}"
         );
+    }
+
+    #[test]
+    fn merge_tree_stage_lines_are_parsed_including_paths_with_spaces() {
+        let stdout = "3d99730c7714019110396e3b908eb574c466a5d3\n\
+                      100644 ce013625030ba8dba906f756967f9e9ca394464a 1\tREADME.md\n\
+                      100644 b82b88d50b6cd5ecf6cdeba9b5c12f1a7580e7f9 2\tREADME.md\n\
+                      100644 ad96a1273b6e8bc1836be441c0c2642776242c92 3\tREADME.md\n\
+                      100644 1111111111111111111111111111111111111111 1\tdocs/my file.md\n\
+                      100644 2222222222222222222222222222222222222222 2\tdocs/my file.md\n\
+                      \n自動合併 README.md\n衝突（內容）：合併衝突於 README.md\n";
+        assert_eq!(
+            parse_merge_tree_conflict_files(stdout),
+            vec!["README.md".to_string(), "docs/my file.md".to_string()]
+        );
+        assert!(parse_merge_tree_conflict_files("tree-id-only\n").is_empty());
+    }
+
+    #[test]
+    fn merge_tree_conflicts_reports_conflicted_files_without_writing_refs() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let head = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_string();
+
+        run(&["checkout", "-q", "-b", "left"]);
+        std::fs::write(repo.join("README.md"), "left\n").expect("write left");
+        run(&["commit", "-qam", "left"]);
+        run(&["checkout", "-q", "-b", "right", "main"]);
+        std::fs::write(repo.join("README.md"), "right\n").expect("write right");
+        run(&["commit", "-qam", "right"]);
+        run(&["checkout", "-q", "main"]);
+
+        assert_eq!(
+            merge_tree_conflicts(&repo, "left", "right").expect("dry run"),
+            vec!["README.md".to_string()]
+        );
+        assert_eq!(
+            merge_tree_conflicts(&repo, "left", "main").expect("dry run"),
+            Vec::<String>::new()
+        );
+        // A dry run never moves the checked-out branch or writes a merge ref.
+        let after = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_string();
+        assert_eq!(after, head);
+        assert!(!repo.join(".git/MERGE_HEAD").exists());
     }
 }

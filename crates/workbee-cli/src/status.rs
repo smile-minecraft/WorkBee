@@ -289,6 +289,34 @@ pub fn bee_line(session: &SessionStatus) -> String {
     if let Some(batch) = &session.batch_id {
         let _ = write!(line, " · {}", short_batch(batch));
     }
+    if !session.changed_files.is_empty() {
+        let added: u64 = session.changed_files.iter().map(|file| file.added).sum();
+        let removed: u64 = session.changed_files.iter().map(|file| file.removed).sum();
+        let _ = write!(
+            line,
+            " · {} files +{added}/-{removed}",
+            session.changed_files.len()
+        );
+    }
+    if !session.preset_runs.is_empty() {
+        let failed = session
+            .preset_runs
+            .iter()
+            .filter(|run| run.exit_code != 0)
+            .count();
+        if failed > 0 {
+            let _ = write!(
+                line,
+                " · {failed}/{} presets failed",
+                session.preset_runs.len()
+            );
+        } else {
+            let _ = write!(line, " · {} presets ok", session.preset_runs.len());
+        }
+    }
+    if let Some(detail) = &session.stop_detail {
+        let _ = write!(line, " · !{}", detail.cause);
+    }
     line
 }
 

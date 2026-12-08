@@ -1782,6 +1782,29 @@ mod tests {
             if task.prompt == "commit" {
                 commit_all(&task.working_dir);
             }
+            match task.prompt.as_str() {
+                // Two bees editing the same line of the same file, committed on their own
+                // branches, so a pairwise merge dry run must report README.md as conflicted.
+                "conflict-left" => commit_file(&task.working_dir, "README.md", "hello left\n"),
+                "conflict-right" => commit_file(&task.working_dir, "README.md", "hello right\n"),
+                // Two bees editing different files: the same dry run must find no conflict.
+                "distinct-a" => commit_file(&task.working_dir, "a.txt", "a\n"),
+                "distinct-b" => commit_file(&task.working_dir, "b.txt", "b\n"),
+                // One edit plus two preset executions, recorded from the real results.
+                "preset-and-edit" => {
+                    commit_file(&task.working_dir, "bee.txt", "one\ntwo\nthree\n");
+                    meter.record_preset_run("cargo check", 0);
+                    meter.record_preset_run("cargo test", 101);
+                }
+                // A multi-line answer long enough that a compact status must trim it.
+                "long-summary" => {
+                    return Ok(SessionOutcome::completed(
+                        2,
+                        format!("first line\n{}", "x".repeat(500)),
+                    ));
+                }
+                _ => {}
+            }
             if task.prompt == "tamper-lockfile" {
                 std::fs::write(
                     task.working_dir.join("package-lock.json"),
@@ -1979,6 +2002,59 @@ mod tests {
         std::fs::write(dir.join("work.txt"), "work\n").expect("write work");
         run(&["add", "."]);
         run(&["commit", "--quiet", "-m", "session work"]);
+    }
+
+    /// Writes `contents` to `name` inside `dir` and commits it.
+    fn commit_file(dir: &Path, name: &str, contents: &str) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::write(dir.join(name), contents).expect("write file");
+        run(&["add", name]);
+        run(&["commit", "--quiet", "-m", "bee edit"]);
+    }
+
+    /// Raw `git diff --numstat <base>` lines of `dir`, parsed independently of the broker.
+    fn numstat(dir: &Path, base: &str) -> Vec<(String, u64, u64)> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["diff", "--numstat", base])
+            .output()
+            .expect("run git diff");
+        assert!(output.status.success(), "git diff --numstat failed");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let added = fields.next().expect("added");
+                let removed = fields.next().expect("removed");
+                let path = fields.next().expect("path");
+                (
+                    path.to_string(),
+                    added.parse().unwrap_or(0),
+                    removed.parse().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// Raw `git <args>` stdout of one repository, for ref and worktree invariance checks.
+    fn git_text(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
     #[tokio::test]
@@ -2861,5 +2937,285 @@ mod tests {
             "unexpected error: {err}"
         );
         strict.stop().await;
+    }
+
+    /// Spawns one session in `batch` and returns its admission receipt.
+    async fn spawn_batch_bee(
+        client: &mut BrokerClient,
+        batch: &str,
+        prompt: &str,
+        cwd: &Path,
+        keep_worktree: bool,
+    ) -> SpawnSessionResult {
+        let mut task = spawn_task(prompt, cwd, Some(PolicyProfile::Editor));
+        task.batch_id = Some(batch.to_string());
+        task.keep_worktree = Some(keep_worktree);
+        client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn batch bee")
+    }
+
+    #[tokio::test]
+    async fn batch_status_answers_compact_fan_in_with_deterministic_diffs() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+        let batch = "batch_fan_in";
+        let first = spawn_batch_bee(
+            &mut test.client,
+            batch,
+            "preset-and-edit",
+            repo.path(),
+            true,
+        )
+        .await;
+        let second =
+            spawn_batch_bee(&mut test.client, batch, "long-summary", repo.path(), false).await;
+
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: Vec::new(),
+                batch_id: Some(batch.to_string()),
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("batch status");
+
+        assert_eq!(
+            status.detail,
+            DetailLevel::Compact,
+            "a batch query is compact by default"
+        );
+        assert_eq!(status.sessions.len(), 2);
+        assert!(
+            status.merge_conflicts.is_some(),
+            "git on this host is new enough"
+        );
+
+        let edited = status
+            .sessions
+            .iter()
+            .find(|session| session.session_id == first.session_id)
+            .expect("edited bee");
+        assert_eq!(edited.stop_reason, Some(StopReason::Completed));
+        assert_eq!(
+            edited.preset_runs,
+            vec![
+                protocol::PresetRun {
+                    preset: "cargo check".to_string(),
+                    exit_code: 0
+                },
+                protocol::PresetRun {
+                    preset: "cargo test".to_string(),
+                    exit_code: 101
+                },
+            ]
+        );
+        // The broker's diff is exactly what git reports in the kept worktree.
+        let worktree = edited.worktree_path.as_deref().expect("kept worktree");
+        let base = edited.base_commit.as_deref().expect("base commit");
+        let expected: Vec<(String, u64, u64)> = numstat(worktree, base);
+        let reported: Vec<(String, u64, u64)> = edited
+            .changed_files
+            .iter()
+            .map(|file| (file.path.clone(), file.added, file.removed))
+            .collect();
+        assert_eq!(reported, expected);
+        assert_eq!(expected, vec![("bee.txt".to_string(), 3, 0)]);
+
+        // Compact keeps deterministic fields and drops prose.
+        for session in &status.sessions {
+            assert!(session.prompt_preview.is_none());
+            assert!(session.telemetry_summary.is_none());
+            assert!(session.caller.is_none());
+            assert!(session.dependency_notes.is_empty());
+            let summary = session.summary.as_deref().expect("summary kept");
+            assert!(!summary.contains('\n'), "{summary}");
+            assert!(summary.chars().count() <= 161, "{summary}");
+        }
+        let long = status
+            .sessions
+            .iter()
+            .find(|session| session.session_id == second.session_id)
+            .expect("long-summary bee");
+        assert!(
+            long.summary
+                .as_deref()
+                .is_some_and(|summary| summary.ends_with('…'))
+        );
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_ids_keep_the_full_detail_and_batch_queries_never_mix_selectors() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+        let spawned = spawn_batch_bee(
+            &mut test.client,
+            "batch_selector",
+            "fast",
+            repo.path(),
+            false,
+        )
+        .await;
+
+        let full = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id.clone()],
+                ..Default::default()
+            })
+            .await
+            .expect("session query");
+        assert_eq!(full.detail, DetailLevel::Full, "legacy queries stay full");
+        assert_eq!(full.sessions.len(), 1);
+
+        let err = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id.clone()],
+                batch_id: Some("batch_selector".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("both selectors");
+        assert!(err.to_string().contains("not both"), "{err}");
+
+        let unknown = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: Vec::new(),
+                batch_id: Some("batch_unknown".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("unknown batch is an empty report");
+        assert!(unknown.sessions.is_empty());
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn merge_conflicts_are_dry_run_without_touching_refs_or_worktrees() {
+        let mut test = TestBroker::start().await;
+        let repo = tempdir_in("/tmp").expect("repo");
+        init_repo(repo.path());
+
+        let conflicting = "batch_conflicting";
+        spawn_batch_bee(
+            &mut test.client,
+            conflicting,
+            "conflict-left",
+            repo.path(),
+            false,
+        )
+        .await;
+        spawn_batch_bee(
+            &mut test.client,
+            conflicting,
+            "conflict-right",
+            repo.path(),
+            false,
+        )
+        .await;
+
+        let clean = "batch_distinct";
+        spawn_batch_bee(&mut test.client, clean, "distinct-a", repo.path(), false).await;
+        spawn_batch_bee(&mut test.client, clean, "distinct-b", repo.path(), false).await;
+
+        // Both batches are finished before the dry runs, so any later ref change would be ours.
+        let wait_all = |batch: &str| GetStatusParams {
+            session_ids: Vec::new(),
+            batch_id: Some(batch.to_string()),
+            wait: true,
+            wait_mode: WaitMode::All,
+            wait_timeout_secs: Some(10),
+            ..Default::default()
+        };
+        test.client
+            .get_status(wait_all(conflicting))
+            .await
+            .expect("wait conflicting");
+        test.client
+            .get_status(wait_all(clean))
+            .await
+            .expect("wait clean");
+
+        let refs_before = git_text(repo.path(), &["for-each-ref"]);
+        let head_before = git_text(repo.path(), &["rev-parse", "HEAD"]);
+        let worktrees_before = git_text(repo.path(), &["worktree", "list", "--porcelain"]);
+
+        let conflicts = test
+            .client
+            .get_status(wait_all(conflicting))
+            .await
+            .expect("conflicting status");
+        let pairs = conflicts.merge_conflicts.expect("merge dry run available");
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].sessions.len(), 2);
+        assert_eq!(pairs[0].files, vec!["README.md".to_string()]);
+
+        let distinct = test
+            .client
+            .get_status(wait_all(clean))
+            .await
+            .expect("distinct status");
+        assert_eq!(
+            distinct.merge_conflicts,
+            Some(Vec::new()),
+            "different files never conflict"
+        );
+
+        assert_eq!(
+            git_text(repo.path(), &["for-each-ref"]),
+            refs_before,
+            "no ref written"
+        );
+        assert_eq!(git_text(repo.path(), &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            git_text(repo.path(), &["worktree", "list", "--porcelain"]),
+            worktrees_before,
+            "no worktree touched"
+        );
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_breaker_stop_detail_reaches_the_status() {
+        let mut test = TestBroker::start().await;
+        let batch = "batch_breaker";
+        let spawned =
+            spawn_batch_bee(&mut test.client, batch, "fast", Path::new("/repo"), false).await;
+
+        // The runner's real loop breaker fills `stopDetail`; the broker only carries it over.
+        let record = {
+            let mut sessions = test.broker.sessions();
+            let entry = sessions.get_mut(&spawned.session_id).expect("session");
+            entry.record.finish(SessionOutcome {
+                stop_reason: StopReason::LoopBreaker,
+                steps: 2,
+                summary: Some("repeated tool error".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+                structured_output: None,
+                structured_output_error: None,
+                stop_detail: Some(protocol::StopDetail {
+                    cause: "loop_breaker".to_string(),
+                    reason: "3 consecutive identical tool errors".to_string(),
+                    failure_summary: Some("cargo test failed".to_string()),
+                }),
+            });
+            entry.record.status()
+        };
+        assert_eq!(record.stop_reason, Some(StopReason::LoopBreaker));
+        let detail = record.stop_detail.expect("stop detail");
+        assert_eq!(detail.cause, "loop_breaker");
+        assert_eq!(detail.failure_summary.as_deref(), Some("cargo test failed"));
+        test.stop().await;
     }
 }
