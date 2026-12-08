@@ -24,6 +24,17 @@ categories = ["command-line-utilities", "development-tools"]
 [package.metadata.dist]
 dist = true
 
+# cargo-binstall support: `cargo binstall workbee` downloads the same cargo-dist archives
+# published on GitHub Releases (see `unix-archive = ".tar.gz"` in `dist-workspace.toml`).
+# The placeholders are cargo-binstall's: `{ version }` is the workspace version, `{ name }` the
+# package name and `{ target }` the host triple, so the URL resolves to e.g.
+# `workbee-x86_64-unknown-linux-gnu.tar.gz`, whose single top-level directory
+# (`workbee-{ target }/`) contains the `workbee` binary.
+[package.metadata.binstall]
+pkg-url = "https://github.com/smile-minecraft/WorkBee/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+
 [[bin]]
 name = "workbee"
 path = "src/main.rs"

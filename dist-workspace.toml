@@ -31,6 +31,10 @@ targets = [
     "aarch64-unknown-linux-musl",
 ]
 install-path = "CARGO_HOME"
+# `install-updater` stays off deliberately: enabling it would make the shell installer ship a
+# second executable (`workbee-update`, from axoupdater) next to `workbee`, which breaks the
+# single-binary release contract enforced by the CI `release-config` job. Until that contract
+# changes, upgrades go through `brew upgrade` or re-running `workbee-installer.sh`.
 install-updater = false
 # The ACP Registry only accepts .zip/.tar.gz/.tgz/.tar.bz2 binary archives, so Unix
 # artifacts ship as .tar.gz instead of cargo-dist's .tar.xz default. The Homebrew
