@@ -225,8 +225,9 @@ describe("static agent sandbox contract", () => {
     assert.deepEqual(mod.agent.ua, ["workbee"]);
     assert.equal(mod.agent.wsl, true);
     assert.match(String(mod.agent.icon), /^data:image\/svg\+xml/);
-    assert.ok(mod.agent.notice.en.includes("workbee broker restart"));
-    assert.ok(mod.agent.notice.zh.includes("workbee broker restart"));
+    // magpie's agent descriptor takes `notice` as a plain string.
+    assert.equal(typeof mod.agent.notice, "string");
+    assert.ok(mod.agent.notice.includes("workbee broker restart"));
     const sel = mod.connect({
       gateway: { v1: "http://127.0.0.1:8319/model", key: "k1" },
       model: { id: "m-1", context: 64000 },
