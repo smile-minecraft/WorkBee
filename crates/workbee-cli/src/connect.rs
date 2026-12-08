@@ -11,7 +11,7 @@ use workbee_core::EnvOverrides;
 pub const DISPATCH_GUIDE_SKILL: &str = include_str!("../assets/workbee-swarm/SKILL.md");
 
 /// What `workbee connect` was asked to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnectOptions {
     /// Write the entry into each detected agent's configuration (backup first).
     pub write: bool,
@@ -19,6 +19,11 @@ pub struct ConnectOptions {
     pub remove: bool,
     /// Also install the dispatch-guide skill (only meaningful together with `--write`).
     pub install_skill: bool,
+    /// Print the Windows-side bridge JSON (`wsl.exe` launching this binary inside WSL2)
+    /// instead of the local agent report. Outer `None` means `--wsl` was not given;
+    /// `Some(None)` is a bare `--wsl` (the distro is resolved from `WSL_DISTRO_NAME`,
+    /// then omitted when unknown); `Some(Some(name))` pins the requested distro.
+    pub wsl_distro: Option<Option<String>>,
 }
 
 /// On-disk shape of one agent's MCP configuration.
@@ -70,6 +75,56 @@ const MANUAL_AGENTS: &[(&str, &str)] = &[
 /// The MCP server entry `connect` adds for this executable.
 fn workbee_entry_json(executable: &str) -> serde_json::Value {
     serde_json::json!({ "command": executable, "args": ["mcp"] })
+}
+
+/// Resolves the WSL distro for `--wsl`: an explicit non-empty `--wsl <DISTRO>` wins, then
+/// `WSL_DISTRO_NAME` (which wsl.exe sets inside the distro), then `None` (the Windows side
+/// falls back to its default distro).
+fn resolve_wsl_distro(requested: Option<&str>, env_distro: Option<&str>) -> Option<String> {
+    requested
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| env_distro.filter(|name| !name.trim().is_empty()))
+        .map(str::to_string)
+}
+
+/// The bridge JSON `workbee connect --wsl` prints for a Windows-side main agent.
+///
+/// `command` is `wsl.exe` and `args` invoke this binary by its absolute WSL path directly:
+/// the MCP entry runs `<exe> mcp` (the same spawn shape as [`workbee_entry_json`]), and the
+/// ACP entry runs `<exe>` with no further args, because ACP v1 over stdio is the
+/// no-argument mode. The bridge deliberately never routes through `bash -lc`: an
+/// interactive login shell sources `.bashrc`, and anything it prints would corrupt the
+/// stdio JSON-RPC stream, so `wsl.exe -- <exe>` execs the binary with stdio untouched.
+pub fn wsl_bridge_config(executable: &str, distro: Option<&str>) -> serde_json::Value {
+    let exe = absolute_executable(executable);
+    let mut prefix: Vec<String> = Vec::new();
+    if let Some(distro) = distro.filter(|name| !name.trim().is_empty()) {
+        prefix.push("-d".to_string());
+        prefix.push(distro.to_string());
+    }
+    prefix.push("--".to_string());
+    let mut mcp_args = prefix.clone();
+    mcp_args.push(exe.clone());
+    mcp_args.push("mcp".to_string());
+    let mut acp_args = prefix;
+    acp_args.push(exe);
+    serde_json::json!({
+        "mcpServers": { "workbee": { "command": "wsl.exe", "args": mcp_args } },
+        "agents": { "workbee": { "command": "wsl.exe", "args": acp_args } },
+    })
+}
+
+/// `executable` as an absolute path (a relative input is anchored at the working
+/// directory), so the printed bridge never depends on the Windows side's `PATH`.
+fn absolute_executable(executable: &str) -> String {
+    let path = Path::new(executable);
+    if path.is_absolute() {
+        path.display().to_string()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path).display().to_string())
+            .unwrap_or_else(|_| executable.to_string())
+    }
 }
 
 /// Detects the supported main agents under `home` (plus the injected `PATH` directories).
@@ -162,6 +217,18 @@ pub fn execute(
     executable: &str,
     options: &ConnectOptions,
 ) -> Result<Vec<String>, String> {
+    if let Some(requested) = &options.wsl_distro {
+        // Bridge mode only prints JSON; it never writes a file on either side of the
+        // WSL boundary (pasting it into the Windows-side agent config is the operator's
+        // step, not this command's).
+        let distro = resolve_wsl_distro(
+            requested.as_deref(),
+            std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
+        );
+        let json = serde_json::to_string_pretty(&wsl_bridge_config(executable, distro.as_deref()))
+            .map_err(|err| err.to_string())?;
+        return Ok(json.lines().map(str::to_string).collect());
+    }
     let targets = detect_agents(home, path_dirs);
     let mut lines = Vec::new();
     for target in &targets {
@@ -717,6 +784,59 @@ mod tests {
 
     const EXE: &str = "/usr/local/bin/workbee";
 
+    #[test]
+    fn wsl_bridge_uses_wsl_exe_dash_d_and_absolute_path() {
+        let bridge = wsl_bridge_config(EXE, Some("Ubuntu-24.04"));
+        let mcp = &bridge["mcpServers"]["workbee"];
+        assert_eq!(mcp["command"], "wsl.exe");
+        assert_eq!(
+            mcp["args"],
+            serde_json::json!(["-d", "Ubuntu-24.04", "--", EXE, "mcp"])
+        );
+        let acp = &bridge["agents"]["workbee"];
+        assert_eq!(acp["command"], "wsl.exe");
+        assert_eq!(
+            acp["args"],
+            serde_json::json!(["-d", "Ubuntu-24.04", "--", EXE])
+        );
+    }
+
+    #[test]
+    fn wsl_bridge_omits_dash_d_without_a_distro_and_never_uses_bash() {
+        let bridge = wsl_bridge_config(EXE, None);
+        for entry in [
+            &bridge["mcpServers"]["workbee"],
+            &bridge["agents"]["workbee"],
+        ] {
+            let args: Vec<&str> = entry["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .map(|arg| arg.as_str().expect("arg"))
+                .collect();
+            assert!(!args.contains(&"-d"), "{args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("bash")), "{args:?}");
+            assert!(args.iter().any(|arg| arg.starts_with('/')), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn wsl_distro_resolution_prefers_explicit_then_env() {
+        assert_eq!(
+            resolve_wsl_distro(Some("Debian"), Some("Ubuntu")).as_deref(),
+            Some("Debian")
+        );
+        assert_eq!(
+            resolve_wsl_distro(None, Some("Ubuntu")).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(
+            resolve_wsl_distro(Some(""), Some("Ubuntu")).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(resolve_wsl_distro(None, None), None);
+    }
+
     fn home_with_claude_json(content: &str) -> (tempfile::TempDir, PathBuf) {
         let tmp = tempdir().expect("tmp");
         let path = tmp.path().join(".claude.json");
@@ -878,6 +998,7 @@ mod tests {
                 write: true,
                 remove: false,
                 install_skill: true,
+                wsl_distro: None,
             },
         )
         .expect("write");
