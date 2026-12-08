@@ -60,6 +60,23 @@ jobs:
   # `dist-workspace.toml` generates, and a second crate opting into `dist` so the release stops
   # being a single program. Both are checked on every push so they fail review instead of the
   # first tag.
+  magpie-plugin-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax-check the Magpie WorkBee plugin
+        run: |
+          set -euo pipefail
+          for f in integrations/magpie-agent-workbee/*.mjs integrations/magpie-agent-workbee/*.js; do
+            echo "node --check $f"
+            node --check "$f"
+          done
+      - name: Run the Magpie WorkBee plugin tests
+        run: node --test integrations/magpie-agent-workbee/
+
   release-config:
     runs-on: ubuntu-latest
     steps:
