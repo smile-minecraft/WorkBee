@@ -43,14 +43,16 @@ jobs:
       - name: PowerShell syntax check for the WSL installer
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/install-wsl.ps1"), [ref]$tokens, [ref]$errors)
-          if ($errors -and $errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Host "AST error: $($_.Message)" }
-            exit 1
+          foreach ($file in @("scripts/install-wsl.ps1", "scripts/tests/install-wsl.Tests.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host "AST error in ${file}: $($_.Message)" }
+              exit 1
+            }
+            Write-Host "$file parses cleanly"
           }
-          Write-Host "install-wsl.ps1 parses cleanly"
       - name: Mock-wsl tests for install-wsl.ps1
         shell: pwsh
         run: pwsh -NoProfile -File scripts/tests/install-wsl.Tests.ps1
@@ -115,4 +117,13 @@ jobs:
           expected = ["workbee-installer.sh", "workbee.rb"]
           if installers != expected:
               sys.exit(f"expected installers {expected}, got {installers}")
+          # The WSL2 onboarding script ships as a Release asset of the same single
+          # `workbee` release (dist.extra-artifacts), not as a second app or installer.
+          extra = sorted(
+              name for name, artifact in artifacts.items()
+              if artifact.get("kind") == "extra-artifact"
+          )
+          print("extra artifacts:", extra)
+          if extra != ["install-wsl.ps1"]:
+              sys.exit(f"expected extra artifacts ['install-wsl.ps1'], got {extra}")
           PY

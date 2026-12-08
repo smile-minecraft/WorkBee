@@ -43,3 +43,9 @@ pr-run-mode = "plan"
 # Every package is excluded unless it opts back in. This is what keeps `workbee-broker` out of the
 # release without touching that crate's manifest.
 dist = false
+# `scripts/install-wsl.ps1` ships as a plain Release asset next to the binaries, so Windows
+# users can download the WSL2 onboarding script from the release page that matches their
+# WorkBee version. It is an extra artifact of the single `workbee` release, not a second app.
+[[dist.extra-artifacts]]
+build = []
+artifacts = ["scripts/install-wsl.ps1"]
