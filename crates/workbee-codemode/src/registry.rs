@@ -251,7 +251,8 @@ impl BuiltinTool {
     /// Fail-closed: file mutation and PR publishing tools are only exposed under
     /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
     /// already call `readFile` may call it too, and the read-only git inspection tools add no
-    /// write capability.
+    /// write capability. Publishing additionally requires the session's `allowPublishPr`
+    /// resolution; see [`BuiltinTool::is_allowed_with_policy`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -275,6 +276,19 @@ impl BuiltinTool {
                 matches!(profile, PolicyProfile::Editor)
             }
         }
+    }
+
+    /// Returns whether this built-in tool is exposed under `policy`.
+    ///
+    /// `publishPr` is the one tool narrowed by more than the profile: a session whose
+    /// resolved `allowPublishPr` is `false` must not discover it, see it in the frozen
+    /// prompt prefix, or call it (pre-flight rejects the symbol), even as `editor`.
+    pub fn is_allowed_with_policy(self, policy: &PolicyEngine) -> bool {
+        self.is_allowed_in_profile(policy.profile())
+            && match self {
+                Self::PublishPr => policy.allows_publish_pr(),
+                _ => true,
+            }
     }
 }
 
@@ -373,7 +387,7 @@ impl ToolRegistry {
         let mut entries = BTreeMap::new();
 
         for builtin in BuiltinTool::ALL {
-            let allowed = builtin.is_allowed_in_profile(profile);
+            let allowed = builtin.is_allowed_with_policy(policy);
             let qualified_name = builtin.qualified_name().to_string();
             let ts_signature = match builtin {
                 BuiltinTool::RunPreset => run_preset_signature(policy),
@@ -606,6 +620,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("policy")
     }
@@ -643,6 +658,48 @@ mod tests {
         assert_eq!(editor.check_symbol("tools.editFile"), SymbolStatus::Allowed);
         assert_eq!(
             editor.check_symbol("tools.applyPatch"),
+            SymbolStatus::Allowed
+        );
+    }
+
+    #[test]
+    fn publish_pr_is_hidden_from_search_and_the_frozen_prefix_when_not_allowed() {
+        use workbee_core::{PolicyConfig, PresetsConfig};
+
+        let denied = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: std::env::temp_dir(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: std::collections::BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
+        })
+        .expect("policy");
+        assert!(!denied.allows_publish_pr());
+
+        let registry = ToolRegistry::build(&denied, Vec::new());
+        assert_eq!(
+            registry.check_symbol("tools.publishPr"),
+            SymbolStatus::DeniedByProfile
+        );
+        assert!(
+            search(&registry, "publishPr").tools.is_empty(),
+            "search_tools must not surface publishPr when allowPublishPr is false"
+        );
+        let block = registry.builtin_signatures();
+        assert!(
+            !block.contains("- tools.publishPr("),
+            "the frozen prefix must not list publishPr: {block}"
+        );
+        // Other editor tools stay exposed.
+        assert_eq!(
+            registry.check_symbol("tools.editFile"),
             SymbolStatus::Allowed
         );
     }

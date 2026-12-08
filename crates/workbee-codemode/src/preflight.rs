@@ -747,10 +747,18 @@ fn check_registry_symbol(
         SymbolStatus::Allowed => Ok(()),
         SymbolStatus::DeniedByProfile => Err(PreflightRejection::new(
             PreflightRejectionKind::ProfileDenied,
-            format!(
-                "tool '{qualified}' is not permitted under the '{:?}' profile",
-                registry.profile()
-            ),
+            if qualified == "tools.publishPr" {
+                format!(
+                    "tool '{qualified}' is not permitted in this session (allowPublishPr is false); \
+                     do not retry it — the orchestrator will commit, push, and open the PR from \
+                     the worktree and branch in the delivery report"
+                )
+            } else {
+                format!(
+                    "tool '{qualified}' is not permitted under the '{:?}' profile",
+                    registry.profile()
+                )
+            },
             Some(line),
             Some(qualified.to_string()),
         )),

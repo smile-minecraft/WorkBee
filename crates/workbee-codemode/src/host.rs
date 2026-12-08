@@ -2213,6 +2213,17 @@ pub(crate) fn enforce_builtin_policy(
                     reason: "publishPr is only permitted under editor profile".to_string(),
                 });
             }
+            if !policy.allows_publish_pr() {
+                // Recoverable by design: the orchestrator integrates the branch itself, so
+                // the worker should finish its report instead of burning policy-denial steps.
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "publishPr is not allowed in this session (allowPublishPr is false); \
+                              the orchestrator will commit, push, and open the PR from the \
+                              worktree and branch in the delivery report"
+                        .to_string(),
+                });
+            }
             let req: PublishPrRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
                     tool: format!("tools.{tool_name}"),
@@ -2408,6 +2419,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("policy")
     }

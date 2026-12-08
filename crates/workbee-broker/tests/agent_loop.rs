@@ -484,6 +484,7 @@ impl Harness {
                 skills: Vec::new(),
                 use_worktree: false,
                 keep_worktree: false,
+                allow_publish_pr: false,
             },
             acceptance: vec!["answer returns 42".to_string()],
             system_prompt_append: None,

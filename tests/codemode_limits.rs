@@ -902,6 +902,7 @@ async fn host_layer_policy_engine_blocks_sensitive_paths_and_out_of_scope_writes
         extra_read_roots: Vec::new(),
         extra_sensitive_patterns: Vec::new(),
         allow_sensitive_patterns: Vec::new(),
+        allow_publish_pr: false,
     };
     let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
     let host = Arc::new(MockHostTools::default());
@@ -1085,6 +1086,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         };
         let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
         let engine = CodeModeEngine::new(
@@ -1152,6 +1154,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         };
         let policy = Arc::new(PolicyEngine::new(cfg).unwrap());
         let engine = CodeModeEngine::new(
@@ -1228,6 +1231,7 @@ async fn editor_allowlist_matches_only_the_exact_server_and_tool_name() {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         })
         .expect("policy"),
     );
@@ -1306,6 +1310,7 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
                 extra_read_roots: Vec::new(),
                 extra_sensitive_patterns: Vec::new(),
                 allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: false,
             })
             .expect("policy"),
         );
@@ -1349,6 +1354,7 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("policy"),
     );
@@ -1382,6 +1388,69 @@ async fn publish_pr_is_exposed_only_for_editor_profile() {
         }
         other => panic!("expected inline output, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn publish_pr_is_hidden_and_recoverably_denied_when_allow_publish_pr_is_false() {
+    let ws = tempdir().expect("ws");
+    let host = Arc::new(MockHostTools::default());
+    let policy = Arc::new(
+        PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: ws.path().to_path_buf(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
+        })
+        .expect("policy"),
+    );
+    let engine = CodeModeEngine::new(
+        policy,
+        Arc::clone(&host) as Arc<dyn HostTools>,
+        Arc::new(McpBridge::empty()),
+    );
+
+    let search = engine.search_tools(&SearchToolsRequest {
+        query: "publishPr".to_string(),
+        namespace: Some(ToolNamespace::Tools),
+    });
+    assert!(
+        search.tools.is_empty(),
+        "publishPr must not surface in search_tools when allowPublishPr is false: {search:?}"
+    );
+
+    let err = engine
+        .execute_code(
+            &ExecuteCodeRequest {
+                code: r#"return await tools.publishPr({ commitMessage: "feat: x", title: "feat: x" });"#
+                    .to_string(),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("publishPr without permission must fail before dispatch");
+    // A pre-flight rejection is recoverable feedback for the model (the agent loop feeds it
+    // back as a tool result), unlike a PolicyDenied stop; the host is never reached.
+    assert!(
+        matches!(err, CodeModeError::PreflightRejected(_)),
+        "expected a recoverable preflight rejection, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("allowPublishPr is false"), "{message}");
+    assert!(message.contains("orchestrator"), "{message}");
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        0,
+        "host must not be called"
+    );
 }
 
 #[tokio::test]
@@ -1443,6 +1512,7 @@ async fn edit_file_and_read_spill_enforce_profile_scope_and_traversal_rules() {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         })
         .unwrap(),
     );

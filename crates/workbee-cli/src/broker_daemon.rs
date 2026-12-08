@@ -319,6 +319,7 @@ mod tests {
                 skills: Vec::new(),
                 use_worktree: false,
                 keep_worktree: false,
+                allow_publish_pr: false,
             },
             acceptance: Vec::new(),
             system_prompt_append: None,

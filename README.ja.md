@@ -109,7 +109,7 @@ T3 Code は stdio 経由で ACP v1 を話します。引数なしの `workbee` �
 
 ### Claude Code / OpenCode / Codex / Pi（Orchestrator MCP）
 
-オーケストレーターエージェントは 4 つの MCP ツール（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）でスウォームを制御します。`workbee mcp` を登録します：
+オーケストレーターエージェントは 4 つの MCP ツール（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）でスウォームを制御します。各 `bee_spawn` タスクは `allowPublishPr` でビー自身の PR 公開権を選びます。省略時は `false` で、MCP の `editor` ビーはクリーンな worktree とブランチだけを残し、オーケストレーターが commit、push、PR 作成を行います（ビー自身に公開させたい場合のみ `true` を設定してください）。`config.toml` の `[permissions] allow_publish_pr = false` は全トランスポート共通の上限であり、ACP セッションは既定で公開可能ですが、`_meta.workbee.allowPublishPr`、セッション設定オプション、プロンプトディレクティブで無効化できます。`workbee mcp` を登録します：
 
 ```json
 {

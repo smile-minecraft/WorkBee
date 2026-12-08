@@ -145,6 +145,10 @@ pub struct PolicyConfig {
     pub extra_sensitive_patterns: Vec<String>,
     /// Glob/filename patterns explicitly exempted from built-in sensitive-path blocking.
     pub allow_sensitive_patterns: Vec<String>,
+    /// Whether this session may call `tools.publishPr`. Already resolved against the
+    /// `[permissions] allow_publish_pr` ceiling and the transport default by the caller;
+    /// the registry and host re-check it so a narrowed session never exposes the tool.
+    pub allow_publish_pr: bool,
 }
 
 impl PolicyConfig {
@@ -162,6 +166,7 @@ impl PolicyConfig {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         }
     }
 }
@@ -271,6 +276,7 @@ pub struct PolicyEngine {
     has_scope_paths: bool,
     allow_in_place: bool,
     allow_network: bool,
+    allow_publish_pr: bool,
     preset_allowlist: PresetAllowlist,
     mcp_allowlist: BTreeSet<String>,
     sensitive: SensitivePathPolicy,
@@ -342,6 +348,7 @@ impl PolicyEngine {
             has_scope_paths,
             allow_in_place: config.allow_in_place,
             allow_network,
+            allow_publish_pr: config.allow_publish_pr,
             preset_allowlist,
             mcp_allowlist: config.mcp_allowlist,
             sensitive,
@@ -371,6 +378,14 @@ impl PolicyEngine {
     /// Returns whether outbound network access is permitted.
     pub fn allows_network(&self) -> bool {
         self.allow_network
+    }
+
+    /// Returns whether this session may publish through `tools.publishPr`.
+    ///
+    /// Only meaningful for `editor`; the tool registry additionally requires the profile,
+    /// so a non-editor policy never exposes publishing even with this flag set.
+    pub fn allows_publish_pr(&self) -> bool {
+        self.allow_publish_pr
     }
 
     /// Returns the active command [`PresetAllowlist`].
@@ -898,6 +913,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         };
         let engine = PolicyEngine::new(cfg).expect("init");
 
@@ -959,6 +975,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         })
         .expect("engine");
         assert!(engine.check_write(Path::new("app/[id]/page.tsx")).is_ok());
@@ -988,6 +1005,7 @@ mod tests {
                 extra_read_roots: Vec::new(),
                 extra_sensitive_patterns: Vec::new(),
                 allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: false,
             };
             let engine = PolicyEngine::new(cfg).expect("init");
 
@@ -1026,6 +1044,7 @@ mod tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
         };
         let engine = PolicyEngine::new(cfg).expect("init");
 

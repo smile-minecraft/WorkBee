@@ -176,6 +176,15 @@ pub fn validate_and_clamp_spawn_task(
         }
     };
 
+    // `allowPublishPr` may only narrow: resolve against the MCP transport default and the
+    // `[permissions] allow_publish_pr` ceiling, and report a request the ceiling cut down.
+    let allow_publish_pr = config
+        .permissions
+        .mcp_allow_publish_pr(input.allow_publish_pr);
+    if input.allow_publish_pr == Some(true) && !allow_publish_pr {
+        clamped.push("allowPublishPr".to_string());
+    }
+
     let spawn_task = SpawnTask {
         project_id,
         work_id,
@@ -197,6 +206,7 @@ pub fn validate_and_clamp_spawn_task(
         caller: None,
         system_prompt_append: None,
         additional_directories: Vec::new(),
+        allow_publish_pr: Some(allow_publish_pr),
     };
 
     Ok(ValidatedSpawnTask {

@@ -433,6 +433,7 @@ impl AgentLoopRunner {
                 .permissions
                 .allow_sensitive_patterns
                 .clone(),
+            allow_publish_pr: task.limits.allow_publish_pr,
         })?);
 
         let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;

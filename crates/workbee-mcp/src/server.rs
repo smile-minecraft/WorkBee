@@ -370,6 +370,7 @@ mod tests {
             branch_name: None,
             tags: workbee_core::Tags::new(),
             batch_id: None,
+            allow_publish_pr: None,
         }
     }
 

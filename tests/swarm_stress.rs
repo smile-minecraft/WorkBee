@@ -899,6 +899,7 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         caller: None,
         system_prompt_append: None,
         additional_directories: Vec::new(),
+        allow_publish_pr: None,
     }
 }
 

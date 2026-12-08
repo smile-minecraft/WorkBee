@@ -623,6 +623,15 @@ pub struct SpawnTask {
     /// Additional workspace roots permitted for read-only access (e.g. ACP `additionalDirectories`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<PathBuf>,
+    /// Whether this session may commit, push, and open a PR through `tools.publishPr`.
+    ///
+    /// `None` means the caller omitted it: the broker then applies the transport default for
+    /// the caller's face (MCP off, ACP on, CLI/direct on) under the
+    /// `[permissions] allow_publish_pr` ceiling. Transports that resolve the field themselves
+    /// send `Some(effective)`; the broker still clamps to the ceiling, so no request can
+    /// widen past `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_publish_pr: Option<bool>,
 }
 
 /// Protocol face a session was requested through.
@@ -723,6 +732,9 @@ pub struct EffectiveLimits {
     pub use_worktree: bool,
     /// Whether the worktree is retained after completion.
     pub keep_worktree: bool,
+    /// Whether the session may call `tools.publishPr` after ceiling clamping.
+    #[serde(default)]
+    pub allow_publish_pr: bool,
 }
 
 /// Parameters of [`method::GET_STATUS`]; mirrors `bee_status`.
@@ -1287,6 +1299,7 @@ mod tests {
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),
+            allow_publish_pr: None,
         }
     }
 

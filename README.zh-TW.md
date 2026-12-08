@@ -109,7 +109,7 @@ T3 Code 透過 stdio 以 ACP v1 溝通。在自訂代理設定中指向不帶任
 
 ### Claude Code / OpenCode / Codex / Pi（Orchestrator MCP）
 
-主代理透過四個 MCP 工具（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）調度蜂群。請掛載 `workbee mcp`：
+主代理透過四個 MCP 工具（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）調度蜂群。每個 `bee_spawn` 任務以 `allowPublishPr` 決定工蜂能否自行發 PR：省略時預設 `false`，MCP 的 `editor` 工蜂只留下乾淨的 worktree 與分支，由主代理自行 commit、push 並開 PR（需要工蜂自行發 PR 時才設 `true`）；`config.toml` 的 `[permissions] allow_publish_pr = false` 則是所有傳輸的硬上限，ACP 工作階段預設可發 PR，可用 `_meta.workbee.allowPublishPr`、session config option 或 prompt directive 收窄為關閉。請掛載 `workbee mcp`：
 
 ```json
 {

@@ -18,6 +18,18 @@ pub(super) fn publish_pr<'a>(
 ) -> HostFuture<'a, Value> {
     Box::pin(async move {
         host.exploration_mutation();
+        if !host.policy.allows_publish_pr() {
+            // Recoverable, not a policy denial: this session was dispatched without
+            // publishing rights, so the orchestrator integrates the branch itself. The
+            // worker should wrap up its delivery report instead of spending denial steps.
+            return Err(CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: "publishPr is not allowed in this session (allowPublishPr is false); \
+                          the orchestrator will commit, push, and open the PR from the \
+                          worktree and branch in the delivery report"
+                    .to_string(),
+            });
+        }
         if host.policy.profile() != PolicyProfile::Editor || !host.can_publish_pr {
             return Err(CodeModeError::PolicyDenied {
                 tool: "tools.publishPr".to_string(),
@@ -502,6 +514,7 @@ mod publish_pr_tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("policy");
 
@@ -548,6 +561,7 @@ mod publish_pr_tests {
             extra_read_roots: Vec::new(),
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
         })
         .expect("policy")
     }

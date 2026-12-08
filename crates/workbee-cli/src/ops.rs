@@ -446,6 +446,7 @@ pub fn run(options: RunOptions) -> ExitCode {
         )),
         system_prompt_append: None,
         additional_directories: Vec::new(),
+        allow_publish_pr: None,
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -175,6 +175,12 @@ max_consecutive_policy_denies = 5
 search_tools_consumes_step = false
 # With search_tools_consumes_step = false, only this many search_tools calls per session are free.
 free_search_tools_calls = 8
+# Hard ceiling for tools.publishPr: false disables publishing for every transport and request.
+allow_publish_pr = true
+# Default when a bee_spawn task omits allowPublishPr (off: the orchestrator integrates branches).
+mcp_allow_publish_pr_default = false
+# Default when an ACP client omits allowPublishPr (on: T3 Code-style editors publish their own PR).
+acp_allow_publish_pr_default = true
 
 [code_mode]
 memory_limit_mb = 64
@@ -274,7 +280,7 @@ const pr = await tools.publishPr({
 // { commitSha, branchName, baseBranch, prUrl, created }
 ```
 
-- **Availability.** Only `editor` sessions inside a Git repository: a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout.
+- **Availability.** Only `editor` sessions inside a Git repository (a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout) whose resolved `allowPublishPr` is `true`. Resolution is narrowing-only: `[permissions] allow_publish_pr = false` disables publishing for every session; otherwise MCP `bee_spawn` tasks default to off (`[permissions] mcp_allow_publish_pr_default`, per-task `allowPublishPr: true` opts in) while ACP sessions default to on (`[permissions] acp_allow_publish_pr_default`, narrowed by `_meta.workbee.allowPublishPr`, the `allowPublishPr` session config option, or a prompt directive, which can never widen it back). When publishing is off, `tools.publishPr` is absent from `search_tools` and the task prompt, a call returns a recoverable error explaining that the orchestrator will commit, push, and open the PR from the reported worktree and branch, and the bee still finishes its delivery report with `worktreePath` / `branchName` for that hand-off. The effective value is clamped again at broker admission and echoed in `effectiveLimits.allowPublishPr`.
 - **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.
 - **Guards.** Branch names must not be `main`, `master`, or `HEAD`, and must be non-empty, non-flag-like, and free of `..`, whitespace, and control characters. The commit message, title, and body reject AI-tool trailers and work IDs. Paths such as `.env*`, keys, and local-only state are never pushed.
 - **Requirements.** `git` and an authenticated `gh` must exist on the broker host, and the worktree must have a remote. The call runs on the host, **outside the OS sandbox**, and uses the network for `git push` and `gh`; presets remain sandboxed. A worker can therefore publish only a feature branch within its scope, never a protected branch.
@@ -332,7 +338,7 @@ If you prefer a single registration and want to switch roles and execution budge
 }
 ```
 
-Each session starts in `editor` by default (`[acp].default_profile = "editor"`, `scope_to_cwd = true`, `keep_worktree = true`, `reuse_linked_worktree = true`), and the client can switch `profile` (`scout`, `verifier`, `editor` up to `max_profile`) or `budget` before starting a turn. To register a strictly read-only agent, pass `--default-profile scout --max-profile scout`. If both `scope_to_cwd` and `[permissions].default_editor_scope_to_cwd` are disabled and no `scopePaths` are given, `editor` starts with an empty write allowlist and denies writes fail-closed.
+Each session starts in `editor` by default (`[acp].default_profile = "editor"`, `scope_to_cwd = true`, `keep_worktree = true`, `reuse_linked_worktree = true`), and the client can switch `profile` (`scout`, `verifier`, `editor` up to `max_profile`), `budget`, or the boolean `allowPublishPr` option before starting a turn (off leaves publishing to the orchestrator; the `[permissions] allow_publish_pr` ceiling still wins). To register a strictly read-only agent, pass `--default-profile scout --max-profile scout`. If both `scope_to_cwd` and `[permissions].default_editor_scope_to_cwd` are disabled and no `scopePaths` are given, `editor` starts with an empty write allowlist and denies writes fail-closed.
 
 ### Profile Precedence and `--scope-to-cwd` Semantics
 
@@ -458,7 +464,7 @@ A directive's `scopePaths` can **only narrow** the session's existing write scop
 
 ### `_meta.workbee` Reference
 
-When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 13 fields (unknown keys are rejected so misspelled ceilings are never silently ignored):
+When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 14 fields (unknown keys are rejected so misspelled ceilings are never silently ignored):
 
 | Field | Type | Notes |
 | :--- | :--- | :--- |
@@ -475,6 +481,7 @@ When an ACP client supports `session/new._meta.workbee`, WorkBee accepts these 1
 | `maxSteps` | `number` (>= 1) | Overrides budget `max_steps`; clamped to `[limits]`. |
 | `maxContextTokens` | `number` (>= 1) | Overrides budget `max_context_tokens`; clamped to `[limits]`. |
 | `timeoutSecs` | `number` (>= 1) | Overrides budget `timeout_secs`; clamped to `[limits]`. |
+| `allowPublishPr` | `boolean` | Whether `editor` may call `tools.publishPr`; defaults to `[permissions] acp_allow_publish_pr_default`, overridable by the `allowPublishPr` session config option, and always clamped by the `[permissions] allow_publish_pr` ceiling. |
 
 ### Tracking `tags` and ID Promotion
 
@@ -571,7 +578,7 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 | `tools.writeFile` | `editor` | Create or overwrite a file (creating parent directories) inside `scopePaths`. |
 | `tools.deleteFile` | `editor` | Delete a file inside `scopePaths`. |
 | `tools.moveFile` | `editor` | Move or rename a regular file between two paths inside `scopePaths`; directories and existing targets are refused. |
-| `tools.publishPr` | `editor` | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). |
+| `tools.publishPr` | `editor` when `allowPublishPr` resolves true | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). Hidden from `search_tools` and the prompt otherwise. |
 
 Every call counts toward `[code_mode].max_host_calls` (default `64`) and `[code_mode].timeout_secs` (default `60s`), except that waits on `tools.runPreset`, `tools.publishPr`, and downstream MCP calls do not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.
 
@@ -607,6 +614,7 @@ wsl --set-default-version 2
 - **Protected-branch guard**: On `main`/`master`, `editor` runs in an isolated Git worktree unless `[permissions].allow_protected_branch_in_place = true`, and `tools.publishPr` never pushes to `main`, `master`, or `HEAD`.
 - **Non-atomic MCP batching by default**: `bee_spawn` spawns valid tasks and returns per-entry errors for failed tasks unless `atomic: true` is passed for all-or-nothing rollback.
 - **Client `mcpServers` are never proxied**: Any `mcpServers` entries passed in ACP `session/new` are counted in `_meta.telemetry.mcpServers` for observability only. The model still sees only `search_tools` and `execute_code`, and the only downstream MCP servers a worker can reach are those the operator declared under `[mcp.servers]`.
-- **Non-escalating prompts**: `<!-- workbee: {...} -->` directives can only attach tracking metadata, request bounded explicit `skills`, or narrow an already non-empty `scopePaths`.
-- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is `editor`-only, requires a Git repository checkout or worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
+- **Non-escalating prompts**: `<!-- workbee: {...} -->` directives can only attach tracking metadata, request bounded explicit `skills`, narrow an already non-empty `scopePaths`, or turn `allowPublishPr` off for the turn — never widen a session permission.
+- **Publishing is opt-in per transport**: MCP `bee_spawn` editors cannot publish unless the task sets `allowPublishPr: true` (behaviour change: parallel swarms hand clean branches back to the orchestrator); ACP editors publish by default and may be narrowed per session. `[permissions] allow_publish_pr = false` is a hard ceiling no request field can exceed, and the broker re-clamps at admission.
+- **Publishing egress**: `tools.publishPr` runs `git` and an authenticated `gh` on the broker host with network access, outside the OS sandbox. It is `editor`-only and additionally requires the session's resolved `allowPublishPr`, requires a Git repository checkout or worktree, refuses `main`/`master`/`HEAD`, re-checks scope and sensitive paths, and rejects AI-tool trailers or work IDs in publish text.
 - **No extra disk state**: Telemetry and transcripts stay inside `<data_dir>` under existing retention limits.

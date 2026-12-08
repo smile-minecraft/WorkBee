@@ -675,7 +675,12 @@ impl Broker {
                 BrokerError::InvalidRequest(format!("branchName '{branch}' is invalid: {err}"))
             })?;
         }
-        let mut effective = resolve_limits(&task, &self.config.limits, &self.config.rules)?;
+        let mut effective = resolve_limits(
+            &task,
+            &self.config.limits,
+            &self.config.rules,
+            &self.config.permissions,
+        )?;
         if let Some(budget) = self.config.limits.daily_token_budget {
             let running = self
                 .sessions()
@@ -1752,6 +1757,7 @@ mod tests {
             caller: None,
             system_prompt_append: None,
             additional_directories: Vec::new(),
+            allow_publish_pr: None,
         }
     }
 

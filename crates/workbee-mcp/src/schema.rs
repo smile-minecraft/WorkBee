@@ -146,6 +146,14 @@ pub struct BeeSpawnTaskInput {
     /// returning it per spawned session so the whole batch can be braked with `bee_cancel`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
+    /// Whether an `editor` bee may commit, push, and open a PR through `tools.publishPr`.
+    ///
+    /// Defaults to `false` (overridable by `[permissions] mcp_allow_publish_pr_default`): a
+    /// parallel swarm leaves one clean branch per bee for the orchestrator to integrate.
+    /// Set `true` only when the bee should publish its own PR; the
+    /// `[permissions] allow_publish_pr` ceiling in `config.toml` always wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_publish_pr: Option<bool>,
 }
 
 /// Non-blocking admission receipt returned per task by `bee_spawn`.

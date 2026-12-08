@@ -58,6 +58,7 @@ mod tests {
             branch_name: None,
             tags: workbee_core::Tags::new(),
             batch_id: None,
+            allow_publish_pr: None,
         }
     }
 
@@ -130,6 +131,35 @@ mod tests {
                 "keepWorktree"
             ]
         );
+    }
+
+    #[test]
+    fn allow_publish_pr_defaults_off_for_mcp_and_only_narrows_under_the_ceiling() {
+        let dir = tempdir().expect("tempdir");
+        let config = WorkbeeConfig::default();
+
+        // Omitted: the MCP transport default is off, so the bee leaves its branch for the
+        // orchestrator to integrate.
+        let omitted = base_task(dir.path());
+        let validated = validate_and_clamp_spawn_task(omitted, &config).expect("validated");
+        assert_eq!(validated.spawn_task.allow_publish_pr, Some(false));
+        assert!(!validated.clamped.contains(&"allowPublishPr".to_string()));
+
+        // Explicit true inside the ceiling is honoured.
+        let mut allowed = base_task(dir.path());
+        allowed.allow_publish_pr = Some(true);
+        let validated = validate_and_clamp_spawn_task(allowed, &config).expect("validated");
+        assert_eq!(validated.spawn_task.allow_publish_pr, Some(true));
+        assert!(!validated.clamped.contains(&"allowPublishPr".to_string()));
+
+        // The config.toml ceiling wins over an explicit true and is reported as clamped.
+        let mut capped = config.clone();
+        capped.permissions.allow_publish_pr = false;
+        let mut greedy = base_task(dir.path());
+        greedy.allow_publish_pr = Some(true);
+        let validated = validate_and_clamp_spawn_task(greedy, &capped).expect("validated");
+        assert_eq!(validated.spawn_task.allow_publish_pr, Some(false));
+        assert!(validated.clamped.contains(&"allowPublishPr".to_string()));
     }
 
     #[test]

@@ -28,13 +28,14 @@ const KEYWORD: &str = "workbee:";
 pub const MAX_DIRECTIVE_BYTES: usize = 8 * 1024;
 
 /// Fields a directive may set. Anything else is ignored and reported.
-const ALLOWED_FIELDS: [&str; 6] = [
+const ALLOWED_FIELDS: [&str; 7] = [
     "tags",
     "workId",
     "projectId",
     "skills",
     "scopePaths",
     "branchName",
+    "allowPublishPr",
 ];
 
 /// Tracking and per-turn data a directive asked for, before any session policy is applied.
@@ -52,6 +53,8 @@ pub struct PromptDirective {
     pub scope_paths: Option<Vec<String>>,
     /// Requested branch for this turn only (the `tools.publishPr` push target when set).
     pub branch_name: Option<String>,
+    /// Requested publishing rights for this turn only; may only narrow (see the module docs).
+    pub allow_publish_pr: Option<bool>,
     /// Directive fields that were not applied, each with the reason (`field: reason`).
     pub ignored: Vec<String>,
 }
@@ -221,6 +224,9 @@ fn directive_from_object(object: &Map<String, Value>) -> PromptDirective {
             "branchName" => {
                 non_empty_string(value).map(|branch| directive.branch_name = Some(branch))
             }
+            "allowPublishPr" => {
+                bool_value(value).map(|allow| directive.allow_publish_pr = Some(allow))
+            }
             _ => unreachable!("ALLOWED_FIELDS is exhaustive"),
         };
         if let Err(reason) = applied {
@@ -235,6 +241,13 @@ fn non_empty_string(value: &Value) -> Result<String, String> {
         Some(text) if !text.is_empty() => Ok(text.to_string()),
         Some(_) => Err("must not be empty".to_string()),
         None => Err("must be a string".to_string()),
+    }
+}
+
+fn bool_value(value: &Value) -> Result<bool, String> {
+    match value.as_bool() {
+        Some(flag) => Ok(flag),
+        None => Err("must be a boolean".to_string()),
     }
 }
 
@@ -673,6 +686,7 @@ mod tests {
                 extra_read_roots: Vec::new(),
                 extra_sensitive_patterns: Vec::new(),
                 allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: true,
             })
             .expect("engine")
         };
