@@ -930,37 +930,35 @@ pub fn magpie_base_url() -> String {
 /// Probes every local endpoint concurrently, Magpie first, and lists their models.
 ///
 /// The Magpie probe uses the short [`MAGPIE_PROBE_TIMEOUT`]; the other endpoints
-/// keep their longer per-leg probe timeouts. The whole join is additionally
-/// bounded by [`DETECT_OVERALL_TIMEOUT`]: when it fires, every leg is reported
-/// unreachable instead of letting one stalled endpoint hold `init` open.
+/// keep their longer per-leg probe timeouts. Every leg is additionally bounded
+/// by [`DETECT_OVERALL_TIMEOUT`] on its own: a stalled leg is reported
+/// unreachable while legs that already answered keep their results.
 pub async fn detect_endpoints(
     magpie_base: &str,
     ollama_base: &str,
     lm_studio_base: &str,
 ) -> Vec<DetectedEndpoint> {
-    let joined = tokio::time::timeout(DETECT_OVERALL_TIMEOUT, async {
-        tokio::join!(
-            probe_endpoint_models_timeout(magpie_base, MAGPIE_PROBE_TIMEOUT),
-            probe_endpoint_models(ollama_base),
-            probe_endpoint_models(lm_studio_base),
-        )
-    })
-    .await;
-    let (magpie_result, ollama_result, lm_result) = match joined {
-        Ok(results) => results,
-        Err(_) => {
-            let timed_out = |base_url: &str| {
-                Err(format!(
-                    "probe of {base_url} timed out after {DETECT_OVERALL_TIMEOUT:?}"
-                ))
-            };
-            (
-                timed_out(magpie_base),
-                timed_out(ollama_base),
-                timed_out(lm_studio_base),
-            )
+    // Each leg gets its own deadline so one stalled endpoint cannot discard
+    // the results of endpoints that already answered.
+    async fn bounded<F>(base_url: &str, probe: F) -> Result<Vec<String>, String>
+    where
+        F: std::future::Future<Output = Result<Vec<String>, String>>,
+    {
+        match tokio::time::timeout(DETECT_OVERALL_TIMEOUT, probe).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "probe of {base_url} timed out after {DETECT_OVERALL_TIMEOUT:?}"
+            )),
         }
-    };
+    }
+    let (magpie_result, ollama_result, lm_result) = tokio::join!(
+        bounded(
+            magpie_base,
+            probe_endpoint_models_timeout(magpie_base, MAGPIE_PROBE_TIMEOUT)
+        ),
+        bounded(ollama_base, probe_endpoint_models(ollama_base)),
+        bounded(lm_studio_base, probe_endpoint_models(lm_studio_base)),
+    );
     let mut found = Vec::with_capacity(3);
     match magpie_result {
         Ok(models) => {
@@ -2009,6 +2007,42 @@ mod tests {
             .as_deref()
             .expect("stalled leg is unreachable");
         assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "detection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_stalled_leg_keeps_results_from_legs_that_answered() {
+        // Regression: one stalled endpoint must not discard a healthy Magpie
+        // gateway that already answered.
+        let (magpie_base, _rx) = serve_canned(
+            http_response(
+                "application/json",
+                r#"{"data":[{"id":"group/fast"},{"id":"m"}]}"#,
+            ),
+            1,
+        );
+        let hanging = serve_hanging_headers();
+        let dead = "http://127.0.0.1:1/v1";
+        let started = std::time::Instant::now();
+        let detected = crate::ops::block_on(detect_endpoints(
+            &format!("{magpie_base}/v1"),
+            dead,
+            &format!("{hanging}/v1"),
+        ))
+        .expect("runtime");
+        let elapsed = started.elapsed();
+        assert_eq!(detected[0].name, "Magpie");
+        assert!(detected[0].error.is_none(), "{:?}", detected[0].error);
+        assert_eq!(detected[0].models, ["m"]);
+        assert_eq!(detected[0].route_groups, ["group/fast"]);
+        let stalled = detected[2]
+            .error
+            .as_deref()
+            .expect("stalled leg is unreachable");
+        assert!(stalled.contains("timed out"), "{stalled}");
         assert!(
             elapsed < Duration::from_secs(2),
             "detection took {elapsed:?}"
