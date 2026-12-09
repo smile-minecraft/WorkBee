@@ -79,6 +79,14 @@ const MAX_SEARCH_CONTEXT_LINES: usize = 20;
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 /// Byte budget of the hits one `tools.searchText` call may return.
 const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+/// Default hits one `tools.readSpill` search returns; `maxResults` can raise it to the cap below.
+const DEFAULT_SPILL_SEARCH_RESULTS: usize = 50;
+/// Hard ceiling on hits one `tools.readSpill` search returns.
+const MAX_SPILL_SEARCH_RESULTS: usize = 200;
+/// Default context lines kept around each `tools.readSpill` search hit.
+const DEFAULT_SPILL_SEARCH_CONTEXT: usize = 2;
+/// Compile-size ceiling for a `tools.readSpill` regex search, bounding ReDoS/memory risk.
+const MAX_SPILL_REGEX_BYTES: usize = 1024 * 1024;
 /// Files `tools.readFiles` loads concurrently; more ranges never open more descriptors.
 /// The same bound caps candidate parsing in `tools.findSymbols`.
 const MAX_PARALLEL_FILE_READS: usize = 16;
@@ -1963,6 +1971,136 @@ impl HostTools for BrokerHostTools {
             let max_spill_read_lines = self.spill_read_max_lines.max(1);
             let lines: Vec<&str> = text.lines().collect();
             let total_lines = lines.len();
+            // Tail mode: the last lines, clamped to the per-read line budget; an empty spill
+            // reports `endLine: 0` exactly like the line-range mode below.
+            if let Some(tail_lines) = req.tail_lines {
+                let count = tail_lines.min(max_spill_read_lines).min(total_lines);
+                let start = total_lines + 1 - count;
+                let end = total_lines;
+                let mut value = json!({
+                    "id": id,
+                    "startLine": if count == 0 { 1 } else { start },
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": lines[total_lines - count..].join("\n"),
+                });
+                let decision = self
+                    .exploration_check(&format!("readSpill:{id}:tail:{count}"), Some((start, end)));
+                apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+                return Ok(value);
+            }
+            // Search mode: literal substring by default (case-insensitive unless requested),
+            // or a bounded regex when `regex: true`; an optional start/end range restricts it.
+            if let Some(raw_query) = req.query.as_deref() {
+                let query = raw_query.trim();
+                let context_lines = req
+                    .context_lines
+                    .unwrap_or(DEFAULT_SPILL_SEARCH_CONTEXT)
+                    .min(MAX_SEARCH_CONTEXT_LINES);
+                let max_results = req
+                    .max_results
+                    .unwrap_or(DEFAULT_SPILL_SEARCH_RESULTS)
+                    .clamp(1, MAX_SPILL_SEARCH_RESULTS);
+                let range_start = req.start_line.unwrap_or(1).max(1);
+                let range_end = req.end_line.unwrap_or(usize::MAX).max(range_start);
+                let regex = if req.regex {
+                    Some(
+                        regex::RegexBuilder::new(query)
+                            .case_insensitive(!req.case_sensitive)
+                            .size_limit(MAX_SPILL_REGEX_BYTES)
+                            .build()
+                            .map_err(|err| CodeModeError::HostToolError {
+                                tool: "tools.readSpill".to_string(),
+                                message: format!("invalid regex query: {err}"),
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let needle = query.to_lowercase();
+                let mut hits: Vec<Value> = Vec::new();
+                let mut bytes = 0usize;
+                let mut truncated = false;
+                for (index, line) in lines.iter().enumerate() {
+                    let line_number = index + 1;
+                    if line_number < range_start || line_number > range_end {
+                        continue;
+                    }
+                    let matched = match &regex {
+                        Some(pattern) => pattern.is_match(line),
+                        None if req.case_sensitive => line.contains(query),
+                        None => line.to_lowercase().contains(&needle),
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if hits.len() >= max_results {
+                        truncated = true;
+                        break;
+                    }
+                    let mut hit = json!({
+                        "line": line_number,
+                        "text": truncate_chars(line, MAX_SEARCH_LINE_CHARS),
+                    });
+                    if context_lines > 0 {
+                        let context = |from: usize, to: usize| -> Vec<Value> {
+                            (from..to)
+                                .filter_map(|num| {
+                                    lines.get(num - 1).map(|text| {
+                                        json!({
+                                            "line": num,
+                                            "text": truncate_chars(text, MAX_SEARCH_LINE_CHARS),
+                                        })
+                                    })
+                                })
+                                .collect()
+                        };
+                        let before = context(
+                            line_number.saturating_sub(context_lines).max(1),
+                            line_number,
+                        );
+                        let after = context(
+                            line_number + 1,
+                            (line_number + 1 + context_lines).min(total_lines + 1),
+                        );
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    hits.push(hit);
+                }
+                let total = hits.len();
+                let mut value = json!({
+                    "id": id,
+                    "query": query,
+                    "totalLines": total_lines,
+                    "hits": hits,
+                    "total": total,
+                    "truncated": truncated,
+                });
+                let decision = self.exploration_check(
+                    &format!(
+                        "readSpill:{id}:q:{query}:{}:{}",
+                        if req.case_sensitive {
+                            "case"
+                        } else {
+                            "insensitive"
+                        },
+                        if req.regex { "regex" } else { "literal" }
+                    ),
+                    Some((range_start, range_end.min(total_lines.max(1)))),
+                );
+                apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+                return Ok(value);
+            }
             let start = req.start_line.unwrap_or(1).max(1);
             let requested_end = req
                 .end_line
@@ -3344,6 +3482,37 @@ mod tests {
     use workbee_core::{PolicyConfig, PolicyProfile};
     use workbee_sandbox::SandboxConfig as SandboxRunnerConfig;
 
+    /// Builds a `ReadSpillRequest` for the tail/search tests; the tuple is
+    /// `(query, case_sensitive, regex, context_lines, max_results)`.
+    /// Search knobs for `read_spill_req`; the defaults mirror a plain literal search.
+    #[derive(Default)]
+    struct SpillSearch {
+        query: Option<&'static str>,
+        case_sensitive: bool,
+        regex: bool,
+        context_lines: Option<usize>,
+        max_results: Option<usize>,
+    }
+
+    fn read_spill_req(
+        id: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        tail_lines: Option<usize>,
+        search: SpillSearch,
+    ) -> ReadSpillRequest {
+        ReadSpillRequest {
+            id: id.to_string(),
+            start_line,
+            end_line,
+            tail_lines,
+            query: search.query.map(str::to_string),
+            context_lines: search.context_lines,
+            max_results: search.max_results,
+            case_sensitive: search.case_sensitive,
+            regex: search.regex,
+        }
+    }
     fn test_host_tools(workspace: &Path, spills_dir: &Path) -> BrokerHostTools {
         let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
         let spills_dir = std::fs::canonicalize(spills_dir).expect("canonical spills");
@@ -3939,6 +4108,12 @@ mod tests {
                 id: "0001-exec.txt".to_string(),
                 start_line: Some(10),
                 end_line: Some(250),
+                tail_lines: None,
+                query: None,
+                context_lines: None,
+                max_results: None,
+                case_sensitive: false,
+                regex: false,
             })
             .await
             .expect("read spill page");
@@ -3954,10 +4129,200 @@ mod tests {
                 id: "../escape.txt".to_string(),
                 start_line: None,
                 end_line: None,
+                tail_lines: None,
+                query: None,
+                context_lines: None,
+                max_results: None,
+                case_sensitive: false,
+                regex: false,
             })
             .await
             .expect_err("traversal must be denied");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_read_spill_tail_and_search_modes() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        let host = test_host_tools(ws.path(), spills.path());
+        let content =
+            "alpha\nError[E0308]: mismatched types\nbeta\nerror: something failed\ngamma\ndelta\n"
+                .to_string();
+        std::fs::write(spills.path().join("0002-exec.txt"), &content).expect("write spill");
+
+        // Tail mode returns the last lines with their real line numbers.
+        let tail = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                Some(2),
+                SpillSearch::default(),
+            ))
+            .await
+            .expect("tail read");
+        assert_eq!(tail["startLine"], 5);
+        assert_eq!(tail["endLine"], 6);
+        assert_eq!(tail["totalLines"], 6);
+        assert_eq!(tail["content"], "gamma\ndelta");
+
+        // Literal search is the default: regex metacharacters in the query are plain text,
+        // and matching is case-insensitive, so both error lines are found.
+        let found = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error[E0308]"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("literal search");
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["hits"][0]["line"], 2);
+        assert_eq!(found["query"], "error[E0308]");
+        assert_eq!(found["totalLines"], 6);
+        assert_eq!(found["truncated"], false);
+
+        // Case-insensitive literal search finds both casings with the default context.
+        let both = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("case-insensitive search");
+        assert_eq!(both["total"], 2);
+        assert_eq!(both["hits"][0]["contextBefore"][0]["line"], 1);
+        assert_eq!(both["hits"][0]["contextAfter"][0]["line"], 3);
+
+        // Case-sensitive literal search only matches the exact casing.
+        let sensitive = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("case-sensitive search");
+        assert_eq!(sensitive["total"], 1);
+        assert_eq!(sensitive["hits"][0]["line"], 4);
+
+        // A line range restricts the search window.
+        let windowed = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                Some(3),
+                Some(6),
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("windowed search");
+        assert_eq!(windowed["total"], 1);
+        assert_eq!(windowed["hits"][0]["line"], 4);
+
+        // maxResults caps the hits and reports truncation.
+        let capped = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    max_results: Some(1),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("capped search");
+        assert_eq!(capped["total"], 1);
+        assert_eq!(capped["truncated"], true);
+
+        // A valid regex is used when `regex: true`, still case-insensitive by default.
+        let regexed = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("^error:"),
+                    regex: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("regex search");
+        assert_eq!(regexed["total"], 1);
+        assert_eq!(regexed["hits"][0]["line"], 4);
+
+        // An invalid regex is a clear host-tool error, not a silent literal fallback.
+        let err = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error("),
+                    regex: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("invalid regex must fail");
+        assert!(err.to_string().contains("invalid regex"), "{err}");
+
+        // A different query on the same spill does not trip the exploration guard.
+        let again = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("gamma"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("second query on same spill");
+        assert_eq!(again["total"], 1);
+        assert_eq!(again["hits"][0]["line"], 5);
+
+        // An unknown spill id stays a plain not-found error.
+        let err = host
+            .read_spill(read_spill_req(
+                "missing.txt",
+                None,
+                None,
+                None,
+                SpillSearch::default(),
+            ))
+            .await
+            .expect_err("missing spill must fail");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[tokio::test]

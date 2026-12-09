@@ -117,6 +117,27 @@ pub struct ReadSpillRequest {
     pub start_line: Option<usize>,
     #[serde(default)]
     pub end_line: Option<usize>,
+    /// Read only the last N lines of the spill; mutually exclusive with
+    /// `start_line`/`end_line` and with `query`.
+    #[serde(default)]
+    pub tail_lines: Option<usize>,
+    /// Search the spill for lines matching this pattern; when `regex` is false
+    /// (the default) the pattern is a literal substring matched
+    /// case-insensitively unless `case_sensitive` is set.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Lines of context kept before and after every search hit (search mode only).
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    /// Maximum number of search hits to return (search mode only).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    /// Match the search query case-sensitively; the default is case-insensitive.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Treat the search query as a regular expression instead of a literal substring.
+    #[serde(default)]
+    pub regex: bool,
 }
 
 /// Arguments for `tools.gitDiff`.
@@ -1999,6 +2020,42 @@ pub(crate) fn enforce_builtin_policy(
                     reason: format!("invalid spill id '{}'", req.id),
                 });
             }
+            if let Some(tail_lines) = req.tail_lines {
+                if req.start_line.is_some() || req.end_line.is_some() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines cannot be combined with startLine or endLine; pass tailLines alone or use a line range".to_string(),
+                    });
+                }
+                if req.query.is_some() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines cannot be combined with query; pass one mode per call"
+                            .to_string(),
+                    });
+                }
+                if tail_lines == 0 {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines must be at least 1".to_string(),
+                    });
+                }
+            }
+            if let Some(query) = req.query.as_deref() {
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "query must not be empty".to_string(),
+                    });
+                }
+                if trimmed.contains(char::from(0)) {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "query must not contain a NUL byte".to_string(),
+                    });
+                }
+            }
             Ok(())
         }
         "gitStatus" => {
@@ -2541,6 +2598,56 @@ mod tests {
         enforce_builtin_policy(&policy, "gitStatus", &json!({})).expect("status with empty object");
         enforce_builtin_policy(&policy, "gitDiff", &json!(null)).expect("diff without args");
         enforce_builtin_policy(&policy, "gitLog", &json!({ "limit": 5 })).expect("log limit");
+
+        // readSpill modes: a line range, a tail count, and a search query are each fine
+        // alone, but tailLines cannot mix with a line range or a query, must be >= 1,
+        // and a blank query is rejected.
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "startLine": 1, "endLine": 5 }),
+        )
+        .expect("line-range read");
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5 }),
+        )
+        .expect("tail read");
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "query": "error" }),
+        )
+        .expect("search read");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5, "startLine": 1 }),
+        )
+        .expect_err("tail plus range must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5, "query": "error" }),
+        )
+        .expect_err("tail plus query must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 0 }),
+        )
+        .expect_err("zero tail must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "query": "   " }),
+        )
+        .expect_err("blank query must fail");
+        assert!(err.to_string().contains("query"), "{err}");
 
         // A path argument goes through the sensitive/containment check.
         let err = enforce_builtin_policy(&policy, "gitDiff", &json!({ "path": ".env" }))

@@ -165,7 +165,7 @@ impl BuiltinTool {
                 "tools.readSkill(args: { name: string }): Promise<{ name, path, content }>"
             }
             Self::ReadSpill => {
-                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<{ id, startLine, endLine, totalLines, content }>"
+                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number, tailLines?: number, query?: string, contextLines?: number, maxResults?: number, caseSensitive?: boolean, regex?: boolean }): Promise<{ id, startLine, endLine, totalLines, content } | { id, query, totalLines, hits: { line, text, contextBefore?, contextAfter? }[], total, truncated }>"
             }
             Self::GitStatus => {
                 "tools.gitStatus(): Promise<{ branch, upstream, ahead, behind, entries: { status, path, origPath? }[], total, filteredSensitive }>"
@@ -218,7 +218,9 @@ impl BuiltinTool {
             }
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
-            Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
+            Self::ReadSpill => {
+                "Read line ranges, the last lines, or matching lines (with context) from a spilled tool output in this session"
+            }
             Self::GitStatus => {
                 "Show git working tree status (read-only, runs directly in the broker)"
             }
