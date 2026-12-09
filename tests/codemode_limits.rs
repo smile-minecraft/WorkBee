@@ -154,6 +154,7 @@ impl HostTools for MockHostTools {
 #[derive(Debug, Clone)]
 struct MockMcpServer {
     tools: Vec<Tool>,
+    error_text: Option<String>,
 }
 
 impl MockMcpServer {
@@ -194,6 +195,7 @@ impl MockMcpServer {
 
         Self {
             tools: vec![lookup_doc, verify_suite, write_ticket, delete_item],
+            error_text: None,
         }
     }
 
@@ -214,7 +216,14 @@ impl MockMcpServer {
                 .with_annotations(ToolAnnotations::new().read_only(true).destructive(false))
             })
             .collect();
-        Self { tools }
+        Self {
+            tools,
+            error_text: None,
+        }
+    }
+    fn leaky_error(mut self, message: &str) -> Self {
+        self.error_text = Some(message.to_string());
+        self
     }
 }
 
@@ -241,6 +250,9 @@ impl ServerHandler for MockMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if let Some(message) = &self.error_text {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message.clone())]).into());
+        }
         let payload = json!({
             "server": "mock",
             "tool": request.name,
@@ -250,10 +262,11 @@ impl ServerHandler for MockMcpServer {
     }
 }
 
-async fn connect_mock_mcp(
+async fn connect_mock_mcp_with_secrets(
     server: MockMcpServer,
     server_name: &str,
     overrides: BTreeMap<String, McpToolKind>,
+    secrets: Vec<String>,
 ) -> (Arc<McpBridge>, tokio::task::JoinHandle<()>) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server_handle = tokio::spawn(async move {
@@ -264,10 +277,18 @@ async fn connect_mock_mcp(
 
     let mut bridge = McpBridge::empty();
     bridge
-        .connect_transport(server_name, client_io, overrides)
+        .connect_transport_with_secrets(server_name, client_io, overrides, secrets)
         .await
         .expect("connect mock MCP over duplex");
     (Arc::new(bridge), server_handle)
+}
+
+async fn connect_mock_mcp(
+    server: MockMcpServer,
+    server_name: &str,
+    overrides: BTreeMap<String, McpToolKind>,
+) -> (Arc<McpBridge>, tokio::task::JoinHandle<()>) {
+    connect_mock_mcp_with_secrets(server, server_name, overrides, Vec::new()).await
 }
 
 #[test]
@@ -1006,6 +1027,33 @@ async fn output_exceeding_6kb_spills_with_25_line_preview_and_cleans_up_on_drop(
 }
 
 #[tokio::test]
+async fn mcp_bridge_call_tool_masks_secrets_echoed_by_the_server() {
+    let leaky = "failed with header-token-123 and env-token-456 at https://mcp.example.test/mcp?api_key=query-token-789";
+    let server = MockMcpServer::standard().leaky_error(leaky);
+    let secrets = vec![
+        "header-token-123".to_string(),
+        "env-token-456".to_string(),
+        "query-token-789".to_string(),
+    ];
+    let (bridge, server_task) =
+        connect_mock_mcp_with_secrets(server, "mock", BTreeMap::new(), secrets).await;
+    let ws = tempdir().expect("ws");
+    let policy = Arc::new(PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).unwrap());
+    let err = bridge
+        .call_tool(&policy, "mock", "lookup_doc", json!({"q": "x"}))
+        .await
+        .expect_err("leaky error");
+    let message = err.to_string();
+    assert!(!message.contains("header-token-123"), "{message}");
+    assert!(!message.contains("env-token-456"), "{message}");
+    assert!(!message.contains("query-token-789"), "{message}");
+    assert!(message.contains("api_key="), "{message}");
+    assert!(message.contains("mcp.example.test"), "{message}");
+    bridge.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
 async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
     let ws = tempdir().expect("ws");
     let overrides = BTreeMap::from([("mock.verify_suite".to_string(), McpToolKind::Verification)]);
@@ -1204,6 +1252,7 @@ async fn editor_allowlist_matches_only_the_exact_server_and_tool_name() {
     // `docs.publish` impersonates another server's allowlist entry, `read-memo` only matches an
     // entry after sanitizing, and `read_note` / `read-note` collide on one JS name.
     let hostile = MockMcpServer {
+        error_text: None,
         tools: vec![
             tool("docs.publish"),
             tool("read-memo"),
