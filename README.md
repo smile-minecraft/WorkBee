@@ -1,12 +1,28 @@
-# WorkBee
+<div align="center">
+  <img src="assets/workbee-color.svg" alt="WorkBee Logo" width="120" height="120" />
+  <h1>WorkBee</h1>
+  <p><strong>Lightweight single-binary Rust ACP/MCP subagent swarm harness with fail-closed OS sandboxes, QuickJS Code Mode, and KV-cache governance.</strong></p>
+  <p>
+    <a href="https://github.com/smile-minecraft/WorkBee/releases/latest"><img src="https://img.shields.io/github/v/release/smile-minecraft/WorkBee" alt="Latest Release" /></a>
+    <a href="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml"><img src="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange.svg" alt="Rust 1.95+" /></a>
+    <a href="llms.txt"><img src="https://img.shields.io/badge/llms.txt-ready-10b981.svg" alt="llms.txt" /></a>
+  </p>
+  <p>
+    English | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a>
+  </p>
+  <p>
+    <a href="#architecture">Architecture</a> ·
+    <a href="#profiles--safety-boundaries">Profiles</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#mounting-workbee">ACP &amp; MCP</a> ·
+    <a href="#configuration">Configuration</a> ·
+    <a href="docs/integration.md">Integration Guide</a>
+  </p>
+</div>
 
-English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
-
-[![Latest Release](https://img.shields.io/github/v/release/smile-minecraft/WorkBee)](https://github.com/smile-minecraft/WorkBee/releases/latest)
-[![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-
-WorkBee is the parallel worker-bee execution layer that runs under a main agent (an ACP/MCP orchestrator), not an interactive chat agent of its own: a lightweight, single-binary Rust ACP agent and Orchestrator MCP server built for high-concurrency subagent swarms. It executes fast models inside fail-closed OS sandboxes with deterministic context governance, host resource limits, and zero system-disk buildup.
+WorkBee is the parallel worker-bee execution layer that runs under a main AI coding agent (such as **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Pi**, **Antigravity**, or **T3 Code**), not an interactive chat agent of its own. Shipped as a single Rust binary, it serves both an **ACP v1 agent** and an **Orchestrator MCP server** built for high-concurrency subagent swarms — executing fast models inside fail-closed OS sandboxes with deterministic KV-cache governance, host resource ceilings, and zero system-disk buildup.
 
 ## Features
 
@@ -16,6 +32,109 @@ WorkBee is the parallel worker-bee execution layer that runs under a main agent 
 - **Autonomous editor publishing**: `editor` bees work in isolated, reused linked, or in-place workspaces, can create, edit, move, and delete files (`tools.writeFile`, `tools.editFile`, `tools.moveFile`, `tools.deleteFile`) and read spilled output (`tools.readSpill`), and can commit, push a feature branch, and open a pull request with `tools.publishPr`, guarded by scope, protected-branch, secret-path, and commit-message checks.
 - **KV-cache governance**: Keeps prompt prefixes deterministic across swarm sessions (`.workbee/RULES.md` capped at 1,500 tokens), detects drift with a `blake3` Prefix Hash Guard, trips on repeated errors via Loop Breaker, and serves read-only hits from broker RAM.
 - **Host protection and bounded storage**: Separates I/O (`max_io_concurrency = 32`) and local heavy execution (`max_exec_concurrency = 8`) pools, throttles exec permits under RAM pressure (`min_free_ram_ratio = 0.20`), verifies macOS `/Volumes/` mountpoints before writing, and bounds retention with `workbee gc`.
+
+## Architecture
+
+### 1. Dual-Protocol & Shared Broker Topology
+
+Every client face — ACP v1 stdio, Orchestrator MCP, or CLI — connects to one shared local Unix Domain Socket daemon (`workbee --broker`) arbitrated by `broker.lock`, enforcing host-wide concurrency, RAM pressure gates, and shared read caching.
+
+```mermaid
+flowchart TB
+    subgraph Callers["Main Agents & Operators"]
+        ACPClient["T3 Code / ACP Clients"]
+        MCPClient["Claude Code / Codex / Cursor / OpenCode / Pi"]
+        CLI["Terminal Operator (workbee run / status / ps)"]
+    end
+
+    subgraph Entrypoints["Single Binary (workbee)"]
+        ACP["workbee (ACP v1 stdio)"]
+        MCP["workbee mcp (4 fixed tools)"]
+        CMD["CLI Subcommands"]
+    end
+
+    subgraph Broker["Shared Local Broker (workbee --broker · UDS + broker.lock)"]
+        Pools["Dual Semaphores (I/O <= 32 · Exec <= 8)"]
+        RAM["RAM Pressure Gate (min_free_ram_ratio = 0.20)"]
+        Cache["RAM-Only Read Cache"]
+        WT["Git Worktree & GC Manager"]
+    end
+
+    subgraph Runtime["Worker Bees & External Services"]
+        Bees["Worker Bees (scout · verifier · editor)"]
+        LLM["LLM Endpoint (Magpie / Ollama / OpenAI / Anthropic / Gemini)"]
+        Storage["Bounded Data Dir (telemetry.jsonl · transcripts · spills · worktrees)"]
+    end
+
+    ACPClient --> ACP
+    MCPClient --> MCP
+    CLI --> CMD
+    ACP --> Broker
+    MCP --> Broker
+    CMD --> Broker
+    Pools --> Bees
+    RAM --> Pools
+    Cache --> Bees
+    WT --> Bees
+    Bees --> LLM
+    Broker --> Storage
+```
+
+### 2. Single-Bee Code Mode & Fail-Closed Sandbox Pipeline
+
+Each worker bee runs a deterministic prompt prefix for high KV-cache hit rates and exposes only `search_tools` and `execute_code` to the model. JavaScript runs inside embedded QuickJS-NG (`rquickjs`), bridging into host tools protected by canonicalized `scopePaths` and fail-closed OS sandboxing.
+
+```mermaid
+flowchart LR
+    Prefix["Frozen Prompt Prefix (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
+    Model["Fast LLM Loop (search_tools + execute_code)"]
+    Breaker["Loop Breaker (trips on repeated errors)"]
+    JS["rquickjs Code Mode (Pre-flight · 64 MiB · 60s · 64 host calls · 24 KB spill)"]
+    Bridge["Host Tool Bridge (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    Sandbox["Fail-Closed OS Sandbox (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
+
+    Prefix --> Model
+    Model --> JS
+    Model -. "repeated failure" .-> Breaker
+    JS --> Bridge
+    Bridge --> Sandbox
+    Sandbox -- "bounded output / spill ref" --> JS
+    JS -- "step result" --> Model
+```
+
+### 3. Parallel Swarm & Autonomous Editor Lifecycle
+
+An orchestrator fans out disjoint tasks via `bee_spawn` (or ACP sessions), lets `editor` bees work in isolated Git worktrees with sandboxed preset verification, and collects compact summaries with pairwise `git merge-tree` conflict dry runs before reviewing and merging.
+
+```mermaid
+sequenceDiagram
+    participant Orchestrator as Main Agent
+    participant Broker as WorkBee Broker
+    participant Scout as Scout / Verifier Bees
+    participant Editor as Editor Bees
+    participant GitHub as Remote Git / PR
+
+    Orchestrator->>Broker: bee_spawn (parallel batch + disjoint scopePaths)
+    Broker->>Scout: Allocate I/O permits (read-only)
+    Broker->>Editor: Allocate isolated Git worktrees + exec permits
+    Scout-->>Broker: Compact findings / review verdicts
+    Editor->>Editor: Edit scoped files + runPreset inside OS sandbox
+    opt allowPublishPr enabled
+        Editor->>GitHub: tools.publishPr (scope, branch & secret checks -> push + open PR)
+    end
+    Editor-->>Broker: changedFiles, presetRuns, worktree & branch
+    Orchestrator->>Broker: bee_status (batchId)
+    Broker-->>Orchestrator: Compact summary + pairwise mergeConflicts dry run
+    Orchestrator->>GitHub: Independent review & merge PR
+```
+
+## Profiles & Safety Boundaries
+
+| Profile | Filesystem Access | Command Execution | Git Worktree | `tools.publishPr` | Network Egress | Typical Use Case |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | Read-only (bounded by `scopePaths`) | Read-only presets only | None | Disabled | Blocked | Codebase mapping, symbol search, impact analysis |
+| `verifier` | Read-only (bounded by `scopePaths`) | Configured verification presets | None | Disabled | Blocked | Multi-angle diff review, running tests/linters |
+| `editor` | Read/write (strictly within `scopePaths`) | Configured build/test presets | Isolated, reused linked, or in-place | Optional (guarded by `[permissions]` & `allowPublishPr`) | Blocked in sandbox; broker-mediated only for `publishPr` | Parallel feature implementation, refactors, bugfixes |
 
 ## Quick Start
 

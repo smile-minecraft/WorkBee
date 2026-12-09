@@ -1,12 +1,28 @@
-# WorkBee
+<div align="center">
+  <img src="assets/workbee-color.svg" alt="WorkBee Logo" width="120" height="120" />
+  <h1>WorkBee</h1>
+  <p><strong>單一執行檔 Rust ACP/MCP 子代理蜂群執行層：內建預設失敗關閉 OS 沙箱、QuickJS Code Mode 與 KV-Cache 治理。</strong></p>
+  <p>
+    <a href="https://github.com/smile-minecraft/WorkBee/releases/latest"><img src="https://img.shields.io/github/v/release/smile-minecraft/WorkBee" alt="Latest Release" /></a>
+    <a href="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml"><img src="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="#授權條款"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange.svg" alt="Rust 1.95+" /></a>
+    <a href="llms.txt"><img src="https://img.shields.io/badge/llms.txt-ready-10b981.svg" alt="llms.txt" /></a>
+  </p>
+  <p>
+    <a href="README.md">English</a> | 繁體中文 | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a>
+  </p>
+  <p>
+    <a href="#架構總覽">架構總覽</a> ·
+    <a href="#權限設定檔與安全邊界">權限設定檔</a> ·
+    <a href="#快速開始">快速開始</a> ·
+    <a href="#掛載-workbee">ACP 與 MCP</a> ·
+    <a href="#設定說明">設定說明</a> ·
+    <a href="docs/integration.md">整合指南</a>
+  </p>
+</div>
 
-[English](README.md) | 繁體中文 | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
-
-[![Latest Release](https://img.shields.io/github/v/release/smile-minecraft/WorkBee)](https://github.com/smile-minecraft/WorkBee/releases/latest)
-[![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#授權條款)
-
-WorkBee 是掛在主代理（ACP/MCP 編排者）底下的平行工蜂執行層，而不是互動式聊天代理：它是以 Rust 寫成的單一執行檔 ACP 代理與 Orchestrator MCP 伺服器，專為高併發子代理蜂群打造。它把快模型鎖進預設失敗關閉（fail-closed）的作業系統沙箱裡執行，兼顧確定性的上下文治理、主機資源上限與系統碟零堆積。
+WorkBee 是掛在主 AI 寫碼代理（如 **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Pi**、**Antigravity** 或 **T3 Code**）底下的平行工蜂執行層，而不是互動式聊天代理。它以單一 Rust 執行檔同時提供 **ACP v1 代理**與 **Orchestrator MCP 伺服器**，專為高併發子代理蜂群打造：把快模型鎖進預設失敗關閉（fail-closed）的作業系統沙箱裡執行，兼顧確定性的 KV-Cache 上下文治理、主機資源上限與系統碟零堆積。
 
 ## 功能特色
 
@@ -16,6 +32,109 @@ WorkBee 是掛在主代理（ACP/MCP 編排者）底下的平行工蜂執行層�
 - **自主發佈 editor 成果**：`editor` 工蜂在獨立、重用的 linked Git worktree 或就地工作區中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.moveFile` 與 `tools.deleteFile` 處理檔案、用 `tools.readSpill` 讀取溢寫輸出，並以 `tools.publishPr` 一次完成 commit、推送功能分支與開 PR；全程受寫入範圍、受保護分支、敏感路徑與 commit 訊息檢查約束。
 - **KV-Cache 上下文治理**：讓整批蜂群共用位元組完全一致的提示前綴（`.workbee/RULES.md` 上限 1,500 tokens），以 `blake3` Prefix Hash Guard 偵測快取漂移、用 Loop Breaker 攔截重複錯誤，並在 broker 記憶體中快取唯讀呼叫。
 - **主機保護與有界儲存**：將 I/O（`max_io_concurrency = 32`）與本機重執行（`max_exec_concurrency = 8`）併發池分開管控，記憶體吃緊時暫停核發執行許可（`min_free_ram_ratio = 0.20`），寫入前驗證 macOS `/Volumes/` 掛載點，並透過 `workbee gc` 回收過期資料。
+
+## 架構總覽
+
+### 1. 雙協定入口與共用 Broker 拓撲
+
+不論是 ACP v1 stdio、Orchestrator MCP 還是終端機 CLI，所有客戶端都連線到由 `broker.lock` 仲裁啟動的單一本機 Unix Domain Socket 守護程序（`workbee --broker`），統一管控主機併發、記憶體壓力與共用唯讀快取。
+
+```mermaid
+flowchart TB
+    subgraph Callers["主代理與操作者"]
+        ACPClient["T3 Code / ACP 客戶端"]
+        MCPClient["Claude Code / Codex / Cursor / OpenCode / Pi"]
+        CLI["終端機操作者 (workbee run / status / ps)"]
+    end
+
+    subgraph Entrypoints["單一執行檔 (workbee)"]
+        ACP["workbee (ACP v1 stdio)"]
+        MCP["workbee mcp (4 個固定工具)"]
+        CMD["CLI 子指令"]
+    end
+
+    subgraph Broker["共用本機 Broker (workbee --broker · UDS + broker.lock)"]
+        Pools["雙併發信號量 (I/O <= 32 · Exec <= 8)"]
+        RAM["記憶體壓力閘門 (min_free_ram_ratio = 0.20)"]
+        Cache["純記憶體唯讀快取"]
+        WT["Git Worktree 與 GC 管理"]
+    end
+
+    subgraph Runtime["工蜂與外部服務"]
+        Bees["工蜂群 (scout · verifier · editor)"]
+        LLM["LLM 端點 (Magpie / Ollama / OpenAI / Anthropic / Gemini)"]
+        Storage["有界資料目錄 (telemetry.jsonl · transcripts · spills · worktrees)"]
+    end
+
+    ACPClient --> ACP
+    MCPClient --> MCP
+    CLI --> CMD
+    ACP --> Broker
+    MCP --> Broker
+    CMD --> Broker
+    Pools --> Bees
+    RAM --> Pools
+    Cache --> Bees
+    WT --> Bees
+    Bees --> LLM
+    Broker --> Storage
+```
+
+### 2. 單一工蜂 Code Mode 與預設失敗關閉沙箱管線
+
+每隻工蜂皆載入位元組完全一致的固定提示前綴以提高 KV-Cache 命中率，並只向模型暴露 `search_tools` 與 `execute_code` 兩個工具。JavaScript 在內嵌的 QuickJS-NG（`rquickjs`）中執行，再透過受 `scopePaths` 與 OS 沙箱約束的宿主橋接層存取工作區。
+
+```mermaid
+flowchart LR
+    Prefix["固定提示前綴 (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
+    Model["快模型迴圈 (search_tools + execute_code)"]
+    Breaker["Loop Breaker (重複錯誤熔斷)"]
+    JS["rquickjs Code Mode (預檢 · 64 MiB · 60s · 64 次宿主呼叫 · 24 KB 溢寫)"]
+    Bridge["宿主工具橋接 (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    Sandbox["預設失敗關閉 OS 沙箱 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
+
+    Prefix --> Model
+    Model --> JS
+    Model -. "重複失敗" .-> Breaker
+    JS --> Bridge
+    Bridge --> Sandbox
+    Sandbox -- "有界輸出 / 溢寫參照" --> JS
+    JS -- "單步結果" --> Model
+```
+
+### 3. 平行蜂群與自主 Editor Worktree／PR 生命週期
+
+主代理透過 `bee_spawn`（或 ACP 工作階段）把互不重疊的 `scopePaths` 派發給多隻工蜂，`editor` 工蜂在獨立 Git worktree 內改碼並執行沙箱驗證預設指令，最後由主代理透過 `bee_status(batchId)` 回收精簡摘要與兩兩 `git merge-tree` 衝突預演後審查合併。
+
+```mermaid
+sequenceDiagram
+    participant Orchestrator as 主代理
+    participant Broker as WorkBee Broker
+    participant Scout as Scout / Verifier 工蜂
+    participant Editor as Editor 工蜂
+    participant GitHub as 遠端 Git / PR
+
+    Orchestrator->>Broker: bee_spawn (平行批次 + 互不重疊 scopePaths)
+    Broker->>Scout: 核發 I/O 許可 (唯讀)
+    Broker->>Editor: 配置獨立 Git worktree + 執行許可
+    Scout-->>Broker: 精簡探索結果 / 審查結論
+    Editor->>Editor: 依 scopePaths 改檔 + OS 沙箱內 runPreset
+    opt 開啟 allowPublishPr
+        Editor->>GitHub: tools.publishPr (範圍、保護分支與機密路徑檢查 -> push + 開 PR)
+    end
+    Editor-->>Broker: changedFiles, presetRuns, worktree 與分支
+    Orchestrator->>Broker: bee_status (batchId)
+    Broker-->>Orchestrator: 精簡摘要 + 兩兩 mergeConflicts 乾跑結果
+    Orchestrator->>GitHub: 獨立審查並合併 PR
+```
+
+## 權限設定檔與安全邊界
+
+| 設定檔 | 檔案系統權限 | 指令執行 | Git Worktree | `tools.publishPr` | 網路對外連線 | 適用情境 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 唯讀（受 `scopePaths` 限制） | 僅限唯讀預設指令 | 無 | 停用 | 封鎖 | 程式碼盤點、符號搜尋、影響範圍分析 |
+| `verifier` | 唯讀（受 `scopePaths` 限制） | 已設定的驗證預設指令 | 無 | 停用 | 封鎖 | 多角度 diff 審查、執行測試與 lint |
+| `editor` | 讀寫（嚴格限於 `scopePaths`） | 已設定的建置／測試預設指令 | 獨立、重用 linked 或就地 | 選用（受 `[permissions]` 與 `allowPublishPr` 管控） | 沙箱內封鎖；僅 `publishPr` 經 broker 放行 | 平行功能實作、重構、修 bug |
 
 ## 快速開始
 

@@ -1,12 +1,28 @@
-# WorkBee
+<div align="center">
+  <img src="assets/workbee-color.svg" alt="WorkBee Logo" width="120" height="120" />
+  <h1>WorkBee</h1>
+  <p><strong>フェイルクローズ OS サンドボックス・QuickJS Code Mode・KV キャッシュ統制を備えた単一バイナリ Rust ACP/MCP サブエージェント群ハーネス。</strong></p>
+  <p>
+    <a href="https://github.com/smile-minecraft/WorkBee/releases/latest"><img src="https://img.shields.io/github/v/release/smile-minecraft/WorkBee" alt="Latest Release" /></a>
+    <a href="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml"><img src="https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="#ライセンス"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange.svg" alt="Rust 1.95+" /></a>
+    <a href="llms.txt"><img src="https://img.shields.io/badge/llms.txt-ready-10b981.svg" alt="llms.txt" /></a>
+  </p>
+  <p>
+    <a href="README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.zh-CN.md">简体中文</a> | 日本語 | <a href="README.ko.md">한국어</a>
+  </p>
+  <p>
+    <a href="#アーキテクチャ">アーキテクチャ</a> ·
+    <a href="#プロファイルと安全境界">プロファイル</a> ·
+    <a href="#クイックスタート">クイックスタート</a> ·
+    <a href="#workbee-の接続設定">ACP と MCP</a> ·
+    <a href="#設定">設定</a> ·
+    <a href="docs/integration.md">統合ガイド</a>
+  </p>
+</div>
 
-[English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | 日本語 | [한국어](README.ko.md)
-
-[![Latest Release](https://img.shields.io/github/v/release/smile-minecraft/WorkBee)](https://github.com/smile-minecraft/WorkBee/releases/latest)
-[![CI](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml/badge.svg)](https://github.com/smile-minecraft/WorkBee/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#ライセンス)
-
-WorkBee はメインエージェント（ACP/MCP オーケストレーター）の配下で動く並列ワーカー層であり、単独で対話するチャットエージェントではありません。高並列なサブエージェント群（swarm）向けに設計された、単一バイナリの軽量な Rust 製 ACP エージェント兼 Orchestrator MCP サーバーです。フェイルクローズな OS サンドボックス内で高速モデルを実行し、決定的なコンテキスト統制、ホスト資源制限、システムディスクへの不要な書き込み防止を実現します。
+WorkBee は **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Pi**、**Antigravity**、**T3 Code** などのメイン AI コーディングエージェント配下で動作する並列ワーカー層であり、単独で対話するチャットエージェントではありません。単一の Rust バイナリで **ACP v1 エージェント**と **Orchestrator MCP サーバー**を兼ね、フェイルクローズな OS サンドボックス内で高速モデルを実行し、決定的な KV キャッシュ統制、ホスト資源上限、システムディスクへの不要な書き込み防止を実現します。
 
 ## 主な特徴
 
@@ -16,6 +32,109 @@ WorkBee はメインエージェント（ACP/MCP オーケストレーター）�
 - **editor 成果の自律公開**: `editor` ワーカーは分離・再利用・インプレースのワークスペースで動作し、`tools.writeFile`・`tools.editFile`・`tools.moveFile`・`tools.deleteFile` によるファイル操作と `tools.readSpill` によるスピル出力の読み取り、`tools.publishPr` によるコミット・機能ブランチのプッシュ・PR 作成を実行できます。書き込み範囲、保護ブランチ、機密パス、コミットメッセージの検査で制限されます。
 - **KV キャッシュ統制**: ワーカー間でプロンプトプレフィックスをバイト単位で一致させ（`.workbee/RULES.md` は 1,500 トークン上限）、`blake3` Prefix Hash Guard でドリフトを検知、Loop Breaker で反復エラーを遮断し、読み取り専用結果をブローカー RAM にキャッシュします。
 - **ホスト保護と有界ストレージ**: I/O（`max_io_concurrency = 32`）と重いローカル実行（`max_exec_concurrency = 8`）の同時実行プールを分離し、RAM 圧迫時（`min_free_ram_ratio = 0.20`）に実行許可を抑制、macOS の `/Volumes/` マウント検証と `workbee gc` による保持上限管理を行います。
+
+## アーキテクチャ
+
+### 1. デュアルプロトコルと共有ブローカー構成
+
+ACP v1 stdio、Orchestrator MCP、CLI のすべてのクライアントは、`broker.lock` で単一起動が調停された共有ローカル Unix Domain Socket デーモン（`workbee --broker`）に接続し、ホスト全体の並列数、RAM 圧迫ゲート、共有読み取りキャッシュを一元管理します。
+
+```mermaid
+flowchart TB
+    subgraph Callers["メインエージェント・運用者"]
+        ACPClient["T3 Code / ACP クライアント"]
+        MCPClient["Claude Code / Codex / Cursor / OpenCode / Pi"]
+        CLI["ターミナル運用者 (workbee run / status / ps)"]
+    end
+
+    subgraph Entrypoints["単一バイナリ (workbee)"]
+        ACP["workbee (ACP v1 stdio)"]
+        MCP["workbee mcp (固定 4 ツール)"]
+        CMD["CLI サブコマンド"]
+    end
+
+    subgraph Broker["共有ローカル Broker (workbee --broker · UDS + broker.lock)"]
+        Pools["2 系統セマフォ (I/O <= 32 · Exec <= 8)"]
+        RAM["RAM 圧迫ゲート (min_free_ram_ratio = 0.20)"]
+        Cache["RAM 専用読み取りキャッシュ"]
+        WT["Git Worktree・GC マネージャー"]
+    end
+
+    subgraph Runtime["ワーカーと外部サービス"]
+        Bees["ワーカー群 (scout · verifier · editor)"]
+        LLM["LLM エンドポイント (Magpie / Ollama / OpenAI / Anthropic / Gemini)"]
+        Storage["有界データ領域 (telemetry.jsonl · transcripts · spills · worktrees)"]
+    end
+
+    ACPClient --> ACP
+    MCPClient --> MCP
+    CLI --> CMD
+    ACP --> Broker
+    MCP --> Broker
+    CMD --> Broker
+    Pools --> Bees
+    RAM --> Pools
+    Cache --> Bees
+    WT --> Bees
+    Bees --> LLM
+    Broker --> Storage
+```
+
+### 2. 単一ワーカーの Code Mode とフェイルクローズ・サンドボックス
+
+各ワーカーは高い KV キャッシュヒット率を保つ固定プロンプトプレフィックスを使用し、モデルには `search_tools` と `execute_code` のみを開放します。JavaScript は組み込み QuickJS-NG（`rquickjs`）上で動作し、正規化済み `scopePaths` とフェイルクローズな OS サンドボックス経由でホストツールを呼び出します。
+
+```mermaid
+flowchart LR
+    Prefix["固定プロンプトプレフィックス (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
+    Model["高速 LLM ループ (search_tools + execute_code)"]
+    Breaker["Loop Breaker (反復エラー遮断)"]
+    JS["rquickjs Code Mode (プリフライト · 64 MiB · 60s · 64 回ホスト呼出 · 24 KB スピル)"]
+    Bridge["ホストツール橋渡し (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    Sandbox["フェイルクローズ OS サンドボックス (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
+
+    Prefix --> Model
+    Model --> JS
+    Model -. "反復失敗" .-> Breaker
+    JS --> Bridge
+    Bridge --> Sandbox
+    Sandbox -- "有界出力 / スピル参照" --> JS
+    JS -- "ステップ結果" --> Model
+```
+
+### 3. 並列スワームと自律 Editor の Worktree／PR ライフサイクル
+
+メインエージェントが `bee_spawn`（または ACP セッション）で重複しない `scopePaths` を並列投入し、`editor` ワーカーが分離 Git worktree 内で編集とサンドボックス検証を実施した後、`bee_status(batchId)` で要約とペアごとの `git merge-tree` 競合ドライランを取得してレビュー・マージします。
+
+```mermaid
+sequenceDiagram
+    participant Orchestrator as メインエージェント
+    participant Broker as WorkBee Broker
+    participant Scout as Scout / Verifier ワーカー
+    participant Editor as Editor ワーカー
+    participant GitHub as リモート Git / PR
+
+    Orchestrator->>Broker: bee_spawn (並列バッチ + 重複しない scopePaths)
+    Broker->>Scout: I/O 許可を割り当て (読み取り専用)
+    Broker->>Editor: 分離 Git worktree + 実行許可を割り当て
+    Scout-->>Broker: 要約調査結果 / レビュー判定
+    Editor->>Editor: scopePaths 内を編集 + OS サンドボックス内で runPreset
+    opt allowPublishPr 有効時
+        Editor->>GitHub: tools.publishPr (範囲・保護ブランチ・機密パス検証 -> push + PR 作成)
+    end
+    Editor-->>Broker: changedFiles, presetRuns, worktree とブランチ
+    Orchestrator->>Broker: bee_status (batchId)
+    Broker-->>Orchestrator: 要約 + ペアごとの mergeConflicts ドライラン
+    Orchestrator->>GitHub: 独立レビュー後に PR をマージ
+```
+
+## プロファイルと安全境界
+
+| プロファイル | ファイルアクセス | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 読み取り専用（`scopePaths` 内） | 読み取り専用プリセットのみ | なし | 無効 | 遮断 | コードベース調査、シンボル検索、影響分析 |
+| `verifier` | 読み取り専用（`scopePaths` 内） | 設定済み検証プリセット | なし | 無効 | 遮断 | 多角的な差分レビュー、テスト・lint 実行 |
+| `editor` | 読み書き（厳密に `scopePaths` 内） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
 
 ## クイックスタート
 
