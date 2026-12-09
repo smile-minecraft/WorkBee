@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use workbee_broker::broker::runtime_paths_from_env;
 use workbee_broker::{BrokerLauncher, BrokerSpawner, ProcessSpawner, RuntimePaths};
-use workbee_core::{CoreError, EnvOverrides, LoadedConfig, StorageLayout, WorkbeeConfig};
+use workbee_core::{
+    CoreError, EnvOverrides, LoadedConfig, ManagedMcpReport, StorageLayout, WorkbeeConfig,
+};
 
 /// Argument that turns this executable into the broker daemon.
 pub const BROKER_FLAG: &str = "--broker";
@@ -71,6 +73,11 @@ impl RuntimeContext {
     /// Returns the directory Magpie's Library writes, when one could be resolved.
     pub fn managed_dir(&self) -> Option<&Path> {
         self.loaded.managed_dir.as_deref()
+    }
+
+    /// What the managed MCP import contributed, for `doctor`.
+    pub fn mcp_import(&self) -> &ManagedMcpReport {
+        &self.loaded.mcp_import
     }
 
     /// Returns the runtime IPC directory (`WORKBEE_RUNTIME_DIR` or `/tmp/workbee-<uid>`).
@@ -151,6 +158,7 @@ mod tests {
             config_path: Some(tmp.path().join("config.toml")),
             raw_data_dir: layout.data_dir().to_path_buf(),
             managed_dir: None,
+            mcp_import: ManagedMcpReport::default(),
             env_overrides: Vec::new(),
         };
         let context = RuntimeContext::from_parts(loaded, layout.clone());

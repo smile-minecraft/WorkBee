@@ -13,8 +13,8 @@ use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
 use workbee_core::{
-    ApiKeySource, CoreError, LlmConfig, PolicyProfile, PresetsConfig, ResolvedLlmEndpoint,
-    StorageLayout, WslKind, classify_wsl, windows_drive_mount,
+    ApiKeySource, CoreError, LlmConfig, ManagedMcpReport, PolicyProfile, PresetsConfig,
+    ResolvedLlmEndpoint, StorageLayout, WslKind, classify_wsl, windows_drive_mount,
 };
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
@@ -239,6 +239,8 @@ pub struct LoadedHostState {
     pub llm: LlmConfig,
     /// Directory Magpie's Library writes, when one could be resolved.
     pub managed_dir: Option<PathBuf>,
+    /// Managed MCP servers imported into the effective configuration, and why any were skipped.
+    pub mcp_import: ManagedMcpReport,
     /// `[presets]` allowlists, checked for executables that are not installed.
     pub presets: PresetsConfig,
     /// `[rules] rules_max_tokens`: the budget the managed instructions share.
@@ -256,6 +258,7 @@ impl From<RuntimeContext> for LoadedHostState {
             layout: context.layout().clone(),
             llm: context.config().llm.clone(),
             managed_dir: context.managed_dir().map(Path::to_path_buf),
+            mcp_import: context.mcp_import().clone(),
             presets: context.config().presets.clone(),
             rules_max_tokens: context.config().rules.rules_max_tokens,
             fingerprint: context.fingerprint(),
@@ -351,6 +354,7 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
                 state.config_path.as_deref(),
                 &state.llm,
                 state.rules_max_tokens,
+                &state.mcp_import,
             ));
             checks.push(broker_check(probe, state));
         }
@@ -606,6 +610,7 @@ fn managed_check(
     config_path: Option<&Path>,
     llm: &LlmConfig,
     max_tokens: usize,
+    mcp_import: &ManagedMcpReport,
 ) -> Check {
     let report = match workbee_core::managed::inspect_managed_dir_at(
         managed_dir.map(Path::to_path_buf),
@@ -638,9 +643,15 @@ fn managed_check(
             origin.describe()
         ));
     }
+    detail.push_str("; ");
+    detail.push_str(&mcp_import.describe());
     Check {
         name: "managed",
-        level: Level::Ok,
+        level: if mcp_import.warnings.is_empty() {
+            Level::Ok
+        } else {
+            Level::Warn
+        },
         detail,
     }
 }
@@ -1057,6 +1068,7 @@ mod tests {
             layout,
             llm: configured_llm(),
             managed_dir: Some(data_dir.join("managed")),
+            mcp_import: ManagedMcpReport::default(),
             presets: PresetsConfig {
                 scout: vec!["rg".to_string(), "git status".to_string()],
                 editor: Vec::new(),
@@ -1563,6 +1575,60 @@ mod tests {
     }
 
     #[test]
+    fn the_managed_check_reports_skipped_mcp_servers_without_printing_env_values() {
+        use workbee_core::{WorkbeeConfig, import_managed_mcp};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed).expect("mkdir");
+        let secret = "token-do-not-print-in-doctor";
+        std::fs::write(
+            managed.join("mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{"remote":{{"type":"http","url":"https://mcp.example.test"}},"local":{{"command":"/bin/sh","env":{{"TOKEN":"{secret}"}}}}}}}}"#
+            ),
+        )
+        .expect("write mcp.json");
+        let mut config = WorkbeeConfig::default();
+        config.mcp.servers.insert(
+            "local".to_string(),
+            workbee_core::McpServerConfig {
+                command: "/local/mcp".to_string(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                env_passthrough: Vec::new(),
+                profiles: None,
+                tools: std::collections::BTreeMap::new(),
+                editor_allow: Vec::new(),
+                editor_allow_all: false,
+                connect_timeout_secs: workbee_core::DEFAULT_MCP_CONNECT_TIMEOUT_SECS,
+            },
+        );
+        let mcp_import = import_managed_mcp(&mut config, Some(&managed));
+        assert!(!mcp_import.describe().contains(secret), "{mcp_import:?}");
+
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.managed_dir = Some(managed);
+        state.mcp_import = mcp_import;
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let check = find(&report, "managed");
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("needs HTTP transport, skipped"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check
+                .detail
+                .contains("config.toml server of the same name wins"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains(secret), "{}", check.detail);
+    }
+
+    #[test]
     fn a_host_without_magpie_reports_an_absent_managed_directory() {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut state = state_at(tmp.path().to_path_buf());
@@ -1660,6 +1726,7 @@ mod tests {
             layout,
             llm: configured_llm(),
             managed_dir: None,
+            mcp_import: ManagedMcpReport::default(),
             presets: PresetsConfig {
                 scout: Vec::new(),
                 editor: Vec::new(),

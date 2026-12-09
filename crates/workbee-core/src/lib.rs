@@ -12,6 +12,7 @@ pub mod fan_in;
 pub mod guard;
 pub mod llm_config;
 pub mod managed;
+pub mod managed_mcp;
 pub mod mcp_config;
 pub mod platform;
 pub mod policy;
@@ -49,9 +50,10 @@ pub use llm_config::{
     ENV_WORKBEE_LLM_BASE_URL, ENV_WORKBEE_LLM_MODEL, LlmConfig, LlmEndpointOverride, LlmPricing,
     LlmProfiles, PlaintextApiKey, ResolvedLlmEndpoint, is_loopback_base_url,
 };
+pub use managed_mcp::{MANAGED_MCP_FILE, ManagedMcpReport, import_managed_mcp};
 pub use mcp_config::{
     DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MCP_BASE_ENV, McpConfig,
-    McpServerConfig,
+    McpPolicyConfig, McpServerConfig, is_valid_server_name,
 };
 pub use platform::{WslKind, classify_wsl, windows_drive_mount};
 pub use policy::{

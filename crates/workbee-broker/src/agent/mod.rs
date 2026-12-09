@@ -2258,4 +2258,39 @@ mod tests {
         assert_eq!(after, (before / 2).max(1));
         assert!(io.paces_rate_limits());
     }
+
+    #[tokio::test]
+    async fn a_failed_mcp_server_does_not_report_its_environment_values() {
+        let secret = ["mcp-", "must-not-leak"].concat();
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "broken".to_string(),
+            workbee_core::McpServerConfig {
+                command: "/definitely/not/a/workbee/mcp-command".to_string(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::from([("SECRET".to_string(), secret.clone())]),
+                env_passthrough: Vec::new(),
+                profiles: Some(vec![PolicyProfile::Scout]),
+                tools: std::collections::BTreeMap::new(),
+                editor_allow: Vec::new(),
+                editor_allow_all: false,
+                connect_timeout_secs: 1,
+            },
+        );
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let (_bridge, warnings) = connect_mcp_servers(
+            &config,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(!warnings[0].contains(&secret), "{warnings:?}");
+        // The same warning is the only MCP detail that reaches a session transcript or telemetry.
+        let serialized = serde_json::to_string(&warnings).expect("serialize warnings");
+        assert!(!serialized.contains(&secret), "{serialized}");
+    }
 }

@@ -531,3 +531,86 @@ fn a_magpie_written_config_shows_its_managed_state_and_masks_the_stored_key() {
     assert!(detail.contains("AGENTS.md"), "{detail}");
     assert_eq!(managed_check["level"], "ok");
 }
+
+#[test]
+fn config_show_masks_mcp_environment_values() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".config/workbee");
+    let managed = config_dir.join("managed");
+    std::fs::create_dir_all(&managed).expect("mkdir");
+    let local_secret = ["local-", "must-not-leak"].concat();
+    let managed_secret = ["managed-", "must-not-leak"].concat();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[storage]\ndata_dir = \"{}\"\n\n\
+             [mcp.servers.local]\ncommand = \"/bin/true\"\n\
+             env = {{ LOCAL_SECRET = \"{}\" }}\n",
+            tmp.path().join("data").display(),
+            local_secret
+        ),
+    )
+    .expect("write config");
+    std::fs::write(
+        managed.join("mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "from_magpie": {
+                    "command": "/bin/true",
+                    "env": { "MANAGED_SECRET": managed_secret }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write managed mcp");
+
+    let shown = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .args(["config", "show"])
+        .output()
+        .expect("config show");
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let stdout = String::from_utf8(shown.stdout).expect("utf8");
+    assert!(!stdout.contains(&local_secret), "{stdout}");
+    assert!(!stdout.contains(&managed_secret), "{stdout}");
+    assert!(stdout.contains("LOCAL_SECRET"), "{stdout}");
+    assert!(stdout.contains("MANAGED_SECRET"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("<masked, {} chars>", local_secret.chars().count())),
+        "{stdout}"
+    );
+
+    let json = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .args(["config", "show", "--json"])
+        .output()
+        .expect("config show --json");
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let stdout = String::from_utf8(json.stdout).expect("utf8");
+    assert!(!stdout.contains(&local_secret), "{stdout}");
+    assert!(!stdout.contains(&managed_secret), "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(
+        value["config"]["mcp"]["servers"]["local"]["env"]["LOCAL_SECRET"],
+        serde_json::Value::String(format!("<masked, {} chars>", local_secret.chars().count()))
+    );
+    assert_eq!(
+        value["config"]["mcp"]["servers"]["from_magpie"]["env"]["MANAGED_SECRET"],
+        serde_json::Value::String(format!(
+            "<masked, {} chars>",
+            managed_secret.chars().count()
+        ))
+    );
+}

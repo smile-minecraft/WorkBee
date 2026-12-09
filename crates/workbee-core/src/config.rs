@@ -14,6 +14,7 @@ use crate::error::CoreError;
 use crate::llm_config::{
     BrokerSettings, ENV_WORKBEE_LLM_BASE_URL, ENV_WORKBEE_LLM_MODEL, LlmConfig,
 };
+use crate::managed_mcp::ManagedMcpReport;
 use crate::mcp_config::McpConfig;
 
 /// Environment variable overriding `storage.data_dir`.
@@ -830,6 +831,10 @@ pub struct LoadedConfig {
     /// Reported by `doctor` and `config show`; the instructions and skills it holds are already
     /// folded into `config.rules` and the frozen prefix by the time this exists.
     pub managed_dir: Option<PathBuf>,
+    /// What Magpie's `managed/mcp.json` contributed, including why entries were skipped.
+    ///
+    /// The servers are already merged into `config.mcp.servers`; this is diagnostics only.
+    pub mcp_import: ManagedMcpReport,
     /// Environment variables that replaced a value from the file, in a stable order.
     pub env_overrides: Vec<&'static str>,
 }
@@ -989,12 +994,18 @@ impl WorkbeeConfig {
             config.limits.max_context_tokens = tokens;
             env_overrides.push(ENV_WORKBEE_MAX_CONTEXT_TOKENS);
         }
+        let managed_dir = crate::managed::resolve_managed_dir(env);
+        // Managed stdio servers join the normal MCP table before validation, so an operator's
+        // `[mcp.policy]` is checked exactly like a local `[mcp.servers]` entry. Skipped entries
+        // are reported, never fatal. Policy errors are reported first, against their own table.
+        config.mcp.validate_policy()?;
+        let mcp_import =
+            crate::managed_mcp::import_managed_mcp(&mut config, managed_dir.as_deref());
         config.validate()?;
 
         // Magpie's Library writes skills as symbolic links into its own library, so the managed
         // directory goes first: a skill the user ticked in Magpie outranks a same-named skill in
         // the generic `.claude/skills` directories. A missing directory changes nothing.
-        let managed_dir = crate::managed::resolve_managed_dir(env);
         if let Some(skills) = crate::managed::managed_skill_dir(managed_dir.as_deref()) {
             config.rules.skill_dirs.retain(|dir| dir != &skills);
             config.rules.skill_dirs.insert(0, skills);
@@ -1009,6 +1020,7 @@ impl WorkbeeConfig {
             config_path,
             raw_data_dir,
             managed_dir,
+            mcp_import,
             env_overrides,
         })
     }
@@ -1176,6 +1188,7 @@ mod tests {
             config_path: None,
             raw_data_dir: PathBuf::from("/data"),
             managed_dir: None,
+            mcp_import: ManagedMcpReport::default(),
             env_overrides: Vec::new(),
         };
         let base = loaded(WorkbeeConfig::default()).fingerprint();
