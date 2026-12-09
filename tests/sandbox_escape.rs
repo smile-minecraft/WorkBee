@@ -279,6 +279,10 @@ async fn loopback_mode_allows_loopback_and_tmpdir_uds_but_denies_external_and_sc
     editor_cfg.profile = PolicyProfile::Editor;
     editor_cfg.network_access = NetworkAccess::Loopback;
     editor_cfg.session_tmp_dir = Some(tmp.path().to_path_buf());
+    editor_cfg.presets = PresetsConfig {
+        editor: vec!["python3".to_string()],
+        ..PresetsConfig::default()
+    };
     let editor = SandboxRunner::new(editor_cfg).expect("editor loopback runner");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");

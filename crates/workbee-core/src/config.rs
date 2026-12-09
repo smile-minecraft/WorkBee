@@ -1410,19 +1410,23 @@ mod tests {
         assert!(!default.allow_loopback);
         assert_eq!(default.network_access(), NetworkAccess::Deny);
 
-        let loopback: PermissionsConfig =
-            toml::from_str("[permissions]\nallow_loopback = true\n").expect("parse loopback");
+        let loopback = toml::from_str::<WorkbeeConfig>("[permissions]\nallow_loopback = true\n")
+            .expect("parse loopback")
+            .permissions;
         assert!(loopback.allow_loopback);
         assert!(!loopback.allow_network);
         assert_eq!(loopback.network_access(), NetworkAccess::Loopback);
 
-        let full: PermissionsConfig =
-            toml::from_str("[permissions]\nallow_network = true\nallow_loopback = true\n")
-                .expect("parse full wins over loopback");
+        let full = toml::from_str::<WorkbeeConfig>(
+            "[permissions]\nallow_network = true\nallow_loopback = true\n",
+        )
+        .expect("parse full wins over loopback")
+        .permissions;
         assert_eq!(full.network_access(), NetworkAccess::Full);
 
-        let full_only: PermissionsConfig =
-            toml::from_str("[permissions]\nallow_network = true\n").expect("parse full only");
+        let full_only = toml::from_str::<WorkbeeConfig>("[permissions]\nallow_network = true\n")
+            .expect("parse full only")
+            .permissions;
         assert_eq!(full_only.network_access(), NetworkAccess::Full);
     }
 
