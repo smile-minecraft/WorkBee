@@ -883,6 +883,25 @@ impl WorkbeeConfig {
             .max(1)
     }
 
+    /// Renders a TOML parse error without echoing the offending source line.
+    ///
+    /// `toml::de::Error`'s `Display` includes the whole line that failed to parse, so a malformed
+    /// `api_key` would print the key into a terminal, a log or an ACP transcript. Only the parser
+    /// message and a line/column derived from the reported byte span are kept.
+    fn redacted_toml_error(err: &toml::de::Error, raw: &str) -> String {
+        let Some(span) = err.span() else {
+            return err.message().to_string();
+        };
+        let offset = span.start.min(raw.len());
+        let before = std::str::from_utf8(&raw.as_bytes()[..offset]).unwrap_or(raw);
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map_or(1, |text| text.chars().count() + 1);
+        format!("{} at line {line}, column {column}", err.message())
+    }
+
     /// Loads configuration from the current process environment.
     pub fn load() -> Result<LoadedConfig, CoreError> {
         Self::load_with_env(&EnvOverrides::from_process_env())
@@ -903,7 +922,11 @@ impl WorkbeeConfig {
                     source,
                 })?;
                 toml::from_str::<WorkbeeConfig>(&raw).map_err(|err| {
-                    CoreError::Config(format!("failed to parse {}: {err}", path.display()))
+                    CoreError::Config(format!(
+                        "failed to parse {}: {}",
+                        path.display(),
+                        Self::redacted_toml_error(&err, &raw)
+                    ))
                 })?
             }
             _ => WorkbeeConfig::default(),
@@ -1228,6 +1251,37 @@ mod tests {
         let debugged = format!("{:?}", loaded.config.llm);
         assert!(!debugged.contains(&key), "{debugged}");
         assert!(debugged.contains("<masked, "), "{debugged}");
+    }
+
+    #[test]
+    fn malformed_api_key_lines_never_reprint_the_key_in_load_errors() {
+        let key = ["gw", "-secret-", "0123456789", "abcdef"].concat();
+        let broken = [
+            format!("api_key = [\"{key}\"]"),
+            format!("api_key = \"{key}"),
+            format!("api_key = {key}"),
+        ];
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        for line in broken {
+            for section in ["[llm]", "[llm.profiles.editor]"] {
+                let raw = if section == "[llm]" {
+                    format!("[llm]\nbase_url = \"http://127.0.0.1:3425/v1\"\n{line}\n")
+                } else {
+                    format!("[llm]\nbase_url = \"http://127.0.0.1:3425/v1\"\n{section}\n{line}\n")
+                };
+                std::fs::write(&config_path, raw).expect("write");
+                let env = EnvOverrides {
+                    workbee_config: Some(config_path.clone()),
+                    home_dir: Some(tmp.path().to_path_buf()),
+                    ..EnvOverrides::default()
+                };
+                let err = WorkbeeConfig::load_with_env(&env).expect_err("malformed TOML fails");
+                let message = err.to_string();
+                assert!(!message.contains(&key), "{section}: {message}");
+                assert!(message.contains("line"), "location is kept: {message}");
+            }
+        }
     }
 
     #[test]

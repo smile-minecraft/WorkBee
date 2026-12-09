@@ -9,6 +9,11 @@
 //! Everything here is deliberately tolerant: a missing directory, a missing `AGENTS.md` and a
 //! dangling skill link are normal states of a machine where Magpie was never installed, and none
 //! of them may fail a session.
+//!
+//! The managed `AGENTS.md` and `.workbee/RULES.md` are budgeted separately: each one gets its
+//! own `rules_max_tokens` ceiling and is truncated on its own. Their limits are not a shared
+//! pool, so a frozen prefix can hold up to two budgets' worth of instructions; neither file
+//! displaces the other.
 
 use std::path::{Path, PathBuf};
 

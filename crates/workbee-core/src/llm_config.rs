@@ -191,6 +191,23 @@ pub struct PlaintextApiKey(String);
 /// Substring every masked key carries, so masking it again is a no-op.
 const MASKED_MARKER: &str = "<masked, ";
 
+/// `true` only for the exact shapes [`PlaintextApiKey::masked`] emits.
+///
+/// A real key may itself contain the marker substring; recognising such a key as already
+/// masked would print it verbatim. Both `<masked, N chars>` and `XXXX…<masked, N chars>` count,
+/// and nothing outside those shapes does.
+fn is_masked_value(value: &str) -> bool {
+    let Some((prefix, tail)) = value.split_once(MASKED_MARKER) else {
+        return false;
+    };
+    let prefix_ok =
+        prefix.is_empty() || (prefix.chars().count() == 5 && prefix.ends_with('\u{2026}'));
+    let Some(count) = tail.strip_suffix(" chars>") else {
+        return false;
+    };
+    prefix_ok && !count.is_empty() && count.chars().all(|c| c.is_ascii_digit())
+}
+
 impl PlaintextApiKey {
     /// Wraps a key read from configuration.
     pub fn new(key: impl Into<String>) -> Self {
@@ -213,7 +230,7 @@ impl PlaintextApiKey {
     /// full by a diagnostic. An already-masked value is returned unchanged, so redacting a
     /// redacted configuration does not distort what it reports.
     pub fn masked(&self) -> String {
-        if self.0.contains(MASKED_MARKER) {
+        if is_masked_value(&self.0) {
             return self.0.clone();
         }
         // Surrounding whitespace is formatting, not part of the token, so it is neither shown nor
@@ -665,39 +682,47 @@ impl LlmConfig {
 
     /// Selects where one profile's key comes from.
     ///
-    /// `[llm] api_key` is a token stored in the file, so it outranks the *named* sources
-    /// (`api_key_command`, `api_key_file`, `api_key_env`) — naming a source is a suggestion, while
-    /// holding the key is not. The overriding environment variable still comes first, because a
-    /// shell that exports a key must never be overruled by whatever a configuration file holds;
-    /// the provider then falls through to the stored key when that variable is empty.
+    /// Priority: the exported `WORKBEE_LLM_API_KEY` always wins over a stored key, then the
+    /// profile's own setting wins over `[llm]`. Inside one layer a plaintext `api_key` wins over
+    /// the named sources (`api_key_command`, `api_key_file`, `api_key_env`), because holding the
+    /// key is stronger than naming a place to look for one. An empty `api_key` is treated as
+    /// unset, so it falls through to the next layer rather than shadowing it.
     fn resolve_api_key(
         &self,
         over: Option<&LlmEndpointOverride>,
         home: Option<&Path>,
     ) -> ApiKeySource {
-        let plaintext = over
-            .and_then(|o| o.api_key.clone())
-            .or_else(|| self.api_key.clone())
-            .filter(|key| !key.is_empty());
-        let named = over
-            .and_then(|o| key_source(&o.api_key_env, &o.api_key_file, &o.api_key_command, home))
-            .or_else(|| {
-                key_source(
-                    &self.api_key_env,
-                    &self.api_key_file,
-                    &self.api_key_command,
-                    home,
-                )
-            });
-        match plaintext {
-            Some(key) => ApiKeySource::EnvThenStored {
-                env: ENV_WORKBEE_LLM_API_KEY.to_string(),
-                key,
-            },
-            // Without a stored key nothing changes: the named source, or the default variable.
-            None => named.unwrap_or_else(|| ApiKeySource::Env {
-                name: ENV_WORKBEE_LLM_API_KEY.to_string(),
-            }),
+        if let Some(over) = over {
+            if let Some(key) = over.api_key.as_ref().filter(|key| !key.is_empty()) {
+                return Self::stored_key_source(key);
+            }
+            if let Some(source) = key_source(
+                &over.api_key_env,
+                &over.api_key_file,
+                &over.api_key_command,
+                home,
+            ) {
+                return source;
+            }
+        }
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.is_empty()) {
+            return Self::stored_key_source(key);
+        }
+        key_source(
+            &self.api_key_env,
+            &self.api_key_file,
+            &self.api_key_command,
+            home,
+        )
+        .unwrap_or_else(|| ApiKeySource::Env {
+            name: ENV_WORKBEE_LLM_API_KEY.to_string(),
+        })
+    }
+
+    fn stored_key_source(key: &PlaintextApiKey) -> ApiKeySource {
+        ApiKeySource::EnvThenStored {
+            env: ENV_WORKBEE_LLM_API_KEY.to_string(),
+            key: key.clone(),
         }
     }
 
@@ -709,47 +734,109 @@ impl LlmConfig {
     /// operator should confirm rather than discover.
     pub fn api_key_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        self.collect_api_key_warnings("[llm]", self.base_url.as_deref(), None, &mut warnings);
+        let global_named =
+            key_source_name(&self.api_key_env, &self.api_key_file, &self.api_key_command);
+
+        // Each resolution context sees the global layer and, when present, its own profile layer.
+        // Checking both lets a warning name the field that actually lost, even when that field is
+        // in `[llm]` and the winner is in a profile.
+        self.warn_for_layer(
+            "[llm]",
+            self.base_url.as_deref(),
+            self.api_key.as_ref(),
+            global_named.clone(),
+            &self.effective_key_source("[llm]", None),
+            &mut warnings,
+        );
         for (profile, over) in self.profiles.iter() {
             let section = format!("[llm.profiles.{}]", profile_name(profile));
-            self.collect_api_key_warnings(
+            let effective = self.effective_key_source(&section, Some(over));
+            self.warn_for_layer(
+                "[llm]",
+                self.base_url.as_deref(),
+                self.api_key.as_ref(),
+                global_named.clone(),
+                &effective,
+                &mut warnings,
+            );
+            self.warn_for_layer(
                 &section,
                 over.base_url.as_deref().or(self.base_url.as_deref()),
-                Some(over),
+                over.api_key.as_ref(),
+                key_source_name(&over.api_key_env, &over.api_key_file, &over.api_key_command),
+                &effective,
                 &mut warnings,
             );
         }
+        warnings.sort();
+        warnings.dedup();
         warnings
     }
 
-    fn collect_api_key_warnings(
+    /// Effective key source for warnings, labelled with the section that actually supplies it.
+    ///
+    /// The order must stay identical to [`Self::resolve_api_key`]; the second item names the
+    /// section of a stored key, if that is what won. Diagnostics must never credit a global field
+    /// to a profile or the other way around.
+    fn effective_key_source(
+        &self,
+        section: &str,
+        over: Option<&LlmEndpointOverride>,
+    ) -> (String, Option<String>) {
+        if let Some(over) = over {
+            if over.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+                return (format!("{section} api_key"), Some(section.to_string()));
+            }
+            if let Some(named) =
+                key_source_name(&over.api_key_env, &over.api_key_file, &over.api_key_command)
+            {
+                return (format!("{section} {named}"), None);
+            }
+        }
+        if self.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+            return ("[llm] api_key".to_string(), Some("[llm]".to_string()));
+        }
+        if let Some(named) =
+            key_source_name(&self.api_key_env, &self.api_key_file, &self.api_key_command)
+        {
+            return (format!("[llm] {named}"), None);
+        }
+        ("the default key variable".to_string(), None)
+    }
+
+    /// Adds advisories for one layer's fields under one resolution context.
+    fn warn_for_layer(
         &self,
         section: &str,
         base_url: Option<&str>,
-        over: Option<&LlmEndpointOverride>,
+        plaintext: Option<&PlaintextApiKey>,
+        named: Option<String>,
+        effective: &(String, Option<String>),
         warnings: &mut Vec<String>,
     ) {
-        let plaintext = over
-            .and_then(|o| o.api_key.as_ref())
-            .or(self.api_key.as_ref());
-        let named = over
-            .map(|o| key_source_name(&o.api_key_env, &o.api_key_file, &o.api_key_command))
-            .unwrap_or_default()
-            .or_else(|| {
-                key_source_name(&self.api_key_env, &self.api_key_file, &self.api_key_command)
-            });
-        match (plaintext, named.as_deref()) {
-            (Some(key), Some(named)) if !key.is_empty() => warnings.push(format!(
-                "{section} api_key is set together with {named}, which is ignored because the \
-                 stored key wins; remove {named} from config.toml to silence this"
-            )),
-            (Some(key), named) if key.is_empty() => warnings.push(format!(
-                "{section} api_key is empty, so it is ignored and {} is used instead",
-                named.unwrap_or("the default key variable")
-            )),
-            _ => {}
+        let (effective_label, stored_section) = effective;
+        if plaintext.is_some_and(|key| key.is_empty()) {
+            warnings.push(format!(
+                "{section} api_key is empty, so it is ignored and {effective_label} is used instead"
+            ));
         }
-        if plaintext.is_some_and(|key| !key.is_empty())
+        if let Some(named) = named {
+            let own = format!("{section} {named}");
+            if &own != effective_label {
+                if stored_section.as_deref() == Some(section) {
+                    warnings.push(format!(
+                        "{section} api_key is set together with {named}, which is ignored because \
+                         the stored key wins; remove {own} from config.toml to silence this"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "{own} is ignored because {effective_label} is used instead; remove {own} \
+                         from config.toml to silence this"
+                    ));
+                }
+            }
+        }
+        if stored_section.as_deref() == Some(section)
             && let Some(url) = base_url
             && !is_loopback_base_url(url)
         {
@@ -1657,6 +1744,115 @@ cache_control_mode = "anthropic_ephemeral"
         assert!(!is_loopback_base_url("https://api.example.test/v1"));
         assert!(!is_loopback_base_url("http://192.168.1.10:3425/v1"));
         assert!(!is_loopback_base_url("not a url"));
+    }
+
+    #[test]
+    fn a_profile_named_source_keeps_its_layer_when_a_global_key_exists() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n\
+             [profiles.editor]\napi_key_env = \"EDITOR_ONLY_KEY\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::Env {
+                name: "EDITOR_ONLY_KEY".to_string()
+            },
+            "the profile's own named source outranks the global stored key"
+        );
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key),
+            },
+            "profiles without an override still use the global key"
+        );
+        assert!(
+            config.api_key_warnings().is_empty(),
+            "no warning may claim the global key is a profile field: {:?}",
+            config.api_key_warnings()
+        );
+    }
+
+    #[test]
+    fn an_empty_profile_key_falls_through_to_the_global_key() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n\
+             [profiles.editor]\napi_key = \"\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key.clone()),
+            },
+            "an empty profile key is unset and the global key is used"
+        );
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("[llm.profiles.editor] api_key")
+                    && warning.contains("empty")
+                    && warning.contains("ignored")
+                    && warning.contains("[llm] api_key")
+            }),
+            "the warning must name both sections: {warnings:?}"
+        );
+        assert!(warnings.iter().all(|warning| !warning.contains(&key)));
+    }
+
+    #[test]
+    fn an_ignored_source_is_reported_at_its_own_section() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key_env = \"GLOBAL_KEY\"\n\
+             [profiles.editor]\napi_key = \"{key}\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("[llm] api_key_env")
+                    && warning.contains("ignored")
+                    && warning.contains("[llm.profiles.editor] api_key")
+            }),
+            "the global field must be named as such: {warnings:?}"
+        );
+        assert!(warnings.iter().all(|warning| !warning.contains(&key)));
+    }
+
+    #[test]
+    fn a_key_containing_the_mask_marker_is_still_masked() {
+        let secret = "abc<masked, 5 chars>SECRETTAIL";
+        let key = PlaintextApiKey::new(secret);
+        let rendered = key.masked();
+        assert!(!rendered.contains("SECRETTAIL"), "{rendered}");
+        assert_ne!(rendered, secret);
+        assert_eq!(rendered, masked(secret));
+        assert_eq!(
+            key.masked_key().masked(),
+            rendered,
+            "masking stays idempotent"
+        );
+
+        let marker_tail = PlaintextApiKey::new("prefix-tail<masked, 3 chars>");
+        assert!(!marker_tail.masked().contains("prefix-tail"));
     }
 
     #[test]

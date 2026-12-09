@@ -4851,6 +4851,55 @@ async fn magpies_managed_instructions_ride_the_frozen_prefix_and_its_skills_reso
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_truncation_warnings_use_their_own_progress_phase() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let managed = harness.root.join("managed");
+    std::fs::create_dir_all(&managed).expect("mkdir");
+    std::fs::write(managed.join("AGENTS.md"), "rule ".repeat(2_000)).expect("write agents");
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "done",
+        usage(10, 0, 0, 1),
+    ))])
+    .await;
+    let (events, mut rx) = broadcast::channel(256);
+    let mut workbee = harness.workbee.clone();
+    workbee.rules.rules_max_tokens = 100;
+    let runner = harness.runner_with_managed_dir(&server, events, workbee, Some(managed));
+    runner
+        .run(
+            harness.task("sess_managed_warning", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session runs");
+
+    let mut progress = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let Event::AgentProgress(update) = frame.event {
+            progress.push(*update);
+        }
+    }
+    let managed_notes: Vec<&str> = progress
+        .iter()
+        .filter(|update| update.phase == "managed")
+        .map(|update| update.message.as_str())
+        .collect();
+    assert!(
+        managed_notes
+            .iter()
+            .any(|message| message.contains("truncated")),
+        "oversized managed instructions warn on their own phase: {managed_notes:?}"
+    );
+    assert!(
+        !progress.iter().any(|update| {
+            update.phase == "mcp" && update.message.contains("managed instructions")
+        }),
+        "an MCP phase must not be blamed for a managed file: {progress:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_without_a_managed_directory_sends_the_prompt_it_always_did() {
     let harness = Harness::new(TranscriptsMode::All);
     let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(

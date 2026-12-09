@@ -300,11 +300,13 @@ impl AgentLoopRunner {
             }
         };
 
-        for warning in std::mem::take(&mut session.mcp_warnings)
-            .into_iter()
-            .chain(std::mem::take(&mut session.managed_warnings))
-        {
+        for warning in std::mem::take(&mut session.mcp_warnings) {
             session.emit(0, "mcp", &warning, None);
+        }
+        // Managed-directory advisories are not MCP failures. A distinct phase keeps the CLI and
+        // ACP logs from blaming a server that never took part in the session.
+        for warning in std::mem::take(&mut session.managed_warnings) {
+            session.emit(0, "managed", &warning, None);
         }
 
         let wrapup_timer = (reserve_secs > 0).then(|| {
