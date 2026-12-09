@@ -39,6 +39,17 @@ impl Captured {
                 .filter(|value| !value.is_empty())
         })
     }
+
+    /// Every value received for `name`, so a duplicated header cannot hide behind `header`.
+    fn headers(&self, name: &str) -> Vec<&str> {
+        self.head
+            .lines()
+            .filter_map(|line| {
+                let (header, value) = line.split_once(':')?;
+                header.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+            .collect()
+    }
 }
 
 /// Minimal HTTP/1.1 server answering each connection with the next canned response.
@@ -1537,4 +1548,84 @@ async fn a_5xx_still_uses_the_single_request_exponential_backoff() {
         "the 300ms backoff must still apply to 5xx: waited {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn completion_attempts_of_one_bee_carry_one_user_agent_and_one_session_header() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    // The first attempt is retried, so the header must survive across HTTP attempts too.
+    let (base, captured) = scripted_server(vec![
+        status_only(429, "retry-after: 0\r\n"),
+        sse(&body),
+        sse(&body),
+    ])
+    .await;
+    let client = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 1).for_session("bee-1");
+    let cancel = CancellationToken::new();
+    client
+        .stream_chat(&user("first"), &[], &cancel)
+        .await
+        .expect("first turn");
+    client
+        .stream_chat(&user("second"), &[], &cancel)
+        .await
+        .expect("second turn");
+
+    let requests = captured.lock().expect("captured").clone();
+    assert_eq!(requests.len(), 3, "one retry plus two successful turns");
+    for request in &requests {
+        let agent = request.header("user-agent").expect("user-agent");
+        assert!(
+            agent.starts_with("workbee/"),
+            "unexpected user-agent: {agent}"
+        );
+        assert_eq!(request.headers(MAGPIE_SESSION_HEADER), vec!["bee-1"]);
+    }
+}
+
+#[tokio::test]
+async fn different_bees_send_different_magpie_session_ids() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}))
+    );
+    let (base, captured) = scripted_server(vec![sse(&body), sse(&body)]).await;
+    let base = format!("{base}/v1");
+    let first = client(&base, LlmProtocol::OpenAiChat, 0).for_session("bee-alpha");
+    let second = client(&base, LlmProtocol::OpenAiChat, 0).for_session("bee-beta");
+    first
+        .stream_chat(&user("a"), &[], &CancellationToken::new())
+        .await
+        .expect("first bee's turn");
+    second
+        .stream_chat(&user("b"), &[], &CancellationToken::new())
+        .await
+        .expect("second bee's turn");
+
+    let requests = captured.lock().expect("captured").clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header(MAGPIE_SESSION_HEADER), Some("bee-alpha"));
+    assert_eq!(requests[1].header(MAGPIE_SESSION_HEADER), Some("bee-beta"));
+}
+
+#[tokio::test]
+async fn probe_identifies_workbee_but_never_claims_a_bee_session() {
+    let (base, captured) =
+        scripted_server(vec![json_response(&json!({"data": [{"id": "mock"}]}))]).await;
+    let client = client(&format!("{base}/v1"), LlmProtocol::OpenAiChat, 0).for_session("bee-probe");
+    let report = client.probe().await.expect("probe");
+    assert_eq!(report.models, vec!["mock"]);
+
+    let requests = captured.lock().expect("captured").clone();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .header("user-agent")
+            .expect("user-agent")
+            .starts_with("workbee/")
+    );
+    assert_eq!(requests[0].header(MAGPIE_SESSION_HEADER), None);
 }
