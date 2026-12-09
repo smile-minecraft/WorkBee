@@ -28,8 +28,8 @@ WorkBee 是掛在主 AI 寫碼代理（如 **Claude Code**、**Codex CLI**、**C
 
 - **單一執行檔，雙重協定入口**：只需一個 `workbee` 執行檔，即可同時提供 ACP v1 stdio 代理（`workbee`）、Orchestrator MCP 伺服器（`workbee mcp`），並在需要時自我重執行啟動共用的本機 Unix Domain Socket broker（`workbee --broker`），免去多程式版本不同步的困擾。
 - **預設失敗關閉的 OS 沙箱**：在 macOS 使用 Seatbelt（`.sb`）、在 Linux 使用 Landlock 與 `rlimit` 隔離，搭配 `process_group(0)` 行程樹清理、正規化路徑與 `scopePaths` 邊界檢查，並內建三種權限設定檔（`scout`、`editor`、`verifier`）。
-- **內嵌 Code Mode 沙箱**：只對模型暴露兩個固定工具（`search_tools` 與 `execute_code`），底層由 `rquickjs`（QuickJS-NG）執行，具備執行前預檢、64 MiB 記憶體／60 秒逾時／最多 64 次宿主呼叫上限，以及 24 KB 輸出溢寫機制。
-- **自主發佈 editor 成果**：`editor` 工蜂在獨立、重用的 linked Git worktree 或就地工作區中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.moveFile` 與 `tools.deleteFile` 處理檔案、用 `tools.readSpill` 讀取溢寫輸出，並以 `tools.publishPr` 一次完成 commit、推送功能分支與開 PR；全程受寫入範圍、受保護分支、敏感路徑與 commit 訊息檢查約束。
+- **內嵌 Code Mode 沙箱**：只對模型暴露兩個固定工具（`search_tools` 與 `execute_code`），底層由 `rquickjs`（QuickJS-NG）執行，具備執行前預檢、64 MiB 記憶體／60 秒逾時／最多 64 次宿主呼叫上限、輸出溢寫機制，以及依權限設定檔過濾的 **21 個**內建宿主工具。
+- **自主發佈 editor 成果**：`editor` 工蜂在獨立、重用的 linked Git worktree 或就地工作區中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.applyPatch`、`tools.gitRestore`、`tools.moveFile` 與 `tools.deleteFile` 處理與安全還原檔案、用 `tools.readSpill` 進行分段／尾行／字面與正則搜尋、用 `tools.diagnostics` 取得無常駐結構化診斷，並以 `tools.publishPr` 一次完成 commit、推送功能分支與開 PR；全程受寫入範圍、受保護分支、敏感路徑與 commit 訊息檢查約束。
 - **KV-Cache 上下文治理**：讓整批蜂群共用位元組完全一致的提示前綴（`.workbee/RULES.md` 上限 1,500 tokens），以 `blake3` Prefix Hash Guard 偵測快取漂移、用 Loop Breaker 攔截重複錯誤，並在 broker 記憶體中快取唯讀呼叫。
 - **主機保護與有界儲存**：將 I/O（`max_io_concurrency = 32`）與本機重執行（`max_exec_concurrency = 8`）併發池分開管控，記憶體吃緊時暫停核發執行許可（`min_free_ram_ratio = 0.20`），寫入前驗證 macOS `/Volumes/` 掛載點，並透過 `workbee gc` 回收過期資料。
 
@@ -90,7 +90,7 @@ flowchart LR
     Model["快模型迴圈 (search_tools + execute_code)"]
     Breaker["Loop Breaker (重複錯誤熔斷)"]
     JS["rquickjs Code Mode (預檢 · 64 MiB · 60s · 64 次宿主呼叫 · 輸出溢寫)"]
-    Bridge["宿主工具橋接 (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
+    Bridge["宿主工具橋接 (21 個工具: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
     Sandbox["預設失敗關閉 OS 沙箱 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -130,11 +130,17 @@ sequenceDiagram
 
 ## 權限設定檔與安全邊界
 
-| 設定檔 | 檔案系統權限 | 指令執行 | Git Worktree | `tools.publishPr` | 網路對外連線 | 適用情境 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 唯讀（受工作區根目錄與敏感路徑政策限制） | 僅限唯讀預設指令 | 無 | 停用 | 預設封鎖 | 程式碼盤點、符號搜尋、影響範圍分析 |
-| `verifier` | 唯讀（受工作區根目錄與敏感路徑政策限制） | 已設定的驗證預設指令 | 無 | 停用 | 預設封鎖 | 多角度 diff 審查、執行測試與 lint |
-| `editor` | 讀寫（寫入嚴格限於 `scopePaths`） | 已設定的建置／測試預設指令 | 獨立、重用 linked 或就地 | 選用（受 `[permissions]` 與 `allowPublishPr` 管控） | 沙箱內預設封鎖；僅 `publishPr` 經 broker 放行 | 平行功能實作、重構、修 bug |
+| 設定檔 | 檔案系統權限 | 內建工具 | 指令執行 | Git Worktree | `tools.publishPr` | 網路對外連線 | 適用情境 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 唯讀（受工作區根目錄與敏感路徑政策限制） | **13**（讀取、搜尋、符號、唯讀 git 與 `gitShow`、`runPreset`） | 僅限唯讀預設指令 | 無 | 停用 | 預設封鎖 | 程式碼盤點、符號搜尋、影響範圍分析 |
+| `verifier` | 唯讀（受工作區根目錄與敏感路徑政策限制） | **14**（`scout` 工具 + `diagnostics`） | 已設定的驗證預設指令 | 無 | 停用 | 預設封鎖 | 多角度 diff 審查、執行測試與 lint |
+| `editor` | 讀寫（寫入嚴格限於 `scopePaths`） | **21**（`verifier` 工具 + 限定範圍寫入、`gitRestore`、`publishPr`；關閉 `allowPublishPr` 時為 **20**） | 已設定的建置／測試預設指令 | 獨立、重用 linked 或就地 | 選用（受 `[permissions]` 與 `allowPublishPr` 管控） | 沙箱內預設封鎖；僅 `publishPr` 經 broker 放行 | 平行功能實作、重構、修 bug |
+
+**21 個內建宿主工具**：各設定檔允許的工具簽名會直接嵌入凍結提示前綴（完整語意請參閱 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools)）：
+
+- **全部設定檔（`scout`、`verifier`、`editor` — 13 個）**：`readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（支援行範圍、`tailLines` 尾行讀取與字面／`regex: true` 搜尋含上下文）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（唯讀檢視歷史 commit diff 或 `rev` 版本檔案），以及 `runPreset`（依角色套用 `[presets]` 白名單）。
+- **`verifier` 與 `editor`（+1）**：`diagnostics`（在 OS 沙箱內透過 `PresetAllowlist` 執行無常駐結構化診斷，支援 `cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **僅限 `editor`（+7）**：`gitRestore`（以唯讀 blob 讀取＋原子寫回安全還原 `scopePaths` 內單檔）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`，以及 `publishPr`（當 `allowPublishPr` 為 `true` 時）。
 
 ## 快速開始
 

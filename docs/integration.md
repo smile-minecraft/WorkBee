@@ -268,8 +268,8 @@ A meta-tool card alone ("Run WorkBee sandbox code") hides what a script actually
 
 - **Opt-in.** `subscribe_events` accepts `includeSandboxActions` (default `false`). Only subscribers that set it receive the new events; everyone else keeps the previous stream, and a client that meets an event type it does not know skips it instead of dropping the connection.
 - **Never model-visible.** The events are a side channel: they are not part of the script result, the model conversation, or the transcript. Model requests are byte-identical whether or not anyone listens.
-- **Actions.** `editFile`, `applyPatch` (one card per target file), `writeFile`, `deleteFile`, `moveFile`, `runPreset`, and `publishPr` each emit a started and a finished event carrying the action kind, absolute paths, changed line numbers, bounded diff text, a preset output preview, or the PR URL. Failed calls (policy denial, an unappliable patch) settle as failed cards with the error. Read-only calls open no card; their count rides the outer card's settled update as `_meta.workbee.readOnlyCalls`.
-- **ACP mapping.** Edits become `edit` cards with `locations` (`{ path, line }`, absolute) and a `Diff { path, oldText, newText }`; deletes are `delete`, moves `move` with both locations, preset runs `execute` with the text output preview, and `publishPr` `other` with the PR link. Every child card carries `_meta.workbee.parentToolCallId` pointing at the outer `execute_code` card.
+- **Actions.** `editFile`, `applyPatch` (one card per target file), `writeFile`, `deleteFile`, `moveFile`, `gitRestore`, `runPreset`, `diagnostics`, and `publishPr` each emit a started and a finished event carrying the action kind, absolute paths, changed line numbers, bounded diff text, a preset or diagnostics status/exit code, or the PR URL. Failed calls (policy denial, an unappliable patch, or a non-zero/timed-out preset or diagnostics exit) settle as failed cards with the error. Read-only calls (`readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill`, `gitStatus`, `gitDiff`, `gitLog`, `gitShow`) open no card; their count rides the outer card's settled update as `_meta.workbee.readOnlyCalls`.
+- **ACP mapping.** Edits (`editFile`, `applyPatch`, `writeFile`, `gitRestore`) become `edit` cards with `locations` (`{ path, line }`, absolute) and a `Diff { path, oldText, newText }` (`gitRestore` titles the card `Restore <path>`); deletes are `delete`, moves `move` with both locations, `runPreset` and `diagnostics` become `execute` cards (carrying exit status/output preview), and `publishPr` becomes `other` with the PR link. Every child card carries `_meta.workbee.parentToolCallId` pointing at the outer `execute_code` card.
 - **Limits and safety.** A diff over 64 KiB ships locations plus a truncation note instead of text, events approaching the 1 MiB IPC frame ceiling are downgraded to locations, sensitive paths never carry content, and a flood of actions in one script collapses into a single summary card.
 
 ### Publishing an Editor Branch (`tools.publishPr`)
@@ -571,24 +571,33 @@ Trust boundary: downstream servers run as ordinary host processes, outside the O
 
 ## Code Mode Host Tools
 
-`execute_code` exposes twelve built-in host tools under `tools`, plus `mcp.<server>.<tool>()` for the downstream servers the operator declared in `[mcp.servers]`. `search_tools` returns only the tools the session's profile may call (up to `[code_mode].max_search_results`, default `16`) and does not consume a step by default (`[permissions].search_tools_consumes_step = false`): the first `[permissions].free_search_tools_calls` calls (default `8`) in a session are free and every later call consumes one, so a model cannot search indefinitely.
+`execute_code` exposes **21** built-in host tools under `tools` (profile-filtered into the frozen prompt prefix: **13** for `scout`, **14** for `verifier`, and **21** for `editor`, or **20** when `allowPublishPr` resolves `false`), plus `mcp.<server>.<tool>()` for downstream servers the operator declared in `[mcp.servers]`. `search_tools` is intended for discovering MCP tools (and confirming built-ins), returns only the tools the session's profile may call (up to `[code_mode].max_search_results`, default `16`), and does not consume a step by default (`[permissions].search_tools_consumes_step = false`): the first `[permissions].free_search_tools_calls` calls (default `8`) in a session are free and every later call consumes one, so a model cannot search indefinitely.
 
 | Tool | Profiles | Purpose |
 | :--- | :--- | :--- |
-| `tools.readFile` | all | Read UTF-8 file content within the workspace (or `additional_directories`), with an optional line range. |
-| `tools.searchText` | all | Search with `rg --json`, a fixed-string retry, and a Rust globset fallback; 2 MB per file, 20,000-file fallback cap. |
-| `tools.listFiles` | all | List workspace files, optionally filtered by path or real glob pattern (for example `src/**/*.rs`). |
-| `tools.readSkill` | all | Read an explicitly requested skill document. |
-| `tools.readSpill` | all | Read up to `[code_mode].spill_read_max_lines` (default `400`) lines from the current session's spilled output. |
-| `tools.runPreset` | all (profile allowlist) | Run an allowlisted command in the OS sandbox (`[presets].scout` / `editor` / `verifier`). |
-| `tools.applyPatch` | `editor` | Apply a unified diff inside `scopePaths`, including new files. |
-| `tools.editFile` | `editor` | Replace exact text or create a file inside `scopePaths`. |
-| `tools.writeFile` | `editor` | Create or overwrite a file (creating parent directories) inside `scopePaths`. |
+| `tools.readFile` | all | Read UTF-8 file content within the workspace (or `additional_directories`), with an optional line range (`startLine`/`endLine`); missing in-policy paths return `{ notFound, suggestions }`. |
+| `tools.readFiles` | all | Batch-read multiple files or line ranges in one call (up to 16 concurrent reads) through the broker read cache. |
+| `tools.searchText` | all | Search with `rg --json`, a fixed-string retry, and a Rust globset fallback (2 MB per file, 20,000-file fallback cap), with `contextLines`, `filesOnly`, `caseSensitive`, and `multiline`. |
+| `tools.getOutline` | all | Extract a source file's symbol outline (`name`, `kind`, `line`, `endLine`, `container?`) for Rust, TypeScript, JavaScript, Python, Go, and Swift. |
+| `tools.findSymbols` | all | Find symbol definitions by name across workspace files (prefiltered with `rg`, served from the read cache, optional `path`, `glob`, `kind`). |
+| `tools.listFiles` | all | List workspace files, optionally filtered by `path`, glob pattern (for example `src/**/*.rs`), `maxResults`, or `includeIgnored` (respects `.gitignore`/`.ignore` by default). |
+| `tools.readSkill` | all | Read an explicitly requested skill document by `name` from configured `skill_dirs`. |
+| `tools.readSpill` | all | Read line ranges (`startLine`/`endLine`, up to `[code_mode].spill_read_max_lines`, default `400`), tail lines (`tailLines`), or matching lines (`query`, literal case-insensitive by default or `caseSensitive: true` / `regex: true` with `contextLines` and `maxResults`) from the current session's spilled output. |
+| `tools.gitStatus` | all | Show read-only git working tree status (`branch`, `upstream`, `ahead`, `behind`, `entries`) directly in the broker, filtering sensitive paths. |
+| `tools.gitDiff` | all | Show read-only git diff of the working tree or staged index (`staged`, `base`, optional `path`), filtering sensitive paths. |
+| `tools.gitLog` | all | Show recent git commits (read-only, optional `limit` up to `200` and `path`). |
+| `tools.gitShow` | all | Inspect one historical commit's metadata and diff (`rev`, no `path`), or read one workspace file's historical UTF-8 content at `rev` (`path`, optional `startLine`/`endLine`; 2 MiB raw blob / 256 KiB content cap), read-only with sensitive paths filtered. |
+| `tools.gitRestore` | `editor` | Safely restore one scoped UTF-8 file inside `scopePaths` from a commit (`source`, default `HEAD`) by reading its historical blob read-only and writing it back atomically (preserves executable mode, runs no mutating `git` commands, never deletes untracked files, refuses symlinks/directories). |
+| `tools.applyPatch` | `editor` | Apply a single-file or multi-file unified diff atomically inside `scopePaths`, including new files. |
+| `tools.editFile` | `editor` | Replace exact text (`oldText`/`newText` with optional `expectedLine`) or apply an atomic `edits` batch, or create a file inside `scopePaths`. |
+| `tools.writeFile` | `editor` | Create or atomically overwrite a UTF-8 file (creating parent directories) inside `scopePaths`. |
 | `tools.deleteFile` | `editor` | Delete a file inside `scopePaths`. |
 | `tools.moveFile` | `editor` | Move or rename a regular file between two paths inside `scopePaths`; directories and existing targets are refused. |
+| `tools.runPreset` | all (profile allowlist) | Run an allowlisted command in the OS sandbox (`[presets].scout` / `editor` / `verifier`). |
 | `tools.publishPr` | `editor` when `allowPublishPr` resolves true | Commit, push, and open a PR (see [Publishing an Editor Branch](#publishing-an-editor-branch-tools-publishpr)). Hidden from `search_tools` and the prompt otherwise. |
+| `tools.diagnostics` | `verifier`, `editor` | Run a stateless structured diagnostics check (`cargo`, `tsc`, `ruff`, `mypy`, `go`, auto-detected from `Cargo.toml`/`tsconfig.json`/`pyproject.toml`/`go.mod` or named via `runner`) through the matching `[presets]` allowlist inside the OS sandbox; filters sensitive/out-of-workspace paths, supports `includeWarnings` (default `true`) and `maxDiagnostics` (default `100`, max `500`), and spills raw output > 64 KiB to `rawSpillId` for `tools.readSpill`. |
 
-Every call counts toward `[code_mode].max_host_calls` (default `64`) and `[code_mode].timeout_secs` (default `60s`), except that waits on `tools.runPreset`, `tools.publishPr`, and downstream MCP calls do not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other command runs through `tools.runPreset` inside it.
+Every call counts toward `[code_mode].max_host_calls` (default `64`) and `[code_mode].timeout_secs` (default `60s`), except that waits on `tools.runPreset`, `tools.diagnostics`, `tools.publishPr`, and downstream MCP calls do not consume the JavaScript clock. `tools.publishPr` and downstream MCP servers run on the host outside the OS sandbox; every other external command runs through `tools.runPreset` or `tools.diagnostics` inside it.
 
 ## Command Presets (`tools.runPreset`)
 

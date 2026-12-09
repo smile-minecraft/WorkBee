@@ -28,8 +28,8 @@ WorkBee 是挂在主 AI 编程代理（如 **Claude Code**、**Codex CLI**、**C
 
 - **单一可执行文件，双协议入口**：一个 `workbee` 二进制文件同时充当 ACP v1 stdio 代理（`workbee`）、Orchestrator MCP 服务器（`workbee mcp`）以及本地 Unix Domain Socket broker（`workbee --broker`），按需自重启拉起守护进程，避免多组件版本不一致。
 - **失败关闭的 OS 沙箱**：在 macOS 使用 Seatbelt（`.sb`），在 Linux 使用 Landlock/`rlimit` 隔离，结合 `process_group(0)` 进程树清理、规范化路径与 `scopePaths` 边界校验，并提供三种内置配置文件（`scout`、`editor`、`verifier`）。
-- **嵌入式 Code Mode 沙箱**：仅暴露两个固定代理工具（`search_tools` 与 `execute_code`），由 `rquickjs`（QuickJS-NG）驱动，包含预检校验、64 MiB / 60 秒 / 64 次宿主调用上限以及 24 KB 输出溢写机制。
-- **自主发布 editor 成果**：`editor` 工蜂在独立、复用或就地工作区中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.moveFile` 与 `tools.deleteFile` 处理文件、用 `tools.readSpill` 读取溢写输出，并通过 `tools.publishPr` 一次完成 commit、推送功能分支与创建 PR；全程受写入范围、受保护分支、敏感路径与 commit 信息检查约束。
+- **嵌入式 Code Mode 沙箱**：仅向模型暴露两个固定工具（`search_tools` 与 `execute_code`），由 `rquickjs`（QuickJS-NG）驱动，包含预检校验、64 MiB / 60 秒 / 64 次宿主调用上限、输出溢写机制，以及按配置文件过滤的 **21 个**内置宿主工具。
+- **自主发布 editor 成果**：`editor` 工蜂在独立、复用或就地工作区中工作，可用 `tools.writeFile`、`tools.editFile`、`tools.applyPatch`、`tools.gitRestore`、`tools.moveFile` 与 `tools.deleteFile` 处理及安全还原文件、用 `tools.readSpill` 进行分段／尾行／字面与正则搜索、用 `tools.diagnostics` 获取无常驻结构化诊断，并通过 `tools.publishPr` 一次完成 commit、推送功能分支与创建 PR；全程受写入范围、受保护分支、敏感路径与 commit 信息检查约束。
 - **KV-Cache 上下文治理**：保持蜂群间提示词前缀字节级一致（`.workbee/RULES.md` 上限 1,500 tokens），通过 `blake3` Prefix Hash Guard 检测漂移，借助 Loop Breaker 熔断重复错误，并在 broker 内存中缓存只读调用。
 - **主机保护与有界存储**：隔离 I/O（`max_io_concurrency = 32`）与本地重执行（`max_exec_concurrency = 8`）并发池，在内存承压时限制执行许可（`min_free_ram_ratio = 0.20`），写入前校验 macOS `/Volumes/` 挂载点，并通过 `workbee gc` 回收过期数据。
 
@@ -90,7 +90,7 @@ flowchart LR
     Model["快速模型循环 (search_tools + execute_code)"]
     Breaker["Loop Breaker (重复错误熔断)"]
     JS["rquickjs Code Mode (预检 · 64 MiB · 60s · 64 次宿主调用 · 输出溢写)"]
-    Bridge["宿主工具桥接 (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
+    Bridge["宿主工具桥接 (21 个工具: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
     Sandbox["失败关闭 OS 沙箱 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -130,11 +130,17 @@ sequenceDiagram
 
 ## 配置文件与安全边界
 
-| 配置文件 | 文件系统权限 | 命令执行 | Git Worktree | `tools.publishPr` | 网络出站 | 适用场景 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 只读（受工作区根目录与敏感路径策略限制） | 仅限只读预设命令 | 无 | 禁用 | 默认阻断 | 代码库测绘、符号搜索、影响面分析 |
-| `verifier` | 只读（受工作区根目录与敏感路径策略限制） | 已配置的验证预设命令 | 无 | 禁用 | 默认阻断 | 多视角 diff 审查、运行测试与 lint |
-| `editor` | 读写（写入严格限于 `scopePaths`） | 已配置的构建／测试预设命令 | 独立、复用 linked 或就地 | 可选（受 `[permissions]` 与 `allowPublishPr` 管控） | 沙箱内默认阻断；仅 `publishPr` 经 broker 放行 | 并行功能实现、重构、缺陷修复 |
+| 配置文件 | 文件系统权限 | 内置工具 | 命令执行 | Git Worktree | `tools.publishPr` | 网络出站 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 只读（受工作区根目录与敏感路径策略限制） | **13**（读取、搜索、符号、只读 git 与 `gitShow`、`runPreset`） | 仅限只读预设命令 | 无 | 禁用 | 默认阻断 | 代码库测绘、符号搜索、影响面分析 |
+| `verifier` | 只读（受工作区根目录与敏感路径策略限制） | **14**（`scout` 工具 + `diagnostics`） | 已配置的验证预设命令 | 无 | 禁用 | 默认阻断 | 多视角 diff 审查、运行测试与 lint |
+| `editor` | 读写（写入严格限于 `scopePaths`） | **21**（`verifier` 工具 + 限定范围写入、`gitRestore`、`publishPr`；关闭 `allowPublishPr` 时为 **20**） | 已配置的构建／测试预设命令 | 独立、复用 linked 或就地 | 可选（受 `[permissions]` 与 `allowPublishPr` 管控） | 沙箱内默认阻断；仅 `publishPr` 经 broker 放行 | 并行功能实现、重构、缺陷修复 |
+
+**21 个内置宿主工具**：各配置文件允许的工具签名会直接嵌入冻结提示词前缀（完整语义请参阅 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools)）：
+
+- **全部配置文件（`scout`、`verifier`、`editor` — 13 个）**：`readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（支持行范围、`tailLines` 尾行读取与字面／`regex: true` 搜索含上下文）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（只读查看历史 commit diff 或 `rev` 版本文件），以及 `runPreset`（按角色应用 `[presets]` 白名单）。
+- **`verifier` 与 `editor`（+1）**：`diagnostics`（在 OS 沙箱内通过 `PresetAllowlist` 运行无常驻结构化诊断，支持 `cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **仅限 `editor`（+7）**：`gitRestore`（以只读 blob 读取＋原子写回安全还原 `scopePaths` 内单文件）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`，以及 `publishPr`（当 `allowPublishPr` 为 `true` 时）。
 
 ## 快速开始
 
