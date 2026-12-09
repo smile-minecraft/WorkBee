@@ -27,7 +27,7 @@
 
     .EXAMPLE
         .\install-wsl.ps1
-        .\install-wsl.ps1 -Distro Ubuntu-24.04 -Version v0.3.1
+        .\install-wsl.ps1 -Distro Ubuntu-24.04 -Version v0.4.0
 #>
 [CmdletBinding()]
 param(
@@ -85,7 +85,7 @@ function Get-InstallerUrl {
     # (`;`, `|`, `&&`, `$(...)`, whitespace, ...) is rejected outright, so a
     # malicious -Version can never become part of a shell command either way.
     if ($v -notmatch '^(latest|v?\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?)$' -or $v -match '\.\.') {
-        throw "Invalid -Version '$Version': expected 'latest' or a version such as v0.3.1."
+        throw "Invalid -Version '$Version': expected 'latest' or a version such as v0.4.0."
     }
     $tag = $v
     if ($tag.StartsWith("V")) { $tag = "v" + $tag.Substring(1) }

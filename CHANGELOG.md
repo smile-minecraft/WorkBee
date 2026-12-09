@@ -1,9 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - Unreleased
+
+### Breaking Changes / Upgrade Notes
+
+- **Magpie Agent plugin (`magpie-agent-workbee` 0.4.0) is now a descriptor-only plugin (`workbee.agent.js`).** Removed the Bun bridge (`index.mjs`, `bridge.mjs`, `toml-patch.mjs`), `~/.config/magpie-workbee/selection.json`, `~/.config/magpie-workbee/state.json`, `~/.config/magpie-workbee/profiles.json`, and the `~/.config/workbee/magpie.key` sidecar. Magpie now writes `llm.base_url`, `llm.protocol` (`"openai_chat"`), `llm.model`, and `llm.api_key` directly in place into `~/.config/workbee/config.toml` and restores modified bytes verbatim on `magpie workbee disconnect` or `magpie uninstall`. Per-role `[llm.profiles.*]` models are no longer managed by the plugin (set them in `config.toml`), and the plugin no longer restarts the broker automatically (`workbee broker restart` applies changes when idle).
+- **Upgrading from `0.3.x`:** Disconnect **before** upgrading (`magpie workbee disconnect` while `0.3.x` is still installed so the old bridge restores `[llm]` and removes `magpie.key`), confirm `workbee config validate` passes, then install `0.4.0` and re-select your model in Magpie. If you already upgraded first, restore `[llm]` from `~/.config/magpie-workbee/state.json` (removing the stale `api_key_file` pointing to `magpie.key`), delete `~/.config/workbee/magpie.key` and `~/.config/magpie-workbee/`, and run `workbee config validate` before re-connecting.
 
 ### Added
 
+- **`[llm] api_key` (and per-profile `api_key`) with strict masking.** Supports storing the local gateway key directly in `config.toml` (overridden by an exported `WORKBEE_LLM_API_KEY` when set). Every human-facing surface (`PlaintextApiKey` `Debug`, `workbee config show`, `workbee doctor`, `workbee config validate`, logs, and sanitized TOML parse errors) masks the key as `<masked, N chars>` or `XXXX…<masked, N chars>`, and diagnostics warn if `api_key` coexists with `api_key_env`/`api_key_file`/`api_key_command`, is empty, or is used with a non-loopback `base_url`.
+- **Magpie Library directory (`~/.config/workbee/managed/`).** Read-only integration directory (overridable via `WORKBEE_MANAGED_DIR`, or resolved as `managed/` beside `$WORKBEE_CONFIG`), inspected by `workbee doctor` and `workbee config show`:
+  - `managed/AGENTS.md` is stripped of Magpie's `<!-- magpie:begin` / `<!-- magpie:end` markers (preserving KV-cache prefixes across Magpie updates) and appended to the frozen system prompt after `[rules] system_prompt_append` under its own `rules_max_tokens` budget.
+  - `managed/skills/` is prepended to `[rules] skill_dirs` so Library skills outrank generic directories; symlinked skill directories are followed and checked against `SensitivePathPolicy`.
+  - `managed/mcp.json` (`claude` format) imports stdio and streamable HTTP MCP servers automatically on config load, scoped to `scout` and `verifier` by default.
+- **`[mcp.policy.<name>]` and managed MCP name normalization.** Operators explicitly opt `editor` sessions into managed MCP servers via `[mcp.policy.<name>]` (`editor_allow`, `editor_allow_all`, `profiles`, `tools`, `env_passthrough`, `headers_env_passthrough`, `connect_timeout_secs`), with local `[mcp.servers.<name>]` entries always taking precedence. Hyphenated and non-identifier managed server names are normalized to valid `mcp.<name>.*` identifiers (for example `mc-asset` → `mc_asset`, leading digits prefixed with `_`, max 64 chars); colliding normalized names are skipped with warnings in `workbee doctor` alongside rename mappings.
+- **Streamable HTTP transport for `[mcp.servers.<name>]` and `managed/mcp.json`.** Supports `url` (mutually exclusive with `command`), literal `headers` (masked in `Debug`, `config show`, and warnings), and `headers_env_passthrough` (forwarding broker env vars as same-named HTTP headers) via `rmcp` streamable HTTP transport (`Mcp-Session-Id` and SSE). Enforces `https://` for non-loopback hosts, rejects embedded credentials and redirects, and applies `connect_timeout_secs` only to connecting and listing tools.
+- **WorkBee session and client headers on LLM HTTP requests.** The shared LLM client sends `User-Agent: workbee/<version>` and attaches `X-Magpie-Session: <sessionId>` to every bee completion request (including retries and compaction summaries), unless overridden by an explicit custom header; probe requests remain untagged.
 - **`tools.gitShow` (all profiles, read-only).** Inspects a historical commit's metadata and diff (`rev` without `path`) or reads a workspace file's UTF-8 contents at a commit (`rev` + `path`, with optional `startLine`/`endLine`), cached in the broker and filtered by `SensitivePathPolicy`.
 - **`tools.gitRestore` (`editor` only).** Safely restores a single UTF-8 file inside `scopePaths` from a commit (`source`, default `HEAD`) via read-only blob reading and atomic write-back (preserving executable mode), without running mutating `git` commands, deleting untracked files, or overwriting symlinks/directories.
 - **`tools.diagnostics` (`verifier` and `editor`).** Runs stateless structured diagnostics checks (`cargo`, `tsc`, `ruff`, `mypy`, `go`) through the matching `[presets]` allowlist inside the OS sandbox, filtering sensitive/out-of-workspace paths and spilling raw output above 64 KiB to `rawSpillId` for `tools.readSpill`.
@@ -11,6 +24,11 @@
 ### Changed
 
 - **`tools.readSpill` search and tail reading.** Added `tailLines` (reading the end of a spill up to `spill_read_max_lines`) and `query` search mode (case-insensitive literal matching by default, or `caseSensitive: true` / bounded `regex: true` with `contextLines` and `maxResults`).
+- **Workspace and Magpie plugin aligned at `0.4.0`.** All workspace crates (`Cargo.toml` / `Cargo.lock`), `magpie-agent-workbee` (`package.json`), and WSL installer examples/tests align on `0.4.0`.
+
+### Fixed
+
+- **UTF-8 boundary handling in `line_at` (`workbee-broker`).** Fixed non-boundary byte offset handling when slicing lines in broker text inspection.
 
 ## [0.3.1] - 2026-12-08
 

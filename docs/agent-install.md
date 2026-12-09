@@ -53,7 +53,7 @@ wsl.exe -l -v
 
 ## Step 1 — Install the `workbee` Binary
 
-Skip to Step 2 if `workbee --version` already succeeds and meets the required version (`>= 0.3.1` for the full onboarding flow below).
+Skip to Step 2 if `workbee --version` already succeeds and meets the required version (`>= 0.4.0` for the full 0.4.0 Magpie and MCP flow below).
 
 ### macOS (`arm64` / `x86_64`)
 
@@ -159,7 +159,7 @@ curl -fsS --max-time 1 "${WORKBEE_MAGPIE_URL:-http://127.0.0.1:3425/v1}/models" 
 When `magpie` CLI is available, install the `magpie-agent-workbee` plugin so the user can switch models or route groups (`group/*`) from Magpie with lossless TOML patching and one-click restore:
 
 ```sh
-# From npm (available once v0.3.1 publishes the package):
+# From npm (available once v0.4.0 publishes the package):
 magpie plugin add npm:magpie-agent-workbee
 
 # Or from a local WorkBee repository checkout:
@@ -178,16 +178,9 @@ Then ask the user which model or route group from Magpie they want WorkBee to us
 magpie workbee <model-or-route-group>   # e.g. magpie workbee group/default
 ```
 
-Optional per-role models (`scout` / `verifier`) can be set in `~/.config/magpie-workbee/profiles.json` (each model id must exist in Magpie's catalog):
+In `0.4.0`, Magpie writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and `llm.api_key` directly into `~/.config/workbee/config.toml` (which WorkBee masks in `config show`, `doctor`, and logs; keep `config.toml` `0600`) and syncs Library resources to `~/.config/workbee/managed/` (`AGENTS.md`, `skills/`, and `mcp.json`, where managed MCP servers default to `scout`/`verifier` only until granted to `editor` via `[mcp.policy.<name>]`). Per-role `[llm.profiles.*]` models, if needed, are edited directly in `config.toml`. Run `workbee broker restart` after syncing when no bees are active so a running broker reloads the config.
 
-```json
-{
-  "scout": "group/fast",
-  "verifier": "group/strict"
-}
-```
-
-Disconnecting at any time (`magpie workbee disconnect`) restores the previous `[llm]` section losslessly and deletes `~/.config/workbee/magpie.key`.
+Disconnecting at any time (`magpie workbee disconnect`) restores `config.toml` byte-for-byte. If upgrading from `0.3.x`, always run `magpie workbee disconnect` **before** upgrading so the `0.3.x` bridge removes `~/.config/workbee/magpie.key` and restores `[llm]`.
 
 > **Windows + WSL2 note for Magpie**: If Magpie runs on Windows while WorkBee runs inside WSL2 without mirrored networking, `127.0.0.1:3425` inside WSL2 will not reach the Windows host. Enable **"Share on local network"** in Magpie or set `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`.
 
@@ -269,7 +262,7 @@ Check the JSON output:
 - `"level"` must be `"ok"` or `"warn"` (exit code `0`). If `"level"` is `"fail"` (exit code non-zero), inspect the failing item(s) in `"checks"` (`name`, `level`, `detail`) and fix before proceeding.
 - **Sandbox check**: macOS requires Seatbelt (`sandbox-exec`); Linux requires Landlock/namespaces (WSL1 fails here).
 - **Tools check**: `git` (`>= 2.38` recommended for `merge-tree` conflict dry runs) and `rg` (`ripgrep`) must be present.
-- **Magpie check**: If `[llm].base_url` points at Magpie (`127.0.0.1:3425` / `WORKBEE_MAGPIE_URL`) or `~/.config/magpie-workbee/selection.json` exists and the gateway is unreachable, `doctor` emits a failing `"magpie"` check advising you to start Magpie and run `magpie status` (under `--offline`, it warns instead of failing).
+- **Magpie check**: If `[llm].base_url` points at Magpie (`127.0.0.1:3425` / `WORKBEE_MAGPIE_URL`) and the gateway is unreachable, `doctor` emits a failing `"magpie"` check advising you to start Magpie and run `magpie status` (under `--offline`, it warns instead of failing); `"managed"` also summarizes `~/.config/workbee/managed/` and any normalized MCP server renames or warnings.
 - **Config & Broker**: Run `workbee config validate`, and if a broker is already running from before `init`, restart it:
 
 ```sh

@@ -3790,7 +3790,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "workbee"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-acp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "chrono",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-broker"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-codemode"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "rmcp",
@@ -3878,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-mcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "rmcp",
  "schemars 1.2.3",
@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "workbee-sandbox"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "landlock",
  "libc",

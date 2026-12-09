@@ -185,18 +185,19 @@ workbee doctor --json
 
 ### Magpie 에이전트 플러그인 (`magpie-agent-workbee`)
 
-[Magpie](https://usemagpie.ai)를 사용 중이라면 WorkBee에 내장된 무의존성 Magpie Agent 플러그인([`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md))을 바로 쓸 수 있습니다:
+[Magpie](https://usemagpie.ai)를 사용 중이라면 WorkBee에 내장된 무의존성 디스크립터 플러그인([`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md))을 바로 쓸 수 있습니다:
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # npm 패키지 배포 후
+magpie plugin add npm:magpie-agent-workbee          # v0.4.0 npm 패키지 배포 후
 magpie plugin add ./integrations/magpie-agent-workbee # 로컬 저장소 체크아웃에서 설치
 magpie workbee group/default                        # 또는 Magpie Agents 페이지에서 모델/라우트 그룹 선택
-magpie workbee disconnect                           # 기존 [llm] 설정 무손실 복원
+magpie workbee disconnect                           # config.toml을 바이트 단위로 복원
 ```
 
-- **키 격리 (`0600`)**: 게이트웨이 키를 `~/.config/workbee/magpie.key`(`0600`)에 원자적으로 저장하고 `[llm]`에는 `api_key_file`만 설정합니다(`config.toml`, `state.json`, 로그에는 키가 기록되지 않습니다).
-- **무손실 TOML 패치 및 복원**: `[llm]`(및 선택적 `~/.config/magpie-workbee/profiles.json`의 `scout` / `verifier` 모델)만 갱신해 주석과 다른 섹션을 보존하고, 쓰기 후 `workbee config validate`로 검증(실패 시 즉시 롤백)하며, 유휴 상태인 브로커만 재시작합니다.
-- **WSL2 지원**: Windows에 네이티브 설정이 없으면 `wsl.exe`를 통해 WSL2 내부의 `$HOME/.config/workbee/config.toml`로 자동 브리지합니다(`MAGPIE_WORKBEE_WSL_DISTRO`로 배포판 지정 가능).
+- **인플레이스 TOML 쓰기 및 `api_key` 마스킹**: Magpie 0.4.0은 `~/.config/workbee/config.toml`에 `llm.base_url`, `llm.protocol`(`openai_chat`), `llm.model`, 게이트웨이 `llm.api_key`를 직접 기록하며(브리지 프로세스나 `selection.json`, `state.json`, `magpie.key` 없음), 연결 해제 시 수정 전 바이트를 그대로 복원합니다. WorkBee는 `Debug`, `config show`, `doctor`, 로그에서 `api_key`를 항상 마스킹하며(`WORKBEE_LLM_API_KEY` 환경 변수가 계속 우선함), `config.toml`은 `0600` 권한으로 유지하는 것이 좋습니다.
+- **Magpie Library 동기화 (`~/.config/workbee/managed/`)**: Magpie는 선택한 항목을 `managed/AGENTS.md`(마커 주석 제거 후 고정 시스템 프롬프트 뒤에 추가), `managed/skills/`(심볼릭 링크로 `[rules] skill_dirs` 맨 앞에 추가), `managed/mcp.json`(stdio 및 streamable HTTP 서버 지원)으로 동기화합니다. 하이픈 등이 포함된 서버 이름은 자동 정규화되며(예: `mc-asset` → `mc_asset`), 기본값으로 **`scout`과 `verifier`에게만** 노출됩니다. `editor`에게 도구를 허용하려면 `config.toml`에 `[mcp.policy.<name>]`을 추가하세요(`editor_allow_all = true` 또는 `editor_allow = ["tool_name"]`).
+- **세션 헤더 및 브로커 재시작**: WorkBee는 HTTP 요청에 `User-Agent: workbee/<version>`을 보내고, 각 bee의 완료 요청(재시도 및 컴팩션 요약 포함)에 `X-Magpie-Session: <sessionId>`를 붙입니다. Magpie에서 동기화한 뒤에는 실행 중인 bee가 끝난 다음 `workbee broker restart`를 실행해야 새 설정이 반영됩니다.
+- **0.3.x에서 업그레이드**: **0.3.x가 설치된 상태에서 먼저** `magpie workbee disconnect`를 실행해 구형 브리지가 `[llm]`을 복원하고 `magpie.key`를 삭제하도록 한 뒤, `workbee config validate` 통과를 확인하고 0.4.0을 설치해 다시 연결하세요. 이미 먼저 업그레이드한 경우의 수동 정리 절차는 [통합 가이드의 Magpie 섹션](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)을 참고하세요.
 
 ### 2단계 — `workbee connect`로 메인 에이전트 연결하기
 
@@ -328,7 +329,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `WORKBEE_LLM_BASE_URL`과 `WORKBEE_LLM_MODEL`은 `[llm] base_url`／`model`을, `WORKBEE_DATA_DIR`은 `storage.data_dir`(둘 다 없으면 `~/.workbee`)을, `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 있는 `/tmp/workbee-<uid>`를 재정의합니다.
 - `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`는 `config.toml`의 `[acp]` ACP 실행 기본값을 덮어씁니다(`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, `--reuse-linked-worktree`와 동일).
 - `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/3`·최소 8단계 하한, `2/3`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
-- `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다. 서버는 로컬 운영자만 선언할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
+- `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio 또는 streamable HTTP(`url`) MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다(Magpie `managed/mcp.json`에서 가져온 서버의 `editor` 권한은 `[mcp.policy.<name>]`으로 제어). 서버는 로컬 운영자만 선언·허용할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
 - 저장소 루트의 `.workbee/RULES.md`는 해시 버전 관리되는 간결한 워커 규칙을 제공합니다(1,500토큰 상한). `AGENTS.md` 및 `skills/` 디렉터리는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
 
 ## 워크스페이스 구조
