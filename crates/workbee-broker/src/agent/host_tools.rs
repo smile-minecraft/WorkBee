@@ -15,9 +15,9 @@ use workbee_codemode::host::{
     split_patch_sections, validate_git_commit_rev, validate_git_revision,
 };
 use workbee_codemode::{
-    ApplyPatchRequest, CodeModeError, DeleteFileRequest, EditFileRequest, HostFuture, HostTools,
-    ListFilesRequest, MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest,
-    ReadSpillRequest, RunPresetRequest, SearchTextRequest, WriteFileRequest,
+    ApplyPatchRequest, CodeModeError, DeleteFileRequest, DiagnosticsRequest, EditFileRequest,
+    HostFuture, HostTools, ListFilesRequest, MoveFileRequest, PublishPrRequest, ReadFileRequest,
+    ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest, WriteFileRequest,
 };
 use workbee_core::{NoOpDecision, NoOpGuard, PolicyEngine, SessionSpillGuard};
 use workbee_sandbox::SandboxRunner;
@@ -26,7 +26,7 @@ use crate::cache::{CacheEntry, CacheKey, FileKey, FileStamp, ReadCache, Snapshot
 use crate::scheduler::Scheduler;
 use crate::session::SessionMeter;
 
-use super::{preset_runner, publish_pr, truncate_chars};
+use super::{diagnostics, preset_runner, publish_pr, truncate_chars};
 
 /// Broker-backed implementation of the Code Mode host callbacks.
 #[derive(Debug)]
@@ -2938,6 +2938,10 @@ impl HostTools for BrokerHostTools {
 
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
         publish_pr::publish_pr(self, req)
+    }
+
+    fn diagnostics(&self, req: DiagnosticsRequest) -> HostFuture<'_, Value> {
+        diagnostics::diagnostics(self, req)
     }
 }
 

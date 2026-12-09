@@ -42,11 +42,12 @@ pub enum BuiltinTool {
     MoveFile,
     RunPreset,
     PublishPr,
+    Diagnostics,
 }
 
 impl BuiltinTool {
-    /// All 19 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 19] = [
+    /// All 20 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 20] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
@@ -66,6 +67,7 @@ impl BuiltinTool {
         BuiltinTool::MoveFile,
         BuiltinTool::RunPreset,
         BuiltinTool::PublishPr,
+        BuiltinTool::Diagnostics,
     ];
 
     /// JavaScript property name under `tools`.
@@ -90,6 +92,7 @@ impl BuiltinTool {
             Self::MoveFile => "moveFile",
             Self::RunPreset => "runPreset",
             Self::PublishPr => "publishPr",
+            Self::Diagnostics => "diagnostics",
         }
     }
 
@@ -115,6 +118,7 @@ impl BuiltinTool {
             Self::MoveFile => "tools.moveFile",
             Self::RunPreset => "tools.runPreset",
             Self::PublishPr => "tools.publishPr",
+            Self::Diagnostics => "tools.diagnostics",
         }
     }
 
@@ -140,6 +144,7 @@ impl BuiltinTool {
             "moveFile" => Some(Self::MoveFile),
             "runPreset" => Some(Self::RunPreset),
             "publishPr" => Some(Self::PublishPr),
+            "diagnostics" => Some(Self::Diagnostics),
             _ => None,
         }
     }
@@ -205,6 +210,9 @@ impl BuiltinTool {
             Self::PublishPr => {
                 "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created }>"
             }
+            Self::Diagnostics => {
+                "tools.diagnostics(args?: { runner?: string, path?: string, includeWarnings?: boolean, maxDiagnostics?: number }): Promise<{ runner, preset, exitCode, timedOut, errorCount, warningCount, diagnostics: { path, line, column?, severity, code?, message }[], filteredSensitive, truncated, rawSpillId? }>"
+            }
         }
     }
 
@@ -256,6 +264,9 @@ impl BuiltinTool {
             Self::PublishPr => {
                 "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"
             }
+            Self::Diagnostics => {
+                "Run a stateless structured diagnostics check (cargo/tsc/ruff/mypy/go) and return machine-readable diagnostics"
+            }
         }
     }
 
@@ -264,8 +275,10 @@ impl BuiltinTool {
     /// Fail-closed: file mutation and PR publishing tools are only exposed under
     /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
     /// already call `readFile` may call it too, and the read-only git inspection tools add no
-    /// write capability. Publishing additionally requires the session's `allowPublishPr`
-    /// resolution; see [`BuiltinTool::is_allowed_with_policy`].
+    /// write capability. `diagnostics` runs compiler/linter presets, so it is limited to
+    /// [`PolicyProfile::Verifier`] and [`PolicyProfile::Editor`] (never Scout). Publishing
+    /// additionally requires the session's `allowPublishPr` resolution; see
+    /// [`BuiltinTool::is_allowed_with_policy`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -281,6 +294,7 @@ impl BuiltinTool {
             | Self::GitLog
             | Self::GitShow
             | Self::RunPreset => true,
+            Self::Diagnostics => matches!(profile, PolicyProfile::Verifier | PolicyProfile::Editor),
             Self::ApplyPatch
             | Self::EditFile
             | Self::WriteFile
@@ -985,5 +999,49 @@ mod tests {
         // An exact query still ranks its tool first.
         let exact = search(&editor, "readFiles");
         assert_eq!(exact.tools[0].name, "tools.readFiles", "{exact:?}");
+    }
+
+    #[test]
+    fn diagnostics_is_exposed_only_to_verifier_and_editor() {
+        assert!(!BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Scout));
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Verifier));
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Editor));
+        assert_eq!(BuiltinTool::Diagnostics.js_name(), "diagnostics");
+        assert_eq!(
+            BuiltinTool::Diagnostics.qualified_name(),
+            "tools.diagnostics"
+        );
+        assert_eq!(
+            BuiltinTool::from_js_name("diagnostics"),
+            Some(BuiltinTool::Diagnostics)
+        );
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        assert_eq!(
+            scout.check_symbol("tools.diagnostics"),
+            SymbolStatus::DeniedByProfile,
+            "scout must not call diagnostics"
+        );
+        assert!(search(&scout, "diagnostics").tools.is_empty());
+        assert!(!scout.builtin_signatures().contains("- tools.diagnostics("));
+
+        let verifier = ToolRegistry::build(&policy(PolicyProfile::Verifier), Vec::new());
+        assert_eq!(
+            verifier.check_symbol("tools.diagnostics"),
+            SymbolStatus::Allowed,
+            "verifier may run diagnostics presets"
+        );
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        assert_eq!(
+            editor.check_symbol("tools.diagnostics"),
+            SymbolStatus::Allowed
+        );
+        assert!(
+            search(&editor, "diagnostics")
+                .tools
+                .iter()
+                .any(|hit| hit.name == "tools.diagnostics")
+        );
+        assert!(editor.builtin_signatures().contains("- tools.diagnostics("));
     }
 }
