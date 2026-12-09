@@ -3,7 +3,9 @@
 //! Every action is broadcast as a broker IPC event. The event never enters the LLM request and is
 //! only forwarded to subscribers that explicitly opted in with `includeSandboxActions`.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::broadcast;
@@ -16,7 +18,17 @@ use crate::protocol::{BrokerSandboxAction, Event, EventFrame};
 
 /// Approaching the one-MiB IPC frame ceiling: drop file content before encoding.
 const MAX_SAFE_EVENT_BYTES: usize = 900 * 1024;
-const MAX_SUMMARY_TITLE_CHARS: usize = 120;
+
+/// Per-call bookkeeping for the summary card.
+///
+/// One host call can produce several events (started and finished), so the ceiling counts
+/// distinct `action_id`s, not events: 40 write calls collapse into 8, not into 48 events.
+#[derive(Debug, Default)]
+struct ActionTally {
+    indices: HashMap<String, u32>,
+    collapsed: u32,
+    first_collapsed: Option<(u32, String)>,
+}
 
 /// Emits one `execute_code` call's actions as child-card events.
 #[derive(Debug)]
@@ -26,8 +38,7 @@ pub struct SandboxActionEmitter {
     run_id: String,
     parent_call_id: String,
     workspace_root: PathBuf,
-    action_count: AtomicU32,
-    summary_emitted: AtomicU32,
+    tally: Mutex<ActionTally>,
     read_only_calls: AtomicU32,
 }
 
@@ -45,8 +56,7 @@ impl SandboxActionEmitter {
             run_id,
             parent_call_id,
             workspace_root,
-            action_count: AtomicU32::new(0),
-            summary_emitted: AtomicU32::new(0),
+            tally: Mutex::new(ActionTally::default()),
             read_only_calls: AtomicU32::new(0),
         }
     }
@@ -71,6 +81,8 @@ impl SandboxActionEmitter {
             action.old_text = None;
             action.new_text = None;
             action.output_preview = None;
+            // The command line can name the sensitive path or embed a secret argument.
+            action.command = None;
             action.title = match action.kind {
                 SandboxActionKind::Edit => "Edit sensitive path".to_string(),
                 SandboxActionKind::Delete => "Delete sensitive path".to_string(),
@@ -96,51 +108,97 @@ impl SandboxActionEmitter {
             ))));
     }
 
-    fn emit_summary(&self, action: &SandboxActionEvent) {
-        if self.summary_emitted.swap(1, Ordering::AcqRel) != 0 {
-            return;
-        }
-        let count = self.action_count.load(Ordering::Acquire);
-        let title = format!(
-            "{} sandbox actions ({} more collapsed)",
-            action.tool_name, count
-        );
-        let title: String = title.chars().take(MAX_SUMMARY_TITLE_CHARS).collect();
-        for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
-            self.send(SandboxActionEvent {
-                action_id: format!("{}-summary", self.parent_call_id),
-                step: action.step,
-                tool_name: action.tool_name.clone(),
-                kind: SandboxActionKind::Summary,
-                phase,
-                success: true,
-                title: title.clone(),
-                paths: Vec::new(),
-                lines: Vec::new(),
-                old_text: None,
-                new_text: None,
-                output_preview: None,
-                error: None,
-                url: None,
-                truncated: true,
-                summary: true,
-            });
-        }
+    /// Sends one phase of the summary card, addressed by a stable id so the final count updates
+    /// the card the first collapsed action opened instead of creating a second one.
+    fn send_summary(&self, phase: SandboxActionPhase, count: u32, step: u32, tool_name: &str) {
+        self.send(SandboxActionEvent {
+            action_id: format!("{}-summary", self.parent_call_id),
+            step,
+            tool_name: tool_name.to_string(),
+            kind: SandboxActionKind::Other,
+            phase,
+            success: true,
+            title: format!("{count} more sandbox actions"),
+            paths: Vec::new(),
+            lines: Vec::new(),
+            old_text: None,
+            new_text: None,
+            output_preview: None,
+            error: None,
+            url: None,
+            command: None,
+            exit_code: None,
+            timed_out: None,
+            truncated: true,
+            summary: true,
+        });
     }
 }
 
 impl SandboxActionObserver for SandboxActionEmitter {
     fn on_action(&self, event: SandboxActionEvent) {
-        let index = self.action_count.fetch_add(1, Ordering::AcqRel);
-        if index >= MAX_OBSERVED_ACTIONS as u32 {
-            self.emit_summary(&event);
-            return;
+        enum Outcome {
+            Send,
+            Collapsed,
+            FirstCollapsed(u32),
         }
-        self.send(event);
+
+        let outcome = {
+            let mut tally = self.tally.lock().unwrap_or_else(|err| err.into_inner());
+            match tally.indices.get(&event.action_id).copied() {
+                Some(index) if index < MAX_OBSERVED_ACTIONS as u32 => Outcome::Send,
+                Some(_) => Outcome::Collapsed,
+                None => {
+                    let index = tally.indices.len() as u32;
+                    tally.indices.insert(event.action_id.clone(), index);
+                    if index < MAX_OBSERVED_ACTIONS as u32 {
+                        Outcome::Send
+                    } else {
+                        tally.collapsed += 1;
+                        if tally.first_collapsed.is_none() {
+                            tally.first_collapsed = Some((event.step, event.tool_name.clone()));
+                        }
+                        if index == MAX_OBSERVED_ACTIONS as u32 {
+                            Outcome::FirstCollapsed(tally.collapsed)
+                        } else {
+                            Outcome::Collapsed
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Outcome::Send => self.send(event),
+            Outcome::Collapsed => {}
+            Outcome::FirstCollapsed(count) => {
+                self.send_summary(
+                    SandboxActionPhase::Started,
+                    count,
+                    event.step,
+                    &event.tool_name,
+                );
+            }
+        }
     }
 
     fn on_read_only_call(&self) {
         self.read_only_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_finish(&self) {
+        let settled = {
+            let tally = self.tally.lock().unwrap_or_else(|err| err.into_inner());
+            match tally.first_collapsed.clone() {
+                Some((step, tool_name)) if tally.collapsed > 0 => {
+                    Some((tally.collapsed, step, tool_name))
+                }
+                _ => None,
+            }
+        };
+        if let Some((count, step, tool_name)) = settled {
+            self.send_summary(SandboxActionPhase::Finished, count, step, &tool_name);
+        }
     }
 }
 
@@ -234,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn excessive_actions_collapse_into_a_summary() {
+    fn excessive_actions_collapse_into_an_updated_summary() {
         let (emitter, mut rx) = emitter();
         let base = action_events(
             "editFile",
@@ -246,21 +304,60 @@ mod tests {
             None,
         )[0]
         .clone();
-        for index in 0..MAX_OBSERVED_ACTIONS + 4 {
-            let mut event = base.clone();
-            event.action_id = format!("action-{index}");
-            emitter.on_action(event);
+        // 40 write calls emit 80 events; the ceiling counts calls, so 32 cards stay and 8 collapse.
+        for index in 0..40 {
+            for phase in [SandboxActionPhase::Started, SandboxActionPhase::Finished] {
+                let mut event = base.clone();
+                event.action_id = format!("action-{index}");
+                event.phase = phase;
+                emitter.on_action(event);
+            }
         }
-        let mut saw_summary = false;
+        emitter.on_finish();
+
+        let mut summaries = Vec::new();
+        let mut individual = 0;
         while let Ok(frame) = rx.try_recv() {
             let Event::SandboxAction(action) = frame.event else {
                 continue;
             };
             if action.action.summary {
-                saw_summary = true;
+                summaries.push(action.action);
+            } else {
+                individual += 1;
             }
         }
-        assert!(saw_summary);
+        assert_eq!(individual, MAX_OBSERVED_ACTIONS * 2);
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert_eq!(summaries[0].phase, SandboxActionPhase::Started);
+        assert_eq!(summaries[0].title, "1 more sandbox actions");
+        assert_eq!(summaries[1].phase, SandboxActionPhase::Finished);
+        assert_eq!(summaries[1].title, "8 more sandbox actions");
+        assert_eq!(summaries[0].action_id, summaries[1].action_id);
+    }
+
+    #[test]
+    fn a_sensitive_path_clears_the_command() {
+        let (emitter, mut rx) = emitter();
+        let args = serde_json::json!({ "preset": "cat", "args": [".env"] });
+        let result = serde_json::json!({
+            "exitCode": 0,
+            "stdout": "TOKEN=1",
+            "stderr": "",
+            "timedOut": false,
+        });
+        let mut event =
+            action_events("runPreset", &args, Some(&result), None, 1, 0, None)[1].clone();
+        assert_eq!(event.command.as_deref(), Some("cat .env"));
+        event.paths = vec![PathBuf::from(".env")];
+        emitter.on_action(event);
+        let frame = rx.try_recv().expect("sandbox event");
+        let Event::SandboxAction(action) = frame.event else {
+            panic!("expected sandbox action");
+        };
+        assert!(action.action.paths[0].ends_with(".env"));
+        assert_eq!(action.action.command, None);
+        assert_eq!(action.action.output_preview, None);
     }
 
     #[test]

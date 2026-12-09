@@ -36,7 +36,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use workbee_core::PolicyEngine;
 
-use crate::action_observer::{SandboxActionObserver, action_events, is_read_only_builtin};
+use crate::action_observer::{
+    SandboxActionObserver, SandboxActionPhase, action_events, is_read_only_builtin,
+};
 use crate::error::CodeModeError;
 use crate::host::{HostTools, dispatch_builtin_tool, enforce_builtin_policy};
 use crate::mcp::McpBridge;
@@ -637,6 +639,7 @@ async fn run_quickjs_async(run: QuickJsRun) -> Result<SandboxRunOutput, CodeMode
     let allowed_builtins = registry.allowed_builtins();
     let allowed_mcp: Vec<ToolEntry> = registry.allowed_mcp_tools().into_iter().cloned().collect();
     let exec_state = Arc::clone(&state);
+    let tools_observer = observer.clone();
 
     let eval_result = qjs_ctx
         .async_with(async move |ctx| -> Result<String, CodeModeError> {
@@ -647,7 +650,7 @@ async fn run_quickjs_async(run: QuickJsRun) -> Result<SandboxRunOutput, CodeMode
                 &policy,
                 &host_tools,
                 &exec_state,
-                &observer,
+                &tools_observer,
             )?;
             inject_mcp_object(&ctx, &allowed_mcp, &policy, &mcp_bridge, &exec_state)?;
 
@@ -673,6 +676,11 @@ async fn run_quickjs_async(run: QuickJsRun) -> Result<SandboxRunOutput, CodeMode
     // Explicitly drop context and runtime before returning so memory is reclaimed immediately.
     drop(qjs_ctx);
     drop(qjs_rt);
+
+    // The run is over: let a collapsing observer settle its summary card with the final count.
+    if let Some(observer) = observer.as_ref() {
+        observer.on_finish();
+    }
 
     match eval_result {
         Ok(Ok(output_text)) => {
@@ -915,6 +923,21 @@ fn inject_tools_object<'js>(
                         return Err(throw_js_error(&ctx, msg));
                     }
 
+                    // Long-running calls open their card before the host work starts so the
+                    // client shows `Running` for the whole preset or publish.
+                    let early_index = (pauses_script_clock && observer.is_some())
+                        .then(|| state.action_index.fetch_add(1, Ordering::AcqRel));
+                    if let Some(index) = early_index {
+                        emit_sandbox_phase(
+                            observer.as_ref(),
+                            js_name,
+                            &args_json,
+                            CardEvent::Started,
+                            step,
+                            index,
+                        );
+                    }
+
                     let exec_cancel = state.exec_cancel.clone();
                     let _clock_pause = pauses_script_clock.then(|| state.clock.pause());
                     let call_res = tokio::select! {
@@ -932,29 +955,49 @@ fn inject_tools_object<'js>(
 
                     match call_res {
                         Ok(val) => {
-                            emit_sandbox_actions(
-                                observer.as_ref(),
-                                js_name,
-                                &args_json,
-                                Some(&val),
-                                None,
-                                step,
-                                &state,
-                            );
+                            match early_index {
+                                Some(index) => emit_sandbox_phase(
+                                    observer.as_ref(),
+                                    js_name,
+                                    &args_json,
+                                    CardEvent::FinishedOk(&val),
+                                    step,
+                                    index,
+                                ),
+                                None => emit_sandbox_actions(
+                                    observer.as_ref(),
+                                    js_name,
+                                    &args_json,
+                                    Some(&val),
+                                    None,
+                                    step,
+                                    &state,
+                                ),
+                            }
                             json_to_js_value(&ctx, &val)
                                 .map_err(|err| throw_js_error(&ctx, err.to_string()))
                         }
                         Err(err) => {
                             let msg = err.to_string();
-                            emit_sandbox_actions(
-                                observer.as_ref(),
-                                js_name,
-                                &args_json,
-                                None,
-                                Some(msg.as_str()),
-                                step,
-                                &state,
-                            );
+                            match early_index {
+                                Some(index) => emit_sandbox_phase(
+                                    observer.as_ref(),
+                                    js_name,
+                                    &args_json,
+                                    CardEvent::FinishedErr(msg.as_str()),
+                                    step,
+                                    index,
+                                ),
+                                None => emit_sandbox_actions(
+                                    observer.as_ref(),
+                                    js_name,
+                                    &args_json,
+                                    None,
+                                    Some(msg.as_str()),
+                                    step,
+                                    &state,
+                                ),
+                            }
                             Err(throw_js_error(&ctx, msg))
                         }
                     }
@@ -1078,6 +1121,37 @@ fn inject_mcp_object<'js>(
         .set("mcp", mcp_root)
         .map_err(|err| CodeModeError::RuntimeInit(format!("set global mcp failed: {err}")))?;
     Ok(())
+}
+
+/// One side of a host call whose card opens before the call and settles after it.
+enum CardEvent<'a> {
+    Started,
+    FinishedOk(&'a JsonValue),
+    FinishedErr(&'a str),
+}
+
+/// Emits only one phase of such a host call.
+fn emit_sandbox_phase(
+    observer: Option<&Arc<dyn SandboxActionObserver>>,
+    tool_name: &str,
+    args: &JsonValue,
+    card: CardEvent<'_>,
+    step: u32,
+    action_index: usize,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let (result, error, phase) = match card {
+        CardEvent::Started => (None, None, SandboxActionPhase::Started),
+        CardEvent::FinishedOk(result) => (Some(result), None, SandboxActionPhase::Finished),
+        CardEvent::FinishedErr(error) => (None, Some(error), SandboxActionPhase::Finished),
+    };
+    for event in action_events(tool_name, args, result, error, step, action_index, None) {
+        if event.phase == phase {
+            observer.on_action(event);
+        }
+    }
 }
 
 fn emit_sandbox_actions(
@@ -1250,4 +1324,196 @@ fn classify_js_error(
 fn is_oom_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("out of memory") || lower.contains("allocation failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+    use workbee_core::{PolicyConfig, PolicyProfile, PresetsConfig};
+
+    use super::*;
+    use crate::engine::{CodeModeEngine, ExecuteCodeRequest};
+    use crate::host::{
+        ApplyPatchRequest, EditFileRequest, HostFuture, ListFilesRequest, PublishPrRequest,
+        ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+    };
+
+    /// Records the side-channel events one sandbox run produced.
+    #[derive(Debug, Default)]
+    struct RecordingObserver {
+        events: StdMutex<Vec<crate::action_observer::SandboxActionEvent>>,
+    }
+
+    impl RecordingObserver {
+        fn events(&self) -> Vec<crate::action_observer::SandboxActionEvent> {
+            self.events.lock().expect("events lock").clone()
+        }
+    }
+
+    impl crate::action_observer::SandboxActionObserver for RecordingObserver {
+        fn on_action(&self, event: crate::action_observer::SandboxActionEvent) {
+            self.events.lock().expect("events lock").push(event);
+        }
+
+        fn on_read_only_call(&self) {}
+    }
+
+    /// Host whose `runPreset` blocks until the test releases it, proving when the card opened.
+    #[derive(Debug, Default)]
+    struct BlockingPresetHost {
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl HostTools for BlockingPresetHost {
+        fn read_file(&self, _req: ReadFileRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!("file")) })
+        }
+        fn search_text(&self, _req: SearchTextRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!([])) })
+        }
+        fn list_files(&self, _req: ListFilesRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!([])) })
+        }
+        fn read_skill(&self, _req: ReadSkillRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!("")) })
+        }
+        fn read_spill(&self, _req: ReadSpillRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn apply_patch(&self, _req: ApplyPatchRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn edit_file(&self, _req: EditFileRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(json!({
+                    "preset": req.preset,
+                    "exitCode": 0,
+                    "stdout": "ok",
+                    "stderr": "",
+                    "timedOut": false,
+                }))
+            })
+        }
+        fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    fn test_engine(root: PathBuf, host: Arc<dyn HostTools>) -> CodeModeEngine {
+        let policy = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            worktree_root: root,
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig {
+                editor: vec!["cargo test".to_string()],
+                ..PresetsConfig::default()
+            },
+            mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
+        })
+        .expect("policy");
+        CodeModeEngine::with_config(
+            Arc::new(policy),
+            host,
+            Arc::new(McpBridge::empty()),
+            SandboxConfig::default(),
+        )
+    }
+
+    fn request(code: &str) -> ExecuteCodeRequest {
+        ExecuteCodeRequest {
+            code: code.to_string(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_preset_card_starts_before_the_host_call_returns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(BlockingPresetHost::default());
+        let engine = test_engine(tmp.path().to_path_buf(), host.clone());
+        let observer = Arc::new(RecordingObserver::default());
+        let run_observer = Arc::clone(&observer);
+        let running = tokio::spawn(async move {
+            engine
+                .execute_code_with_observer(
+                    &request("return await tools.runPreset({ preset: 'cargo test' });"),
+                    None,
+                    CancellationToken::new(),
+                    Some(run_observer),
+                )
+                .await
+        });
+
+        host.entered.notified().await;
+        let during = observer.events();
+        let started = during
+            .iter()
+            .find(|event| {
+                event.tool_name == "runPreset" && event.phase == SandboxActionPhase::Started
+            })
+            .unwrap_or_else(|| panic!("the card must open before the host finishes: {during:?}"));
+        assert_eq!(started.command.as_deref(), Some("cargo test"));
+        assert!(
+            !during
+                .iter()
+                .any(|event| event.phase == SandboxActionPhase::Finished),
+            "the call is still running: {during:?}"
+        );
+
+        host.release.notify_one();
+        running.await.expect("join").expect("run");
+        let after = observer.events();
+        let finished = after
+            .iter()
+            .find(|event| {
+                event.tool_name == "runPreset" && event.phase == SandboxActionPhase::Finished
+            })
+            .expect("the card settles");
+        assert_eq!(finished.action_id, started.action_id);
+        assert!(finished.success);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_policy_denied_preset_emits_exactly_one_event_pair() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(BlockingPresetHost::default());
+        let engine = test_engine(tmp.path().to_path_buf(), host);
+        let observer = Arc::new(RecordingObserver::default());
+        let run_observer: Arc<dyn crate::action_observer::SandboxActionObserver> = observer.clone();
+        engine
+            .execute_code_with_observer(
+                &request("return await tools.runPreset({ preset: '__list__' });"),
+                None,
+                CancellationToken::new(),
+                Some(run_observer),
+            )
+            .await
+            .expect_err("a preset outside the allowlist is denied");
+
+        let events = observer.events();
+        let preset: Vec<_> = events
+            .iter()
+            .filter(|event| event.tool_name == "runPreset")
+            .collect();
+        assert_eq!(preset.len(), 2, "{preset:?}");
+        assert_eq!(preset[0].action_id, preset[1].action_id);
+        assert_eq!(preset[0].phase, SandboxActionPhase::Started);
+        assert_eq!(preset[1].phase, SandboxActionPhase::Finished);
+        assert!(!preset[1].success);
+    }
 }
