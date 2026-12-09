@@ -19,9 +19,9 @@ pub use engine::{CodeModeEngine, ExecuteCodeOutput, ExecuteCodeRequest, ExecuteC
 pub use error::{CodeModeError, PreflightRejection, PreflightRejectionKind};
 pub use host::{
     ApplyPatchRequest, DeleteFileRequest, DiagnosticsRequest, EditFileRequest, GitDiffRequest,
-    GitLogRequest, GitShowRequest, HostFuture, HostTools, ListFilesRequest, MoveFileRequest,
-    PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest,
-    SearchTextRequest, WriteFileRequest, validate_git_commit_rev,
+    GitLogRequest, GitRestoreRequest, GitShowRequest, HostFuture, HostTools, ListFilesRequest,
+    MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest,
+    RunPresetRequest, SearchTextRequest, WriteFileRequest, validate_git_commit_rev,
 };
 pub use mcp::{
     DiscoveredMcpTool, McpBridge, McpServerStdioConfig, McpToolKindConfig, classify_mcp_tool,

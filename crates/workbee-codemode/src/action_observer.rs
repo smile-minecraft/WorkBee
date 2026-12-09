@@ -148,6 +148,7 @@ pub fn is_read_only_builtin(tool_name: &str) -> bool {
             | "writeFile"
             | "deleteFile"
             | "moveFile"
+            | "gitRestore"
             | "runPreset"
             | "publishPr"
             | "diagnostics"
@@ -355,6 +356,7 @@ pub fn action_events(
                     "deleteFile" => format!("Delete {name}"),
                     "moveFile" => event.title.clone(),
                     "writeFile" => format!("Write {name}"),
+                    "gitRestore" => format!("Restore {name}"),
                     _ => format!("Edit {name}"),
                 };
             }
@@ -465,6 +467,30 @@ mod tests {
 
         let bare = action_events("diagnostics", &json!({}), None, None, 2, 0, None);
         assert_eq!(bare[0].title, "Run diagnostics");
+    }
+
+    #[test]
+    fn git_restore_renders_as_an_edit_card_titled_restore() {
+        assert!(!is_read_only_builtin("gitRestore"));
+
+        let args = json!({ "path": "src/lib.rs" });
+        let result = json!({
+            "path": "src/lib.rs",
+            "source": "HEAD",
+            "restored": true,
+            "bytes": 7,
+            "created": false,
+            "changes": [{ "startLine": 1, "endLine": 1 }],
+        });
+        let events = action_events("gitRestore", &args, Some(&result), None, 2, 0, None);
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.kind, SandboxActionKind::Edit);
+            assert_eq!(event.title, "Restore src/lib.rs");
+            assert_eq!(event.paths, vec![PathBuf::from("src/lib.rs")]);
+        }
+        assert_eq!(events[1].lines, vec![1]);
+        assert!(events[1].success);
     }
 
     #[test]
