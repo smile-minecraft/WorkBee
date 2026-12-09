@@ -118,7 +118,7 @@ pub(super) fn run_preset<'a>(
             value["spilled"] = Value::Array(spilled);
             value["hint"] = json!(
                 "Long output was written to the session spill directory; call \
-                     tools.readSpill({ id, startLine, endLine }) with one of the spilled stream \
+                     tools.readSpill({ id, query, tailLines, startLine, endLine }) with one of the spilled stream \
                      ids to read the rest before the session ends."
             );
         }
