@@ -150,25 +150,22 @@ pub fn import_managed_mcp(
                     report.warn(name, "name cannot be normalized to a valid MCP server name");
                     continue;
                 };
-                if let Some(previous) = seen_names.insert(normalized.clone(), name.clone()) {
+                if let Some(first) = seen_names.get(&normalized).cloned() {
                     if collided.insert(normalized.clone()) {
                         managed.remove(&normalized);
-                        report.renamed.retain(|(from, _)| from != &previous);
+                        report.renamed.retain(|(from, _)| from != &first);
                         report.warn(
-                            &previous,
-                            &format!("name collision with '{}', skipped", safe_name(name)),
+                            &first,
+                            &format!("name collision with '{}'", safe_name(name)),
                         );
                     }
-                    let first = seen_names
-                        .get(&normalized)
-                        .map(String::as_str)
-                        .unwrap_or(&previous);
                     report.warn(
                         name,
-                        &format!("name collision with '{}', skipped", safe_name(first)),
+                        &format!("name collision with '{}'", safe_name(&first)),
                     );
                     continue;
                 }
+                seen_names.insert(normalized.clone(), name.clone());
                 let Some(entry) = entry.as_object() else {
                     report.warn(name, "entry is not an object");
                     continue;
@@ -572,9 +569,15 @@ mod tests {
         );
         assert!(!loaded.config.mcp.servers.contains_key("a_b"));
         let warnings = loaded.mcp_import.warnings.join("\n");
-        assert!(warnings.contains("'a-b'"), "{warnings}");
-        assert!(warnings.contains("'a_b'"), "{warnings}");
-        assert!(warnings.contains("collision"), "{warnings}");
+        // Each side names the other, never itself.
+        assert!(
+            warnings.contains("managed MCP server 'a-b' skipped: name collision with 'a_b'"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("managed MCP server 'a_b' skipped: name collision with 'a-b'"),
+            "{warnings}"
+        );
     }
 
     #[test]
