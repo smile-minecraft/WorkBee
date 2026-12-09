@@ -1063,6 +1063,8 @@ async fn spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_ho
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env(PRISTINE_HOME_ENV, &home)
+        // Keep the caller's temp root: inside a sandbox it is the only writable temp dir.
+        .envs(std::env::var_os("TMPDIR").map(|dir| ("TMPDIR", dir)))
         .output()
         .expect("re-exec the integration test under a pristine environment");
     assert!(
