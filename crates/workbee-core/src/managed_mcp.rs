@@ -6,22 +6,25 @@
 //! grants tools to `editor` in `[mcp.policy.<name>]`. A local `[mcp.servers.<name>]` always wins
 //! over a managed server of the same name.
 //!
+//! Magpie names such as `mc-asset` are normalized to safe identifiers (`mc_asset`) before they
+//! are used as `mcp.<name>.*` namespaces or policy keys. Two managed names that normalize to the
+//! same identifier are both skipped; a managed name that normalizes onto a local server is
+//! skipped in favour of the local one.
+//!
 //! Everything here is tolerant by design. A missing file, an empty `mcpServers` table, a broken
 //! JSON document, an unsupported transport and an unsafe server name are normal states on a host
 //! whose Magpie connection changed; none of them may stop configuration loading. The reasons are
 //! collected in [`ManagedMcpReport`] so `doctor` can show them without ever printing an `env` or
 //! header value, which may hold a token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use crate::PolicyProfile;
 use crate::config::WorkbeeConfig;
-use crate::mcp_config::{
-    McpServerConfig, is_env_name, is_valid_http_header, is_valid_server_name, validate_http_url,
-};
+use crate::mcp_config::{McpServerConfig, is_env_name, is_valid_http_header, validate_http_url};
 
 /// File Magpie writes into the managed directory with the servers ticked in its Library.
 pub const MANAGED_MCP_FILE: &str = "mcp.json";
@@ -33,8 +36,10 @@ pub const MANAGED_MCP_FILE: &str = "mcp.json";
 pub struct ManagedMcpReport {
     /// Path of the managed file, when a managed directory was resolved.
     pub path: Option<PathBuf>,
-    /// Names of the stdio and HTTP servers actually imported.
+    /// Names of the stdio and HTTP servers actually imported, after normalization.
     pub imported: Vec<String>,
+    /// Original name and normalized name of every renamed managed server.
+    pub renamed: Vec<(String, String)>,
     /// Why a server, a policy or the whole file was skipped.
     pub warnings: Vec<String>,
 }
@@ -51,6 +56,15 @@ impl ManagedMcpReport {
         if !self.imported.is_empty() {
             detail.push_str(&format!(" ({})", self.imported.join(", ")));
         }
+        if !self.renamed.is_empty() {
+            let pairs = self
+                .renamed
+                .iter()
+                .map(|(from, to)| format!("{} → {to}", safe_name(from)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            detail.push_str(&format!("; renamed: {pairs}"));
+        }
         for warning in &self.warnings {
             detail.push_str("; ");
             detail.push_str(warning);
@@ -59,10 +73,10 @@ impl ManagedMcpReport {
     }
 
     fn warn(&mut self, name: &str, reason: &str) {
-        // An untrusted name must not carry newlines or control characters into a log line.
-        let safe: String = name.chars().flat_map(char::escape_default).collect();
-        self.warnings
-            .push(format!("managed MCP server '{safe}' skipped: {reason}"));
+        self.warnings.push(format!(
+            "managed MCP server '{}' skipped: {reason}",
+            safe_name(name)
+        ));
     }
 }
 
@@ -77,6 +91,9 @@ pub fn import_managed_mcp(
 ) -> ManagedMcpReport {
     let mut report = ManagedMcpReport::default();
     let mut managed = BTreeMap::new();
+    // Track the original name behind each normalized name so a collision can skip both sides.
+    let mut seen_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut collided: BTreeSet<String> = BTreeSet::new();
     let path = managed_dir.map(|dir| dir.join(MANAGED_MCP_FILE));
     if let Some(path) = &path {
         report.path = Some(path.clone());
@@ -129,10 +146,26 @@ pub fn import_managed_mcp(
         };
         if let Some(entries) = entries {
             for (name, entry) in entries {
-                if !is_valid_server_name(name) {
+                let Some(normalized) = normalize_managed_name(name) else {
+                    report.warn(name, "name cannot be normalized to a valid MCP server name");
+                    continue;
+                };
+                if let Some(previous) = seen_names.insert(normalized.clone(), name.clone()) {
+                    if collided.insert(normalized.clone()) {
+                        managed.remove(&normalized);
+                        report.renamed.retain(|(from, _)| from != &previous);
+                        report.warn(
+                            &previous,
+                            &format!("name collision with '{}', skipped", safe_name(name)),
+                        );
+                    }
+                    let first = seen_names
+                        .get(&normalized)
+                        .map(String::as_str)
+                        .unwrap_or(&previous);
                     report.warn(
                         name,
-                        "name is not a valid MCP server name and was not imported",
+                        &format!("name collision with '{}', skipped", safe_name(first)),
                     );
                     continue;
                 }
@@ -186,14 +219,14 @@ pub fn import_managed_mcp(
                         report.warn(name, "invalid HTTP header, skipped");
                         continue;
                     }
-                    if config.mcp.servers.contains_key(name) {
+                    if config.mcp.servers.contains_key(&normalized) {
                         report.warn(name, "config.toml server of the same name wins");
                         continue;
                     }
                     let mut server = McpServerConfig::http(url);
                     server.headers = headers;
                     server.profiles = Some(vec![PolicyProfile::Scout, PolicyProfile::Verifier]);
-                    managed.insert(name.clone(), server);
+                    insert_managed(&mut report, &mut managed, name, normalized, server);
                     continue;
                 }
                 if !is_stdio_transport(entry) {
@@ -218,12 +251,15 @@ pub fn import_managed_mcp(
                     report.warn(name, "invalid environment variable name");
                     continue;
                 }
-                if config.mcp.servers.contains_key(name) {
+                if config.mcp.servers.contains_key(&normalized) {
                     report.warn(name, "config.toml server of the same name wins");
                     continue;
                 }
-                managed.insert(
-                    name.clone(),
+                insert_managed(
+                    &mut report,
+                    &mut managed,
+                    name,
+                    normalized,
                     McpServerConfig {
                         args,
                         env,
@@ -240,7 +276,52 @@ pub fn import_managed_mcp(
         report.imported.push(name);
     }
     report.imported.sort();
+    report.renamed.sort();
     report
+}
+
+/// Escapes an untrusted managed name before it reaches a diagnostic string.
+fn safe_name(name: &str) -> String {
+    name.chars().flat_map(char::escape_default).collect()
+}
+
+/// Turns a Magpie Library name into the identifier used by `mcp.<name>.*` and policies.
+///
+/// Only the managed import goes through this: local `[mcp.servers]` names keep their stricter
+/// rule. A name that cannot become a valid identifier is reported and skipped.
+fn normalize_managed_name(name: &str) -> Option<String> {
+    let mut normalized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.as_bytes()[0].is_ascii_digit() {
+        normalized.insert(0, '_');
+    }
+    (normalized.len() <= 64).then_some(normalized)
+}
+
+fn insert_managed(
+    report: &mut ManagedMcpReport,
+    managed: &mut BTreeMap<String, McpServerConfig>,
+    original: &str,
+    normalized: String,
+    server: McpServerConfig,
+) {
+    if normalized != original {
+        report
+            .renamed
+            .push((original.to_string(), normalized.clone()));
+    }
+    managed.insert(normalized, server);
 }
 
 /// Applies `[mcp.policy.<name>]` only to servers that came from the managed file.
@@ -400,6 +481,131 @@ mod tests {
     }
 
     #[test]
+    fn a_hyphenated_managed_name_is_imported_under_a_safe_identifier() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.policy.mc_asset]\neditor_allow_all = true\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {
+                "mc-asset": {"command": "/bin/mc-asset"},
+                "open-computer-use": {"type": "http", "url": "https://mcp.example.test/mcp"}
+            }}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        let server = &loaded.config.mcp.servers["mc_asset"];
+        assert_eq!(server.command.as_deref(), Some("/bin/mc-asset"));
+        assert!(server.serves(PolicyProfile::Scout));
+        assert!(server.serves(PolicyProfile::Verifier));
+        assert!(
+            server.serves(PolicyProfile::Editor),
+            "[mcp.policy.mc_asset] applies to the normalized name"
+        );
+        let http = &loaded.config.mcp.servers["open_computer_use"];
+        assert!(http.is_http());
+        assert!(http.serves(PolicyProfile::Scout));
+        assert!(!http.serves(PolicyProfile::Editor));
+        assert_eq!(
+            loaded.mcp_import.imported,
+            vec!["mc_asset", "open_computer_use"]
+        );
+        assert_eq!(
+            loaded.mcp_import.renamed,
+            vec![
+                ("mc-asset".to_string(), "mc_asset".to_string()),
+                (
+                    "open-computer-use".to_string(),
+                    "open_computer_use".to_string()
+                )
+            ]
+        );
+        assert!(loaded.mcp_import.describe().contains("mc-asset → mc_asset"));
+        assert!(
+            loaded.mcp_import.warnings.is_empty(),
+            "{:?}",
+            loaded.mcp_import
+        );
+    }
+
+    #[test]
+    fn managed_names_are_normalized_into_safe_identifiers() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        let mut servers = serde_json::Map::new();
+        servers.insert("9lives".to_string(), json!({"command": "/bin/mcp"}));
+        servers.insert("mc.asset".to_string(), json!({"command": "/bin/mcp"}));
+        servers.insert("bad name".to_string(), json!({"command": "/bin/mcp"}));
+        servers.insert("x".repeat(65), json!({"command": "/bin/mcp"}));
+        write_managed(&managed, json!({"mcpServers": servers}));
+        let loaded = load_config(&config_path, &managed);
+        assert_eq!(
+            loaded.mcp_import.imported,
+            vec!["_9lives", "bad_name", "mc_asset"]
+        );
+        let warnings = loaded.mcp_import.warnings.join("\n");
+        assert!(warnings.contains("cannot be normalized"), "{warnings}");
+    }
+
+    #[test]
+    fn normalized_name_collisions_skip_every_conflicting_managed_server() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {
+                "a-b": {"command": "/bin/first"},
+                "a_b": {"command": "/bin/second"}
+            }}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        assert!(
+            loaded.mcp_import.imported.is_empty(),
+            "{:?}",
+            loaded.mcp_import
+        );
+        assert!(!loaded.config.mcp.servers.contains_key("a_b"));
+        let warnings = loaded.mcp_import.warnings.join("\n");
+        assert!(warnings.contains("'a-b'"), "{warnings}");
+        assert!(warnings.contains("'a_b'"), "{warnings}");
+        assert!(warnings.contains("collision"), "{warnings}");
+    }
+
+    #[test]
+    fn a_local_server_wins_over_a_normalized_managed_name() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.servers.foo_bar]\ncommand = \"/local/mcp\"\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"foo-bar": {"command": "/managed/mcp"}}}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        assert_eq!(
+            loaded.config.mcp.servers["foo_bar"].command.as_deref(),
+            Some("/local/mcp")
+        );
+        assert!(loaded.mcp_import.imported.is_empty());
+        let warnings = loaded.mcp_import.warnings.join("\n");
+        assert!(warnings.contains("'foo-bar'"), "{warnings}");
+        assert!(
+            warnings.contains("config.toml server of the same name wins"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
     fn a_managed_http_server_defaults_to_scout_and_verifier_only() {
         let tmp = tempdir().expect("tmp");
         let config_path = tmp.path().join("config.toml");
@@ -496,6 +702,7 @@ mod tests {
                 "by_url": {"command": "/bin/mcp", "url": "https://mcp.example.test/mcp"},
                 "streaming": {"type": "streamable-http"},
                 "bad-name": {"command": "/bin/mcp"},
+                "": {"command": "/bin/mcp"},
                 "ok": {"command": "/bin/mcp"}
             }}),
         );
@@ -504,7 +711,7 @@ mod tests {
             loaded.config.mcp.servers["local"].command.as_deref(),
             Some("/local/mcp")
         );
-        assert_eq!(loaded.mcp_import.imported, vec!["ok", "remote"]);
+        assert_eq!(loaded.mcp_import.imported, vec!["bad_name", "ok", "remote"]);
         let remote = &loaded.config.mcp.servers["remote"];
         assert_eq!(remote.url.as_deref(), Some("https://mcp.example.test/mcp"));
         assert!(remote.serves(PolicyProfile::Scout));
@@ -519,10 +726,7 @@ mod tests {
             "{warnings}"
         );
         assert!(warnings.contains("no HTTP url"), "{warnings}");
-        assert!(
-            warnings.contains("not a valid MCP server name"),
-            "{warnings}"
-        );
+        assert!(warnings.contains("cannot be normalized"), "{warnings}");
     }
 
     #[test]
@@ -751,16 +955,18 @@ mod tests {
     fn an_invalid_name_cannot_inject_a_newline_into_a_warning() {
         let tmp = tempdir().expect("tmp");
         let managed = tmp.path().join("managed");
-        write_managed(
-            &managed,
-            json!({"mcpServers": {"bad\nname": {"command": "/bin/mcp"}}}),
+        let mut servers = serde_json::Map::new();
+        servers.insert(
+            format!("{}\n{}", "a".repeat(32), "b".repeat(32)),
+            json!({"command": "/bin/mcp"}),
         );
+        write_managed(&managed, json!({"mcpServers": servers}));
         let mut config = WorkbeeConfig::default();
         let report = import_managed_mcp(&mut config, Some(&managed));
         let detail = report.describe();
         assert!(report.imported.is_empty());
         assert!(!detail.contains('\n'), "{detail:?}");
-        assert!(detail.contains("bad\\nname"), "{detail:?}");
+        assert!(detail.contains("\\n"), "{detail:?}");
     }
 
     #[test]

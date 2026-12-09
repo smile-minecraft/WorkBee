@@ -1625,6 +1625,41 @@ mod tests {
     }
 
     #[test]
+    fn the_managed_check_shows_the_safe_name_for_a_hyphenated_server() {
+        use workbee_core::{WorkbeeConfig, import_managed_mcp};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed).expect("mkdir");
+        std::fs::write(
+            managed.join("mcp.json"),
+            r#"{"mcpServers":{"mc-asset":{"command":"/bin/mcp"}}}"#,
+        )
+        .expect("write mcp.json");
+        let mut config = WorkbeeConfig::default();
+        let mcp_import = import_managed_mcp(&mut config, Some(&managed));
+        assert_eq!(
+            config
+                .mcp
+                .servers
+                .get("mc_asset")
+                .and_then(|server| server.command.as_deref()),
+            Some("/bin/mcp")
+        );
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.managed_dir = Some(managed);
+        state.mcp_import = mcp_import;
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let check = find(&report, "managed");
+        assert!(
+            check.detail.contains("mc-asset → mc_asset"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+    }
+
+    #[test]
     fn a_host_without_magpie_reports_an_absent_managed_directory() {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut state = state_at(tmp.path().to_path_buf());
