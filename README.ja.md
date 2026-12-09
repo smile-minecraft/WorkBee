@@ -188,7 +188,7 @@ workbee doctor --json
 [Magpie](https://usemagpie.ai) をお使いの場合、WorkBee にはランタイム依存関係ゼロの記述子プラグインが [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md) に同梱されています：
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # v0.4.0 の npm 公開後
+magpie plugin add npm:magpie-agent-workbee          # npm から導入
 magpie plugin add ./integrations/magpie-agent-workbee # ローカルリポジトリのチェックアウトから導入
 magpie workbee group/default                        # または Magpie の Agents ページでモデル/ルートグループを選択
 magpie workbee disconnect                           # config.toml をバイト単位で復元

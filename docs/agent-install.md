@@ -159,7 +159,7 @@ curl -fsS --max-time 1 "${WORKBEE_MAGPIE_URL:-http://127.0.0.1:3425/v1}/models" 
 When `magpie` CLI is available, install the `magpie-agent-workbee` plugin so the user can switch models or route groups (`group/*`) from Magpie with lossless TOML patching and one-click restore:
 
 ```sh
-# From npm (available once v0.4.0 publishes the package):
+# From npm:
 magpie plugin add npm:magpie-agent-workbee
 
 # Or from a local WorkBee repository checkout:

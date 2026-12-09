@@ -2,11 +2,13 @@
   "name": "magpie-agent-workbee",
   "version": "0.4.0",
   "type": "module",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "files": [
     "workbee.agent.js",
     "assets/icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "repository": {
     "type": "git",

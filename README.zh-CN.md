@@ -188,7 +188,7 @@ workbee doctor --json
 如果你使用 [Magpie](https://usemagpie.ai)，WorkBee 在 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md) 内置了零依赖的描述文件插件：
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # v0.4.0 发布至 npm 后使用
+magpie plugin add npm:magpie-agent-workbee          # 从 npm 安装
 magpie plugin add ./integrations/magpie-agent-workbee # 从本地 repo checkout 安装
 magpie workbee group/default                        # 或在 Magpie Agent 页面选择模型／路由组
 magpie workbee disconnect                           # 按字节还原 config.toml
