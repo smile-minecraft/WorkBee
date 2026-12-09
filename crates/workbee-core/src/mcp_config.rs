@@ -21,7 +21,8 @@
 //! [mcp.servers.remote]
 //! url = "https://mcp.example.test/mcp"
 //! headers = { X-Api-Key = "never-printed" }
-//! headers_env_passthrough = ["MCP_BEARER"]
+//! # Sent as a header with the variable's own name, e.g. `MCP_TOKEN: <value>`.
+//! headers_env_passthrough = ["MCP_TOKEN"]
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +75,7 @@ pub struct McpPolicyConfig {
     pub editor_allow_all: bool,
     /// Host variables copied into the managed server.
     pub env_passthrough: Vec<String>,
-    /// Host variables forwarded as HTTP headers of a managed HTTP server.
+    /// Host variables forwarded as same-named HTTP headers of a managed HTTP server.
     pub headers_env_passthrough: Vec<String>,
     /// Omitted keeps [`DEFAULT_MCP_CONNECT_TIMEOUT_SECS`].
     pub connect_timeout_secs: Option<u64>,
@@ -105,7 +106,8 @@ pub struct McpServerConfig {
     /// Literal HTTP headers sent with every request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Names of broker environment variables forwarded as HTTP headers when they are set.
+    /// Names of broker environment variables forwarded, when set, as HTTP headers of the same
+    /// name. Use `headers` for a fixed header name such as `Authorization`.
     #[serde(default)]
     pub headers_env_passthrough: Vec<String>,
     /// Profiles whose sessions connect to this server. Omitted means every profile.

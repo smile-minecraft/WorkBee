@@ -2216,9 +2216,11 @@ async fn connect_http_mcp(
             .map_err(|_| format!("environment variable '{key}' is not UTF-8"))?;
         insert_mcp_header(&mut request_headers, key, &value)?;
     }
+    // Only the TCP/TLS connect is bounded here. A total request timeout would also cut slow
+    // `tools/call` responses and rmcp's long-lived SSE stream; connecting and listing tools are
+    // already bounded by the caller's `timeout_at`, and calls by the session deadline.
     let client = reqwest::Client::builder()
         .connect_timeout(timeout)
-        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to build HTTP client: {err}"))?;
@@ -2550,6 +2552,11 @@ mod tests {
                                     let text = request["params"]["arguments"]["text"]
                                         .as_str()
                                         .unwrap_or_default();
+                                    if let Some(delay) =
+                                        request["params"]["arguments"]["delay_ms"].as_u64()
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    }
                                     http_reply(
                                         200,
                                         "text/event-stream",
@@ -2672,6 +2679,46 @@ mod tests {
             "every request must carry the session id: {requests:?}"
         );
         assert!(server.saw_header.load(Ordering::SeqCst));
+        server.stop().await;
+    }
+
+    /// `connect_timeout_secs` bounds connecting and listing tools only. A tool call that outlasts
+    /// it must still complete: calls are bounded by the session deadline and cancellation, like
+    /// stdio servers.
+    #[tokio::test]
+    async fn an_http_tool_call_may_outlast_the_connect_timeout() {
+        let server = FakeStreamableHttpMcp::start().await;
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "slow".to_string(),
+            McpServerConfig {
+                connect_timeout_secs: 1,
+                ..McpServerConfig::http(server.url.clone())
+            },
+        );
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let (bridge, warnings) = connect_mcp_servers(
+            &config,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let policy =
+            PolicyEngine::new(PolicyConfig::scout(tmp.path().to_path_buf())).expect("scout policy");
+        let result = bridge
+            .call_tool(
+                &policy,
+                "slow",
+                "echo",
+                json!({"text": "late", "delay_ms": 1_500}),
+            )
+            .await
+            .expect("a call slower than connect_timeout_secs must still succeed");
+        assert_eq!(result, json!("echo:late"));
         server.stop().await;
     }
 
