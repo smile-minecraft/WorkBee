@@ -887,10 +887,13 @@ impl WorkbeeConfig {
     ///
     /// `toml::de::Error`'s `Display` includes the whole line that failed to parse, so a malformed
     /// `api_key` would print the key into a terminal, a log or an ACP transcript. Only the parser
-    /// message and a line/column derived from the reported byte span are kept.
+    /// message and a line/column derived from the reported byte span are kept, and the message
+    /// itself goes through [`Self::redact_quoted_values`] because serde quotes the offending value
+    /// in it (`invalid type: integer `12345``), which is the key when the key was left unquoted.
     fn redacted_toml_error(err: &toml::de::Error, raw: &str) -> String {
+        let message = Self::redact_quoted_values(err.message());
         let Some(span) = err.span() else {
-            return err.message().to_string();
+            return message;
         };
         let offset = span.start.min(raw.len());
         let before = std::str::from_utf8(&raw.as_bytes()[..offset]).unwrap_or(raw);
@@ -899,7 +902,43 @@ impl WorkbeeConfig {
             .rsplit('\n')
             .next()
             .map_or(1, |text| text.chars().count() + 1);
-        format!("{} at line {line}, column {column}", err.message())
+        format!("{message} at line {line}, column {column}")
+    }
+
+    /// Masks every value a parser message quotes, keeping only the field and variant names.
+    ///
+    /// Double-quoted text is always a value. Backtick-quoted text is kept only when it is a plain
+    /// identifier (`unknown field `apikey``, `expected one of `env`, `file``) so the message still
+    /// says what to fix; anything else in backticks (a number, a date, punctuation) is a value.
+    fn redact_quoted_values(message: &str) -> String {
+        fn is_identifier(text: &str) -> bool {
+            let mut chars = text.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        }
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        while let Some(start) = rest.find(['"', '`']) {
+            let quote = rest[start..].chars().next().unwrap_or('"');
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let inner = &after[..end];
+            out.push_str(&rest[..start]);
+            out.push(quote);
+            if quote == '`' && is_identifier(inner) {
+                out.push_str(inner);
+            } else {
+                out.push_str("<redacted>");
+            }
+            out.push(quote);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Loads configuration from the current process environment.
@@ -1254,12 +1293,35 @@ mod tests {
     }
 
     #[test]
+    fn parser_messages_keep_field_names_but_mask_quoted_values() {
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("invalid type: integer `12345`, expected a string"),
+            "invalid type: integer `<redacted>`, expected a string"
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("invalid value: string \"sk-abc\""),
+            "invalid value: string \"<redacted>\""
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("unknown field `apikey`, expected `api_key`"),
+            "unknown field `apikey`, expected `api_key`"
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("unterminated `quote"),
+            "unterminated `quote"
+        );
+    }
+
+    #[test]
     fn malformed_api_key_lines_never_reprint_the_key_in_load_errors() {
         let key = ["gw", "-secret-", "0123456789", "abcdef"].concat();
         let broken = [
             format!("api_key = [\"{key}\"]"),
             format!("api_key = \"{key}"),
             format!("api_key = {key}"),
+            // An all-digit key left unquoted parses as an integer, and the type error quotes it.
+            "api_key = 98765432109876".to_string(),
+            "api_key = 98765.4321".to_string(),
         ];
         let tmp = tempdir().expect("tmp");
         let config_path = tmp.path().join("config.toml");
@@ -1279,6 +1341,7 @@ mod tests {
                 let err = WorkbeeConfig::load_with_env(&env).expect_err("malformed TOML fails");
                 let message = err.to_string();
                 assert!(!message.contains(&key), "{section}: {message}");
+                assert!(!message.contains("98765"), "{section}: {message}");
                 assert!(message.contains("line"), "location is kept: {message}");
             }
         }
