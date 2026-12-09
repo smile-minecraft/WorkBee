@@ -11,6 +11,46 @@ use crate::PolicyProfile;
 use crate::config::PresetsConfig;
 use crate::error::CoreError;
 
+/// How much network access a sandboxed preset may use, derived from the two
+/// `[permissions]` booleans (`allow_network`, `allow_loopback`) so an invalid combination
+/// (loopback-only without the full-access switch, or vice versa) cannot be represented
+/// downstream.
+///
+/// Precedence: `allow_network = true` always wins and yields [`NetworkAccess::Full`];
+/// otherwise `allow_loopback = true` yields [`NetworkAccess::Loopback`]; otherwise
+/// [`NetworkAccess::Deny`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkAccess {
+    /// No network access of any kind inside the OS sandbox.
+    Deny,
+    /// Loopback TCP (127.0.0.1 / ::1) plus Unix-domain sockets under the session `TMPDIR`
+    /// only. On macOS `Editor` and `Verifier` profiles only; `Scout` always stays `Deny`.
+    /// Linux Landlock ABI v4 cannot filter by address, so Linux behaves exactly like `Deny`
+    /// (see `workbee-sandbox`).
+    Loopback,
+    /// Unrestricted network access inside the OS sandbox (`[permissions] allow_network`).
+    Full,
+}
+
+impl NetworkAccess {
+    /// Derives the effective mode from the two `[permissions]` booleans. `allow_network`
+    /// takes precedence over `allow_loopback`.
+    pub const fn from_flags(allow_network: bool, allow_loopback: bool) -> Self {
+        if allow_network {
+            Self::Full
+        } else if allow_loopback {
+            Self::Loopback
+        } else {
+            Self::Deny
+        }
+    }
+
+    /// Returns `true` only for [`NetworkAccess::Full`] (unrestricted network access).
+    pub const fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
 /// Default read-only command presets for [`PolicyProfile::Scout`].
 pub const SCOUT_PRESETS: [&str; 9] = [
     "rg",
@@ -135,7 +175,7 @@ pub struct PolicyConfig {
     pub scope_paths: Vec<String>,
     pub session_temp_dir: Option<PathBuf>,
     pub allow_in_place: bool,
-    pub allow_network: bool,
+    pub network_access: NetworkAccess,
     pub presets: PresetsConfig,
     pub mcp_allowlist: BTreeSet<String>,
     /// Additional canonicalized roots permitted for read-only operations (e.g. ACP
@@ -160,7 +200,7 @@ impl PolicyConfig {
             scope_paths: Vec::new(),
             session_temp_dir: None,
             allow_in_place: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
             extra_read_roots: Vec::new(),
@@ -275,7 +315,7 @@ pub struct PolicyEngine {
     scope_set: GlobSet,
     has_scope_paths: bool,
     allow_in_place: bool,
-    allow_network: bool,
+    network_access: NetworkAccess,
     allow_publish_pr: bool,
     preset_allowlist: PresetAllowlist,
     mcp_allowlist: BTreeSet<String>,
@@ -337,7 +377,7 @@ impl PolicyEngine {
         )?;
 
         let preset_allowlist = PresetAllowlist::for_profile(config.profile, &config.presets);
-        let allow_network = config.allow_network;
+        let network_access = config.network_access;
 
         Ok(Self {
             profile: config.profile,
@@ -347,7 +387,7 @@ impl PolicyEngine {
             scope_set,
             has_scope_paths,
             allow_in_place: config.allow_in_place,
-            allow_network,
+            network_access,
             allow_publish_pr: config.allow_publish_pr,
             preset_allowlist,
             mcp_allowlist: config.mcp_allowlist,
@@ -375,9 +415,14 @@ impl PolicyEngine {
         self.allow_in_place
     }
 
-    /// Returns whether outbound network access is permitted.
+    /// Returns whether outbound network access is permitted in full (`allow_network`).
     pub fn allows_network(&self) -> bool {
-        self.allow_network
+        self.network_access.is_full()
+    }
+
+    /// Returns the effective sandbox network mode for this session.
+    pub fn network_access(&self) -> NetworkAccess {
+        self.network_access
     }
 
     /// Returns whether this session may publish through `tools.publishPr`.
@@ -901,7 +946,7 @@ mod tests {
             scope_paths: vec!["src/**".to_string()],
             session_temp_dir: None,
             allow_in_place: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             presets: PresetsConfig {
                 scout: Vec::new(),
                 editor: vec!["cargo fmt".to_string(), "cargo check".to_string()],
@@ -969,7 +1014,7 @@ mod tests {
             scope_paths: vec![format!("{escaped}/**")],
             session_temp_dir: None,
             allow_in_place: true,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             presets: PresetsConfig::default(),
             mcp_allowlist: BTreeSet::new(),
             extra_read_roots: Vec::new(),
@@ -999,7 +1044,7 @@ mod tests {
                 scope_paths,
                 session_temp_dir: None,
                 allow_in_place: true,
-                allow_network: false,
+                network_access: NetworkAccess::Deny,
                 presets: PresetsConfig::default(),
                 mcp_allowlist: BTreeSet::new(),
                 extra_read_roots: Vec::new(),
@@ -1032,7 +1077,7 @@ mod tests {
             scope_paths: vec!["**".to_string()],
             session_temp_dir: Some(tmp.path().to_path_buf()),
             allow_in_place: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             presets: PresetsConfig {
                 scout: Vec::new(),
                 editor: Vec::new(),

@@ -495,6 +495,12 @@ pub struct PermissionsConfig {
     pub default_editor_scope_to_cwd: bool,
     /// Allow sandboxed preset commands to access the network (disabled by default).
     pub allow_network: bool,
+    /// Allow sandboxed preset commands loopback-only networking (127.0.0.1 / ::1 TCP plus
+    /// Unix-domain sockets under the session temp dir) without opening external access.
+    /// macOS `Editor`/`Verifier` profiles only; `Scout` always stays fully denied, and Linux
+    /// Landlock (ABI v4, port-only filtering) cannot honor it, so Linux behaves as if this
+    /// were `false`. Off by default; `allow_network = true` takes precedence (full access).
+    pub allow_loopback: bool,
     /// Additional filename/glob patterns blocked as sensitive paths.
     pub extra_sensitive_patterns: Vec<String>,
     /// Patterns explicitly exempted from the built-in sensitive-path guard.
@@ -528,6 +534,7 @@ impl Default for PermissionsConfig {
             reuse_linked_worktree: true,
             default_editor_scope_to_cwd: true,
             allow_network: false,
+            allow_loopback: false,
             extra_sensitive_patterns: Vec::new(),
             allow_sensitive_patterns: Vec::new(),
             max_consecutive_policy_denies: 5,
@@ -541,6 +548,13 @@ impl Default for PermissionsConfig {
 }
 
 impl PermissionsConfig {
+    /// Effective sandbox network mode derived from `allow_network` / `allow_loopback`.
+    /// `allow_network = true` always wins (full access); otherwise `allow_loopback = true`
+    /// yields loopback-only mode, and the default is fully denied.
+    pub fn network_access(&self) -> crate::policy::NetworkAccess {
+        crate::policy::NetworkAccess::from_flags(self.allow_network, self.allow_loopback)
+    }
+
     /// Resolves a requested `allowPublishPr` against the hard ceiling.
     ///
     /// The ceiling always wins: with `allow_publish_pr = false` every request resolves to
@@ -1389,6 +1403,34 @@ mod tests {
     }
 
     #[test]
+    fn allow_loopback_defaults_false_parses_and_derives_network_access() {
+        use crate::policy::NetworkAccess;
+
+        let default = PermissionsConfig::default();
+        assert!(!default.allow_loopback);
+        assert_eq!(default.network_access(), NetworkAccess::Deny);
+
+        let loopback = toml::from_str::<WorkbeeConfig>("[permissions]\nallow_loopback = true\n")
+            .expect("parse loopback")
+            .permissions;
+        assert!(loopback.allow_loopback);
+        assert!(!loopback.allow_network);
+        assert_eq!(loopback.network_access(), NetworkAccess::Loopback);
+
+        let full = toml::from_str::<WorkbeeConfig>(
+            "[permissions]\nallow_network = true\nallow_loopback = true\n",
+        )
+        .expect("parse full wins over loopback")
+        .permissions;
+        assert_eq!(full.network_access(), NetworkAccess::Full);
+
+        let full_only = toml::from_str::<WorkbeeConfig>("[permissions]\nallow_network = true\n")
+            .expect("parse full only")
+            .permissions;
+        assert_eq!(full_only.network_access(), NetworkAccess::Full);
+    }
+
+    #[test]
     fn defaults_are_practical_and_configurable() {
         let cfg = WorkbeeConfig::default();
         assert_eq!(cfg.limits.max_io_concurrency, 32);
@@ -1413,6 +1455,7 @@ mod tests {
         assert!(cfg.permissions.reuse_linked_worktree);
         assert!(cfg.permissions.default_editor_scope_to_cwd);
         assert!(!cfg.permissions.allow_network);
+        assert!(!cfg.permissions.allow_loopback);
         assert!(!cfg.permissions.search_tools_consumes_step);
         assert_eq!(cfg.permissions.max_consecutive_policy_denies, 5);
         assert!(cfg.permissions.allow_publish_pr);

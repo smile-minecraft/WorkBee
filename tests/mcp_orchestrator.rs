@@ -16,6 +16,16 @@ use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use serde_json::{Map, Value, json};
 use tempfile::{TempDir, tempdir_in};
+
+/// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+/// paths under the limit outside the sandbox), falls back to the default temp dir when
+/// `/tmp` is not writable (inside a sandbox).
+fn short_tempdir() -> std::io::Result<TempDir> {
+    match tempdir_in("/tmp") {
+        Ok(dir) => Ok(dir),
+        Err(_) => tempfile::tempdir(),
+    }
+}
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -207,7 +217,7 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
-        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("run"));
         let layout = StorageLayout::resolve(
             tmp.path().join("data"),
@@ -1039,7 +1049,7 @@ async fn spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_ho
         return;
     }
 
-    let tmp = tempdir_in("/tmp").expect("short /tmp dir");
+    let tmp = short_tempdir().expect("short /tmp dir");
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).expect("pristine home");
     let output = Command::new(std::env::current_exe().expect("current test binary"))
@@ -1053,6 +1063,8 @@ async fn spawn_status_and_telemetry_need_no_smilework_config_under_a_pristine_ho
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env(PRISTINE_HOME_ENV, &home)
+        // Keep the caller's temp root: inside a sandbox it is the only writable temp dir.
+        .envs(std::env::var_os("TMPDIR").map(|dir| ("TMPDIR", dir)))
         .output()
         .expect("re-exec the integration test under a pristine environment");
     assert!(
@@ -1193,7 +1205,7 @@ async fn assert_spawn_status_and_telemetry(home: PathBuf) {
 /// leaving an orchestrator with an unattributed transport failure.
 #[tokio::test]
 async fn a_call_in_flight_when_the_broker_stops_names_the_reason() {
-    let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+    let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
     let runtime = RuntimePaths::new(tmp.path().join("run"));
     runtime.ensure_dir().expect("runtime dir");
     let listener = tokio::net::UnixListener::bind(runtime.socket_path()).expect("bind");

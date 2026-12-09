@@ -1434,7 +1434,7 @@ mod tests {
             scope_paths: vec!["src/**".to_string()],
             session_temp_dir: None,
             allow_in_place: true,
-            allow_network: false,
+            network_access: workbee_core::NetworkAccess::Deny,
             presets: PresetsConfig {
                 editor: vec!["cargo test".to_string()],
                 ..PresetsConfig::default()

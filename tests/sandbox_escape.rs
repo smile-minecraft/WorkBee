@@ -8,14 +8,25 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use tempfile::{tempdir, tempdir_in};
+use tempfile::{TempDir, tempdir, tempdir_in};
+
 use tokio_util::sync::CancellationToken;
 use workbee_broker::BrokerClient;
-use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
+use workbee_core::{NetworkAccess, PolicyProfile, PresetsConfig, SensitivePathPolicy};
 use workbee_sandbox::{
     LinuxResourceLimits, NetworkIsolationStatus, PresetRequest, SandboxConfig, SandboxError,
     SandboxRunner, process_exists,
 };
+
+/// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+/// paths under the limit outside the sandbox), falls back to the default temp dir when
+/// `/tmp` is not writable (inside a sandbox).
+fn short_tempdir() -> std::io::Result<TempDir> {
+    match tempdir_in("/tmp") {
+        Ok(dir) => Ok(dir),
+        Err(_) => tempfile::tempdir(),
+    }
+}
 
 #[test]
 fn sandbox_embeds_fail_closed_seatbelt_profiles() {
@@ -96,7 +107,7 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
         presets: PresetsConfig::default(),
-        allow_network: false,
+        network_access: NetworkAccess::Deny,
         require_network_isolation: false,
         linux_limits: LinuxResourceLimits::default(),
         sensitive: SensitivePathPolicy::default(),
@@ -156,7 +167,7 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
         presets: PresetsConfig::default(),
-        allow_network: false,
+        network_access: NetworkAccess::Deny,
         require_network_isolation: false,
         linux_limits: LinuxResourceLimits::default(),
         sensitive: SensitivePathPolicy::default(),
@@ -247,10 +258,160 @@ async fn network_connections_are_blocked_or_explicitly_reported_unavailable() {
                     SandboxError::NetworkIsolationUnavailable { .. }
                 ));
             }
+            NetworkIsolationStatus::LoopbackOnly => {
+                panic!("Linux never grants loopback-only networking, least of all to Scout")
+            }
         }
     }
 
     drop(listener);
+}
+
+/// Python probe run inside the sandbox. It performs one socket operation and prints
+/// `ok`, `eperm` (denied by the sandbox), or `other:<error>` (any other failure, such as an
+/// unreachable network), so a denial can be told apart from a host without connectivity.
+#[cfg(target_os = "macos")]
+const SOCKET_PROBE: &str = r#"
+import socket
+try:
+    if kind == "tcp-self":
+        family = socket.AF_INET6 if ":" in target else socket.AF_INET
+        s = socket.socket(family); s.bind((target, 0)); s.listen(1)
+        c = socket.create_connection(s.getsockname()[:2], timeout=5)
+        a, _ = s.accept(); c.sendall(b"x"); assert a.recv(1) == b"x"
+    elif kind == "uds-self":
+        s = socket.socket(socket.AF_UNIX); s.bind(target); s.listen(1)
+        c = socket.socket(socket.AF_UNIX); c.connect(target)
+    elif kind == "tcp-connect":
+        host, port = target.rsplit(":", 1)
+        socket.create_connection((host, int(port)), timeout=5)
+    elif kind == "uds-connect":
+        c = socket.socket(socket.AF_UNIX); c.connect(target)
+    print("ok")
+except PermissionError:
+    print("eperm")
+except Exception as exc:
+    print("other:" + type(exc).__name__)
+"#;
+
+/// Runs [`SOCKET_PROBE`] under `runner` and returns its one-word verdict. The operands are
+/// embedded in the script (not passed as argv) because preset path arguments must stay
+/// inside the workspace.
+#[cfg(target_os = "macos")]
+async fn socket_probe(runner: &SandboxRunner, kind: &str, target: &str) -> String {
+    let code = format!("kind, target = {kind:?}, {target:?}\n{SOCKET_PROBE}");
+    let req = PresetRequest::new("python3", vec!["-c".to_string(), code]);
+    let out = runner
+        .run_preset(&req, CancellationToken::new())
+        .await
+        .expect("run socket probe");
+    assert!(
+        out.success(),
+        "socket probe {kind} {target} must exit cleanly: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Builds a loopback-mode runner for `profile` that may run the `python3` socket probe.
+#[cfg(target_os = "macos")]
+fn loopback_runner(profile: PolicyProfile, ws: &Path, tmp: &Path) -> SandboxRunner {
+    let mut cfg = SandboxConfig::scout(ws.to_path_buf());
+    cfg.profile = profile;
+    cfg.network_access = NetworkAccess::Loopback;
+    cfg.session_tmp_dir = Some(tmp.to_path_buf());
+    let python = vec!["python3".to_string()];
+    cfg.presets = PresetsConfig {
+        editor: python.clone(),
+        verifier: python,
+        ..PresetsConfig::default()
+    };
+    SandboxRunner::new(cfg).expect("loopback runner")
+}
+
+/// macOS-only: in loopback mode Editor and Verifier may bind and connect loopback TCP and
+/// Unix sockets under the session TMPDIR from inside the sandbox, while external TCP and
+/// Unix sockets anywhere else are denied by the sandbox itself (EPERM, not a network
+/// error). Scout stays fully denied.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn loopback_mode_allows_loopback_and_tmpdir_uds_but_denies_external_and_scout() {
+    let ws = tempdir().expect("ws");
+    let tmp = short_tempdir().expect("loopback tmpdir");
+    let tmp_sock = tmp.path().join("in.sock");
+    let tmp_sock = tmp_sock.to_str().expect("tmpdir sock path");
+    // The workspace is writable for Editor, so a failed bind there can only come from the
+    // network rules, not from the filesystem policy.
+    let ws_sock = ws.path().join("out.sock");
+    let ws_sock = ws_sock.to_str().expect("workspace sock path");
+
+    for profile in [PolicyProfile::Editor, PolicyProfile::Verifier] {
+        let runner = loopback_runner(profile, ws.path(), tmp.path());
+        let _ = std::fs::remove_file(tmp_sock);
+        assert_eq!(
+            socket_probe(&runner, "tcp-self", "127.0.0.1").await,
+            "ok",
+            "{profile:?}: loopback IPv4 bind+connect inside the sandbox"
+        );
+        assert_eq!(
+            socket_probe(&runner, "tcp-self", "::1").await,
+            "ok",
+            "{profile:?}: loopback IPv6 bind+connect inside the sandbox"
+        );
+        assert_eq!(
+            socket_probe(&runner, "uds-self", tmp_sock).await,
+            "ok",
+            "{profile:?}: Unix socket bind+connect under TMPDIR"
+        );
+        assert_eq!(
+            socket_probe(&runner, "tcp-connect", "1.1.1.1:443").await,
+            "eperm",
+            "{profile:?}: external TCP must be denied by the sandbox"
+        );
+        if std::path::Path::new("/var/run/mDNSResponder").exists() {
+            assert_eq!(
+                socket_probe(&runner, "uds-connect", "/var/run/mDNSResponder").await,
+                "eperm",
+                "{profile:?}: Unix socket outside TMPDIR must be denied"
+            );
+        }
+    }
+
+    let editor = loopback_runner(PolicyProfile::Editor, ws.path(), tmp.path());
+    assert_eq!(
+        socket_probe(&editor, "uds-self", ws_sock).await,
+        "eperm",
+        "Editor: Unix socket bind in the writable workspace (outside TMPDIR) must be denied"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("addr");
+    let probed = editor
+        .probe_tcp_connect(addr, Duration::from_secs(10), CancellationToken::new())
+        .await
+        .expect("probe editor loopback");
+    assert_eq!(
+        probed.network_isolation,
+        NetworkIsolationStatus::LoopbackOnly
+    );
+    assert!(probed.success(), "Editor loopback TCP connect must succeed");
+
+    let mut scout_cfg = SandboxConfig::scout(ws.path().to_path_buf());
+    scout_cfg.network_access = NetworkAccess::Loopback;
+    scout_cfg.session_tmp_dir = Some(tmp.path().to_path_buf());
+    let scout = SandboxRunner::new(scout_cfg).expect("scout loopback runner");
+    let blocked_scout = scout
+        .probe_tcp_connect(addr, Duration::from_secs(10), CancellationToken::new())
+        .await
+        .expect("probe scout loopback");
+    assert_eq!(
+        blocked_scout.network_isolation,
+        NetworkIsolationStatus::Enforced
+    );
+    assert!(
+        !blocked_scout.success(),
+        "scout must stay fully denied in loopback mode"
+    );
 }
 
 #[tokio::test]
@@ -485,8 +646,8 @@ async fn a_broker_in_its_own_process_group_ignores_sighup() {
 /// A signal shutdown names the signal plus the live session and connection counts in the log.
 #[tokio::test]
 async fn signal_shutdown_logs_the_signal_and_live_counts() {
-    let data_dir = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
-    let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+    let data_dir = short_tempdir().expect("short /tmp dir for the UDS path");
+    let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
     let runtime = workbee_broker::RuntimePaths::new(tmp.path().join("run"));
     std::fs::create_dir_all(runtime.dir()).expect("runtime dir");
     let log_path = data_dir.path().join("logs").join("broker.log");
@@ -527,7 +688,7 @@ struct BrokerGroupFixture {
 
 impl BrokerGroupFixture {
     fn start() -> Self {
-        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = workbee_broker::RuntimePaths::new(tmp.path().join("run"));
         std::fs::create_dir_all(runtime.dir()).expect("runtime dir");
         Self { runtime, _tmp: tmp }

@@ -13,8 +13,8 @@ use workbee_broker::llm::LlmProtocol;
 use workbee_broker::protocol::BrokerInfoResult;
 use workbee_broker::{LlmClient, LlmClientConfig, ProbeReport, RuntimePaths};
 use workbee_core::{
-    ApiKeySource, CoreError, LlmConfig, ManagedMcpReport, PolicyProfile, PresetsConfig,
-    ResolvedLlmEndpoint, StorageLayout, WslKind, classify_wsl, windows_drive_mount,
+    ApiKeySource, CoreError, LlmConfig, ManagedMcpReport, NetworkAccess, PolicyProfile,
+    PresetsConfig, ResolvedLlmEndpoint, StorageLayout, WslKind, classify_wsl, windows_drive_mount,
 };
 use workbee_sandbox::{NetworkIsolationStatus, SandboxCapabilities, probe_platform_capabilities};
 
@@ -245,6 +245,8 @@ pub struct LoadedHostState {
     pub presets: PresetsConfig,
     /// `[rules] rules_max_tokens`: the budget the managed instructions share.
     pub rules_max_tokens: usize,
+    /// Sandbox network mode derived from `[permissions] allow_network` / `allow_loopback`.
+    pub network_access: NetworkAccess,
     /// Fingerprint of this shell's effective configuration.
     pub fingerprint: String,
     /// Runtime directory of the broker socket.
@@ -261,6 +263,7 @@ impl From<RuntimeContext> for LoadedHostState {
             mcp_import: context.mcp_import().clone(),
             presets: context.config().presets.clone(),
             rules_max_tokens: context.config().rules.rules_max_tokens,
+            network_access: context.config().permissions.network_access(),
             fingerprint: context.fingerprint(),
             runtime: context.runtime(),
         }
@@ -315,9 +318,10 @@ pub fn run(json: bool, offline: bool) -> ExitCode {
 /// The load result is passed in so a configuration failure becomes one failed check instead of
 /// aborting the diagnosis of everything else.
 pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
+    let capabilities = probe.sandbox_capabilities();
     let mut checks = vec![
         platform_check(probe),
-        sandbox_check(probe.sandbox_capabilities()),
+        sandbox_check(capabilities.clone()),
         command_check(probe, "git", REQUIRED_GIT),
         command_check(probe, "rg", REQUIRED_RG),
         executable_check(probe),
@@ -346,6 +350,7 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
                 checks.push(check);
             }
             checks.push(storage_check(&state.layout));
+            checks.push(network_check(&capabilities, state.network_access));
             checks.extend(preset_checks(probe, &state.presets));
             checks.extend(api_key_warning_checks(&state.llm));
             checks.extend(llm_checks(probe, &state.llm));
@@ -777,9 +782,52 @@ fn windows_mount_check(wsl: WslKind, data_dir: &Path, cwd: Option<&Path>) -> Opt
     })
 }
 
+/// Reports what the configured `[permissions]` network mode actually grants on this platform.
+fn network_check(capabilities: &SandboxCapabilities, access: NetworkAccess) -> Check {
+    let (level, detail) = match access {
+        NetworkAccess::Deny => (Level::Ok, "presets run without network access".to_string()),
+        NetworkAccess::Full => (
+            Level::Warn,
+            "allow_network = true: presets have unrestricted network access inside the OS sandbox"
+                .to_string(),
+        ),
+        NetworkAccess::Loopback if capabilities.platform == "macos" => (
+            Level::Ok,
+            "allow_loopback = true: Editor and Verifier presets may use loopback TCP \
+             (127.0.0.1 / ::1) and Unix sockets under the session temp dir; external access stays \
+             denied and Scout stays fully denied. Seatbelt also lets presets bind 0.0.0.0 in this \
+             mode"
+                .to_string(),
+        ),
+        NetworkAccess::Loopback if capabilities.platform == "linux" => (
+            Level::Warn,
+            "allow_loopback = true has no effect on Linux: Landlock ABI v4 filters TCP by port, \
+             not by address, so presets keep the same network isolation as with it off"
+                .to_string(),
+        ),
+        NetworkAccess::Loopback => (
+            Level::Warn,
+            format!(
+                "allow_loopback = true has no effect on {}: no OS sandbox can grant loopback-only \
+                 access here",
+                capabilities.platform
+            ),
+        ),
+    };
+    Check {
+        name: "network",
+        level,
+        detail,
+    }
+}
+
 fn sandbox_check(capabilities: SandboxCapabilities) -> Check {
     let network = match &capabilities.network_isolation {
-        NetworkIsolationStatus::Enforced => "OS network isolation is enforced".to_string(),
+        // Host capability probes never report LoopbackOnly; the configured mode is reported by
+        // `network_check`.
+        NetworkIsolationStatus::Enforced | NetworkIsolationStatus::LoopbackOnly => {
+            "OS network isolation is enforced".to_string()
+        }
         NetworkIsolationStatus::Unavailable { reason } => {
             format!("OS network isolation is unavailable ({reason})")
         }
@@ -1077,6 +1125,7 @@ mod tests {
                 env_passthrough: Vec::new(),
             },
             rules_max_tokens: RulesConfig::default().rules_max_tokens,
+            network_access: NetworkAccess::Deny,
             fingerprint: "blake3:shell".to_string(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         }
@@ -1772,6 +1821,7 @@ mod tests {
                 env_passthrough: Vec::new(),
             },
             rules_max_tokens: RulesConfig::default().rules_max_tokens,
+            network_access: NetworkAccess::Deny,
             fingerprint: String::new(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         });
@@ -1780,6 +1830,82 @@ mod tests {
         assert_eq!(check.level, Level::Warn);
         assert_eq!(report.level(), Level::Warn);
         assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn network_check_reports_what_each_mode_grants_per_platform() {
+        let caps = |platform: &'static str| SandboxCapabilities {
+            platform,
+            fs_isolation: true,
+            network_isolation: NetworkIsolationStatus::Enforced,
+        };
+
+        let deny = network_check(&caps("macos"), NetworkAccess::Deny);
+        assert_eq!(deny.level, Level::Ok);
+        assert!(
+            deny.detail.contains("without network access"),
+            "{}",
+            deny.detail
+        );
+
+        let full = network_check(&caps("linux"), NetworkAccess::Full);
+        assert_eq!(full.level, Level::Warn);
+        assert!(full.detail.contains("unrestricted"), "{}", full.detail);
+
+        let mac = network_check(&caps("macos"), NetworkAccess::Loopback);
+        assert_eq!(mac.level, Level::Ok);
+        assert!(mac.detail.contains("loopback TCP"), "{}", mac.detail);
+        assert!(
+            mac.detail.contains("Scout stays fully denied"),
+            "{}",
+            mac.detail
+        );
+        assert!(mac.detail.contains("0.0.0.0"), "{}", mac.detail);
+
+        let linux = network_check(&caps("linux"), NetworkAccess::Loopback);
+        assert_eq!(linux.level, Level::Warn);
+        assert!(
+            linux.detail.contains("no effect on Linux"),
+            "{}",
+            linux.detail
+        );
+        assert!(linux.detail.contains("Landlock"), "{}", linux.detail);
+
+        let other = network_check(&caps("unsupported"), NetworkAccess::Loopback);
+        assert_eq!(other.level, Level::Warn);
+        assert!(
+            other.detail.contains("no effect on unsupported"),
+            "{}",
+            other.detail
+        );
+    }
+
+    #[test]
+    fn diagnose_reports_the_configured_loopback_mode() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.network_access = NetworkAccess::Loopback;
+        let loaded = Ok(state);
+
+        let report = diagnose(&FakeProbe::healthy(), &loaded);
+        let check = find(&report, "network");
+        assert_eq!(check.level, Level::Ok);
+        assert!(
+            check.detail.contains("allow_loopback = true"),
+            "{}",
+            check.detail
+        );
+
+        let mut linux = FakeProbe::healthy();
+        linux.capabilities.platform = "linux";
+        let report = diagnose(&linux, &loaded);
+        let check = find(&report, "network");
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.detail.contains("no effect on Linux"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]

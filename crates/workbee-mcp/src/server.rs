@@ -319,7 +319,17 @@ fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpServ
 mod tests {
     use std::sync::Arc;
 
-    use tempfile::tempdir_in;
+    use tempfile::{TempDir, tempdir_in};
+
+    /// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+    /// paths under the limit outside the sandbox), falls back to the default temp dir when
+    /// `/tmp` is not writable (inside a sandbox).
+    fn short_tempdir() -> std::io::Result<TempDir> {
+        match tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
+    }
     use workbee_broker::protocol::{SessionOutcome, ShutdownParams};
     use workbee_broker::{
         BrokerBuilder, BrokerConfig, BrokerError, BrokerLauncher, RuntimePaths, SessionMeter,
@@ -380,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_atomic_batch_spawns_valid_tasks_and_reports_failed_entries() {
-        let tmp = tempdir_in("/tmp").expect("tmp");
+        let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("rt"));
         let data_dir = tmp.path().join("data");
         let layout = StorageLayout::resolve(

@@ -12,7 +12,9 @@
 (allow mach-lookup)
 (allow file-read*)
 
-;; Deny all network access by default (fail-closed).
+;; Deny all network access by default (fail-closed). When loopback-only mode is enabled
+;; for Editor/Verifier profiles, the Rust renderer injects loopback TCP and TMPDIR-scoped
+;; Unix-socket allowances immediately after this rule (see crates/workbee-sandbox/src/macos.rs).
 (deny network*)
 
 ;; Allow writing to /dev/null so standard CLI tools (git, rg) do not fail.

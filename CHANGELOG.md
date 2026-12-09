@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`[permissions] allow_loopback` (default `false`) for opt-in loopback-only sandbox networking.** On macOS, `Editor`/`Verifier` presets may bind/connect loopback TCP (127.0.0.1 / ::1) and Unix-domain sockets under the session temp dir while external access stays denied; `Scout` always stays fully denied and `allow_network = true` still wins with full access. Linux Landlock ABI v4 cannot filter by address, so `allow_loopback` changes nothing there and `workbee doctor` says so explicitly. Note: Seatbelt's `localhost:*` filter also lets `0.0.0.0` binds succeed in this mode.
+
 ## [0.4.0] - 2026-12-09
 
 ### Breaking Changes / Upgrade Notes

@@ -444,7 +444,7 @@ impl AgentLoopRunner {
             scope_paths: task.scope_paths.clone(),
             session_temp_dir: Some(temp_dir.clone()),
             allow_in_place: true,
-            allow_network: self.config.workbee.permissions.allow_network,
+            network_access: self.config.workbee.permissions.network_access(),
             presets: self.config.workbee.presets.clone(),
             mcp_allowlist: if task.limits.profile == PolicyProfile::Editor {
                 self.config.workbee.mcp.editor_allowlist()
@@ -563,7 +563,7 @@ impl AgentLoopRunner {
                 build_cache_dir,
                 presets: self.config.workbee.presets.clone(),
                 require_network_isolation: false,
-                allow_network: self.config.workbee.permissions.allow_network,
+                network_access: self.config.workbee.permissions.network_access(),
                 linux_limits: workbee_sandbox::LinuxResourceLimits::default(),
                 sensitive: policy.sensitive_policy().clone(),
             })

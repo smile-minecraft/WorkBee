@@ -304,6 +304,16 @@ async fn recv_hangup(hangup: &mut Option<tokio::signal::unix::Signal>) {
 mod tests {
     use super::*;
 
+    /// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+    /// paths under the limit outside the sandbox), falls back to the default temp dir when
+    /// `/tmp` is not writable (inside a sandbox).
+    fn short_tempdir() -> std::io::Result<tempfile::TempDir> {
+        match tempfile::tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
+    }
+
     fn task() -> SessionTask {
         SessionTask {
             session_id: "sess_test".to_string(),
@@ -350,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn lock_handover_waits_for_a_launcher_that_is_still_starting() {
-        let tmp = tempfile::tempdir_in("/tmp").expect("short /tmp dir");
+        let tmp = short_tempdir().expect("short /tmp dir");
         let runtime = RuntimePaths::new(tmp.path().join("run"));
         runtime.ensure_dir().expect("runtime dir");
 

@@ -651,7 +651,7 @@ mod tests {
             scope_paths: vec!["**".to_string()],
             session_temp_dir: None,
             allow_in_place: true,
-            allow_network: false,
+            network_access: workbee_core::NetworkAccess::Deny,
             presets,
             mcp_allowlist: Default::default(),
             extra_read_roots: Vec::new(),

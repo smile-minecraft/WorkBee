@@ -559,6 +559,16 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir_in;
 
+    /// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+    /// paths under the limit outside the sandbox), falls back to the default temp dir when
+    /// `/tmp` is not writable (inside a sandbox).
+    fn short_tempdir() -> std::io::Result<tempfile::TempDir> {
+        match tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
+    }
+
     #[derive(Debug, Default)]
     struct CountingSpawner {
         calls: AtomicUsize,
@@ -574,7 +584,7 @@ mod tests {
     }
 
     fn short_runtime() -> (tempfile::TempDir, RuntimePaths) {
-        let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let tmp = short_tempdir().expect("short /tmp test dir");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         (tmp, runtime)
     }

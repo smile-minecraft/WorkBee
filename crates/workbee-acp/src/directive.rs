@@ -680,7 +680,7 @@ mod tests {
                 scope_paths: scope.to_vec(),
                 session_temp_dir: None,
                 allow_in_place: true,
-                allow_network: false,
+                network_access: workbee_core::NetworkAccess::Deny,
                 presets: PresetsConfig::default(),
                 mcp_allowlist: BTreeSet::new(),
                 extra_read_roots: Vec::new(),
