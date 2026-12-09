@@ -1,7 +1,7 @@
-//! Importing stdio MCP servers from Magpie's `managed/mcp.json`.
+//! Importing stdio and streamable HTTP MCP servers from Magpie's `managed/mcp.json`.
 //!
 //! Magpie's Library is the only writer of that file. WorkBee reads it on every configuration
-//! load and turns its stdio entries into ordinary [`McpServerConfig`] entries with one crucial
+//! load and turns its stdio and HTTP entries into ordinary [`McpServerConfig`] entries with one crucial
 //! difference: managed servers serve `scout` and `verifier` only, until an operator explicitly
 //! grants tools to `editor` in `[mcp.policy.<name>]`. A local `[mcp.servers.<name>]` always wins
 //! over a managed server of the same name.
@@ -9,8 +9,8 @@
 //! Everything here is tolerant by design. A missing file, an empty `mcpServers` table, a broken
 //! JSON document, an unsupported transport and an unsafe server name are normal states on a host
 //! whose Magpie connection changed; none of them may stop configuration loading. The reasons are
-//! collected in [`ManagedMcpReport`] so `doctor` can show them without ever printing an `env`
-//! value, which may hold a token.
+//! collected in [`ManagedMcpReport`] so `doctor` can show them without ever printing an `env` or
+//! header value, which may hold a token.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use crate::PolicyProfile;
 use crate::config::WorkbeeConfig;
 use crate::mcp_config::{
-    DEFAULT_MCP_CONNECT_TIMEOUT_SECS, McpServerConfig, is_env_name, is_valid_server_name,
+    McpServerConfig, is_env_name, is_valid_http_header, is_valid_server_name, validate_http_url,
 };
 
 /// File Magpie writes into the managed directory with the servers ticked in its Library.
@@ -33,7 +33,7 @@ pub const MANAGED_MCP_FILE: &str = "mcp.json";
 pub struct ManagedMcpReport {
     /// Path of the managed file, when a managed directory was resolved.
     pub path: Option<PathBuf>,
-    /// Names of the stdio servers actually imported.
+    /// Names of the stdio and HTTP servers actually imported.
     pub imported: Vec<String>,
     /// Why a server, a policy or the whole file was skipped.
     pub warnings: Vec<String>,
@@ -66,7 +66,7 @@ impl ManagedMcpReport {
     }
 }
 
-/// Reads `managed/mcp.json` and merges its stdio servers into `config.mcp.servers`.
+/// Reads `managed/mcp.json` and merges its stdio and HTTP servers into `config.mcp.servers`.
 ///
 /// The returned report is diagnostic only: even an unreadable or malformed file leaves the rest
 /// of the configuration untouched. Validation of the resulting servers is left to
@@ -140,8 +140,60 @@ pub fn import_managed_mcp(
                     report.warn(name, "entry is not an object");
                     continue;
                 };
-                if needs_http_transport(entry) {
-                    report.warn(name, "needs HTTP transport, skipped");
+                let kind = entry.get("type").and_then(Value::as_str);
+                let has_url = entry
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| !url.trim().is_empty());
+                let has_command = entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|command| !command.trim().is_empty());
+                let http_kind = kind.is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("http")
+                        || kind.eq_ignore_ascii_case("streamable-http")
+                });
+                if kind.is_some_and(|kind| kind.eq_ignore_ascii_case("sse")) {
+                    report.warn(name, "legacy SSE transport, skipped");
+                    continue;
+                }
+                if http_kind || has_url {
+                    if has_command {
+                        report.warn(name, "stdio command and url cannot be combined, skipped");
+                        continue;
+                    }
+                    let Some(url) = entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|url| !url.trim().is_empty())
+                    else {
+                        report.warn(name, "no HTTP url");
+                        continue;
+                    };
+                    if validate_http_url(url).is_err() {
+                        report.warn(name, "invalid or unsafe HTTP URL, skipped");
+                        continue;
+                    }
+                    let Some(headers) =
+                        string_map(entry.get("headers"), "headers", name, &mut report)
+                    else {
+                        continue;
+                    };
+                    if headers
+                        .iter()
+                        .any(|(header, value)| !is_valid_http_header(header, value))
+                    {
+                        report.warn(name, "invalid HTTP header, skipped");
+                        continue;
+                    }
+                    if config.mcp.servers.contains_key(name) {
+                        report.warn(name, "config.toml server of the same name wins");
+                        continue;
+                    }
+                    let mut server = McpServerConfig::http(url);
+                    server.headers = headers;
+                    server.profiles = Some(vec![PolicyProfile::Scout, PolicyProfile::Verifier]);
+                    managed.insert(name.clone(), server);
                     continue;
                 }
                 if !is_stdio_transport(entry) {
@@ -156,10 +208,10 @@ pub fn import_managed_mcp(
                     report.warn(name, "no stdio command");
                     continue;
                 };
-                let Some(args) = string_array(entry.get("args"), name, &mut report) else {
+                let Some(args) = string_array(entry.get("args"), "args", name, &mut report) else {
                     continue;
                 };
-                let Some(env) = string_map(entry.get("env"), name, &mut report) else {
+                let Some(env) = string_map(entry.get("env"), "env", name, &mut report) else {
                     continue;
                 };
                 if env.keys().any(|key| !is_env_name(key)) {
@@ -173,15 +225,10 @@ pub fn import_managed_mcp(
                 managed.insert(
                     name.clone(),
                     McpServerConfig {
-                        command: command.to_string(),
                         args,
                         env,
-                        env_passthrough: Vec::new(),
                         profiles: Some(vec![PolicyProfile::Scout, PolicyProfile::Verifier]),
-                        tools: BTreeMap::new(),
-                        editor_allow: Vec::new(),
-                        editor_allow_all: false,
-                        connect_timeout_secs: DEFAULT_MCP_CONNECT_TIMEOUT_SECS,
+                        ..McpServerConfig::stdio(command)
                     },
                 );
             }
@@ -221,6 +268,7 @@ fn apply_policies(
         server.editor_allow = policy.editor_allow.clone();
         server.editor_allow_all = policy.editor_allow_all;
         server.env_passthrough = policy.env_passthrough.clone();
+        server.headers_env_passthrough = policy.headers_env_passthrough.clone();
         if let Some(timeout) = policy.connect_timeout_secs {
             server.connect_timeout_secs = timeout;
         }
@@ -241,23 +289,6 @@ fn apply_policies(
     }
 }
 
-/// A `url` field, or an explicit HTTP/SSE transport, needs the work that comes later.
-fn needs_http_transport(entry: &Map<String, Value>) -> bool {
-    let has_url = entry.get("url").is_some_and(|url| match url {
-        Value::String(url) => !url.trim().is_empty(),
-        Value::Null => false,
-        _ => true,
-    });
-    has_url
-        || matches!(
-            entry.get("type").and_then(Value::as_str),
-            Some(kind)
-                if kind.eq_ignore_ascii_case("http")
-                    || kind.eq_ignore_ascii_case("sse")
-                    || kind.eq_ignore_ascii_case("streamable-http")
-        )
-}
-
 /// Magpie omits `type` for stdio servers; only a missing, `null` or `"stdio"` value is stdio.
 fn is_stdio_transport(entry: &Map<String, Value>) -> bool {
     match entry.get("type") {
@@ -270,6 +301,7 @@ fn is_stdio_transport(entry: &Map<String, Value>) -> bool {
 /// Missing means empty; a well-formed array of strings is copied verbatim.
 fn string_array(
     value: Option<&Value>,
+    field: &str,
     name: &str,
     report: &mut ManagedMcpReport,
 ) -> Option<Vec<String>> {
@@ -283,7 +315,7 @@ fn string_array(
                 .collect(),
         ),
         Some(_) => {
-            report.warn(name, "args must be an array of strings");
+            report.warn(name, &format!("{field} must be an array of strings"));
             None
         }
     }
@@ -291,6 +323,7 @@ fn string_array(
 
 fn string_map(
     value: Option<&Value>,
+    field: &str,
     name: &str,
     report: &mut ManagedMcpReport,
 ) -> Option<BTreeMap<String, String>> {
@@ -305,7 +338,7 @@ fn string_map(
                 .collect(),
         ),
         Some(_) => {
-            report.warn(name, "env must be an object of strings");
+            report.warn(name, &format!("{field} must be an object of strings"));
             None
         }
     }
@@ -320,6 +353,7 @@ mod tests {
 
     use super::*;
     use crate::config::EnvOverrides;
+    use crate::mcp_config::DEFAULT_MCP_CONNECT_TIMEOUT_SECS;
     use crate::policy::McpToolKind;
 
     fn write_managed(dir: &Path, body: Value) {
@@ -348,7 +382,7 @@ mod tests {
         );
         let loaded = load_config(&config_path, &managed);
         let server = &loaded.config.mcp.servers["context7"];
-        assert_eq!(server.command, "/bin/mcp");
+        assert_eq!(server.command.as_deref(), Some("/bin/mcp"));
         assert_eq!(server.args, vec!["--stdio"]);
         assert_eq!(server.env["TOKEN"], "do-not-print");
         assert!(server.serves(PolicyProfile::Scout));
@@ -363,6 +397,45 @@ mod tests {
         assert_eq!(loaded.mcp_import.imported, vec!["context7"]);
         assert!(loaded.mcp_import.describe().contains("context7"));
         assert!(!loaded.mcp_import.describe().contains("do-not-print"));
+    }
+
+    #[test]
+    fn a_managed_http_server_defaults_to_scout_and_verifier_only() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.policy.remote]\nheaders_env_passthrough = [\"MCP_TOKEN\"]\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"remote": {
+                "type": "http",
+                "url": "https://mcp.context7.com/mcp",
+                "headers": {"X-Token": "header-must-not-leak"}
+            }}}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        let server = &loaded.config.mcp.servers["remote"];
+        assert!(server.is_http());
+        assert_eq!(server.url.as_deref(), Some("https://mcp.context7.com/mcp"));
+        assert_eq!(server.headers["X-Token"], "header-must-not-leak");
+        assert_eq!(server.headers_env_passthrough, vec!["MCP_TOKEN"]);
+        assert!(server.serves(PolicyProfile::Scout));
+        assert!(server.serves(PolicyProfile::Verifier));
+        assert!(!server.serves(PolicyProfile::Editor));
+        assert!(loaded.config.mcp.editor_allowlist().is_empty());
+        assert_eq!(loaded.mcp_import.imported, vec!["remote"]);
+        assert!(
+            !loaded
+                .mcp_import
+                .describe()
+                .contains("header-must-not-leak")
+        );
+        let debug = format!("{:?}", loaded.config.mcp);
+        assert!(!debug.contains("header-must-not-leak"), "{debug}");
     }
 
     #[test]
@@ -427,18 +500,25 @@ mod tests {
             }}),
         );
         let loaded = load_config(&config_path, &managed);
-        assert_eq!(loaded.config.mcp.servers["local"].command, "/local/mcp");
-        assert_eq!(loaded.mcp_import.imported, vec!["ok"]);
+        assert_eq!(
+            loaded.config.mcp.servers["local"].command.as_deref(),
+            Some("/local/mcp")
+        );
+        assert_eq!(loaded.mcp_import.imported, vec!["ok", "remote"]);
+        let remote = &loaded.config.mcp.servers["remote"];
+        assert_eq!(remote.url.as_deref(), Some("https://mcp.example.test/mcp"));
+        assert!(remote.serves(PolicyProfile::Scout));
+        assert!(!remote.serves(PolicyProfile::Editor));
         let warnings = loaded.mcp_import.warnings.join("\n");
         assert!(
             warnings.contains("config.toml server of the same name wins"),
             "{warnings}"
         );
-        assert_eq!(
-            warnings.matches("needs HTTP transport, skipped").count(),
-            3,
+        assert!(
+            warnings.contains("stdio command and url cannot be combined, skipped"),
             "{warnings}"
         );
+        assert!(warnings.contains("no HTTP url"), "{warnings}");
         assert!(
             warnings.contains("not a valid MCP server name"),
             "{warnings}"
@@ -458,7 +538,10 @@ mod tests {
         std::fs::create_dir_all(&managed).expect("mkdir");
         std::fs::write(managed.join(MANAGED_MCP_FILE), "{not json").expect("write");
         let loaded = load_config(&config_path, &managed);
-        assert_eq!(loaded.config.mcp.servers["keep"].command, "/bin/keep");
+        assert_eq!(
+            loaded.config.mcp.servers["keep"].command.as_deref(),
+            Some("/bin/keep")
+        );
         assert!(loaded.mcp_import.imported.is_empty());
         let warnings = loaded.mcp_import.warnings.join("\n");
         assert!(warnings.contains("not valid JSON"), "{warnings}");
@@ -527,17 +610,22 @@ mod tests {
                 "no_command": {"type": "stdio"},
                 "strange": {"type": "websocket", "command": "/bin/mcp"},
                 "numeric_type": {"type": 123, "command": "/bin/mcp"},
-                "http": {"type": "http", "url": "https://mcp.example.test"}
+                "legacy": {"type": "sse", "url": "https://mcp.example.test/mcp"},
+                "unsafe": {"type": "http", "url": "http://example.test/mcp"}
             }}),
         );
         let loaded = load_config(&config_path, &managed);
         assert!(loaded.mcp_import.imported.is_empty());
-        assert_eq!(loaded.mcp_import.warnings.len(), 7);
+        assert_eq!(loaded.mcp_import.warnings.len(), 8);
         let warnings = loaded.mcp_import.describe();
         assert!(!warnings.contains("/bin/mcp"), "{warnings}");
         assert!(!warnings.contains("bad-key"), "{warnings}");
         assert!(
-            warnings.contains("needs HTTP transport, skipped"),
+            warnings.contains("legacy SSE transport, skipped"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("invalid or unsafe HTTP URL, skipped"),
             "{warnings}"
         );
         assert!(
@@ -692,7 +780,7 @@ mod tests {
         );
         let loaded = load_config(&config_path, &managed);
         let server = &loaded.config.mcp.servers["x"];
-        assert_eq!(server.command, "/local/mcp");
+        assert_eq!(server.command.as_deref(), Some("/local/mcp"));
         assert!(!server.editor_allow_all);
         assert!(
             loaded

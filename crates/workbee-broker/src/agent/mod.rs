@@ -17,6 +17,7 @@ mod publish_pr;
 mod sandbox_actions;
 mod telemetry_sink;
 
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +25,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use reqwest::header::{HeaderName, HeaderValue};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -35,11 +40,11 @@ use workbee_codemode::{
 use workbee_core::llm_config::auto_prompt_cache_key;
 use workbee_core::prompt::{frozen_repo_summary, prefix_wire_bytes};
 use workbee_core::{
-    DynamicTaskPrompt, FrozenPrefix, MCP_BASE_ENV, McpConfig, NoOpDecision, NoOpGuard,
-    PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult, PrefixHashGuard, PresetAllowlist,
-    SessionSpillGuard, StepLimit, StopReason, TokenMetrics, TranscriptEntry, TranscriptRole,
-    WorkbeeConfig, error_fingerprint, estimate_tokens, generate_run_id, load_explicit_skills,
-    load_project_rules,
+    DynamicTaskPrompt, FrozenPrefix, MCP_BASE_ENV, McpConfig, McpServerConfig, McpToolKind,
+    NoOpDecision, NoOpGuard, PolicyConfig, PolicyEngine, PolicyProfile, PrefixCheckResult,
+    PrefixHashGuard, PresetAllowlist, SessionSpillGuard, StepLimit, StopReason, TokenMetrics,
+    TranscriptEntry, TranscriptRole, WorkbeeConfig, error_fingerprint, estimate_tokens,
+    generate_run_id, is_valid_http_header, load_explicit_skills, load_project_rules,
 };
 use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
 
@@ -2079,8 +2084,9 @@ fn transcript_entry(
 ///
 /// A server that fails to start, initialize, or list its tools before its `connect_timeout_secs`
 /// (or the session deadline) is skipped and reported as a warning; the session runs without it.
-/// Each server runs in `workspace` with an environment rebuilt from scratch, so it never sees the
-/// broker's LLM credentials.
+/// stdio servers run in `workspace` with an environment rebuilt from scratch, so they never see
+/// the broker's LLM credentials. HTTP servers use rmcp's streamable HTTP transport with only the
+/// configured headers forwarded.
 async fn connect_mcp_servers(
     config: &McpConfig,
     profile: PolicyProfile,
@@ -2095,46 +2101,152 @@ async fn connect_mcp_servers(
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            warnings.push(format!(
-                "MCP server '{name}' skipped: session deadline reached"
+            warnings.push(mcp_warning(
+                name,
+                "session deadline reached",
+                &mcp_secret_values(server),
             ));
             continue;
         }
-        let stdio = McpServerStdioConfig {
-            name: name.clone(),
-            command: server.command.clone(),
-            args: server.args.clone(),
-            env: server.env.clone(),
-            tool_kinds: server
-                .tools
-                .iter()
-                .map(|(tool, kind)| (tool.clone(), (*kind).into()))
-                .collect(),
-            cwd: Some(workspace.to_path_buf()),
-            inherit_env: MCP_BASE_ENV
-                .iter()
-                .map(|key| (*key).to_string())
-                .chain(server.env_passthrough.iter().cloned())
-                .collect(),
-        };
-        let limit = (tokio::time::Instant::now()
-            + Duration::from_secs(server.connect_timeout_secs))
-        .min(deadline);
+        let tool_kinds: BTreeMap<String, McpToolKind> = server.tools.clone();
+        let secrets = mcp_secret_values(server);
+        let timeout = Duration::from_secs(server.connect_timeout_secs);
+        let limit = (tokio::time::Instant::now() + timeout).min(deadline);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            outcome = tokio::time::timeout_at(limit, bridge.connect_stdio(stdio)) => outcome,
+            outcome = tokio::time::timeout_at(limit, async {
+                if let Some(command) = server.command.as_deref() {
+                    let stdio = McpServerStdioConfig {
+                        name: name.clone(),
+                        command: command.to_string(),
+                        args: server.args.clone(),
+                        env: server.env.clone(),
+                        tool_kinds: tool_kinds
+                            .iter()
+                            .map(|(tool, kind)| (tool.clone(), (*kind).into()))
+                            .collect(),
+                        cwd: Some(workspace.to_path_buf()),
+                        inherit_env: MCP_BASE_ENV
+                            .iter()
+                            .map(|key| (*key).to_string())
+                            .chain(server.env_passthrough.iter().cloned())
+                            .collect(),
+                    };
+                    bridge
+                        .connect_stdio(stdio)
+                        .await
+                        .map_err(|err| err.to_string())
+                } else {
+                    let url = server.url.as_deref().expect("validated MCP URL");
+                    connect_http_mcp(
+                        &mut bridge,
+                        name,
+                        url,
+                        &server.headers,
+                        &server.headers_env_passthrough,
+                        tool_kinds,
+                        timeout,
+                    )
+                    .await
+                }
+            }) => outcome,
         };
         match outcome {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => warnings.push(format!("MCP server '{name}' skipped: {err}")),
-            Err(_) => warnings.push(format!(
-                "MCP server '{name}' skipped: not ready within {}s",
-                server.connect_timeout_secs
+            Ok(Err(err)) => warnings.push(mcp_warning(name, err, &secrets)),
+            Err(_) => warnings.push(mcp_warning(
+                name,
+                format!("not ready within {}s", server.connect_timeout_secs),
+                &secrets,
             )),
         }
     }
     (bridge, warnings)
+}
+
+/// Values that must never be echoed into a warning, log, or telemetry record.
+fn mcp_secret_values(server: &McpServerConfig) -> Vec<String> {
+    let mut values: Vec<String> = server.env.values().cloned().collect();
+    values.extend(server.headers.values().cloned());
+    for key in &server.headers_env_passthrough {
+        if let Some(value) = env::var_os(key)
+            && let Ok(value) = value.into_string()
+        {
+            values.push(value);
+        }
+    }
+    values
+}
+
+/// Builds a session warning, replacing any secret the transport may have echoed back.
+fn mcp_warning(name: &str, message: impl Into<String>, secrets: &[String]) -> String {
+    let mut message = message.into();
+    for secret in secrets {
+        if !secret.is_empty() {
+            message = message.replace(
+                secret,
+                &format!("<masked, {} chars>", secret.chars().count()),
+            );
+        }
+    }
+    format!("MCP server '{name}' skipped: {message}")
+}
+
+/// Connects one streamable HTTP MCP server with rmcp's transport (SSE and session IDs included).
+async fn connect_http_mcp(
+    bridge: &mut McpBridge,
+    name: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    headers_env_passthrough: &[String],
+    tool_kinds: BTreeMap<String, McpToolKind>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut request_headers = HashMap::new();
+    for (header, value) in headers {
+        insert_mcp_header(&mut request_headers, header, value)?;
+    }
+    for key in headers_env_passthrough {
+        let Some(value) = env::var_os(key) else {
+            continue;
+        };
+        let value = value
+            .into_string()
+            .map_err(|_| format!("environment variable '{key}' is not UTF-8"))?;
+        insert_mcp_header(&mut request_headers, key, &value)?;
+    }
+    // Only the TCP/TLS connect is bounded here. A total request timeout would also cut slow
+    // `tools/call` responses and rmcp's long-lived SSE stream; connecting and listing tools are
+    // already bounded by the caller's `timeout_at`, and calls by the session deadline.
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+    let config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
+        .custom_headers(request_headers);
+    let transport = StreamableHttpClientTransport::<reqwest::Client>::with_client(client, config);
+    bridge
+        .connect_transport(name, transport, tool_kinds)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn insert_mcp_header(
+    headers: &mut HashMap<HeaderName, HeaderValue>,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    if !is_valid_http_header(name, value) {
+        return Err(format!("invalid HTTP header '{name}'"));
+    }
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| format!("invalid HTTP header '{name}'"))?;
+    let value =
+        HeaderValue::from_str(value).map_err(|_| "invalid HTTP header value".to_string())?;
+    headers.insert(name, value);
+    Ok(())
 }
 
 /// Identifies the tool surface a session sees, so cached `search_tools` results never leak
@@ -2176,11 +2288,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use crate::llm::aimd::AttemptKey;
     use crate::scheduler::FixedMemoryProbe;
     use crate::{RamGate, Scheduler};
+
+    type RecordedMcpRequest = (String, Option<String>);
 
     fn scheduler(max_io: usize) -> Arc<Scheduler> {
         let gate = Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2));
@@ -2266,15 +2381,10 @@ mod tests {
         config.servers.insert(
             "broken".to_string(),
             workbee_core::McpServerConfig {
-                command: "/definitely/not/a/workbee/mcp-command".to_string(),
-                args: Vec::new(),
                 env: std::collections::BTreeMap::from([("SECRET".to_string(), secret.clone())]),
-                env_passthrough: Vec::new(),
                 profiles: Some(vec![PolicyProfile::Scout]),
-                tools: std::collections::BTreeMap::new(),
-                editor_allow: Vec::new(),
-                editor_allow_all: false,
                 connect_timeout_secs: 1,
+                ..workbee_core::McpServerConfig::stdio("/definitely/not/a/workbee/mcp-command")
             },
         );
         let tmp = tempfile::tempdir().expect("tmp");
@@ -2292,5 +2402,461 @@ mod tests {
         // The same warning is the only MCP detail that reaches a session transcript or telemetry.
         let serialized = serde_json::to_string(&warnings).expect("serialize warnings");
         assert!(!serialized.contains(&secret), "{serialized}");
+    }
+
+    /// Minimal streamable HTTP MCP server: SSE responses, `Mcp-Session-Id`, and a custom header.
+    #[derive(Debug)]
+    struct FakeStreamableHttpMcp {
+        url: String,
+        requests: Arc<Mutex<Vec<RecordedMcpRequest>>>,
+        saw_header: Arc<AtomicBool>,
+        shutdown: CancellationToken,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeStreamableHttpMcp {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake MCP server");
+            let addr = listener.local_addr().expect("local addr");
+            let shutdown = CancellationToken::new();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let saw_header = Arc::new(AtomicBool::new(false));
+            let ct = shutdown.clone();
+            let calls = requests.clone();
+            let header = saw_header.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = ct.cancelled() => break,
+                        accepted = listener.accept() => accepted,
+                    };
+                    let Ok((mut socket, _)) = accepted else {
+                        continue;
+                    };
+                    let calls = calls.clone();
+                    let header = header.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let head_end = loop {
+                            let Ok(read) = socket.read(&mut chunk).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..read]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < head_end + content_length {
+                            let Ok(read) = socket.read(&mut chunk).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..read]);
+                        }
+                        let http_method = head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().next())
+                            .unwrap_or_default()
+                            .to_string();
+                        let session = head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("mcp-session-id")
+                                .then(|| value.trim().to_string())
+                        });
+                        if head.lines().any(|line| {
+                            let Some((name, value)) = line.split_once(':') else {
+                                return false;
+                            };
+                            name.eq_ignore_ascii_case("x-token") && value.trim() == "header-value"
+                        }) {
+                            header.store(true, Ordering::SeqCst);
+                        }
+                        let response = if http_method == "DELETE" {
+                            http_reply(200, "application/json", "", None)
+                        } else if http_method == "GET" {
+                            http_reply(200, "text/event-stream", "", session.as_deref())
+                        } else {
+                            let body = &buf[head_end..head_end + content_length];
+                            let request: Value =
+                                serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+                            let method = request
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            calls
+                                .lock()
+                                .expect("record request")
+                                .push((method.clone(), session.clone()));
+                            let id = request.get("id").cloned().unwrap_or(Value::Null);
+                            match method.as_str() {
+                                "initialize" => http_reply(
+                                    200,
+                                    "application/json",
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "protocolVersion": "2025-11-25",
+                                            "capabilities": {"tools": {}},
+                                            "serverInfo": {"name": "fake", "version": "1"}
+                                        }
+                                    })
+                                    .to_string(),
+                                    Some("workbee-test-session"),
+                                ),
+                                "notifications/initialized" => {
+                                    http_reply(202, "application/json", "", session.as_deref())
+                                }
+                                "tools/list" => http_reply(
+                                    200,
+                                    "text/event-stream",
+                                    &sse(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {"tools": [{
+                                            "name": "echo",
+                                            "description": "Echo a string",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": {"text": {"type": "string"}},
+                                                "required": ["text"]
+                                            },
+                                            "annotations": {"readOnlyHint": true}
+                                        }]}
+                                    })),
+                                    session.as_deref(),
+                                ),
+                                "tools/call" => {
+                                    let text = request["params"]["arguments"]["text"]
+                                        .as_str()
+                                        .unwrap_or_default();
+                                    if let Some(delay) =
+                                        request["params"]["arguments"]["delay_ms"].as_u64()
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    }
+                                    http_reply(
+                                        200,
+                                        "text/event-stream",
+                                        &sse(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "content": [{"type": "text", "text": format!("echo:{text}")}],
+                                                "isError": false
+                                            }
+                                        })),
+                                        session.as_deref(),
+                                    )
+                                }
+                                _ => http_reply(
+                                    200,
+                                    "application/json",
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {}
+                                    })
+                                    .to_string(),
+                                    session.as_deref(),
+                                ),
+                            }
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://{addr}/mcp"),
+                requests,
+                saw_header,
+                shutdown,
+                handle,
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedMcpRequest> {
+            self.requests.lock().expect("requests").clone()
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            let _ = self.handle.await;
+        }
+    }
+
+    fn http_reply(status: u16, content_type: &str, body: &str, session: Option<&str>) -> String {
+        let reason = match status {
+            200 => "OK",
+            202 => "Accepted",
+            _ => "Error",
+        };
+        let mut reply = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(session) = session {
+            reply.push_str(&format!("Mcp-Session-Id: {session}\r\n"));
+        }
+        reply.push_str("\r\n");
+        reply.push_str(body);
+        reply
+    }
+
+    fn sse(message: Value) -> String {
+        format!("data: {message}\n\n")
+    }
+
+    #[tokio::test]
+    async fn streamable_http_mcp_lists_and_calls_tools_with_session_and_sse() {
+        let server = FakeStreamableHttpMcp::start().await;
+        let mut config = McpConfig::default();
+        let mut entry = McpServerConfig::http(server.url.clone());
+        entry
+            .headers
+            .insert("X-Token".to_string(), "header-value".to_string());
+        entry.connect_timeout_secs = 3;
+        config.servers.insert("fake".to_string(), entry);
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let (bridge, warnings) = connect_mcp_servers(
+            &config,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let policy =
+            PolicyEngine::new(PolicyConfig::scout(tmp.path().to_path_buf())).expect("scout policy");
+        let entries = bridge.tool_entries(&policy);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].qualified_name, "mcp.fake.echo");
+        assert!(entries[0].allowed);
+        let result = bridge
+            .call_tool(&policy, "fake", "echo", json!({"text": "hi"}))
+            .await
+            .expect("call echo");
+        assert_eq!(result, json!("echo:hi"));
+
+        let requests = server.requests();
+        for method in ["initialize", "tools/list", "tools/call"] {
+            assert!(
+                requests.iter().any(|(name, _)| name == method),
+                "{method} missing from {requests:?}"
+            );
+        }
+        assert!(
+            requests
+                .iter()
+                .filter(|(method, _)| method != "initialize")
+                .all(|(_, session)| session.as_deref() == Some("workbee-test-session")),
+            "every request must carry the session id: {requests:?}"
+        );
+        assert!(server.saw_header.load(Ordering::SeqCst));
+        server.stop().await;
+    }
+
+    /// `connect_timeout_secs` bounds connecting and listing tools only. A tool call that outlasts
+    /// it must still complete: calls are bounded by the session deadline and cancellation, like
+    /// stdio servers.
+    #[tokio::test]
+    async fn an_http_tool_call_may_outlast_the_connect_timeout() {
+        let server = FakeStreamableHttpMcp::start().await;
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "slow".to_string(),
+            McpServerConfig {
+                connect_timeout_secs: 1,
+                ..McpServerConfig::http(server.url.clone())
+            },
+        );
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let (bridge, warnings) = connect_mcp_servers(
+            &config,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let policy =
+            PolicyEngine::new(PolicyConfig::scout(tmp.path().to_path_buf())).expect("scout policy");
+        let result = bridge
+            .call_tool(
+                &policy,
+                "slow",
+                "echo",
+                json!({"text": "late", "delay_ms": 1_500}),
+            )
+            .await
+            .expect("a call slower than connect_timeout_secs must still succeed");
+        assert_eq!(result, json!("echo:late"));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_http_mcp_server_fails_within_the_connect_timeout() {
+        let server = FakeStreamableHttpMcp::start().await;
+        let url = server.url.clone();
+        server.stop().await;
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "down".to_string(),
+            McpServerConfig {
+                connect_timeout_secs: 1,
+                ..McpServerConfig::http(url)
+            },
+        );
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let (_bridge, warnings) = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_mcp_servers(
+                &config,
+                PolicyProfile::Scout,
+                tmp.path(),
+                &cancel,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the dead server must fail within the timeout");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("MCP server 'down' skipped:"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("header-value"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn managed_url_servers_are_visible_to_scout_but_not_editor() {
+        let server = FakeStreamableHttpMcp::start().await;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed).expect("mkdir");
+        std::fs::write(
+            managed.join(workbee_core::MANAGED_MCP_FILE),
+            json!({"mcpServers": {"fake": {"type": "http", "url": server.url}}}).to_string(),
+        )
+        .expect("write mcp.json");
+        let mut config = WorkbeeConfig::default();
+        let report = workbee_core::import_managed_mcp(&mut config, Some(&managed));
+        assert_eq!(report.imported, vec!["fake"]);
+        assert!(config.mcp.editor_allowlist().is_empty());
+
+        let cancel = CancellationToken::new();
+        let (scout_bridge, warnings) = connect_mcp_servers(
+            &config.mcp,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let scout =
+            PolicyEngine::new(PolicyConfig::scout(tmp.path().to_path_buf())).expect("scout policy");
+        assert_eq!(scout_bridge.tool_entries(&scout).len(), 1);
+
+        let (editor_bridge, warnings) = connect_mcp_servers(
+            &config.mcp,
+            PolicyProfile::Editor,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let editor = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Editor,
+            ..PolicyConfig::scout(tmp.path().to_path_buf())
+        })
+        .expect("editor policy");
+        assert!(editor_bridge.tool_entries(&editor).is_empty());
+        server.stop().await;
+    }
+
+    /// Live smoke test for the no-auth Context7 streamable HTTP endpoint. Ignored by default so the
+    /// normal suite stays offline; run explicitly with `cargo test -p workbee-broker --lib
+    /// live_context7_read_only_tool_call -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "live network call to https://mcp.context7.com/mcp"]
+    async fn live_context7_read_only_tool_call() {
+        let mut config = McpConfig::default();
+        let mut entry = McpServerConfig::http("https://mcp.context7.com/mcp");
+        entry
+            .tools
+            .insert("resolve-library-id".to_string(), McpToolKind::ReadOnly);
+        entry.connect_timeout_secs = 20;
+        config.servers.insert("context7".to_string(), entry);
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cancel = CancellationToken::new();
+        let (bridge, warnings) = connect_mcp_servers(
+            &config,
+            PolicyProfile::Scout,
+            tmp.path(),
+            &cancel,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let policy =
+            PolicyEngine::new(PolicyConfig::scout(tmp.path().to_path_buf())).expect("scout policy");
+        let names: Vec<String> = bridge
+            .tool_entries(&policy)
+            .into_iter()
+            .map(|entry| entry.qualified_name)
+            .collect();
+        println!("listed tools: {names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "mcp.context7.resolve_library_id"),
+            "{names:?}"
+        );
+        let result = bridge
+            .call_tool(
+                &policy,
+                "context7",
+                "resolve_library_id",
+                json!({"query": "How to use the Tokio async runtime", "libraryName": "tokio"}),
+            )
+            .await
+            .expect("read-only resolve-library-id call");
+        let rendered = serde_json::to_string_pretty(&result).expect("render result");
+        println!("tool result: {rendered}");
+        assert!(rendered.to_lowercase().contains("tokio"), "{rendered}");
     }
 }

@@ -53,7 +53,7 @@ pub use llm_config::{
 pub use managed_mcp::{MANAGED_MCP_FILE, ManagedMcpReport, import_managed_mcp};
 pub use mcp_config::{
     DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MCP_BASE_ENV, McpConfig,
-    McpPolicyConfig, McpServerConfig, is_valid_server_name,
+    McpPolicyConfig, McpServerConfig, is_valid_http_header, is_valid_server_name,
 };
 pub use platform::{WslKind, classify_wsl, windows_drive_mount};
 pub use policy::{

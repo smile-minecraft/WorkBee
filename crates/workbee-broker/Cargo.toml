@@ -21,6 +21,7 @@ globset.workspace = true
 ignore.workspace = true
 lru.workspace = true
 reqwest.workspace = true
+rmcp.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
