@@ -71,6 +71,7 @@ impl RequestProbe {
 struct MockLlmServer {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<Value>>>,
+    heads: Arc<Mutex<Vec<String>>>,
     api_keys: Arc<Mutex<Vec<Option<String>>>>,
     shutdown: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
@@ -81,12 +82,14 @@ impl MockLlmServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
         let addr = listener.local_addr().expect("mock address");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
         let api_keys = Arc::new(Mutex::new(Vec::new()));
         let scripts = Arc::new(Mutex::new(scripts));
         let shutdown = CancellationToken::new();
 
         let handle = {
             let requests = Arc::clone(&requests);
+            let heads = Arc::clone(&heads);
             let api_keys = Arc::clone(&api_keys);
             let scripts = Arc::clone(&scripts);
             let shutdown = shutdown.clone();
@@ -100,6 +103,7 @@ impl MockLlmServer {
                         break;
                     };
                     let requests = Arc::clone(&requests);
+                    let heads = Arc::clone(&heads);
                     let api_keys = Arc::clone(&api_keys);
                     let scripts = Arc::clone(&scripts);
                     let shutdown = shutdown.clone();
@@ -107,6 +111,7 @@ impl MockLlmServer {
                         let Some((head, body)) = read_request(&mut socket).await else {
                             return;
                         };
+                        heads.lock().expect("heads").push(head.clone());
                         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                         let api_key = head.lines().find_map(|line| {
                             let (name, value) = line.split_once(':')?;
@@ -226,6 +231,7 @@ impl MockLlmServer {
         Self {
             addr,
             requests,
+            heads,
             api_keys,
             shutdown,
             handle,
@@ -238,6 +244,11 @@ impl MockLlmServer {
 
     fn requests(&self) -> Vec<Value> {
         self.requests.lock().expect("requests").clone()
+    }
+
+    /// Raw request heads, so a test can assert on headers as they reached the endpoint.
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().expect("heads").clone()
     }
 
     /// Handle that can observe requests from another task without owning the server.
@@ -255,6 +266,16 @@ impl MockLlmServer {
         self.shutdown.cancel();
         let _ = self.handle.await;
     }
+}
+
+/// Every value of one header in a captured request head.
+fn head_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
+    head.lines()
+        .filter_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .collect()
 }
 
 fn streaming_response(payload: &str) -> String {
@@ -4925,5 +4946,53 @@ async fn a_host_without_a_managed_directory_sends_the_prompt_it_always_did() {
         !system.contains("[MANAGED_INSTRUCTIONS]"),
         "nothing is appended when Magpie wrote nothing: {system}"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn every_bee_request_carries_its_own_session_and_the_workbee_user_agent() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![
+        // The retry of the first session must carry the same header as its first attempt.
+        MockResponse::StatusWithRetryAfter(429, 0),
+        MockResponse::Chunks(text_chunks("alpha", usage(10, 0, 0, 2))),
+        MockResponse::Chunks(text_chunks("beta", usage(10, 0, 0, 2))),
+    ])
+    .await;
+
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "bee-alpha",
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "bee-beta",
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+
+    let heads = server.heads();
+    assert_eq!(heads.len(), 3, "one retry plus one turn per bee");
+    for (index, head) in heads.iter().enumerate() {
+        let agent = head_values(head, "user-agent");
+        assert_eq!(agent.len(), 1, "one user-agent per request");
+        assert!(
+            agent[0].starts_with("workbee/"),
+            "unexpected user-agent: {}",
+            agent[0]
+        );
+        let session = head_values(head, "x-magpie-session");
+        assert_eq!(session.len(), 1, "one session header per request");
+        let expected = if index < 2 { "bee-alpha" } else { "bee-beta" };
+        assert_eq!(session[0], expected);
+    }
     server.stop().await;
 }

@@ -40,6 +40,13 @@ pub use workbee_core::{DEFAULT_LLM_MODEL, ENV_WORKBEE_LLM_API_KEY as WORKBEE_LLM
 /// Base URL used by [`LlmClientConfig::default`] (a local OpenAI-compatible endpoint).
 pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
+/// User-Agent sent by the shared client so gateway plugins can recognise WorkBee.
+const USER_AGENT: &str = concat!("workbee/", env!("CARGO_PKG_VERSION"));
+
+/// Magpie groups model requests through this header. It is attached per request, never to the
+/// shared client, because one broker serves many bees at once.
+const MAGPIE_SESSION_HEADER: &str = "x-magpie-session";
+
 /// Longest `Retry-After` honoured before the next attempt.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -794,6 +801,7 @@ pub(crate) fn slice_is_empty<T>(slice: &&[T]) -> bool {
 pub(crate) fn pooled_http_client(connect_timeout: Duration) -> Result<reqwest::Client, LlmError> {
     reqwest::Client::builder()
         .tls_backend_rustls()
+        .user_agent(USER_AGENT)
         .connect_timeout(connect_timeout)
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90))
@@ -907,6 +915,8 @@ pub struct LlmClient {
     http: reqwest::Client,
     /// I/O slot taken per HTTP attempt; the broker plugs its scheduler in here.
     io: Arc<dyn AttemptIo>,
+    /// Bee session whose completion requests carry the Magpie session header.
+    session_id: Option<String>,
 }
 
 impl LlmClient {
@@ -941,7 +951,15 @@ impl LlmClient {
             keys,
             http,
             io,
+            session_id: None,
         })
+    }
+
+    /// Binds this client to one bee session so every completion request carries the same
+    /// `X-Magpie-Session`. The HTTP pool stays shared; the header is added per request.
+    pub fn for_session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
     }
 
     /// Returns the immutable client configuration.
@@ -1046,13 +1064,27 @@ impl LlmClient {
         let prepared = self
             .config
             .prepare(messages, tools, tool_choice, api_key.as_deref())?;
-        let mut headers = Vec::with_capacity(prepared.headers.len());
+        let mut headers = Vec::with_capacity(prepared.headers.len() + 1);
         for (name, value) in &prepared.headers {
             headers.push((
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                     LlmError::InvalidConfig(format!("invalid request header name {name}"))
                 })?,
                 header_value(value)?,
+            ));
+        }
+        // An explicit header of the same name always wins and is never duplicated. This is
+        // built into the per-request list, so every retry and the compaction summary carry it.
+        if let Some(session_id) = &self.session_id
+            && !headers
+                .iter()
+                .any(|(name, _)| name.as_str().eq_ignore_ascii_case(MAGPIE_SESSION_HEADER))
+        {
+            headers.push((
+                reqwest::header::HeaderName::from_static(MAGPIE_SESSION_HEADER),
+                reqwest::header::HeaderValue::from_str(session_id).map_err(|_| {
+                    LlmError::InvalidConfig("session id contains invalid header bytes".to_string())
+                })?,
             ));
         }
 
