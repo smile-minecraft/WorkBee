@@ -314,15 +314,15 @@ async fn search_tools_filters_by_profile_and_caps_at_the_limit() {
             .all(|hit| hit.name != "tools.applyPatch" && hit.name != "tools.editFile"),
         "scout must not expose tools.applyPatch or tools.editFile"
     );
-    assert_eq!(built_in_res.tools.len(), 12);
+    assert_eq!(built_in_res.tools.len(), 13);
 
-    // Unfiltered search across 12 built-ins + 12 MCP tools must cap at MAX_SEARCH_RESULTS hits.
+    // Unfiltered search across 13 built-ins + 12 MCP tools must cap at MAX_SEARCH_RESULTS hits.
     let all_res = engine.search_tools(&SearchToolsRequest {
         query: String::new(),
         namespace: None,
     });
     assert_eq!(all_res.tools.len(), MAX_SEARCH_RESULTS);
-    assert_eq!(all_res.total_matches, 24);
+    assert_eq!(all_res.total_matches, 25);
     assert!(all_res.truncated);
     assert_eq!(engine.metrics().search_calls, 2);
 

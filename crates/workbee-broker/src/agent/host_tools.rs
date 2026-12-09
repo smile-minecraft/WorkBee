@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::host::{
     EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
-    OutlineLanguage, OutlineSymbol, ReadFilesRequest, parse_outline, split_patch_sections,
-    validate_git_revision,
+    GitShowRequest, OutlineLanguage, OutlineSymbol, ReadFilesRequest, parse_outline,
+    split_patch_sections, validate_git_commit_rev, validate_git_revision,
 };
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeError, DeleteFileRequest, EditFileRequest, HostFuture, HostTools,
@@ -139,6 +139,15 @@ const GIT_LOG_DEFAULT_LIMIT: usize = 20;
 
 /// Maximum number of commits one `tools.gitLog` call may return.
 const GIT_LOG_MAX_LIMIT: usize = 200;
+
+/// Display cap on the commit body returned by one `tools.gitShow` call.
+const GIT_SHOW_MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// Raw blob cap for one `tools.gitShow` file-mode read, before line slicing.
+const GIT_SHOW_MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Display cap on the historical file text returned by one `tools.gitShow` call.
+const GIT_SHOW_MAX_CONTENT_BYTES: usize = 256 * 1024;
 
 /// Byte-bounded stdout of one read-only git invocation.
 struct GitCommandOutput {
@@ -2366,6 +2375,183 @@ impl HostTools for BrokerHostTools {
         })
     }
 
+    fn git_show(&self, req: GitShowRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitShow";
+            let rev = req.rev.trim().to_string();
+            validate_git_commit_rev(&rev).map_err(|message| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message,
+            })?;
+            // Historical reads are pinned to the workspace itself: a path that only passes
+            // because of an extra read root names a tree this repository does not have.
+            let (path, rel_path) = match req.path.as_deref() {
+                Some(raw_path) => {
+                    let resolved = self.policy.check_read(Path::new(raw_path))?;
+                    let relative = resolved.strip_prefix(&self.workspace).map_err(|_| {
+                        CodeModeError::PolicyDenied {
+                            tool: tool.to_string(),
+                            reason: format!("path {raw_path:?} is outside the workspace; gitShow historical reads require a workspace path"),
+                        }
+                    })?;
+                    let rel_path = relative
+                        .components()
+                        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    (Some(raw_path.to_string()), rel_path)
+                }
+                None => {
+                    if req.start_line.is_some() || req.end_line.is_some() {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message:
+                                "startLine and endLine require path (commit mode has no line range)"
+                                    .to_string(),
+                        });
+                    }
+                    (None, String::new())
+                }
+            };
+            let args = json!({
+                "rev": rev,
+                "path": path,
+                "startLine": req.start_line,
+                "endLine": req.end_line,
+            });
+            let key = self
+                .cache_key("gitShow", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let mode = path.as_ref().map_or("commit", |_| "file");
+                let commit_sha = value
+                    .get("commitSha")
+                    .or_else(|| value.get("hash"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let decision = self.exploration_check(
+                    &git_show_target(mode, &commit_sha, &path),
+                    path.as_ref()
+                        .map(|_| (req.start_line.unwrap_or(1), req.end_line.unwrap_or(1))),
+                );
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            let commit_sha = resolve_commit_sha(self, tool, &rev).await?;
+            let mut value = if path.is_none() {
+                // Commit mode: metadata from one git show invocation, diff from another so
+                // the message body never contaminates the patch text.
+                let meta_args: Vec<String> = vec![
+                    "show".to_string(),
+                    "--no-color".to_string(),
+                    "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b%x1e".to_string(),
+                    "--no-patch".to_string(),
+                    commit_sha.clone(),
+                ];
+                let meta_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+                let meta_output = self.run_git_readonly(tool, &meta_refs).await?;
+                if meta_output.truncated {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: "git show metadata is too large to inspect safely".to_string(),
+                    });
+                }
+                let meta_raw = require_utf8(tool, &meta_output.stdout)?;
+                let record = meta_raw.trim_end_matches(['\0', '\n']);
+                let mut fields = record.split('\x1f');
+                let (hash, short, author, date, subject, body) = (
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.collect::<Vec<_>>().join("\x1f"),
+                );
+                if hash != commit_sha {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: "git show metadata does not match the resolved commit".to_string(),
+                    });
+                }
+                let (body, _body_truncated) = bounded_text(&body, GIT_SHOW_MAX_BODY_BYTES);
+
+                let diff_args: Vec<String> = vec![
+                    "show".to_string(),
+                    "--no-color".to_string(),
+                    "--no-ext-diff".to_string(),
+                    "--no-textconv".to_string(),
+                    "--no-show-signature".to_string(),
+                    "--format=".to_string(),
+                    "-p".to_string(),
+                    commit_sha.clone(),
+                ];
+                let diff_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+                let diff_output = self.run_git_readonly(tool, &diff_refs).await?;
+                // Sections are filtered by their own header paths (both sides) so a sensitive
+                // file that only existed historically still disappears whole.
+                let rendered = String::from_utf8_lossy(&diff_output.stdout);
+                let (kept, filtered_sensitive, files) = filter_diff_sections(&rendered, |entry| {
+                    self.policy.is_sensitive(Path::new(entry))
+                });
+                let (diff_text, display_truncated) = bounded_text(&kept, GIT_TOOL_MAX_DIFF_BYTES);
+                let total = files.len();
+
+                json!({
+                    "mode": "commit",
+                    "hash": hash,
+                    "shortHash": short,
+                    "author": author,
+                    "date": date,
+                    "subject": subject,
+                    "body": body,
+                    "files": files,
+                    "total": total,
+                    "filteredSensitive": filtered_sensitive,
+                    "diff": diff_text,
+                    "truncated": diff_output.truncated || display_truncated,
+                })
+            } else {
+                // File mode: the blob is read through the tree entry, never through a
+                // caller-controlled object spec, and binary content fails UTF-8 validation.
+                let oid = resolve_tree_blob(self, tool, &commit_sha, &rel_path).await?;
+                let bytes = read_blob_bytes(self, tool, &oid, GIT_SHOW_MAX_BLOB_BYTES).await?;
+                let text =
+                    std::str::from_utf8(&bytes).map_err(|_| CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!(
+                            "path {rel_path:?} is not valid UTF-8 text at commit {commit_sha}"
+                        ),
+                    })?;
+                let (content, start, end, total_lines) =
+                    slice_lines(text, req.start_line, req.end_line);
+                let (content, truncated) = bounded_text(&content, GIT_SHOW_MAX_CONTENT_BYTES);
+
+                json!({
+                    "mode": "file",
+                    "rev": rev,
+                    "commitSha": commit_sha,
+                    "path": path.clone().unwrap_or_default(),
+                    "startLine": start,
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": content,
+                    "truncated": truncated,
+                })
+            };
+
+            self.remember(key, &value);
+            let mode = path.as_ref().map_or("commit", |_| "file");
+            let decision = self.exploration_check(
+                &git_show_target(mode, &commit_sha, &path),
+                path.as_ref()
+                    .map(|_| (req.start_line.unwrap_or(1), req.end_line.unwrap_or(1))),
+            );
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             self.exploration_mutation();
@@ -2792,6 +2978,131 @@ fn git_diff_target(path: &Option<String>, staged: bool, base: &Option<String>) -
 /// Exploration identity of one `tools.gitLog` call.
 fn git_log_target(limit: usize, path: &Option<String>) -> String {
     format!("gitLog:{limit}|{}", path.as_deref().unwrap_or(""))
+}
+
+/// Exploration identity of one `tools.gitShow` call, keyed by the resolved commit so that
+/// `HEAD` and the full hash are the same target once the working tree moves.
+fn git_show_target(mode: &str, commit_sha: &str, path: &Option<String>) -> String {
+    format!(
+        "gitShow:{mode}:{commit_sha}|{}",
+        path.as_deref().unwrap_or("")
+    )
+}
+
+/// Resolves `rev` to the full SHA of the commit it names.
+///
+/// `--end-of-options` keeps even a validated revision from being read as a flag, and
+/// `rev^{commit}` peels tags and trees down to the commit object itself. The result is
+/// re-checked as a 40-hex SHA so nothing downstream ever composes another object spec.
+async fn resolve_commit_sha(
+    host: &BrokerHostTools,
+    tool: &str,
+    rev: &str,
+) -> Result<String, CodeModeError> {
+    let peeled = format!("{rev}^{{commit}}");
+    let output = host
+        .run_git_readonly(
+            tool,
+            &["rev-parse", "--verify", "--end-of-options", &peeled],
+        )
+        .await?;
+    if output.truncated {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "git rev-parse output is too large to inspect safely".to_string(),
+        });
+    }
+    let sha = require_utf8(tool, &output.stdout)?.trim().to_string();
+    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("revision {rev:?} did not resolve to a commit"),
+        });
+    }
+    Ok(sha)
+}
+
+/// Resolves `rel_path` inside `commit_sha`'s tree to its blob OID.
+///
+/// Only ordinary files (`100644`/`100755`) are readable: symlinks, submodules and directories
+/// are refused outright instead of being followed or listed. The empty result of `ls-tree`
+/// means the path does not exist at that commit.
+async fn resolve_tree_blob(
+    host: &BrokerHostTools,
+    tool: &str,
+    commit_sha: &str,
+    rel_path: &str,
+) -> Result<String, CodeModeError> {
+    let output = host
+        .run_git_readonly(tool, &["ls-tree", "-z", commit_sha, "--", rel_path])
+        .await?;
+    if output.truncated {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "git ls-tree output is too large to inspect safely".to_string(),
+        });
+    }
+    let raw = require_utf8(tool, &output.stdout)?;
+    let entry = raw.trim_end_matches('\0');
+    if entry.is_empty() {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("path {rel_path:?} does not exist at commit {commit_sha}"),
+        });
+    }
+    let (meta, listed_path) =
+        entry
+            .split_once('\t')
+            .ok_or_else(|| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: "unexpected git ls-tree output".to_string(),
+            })?;
+    if listed_path != rel_path {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("path {rel_path:?} does not exist at commit {commit_sha}"),
+        });
+    }
+    // `ls-tree` emits `<mode> SP <type> SP <oid> TAB <path>`: the second field is the object
+    // type (`blob`/`tree`/`commit`), the OID is the third.
+    let mut fields = meta.split_whitespace();
+    let (mode, oid) = (fields.next(), (fields.next(), fields.next()));
+    let (mode, oid) = (mode, oid.1);
+    match (mode, oid) {
+        (Some("100644") | Some("100755"), Some(oid)) => Ok(oid.to_string()),
+        (Some(other), _) => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!(
+                "path {rel_path:?} is not a regular file at commit {commit_sha} (mode {other})"
+            ),
+        }),
+        _ => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "unexpected git ls-tree output".to_string(),
+        }),
+    }
+}
+
+/// Reads one blob's raw bytes under a hard ceiling.
+///
+/// `run_git_readonly` already caps stdout at [`GIT_TOOL_RAW_OUTPUT_CAP`]; this additionally
+/// refuses anything past `max_bytes` instead of silently handing back a partial file.
+async fn read_blob_bytes(
+    host: &BrokerHostTools,
+    tool: &str,
+    oid: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodeModeError> {
+    let output = host
+        .run_git_readonly(tool, &["cat-file", "-p", oid])
+        .await?;
+    if output.truncated || output.stdout.len() > max_bytes {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("blob {oid} exceeds the {max_bytes}-byte inspection ceiling"),
+        });
+    }
+    Ok(output.stdout)
 }
 
 /// 1-based inclusive line range one read request covers.
@@ -5200,5 +5511,297 @@ diff --git a/notes.md b/notes.md
         let diff = "diff --git \"a/tab\\tname.rs\" \"b/tab\\tname.rs\"\n--- \"a/tab\\tname.rs\"\n+++ \"b/tab\\tname.rs\"\n@@ -1 +1 @@\n-a\n+b\n";
         let (_, dropped, _) = filter_diff_sections(diff, |path| path == "tab\tname.rs");
         assert_eq!(dropped, 1, "the decoded quoted path must be checked");
+    }
+
+    fn git_test_run(ws: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-C", &ws.to_string_lossy(), "-c", "core.autocrlf=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Git Show Test")
+            .env("GIT_AUTHOR_EMAIL", "gitshow@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Git Show Test")
+            .env("GIT_COMMITTER_EMAIL", "gitshow@example.invalid")
+            .output()
+            .expect("git must be available for gitShow tests");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_git_repo(ws: &Path) {
+        git_test_run(ws, &["init", "-q", "-b", "main"]);
+    }
+
+    fn commit_git_file(ws: &Path, rel: &str, content: &str, message: &str) {
+        let full = ws.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(&full, content).expect("write fixture");
+        git_test_run(ws, &["add", "--", rel]);
+        git_test_run(ws, &["commit", "-q", "-m", message]);
+    }
+
+    #[tokio::test]
+    async fn git_show_commit_mode_returns_metadata_diff_and_filters_sensitive_files() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "src/main.rs",
+            "fn main() {}\nline two\n",
+            "initial import",
+        );
+        // Second commit touches a normal file and a sensitive file; the sensitive section
+        // must disappear whole and be counted, the normal one must survive with its diff.
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn main() {}\nline two changed\n",
+        )
+        .expect("edit main");
+        std::fs::write(ws.path().join(".env"), "SECRET=hunter2\n").expect("env fixture");
+        git_test_run(ws.path(), &["add", "--", "src/main.rs", ".env"]);
+        git_test_run(
+            ws.path(),
+            &["commit", "-q", "-m", "second change", "-m", "body line one"],
+        );
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let value = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: None,
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("gitShow commit mode");
+        assert_eq!(value["mode"], "commit", "{value}");
+        assert_eq!(value["subject"], "second change", "{value}");
+        assert!(
+            value["body"]
+                .as_str()
+                .expect("body")
+                .contains("body line one"),
+            "{value}"
+        );
+        assert_eq!(value["author"], "Git Show Test", "{value}");
+        assert_eq!(value["hash"].as_str().expect("hash").len(), 40, "{value}");
+        assert!(
+            !value["shortHash"].as_str().expect("shortHash").is_empty(),
+            "{value}"
+        );
+        assert!(!value["date"].as_str().expect("date").is_empty(), "{value}");
+        assert_eq!(value["files"], json!(["src/main.rs"]), "{value}");
+        assert_eq!(value["total"], 1, "{value}");
+        assert_eq!(value["filteredSensitive"], 1, "{value}");
+        let diff = value["diff"].as_str().expect("diff");
+        assert!(diff.contains("line two changed"), "{diff}");
+        assert!(!diff.contains("hunter2"), "{diff}");
+        assert!(!diff.contains(".env"), "{diff}");
+        assert_eq!(value["truncated"], false, "{value}");
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_reads_historical_lines_and_uses_read_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "old.txt",
+            "alpha\nbeta\ngamma\ndelta\n",
+            "add old",
+        );
+        commit_git_file(
+            ws.path(),
+            "old.txt",
+            "alpha\nBETA\ngamma\ndelta\n",
+            "change beta",
+        );
+        // Deleted from the working tree afterwards: the historical blob must still be readable.
+        std::fs::remove_file(ws.path().join("old.txt")).expect("delete old");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let req = GitShowRequest {
+            rev: "HEAD~1".to_string(),
+            path: Some("old.txt".to_string()),
+            start_line: Some(2),
+            end_line: Some(3),
+        };
+        let value = host.git_show(req.clone()).await.expect("gitShow file mode");
+        assert_eq!(value["mode"], "file", "{value}");
+        assert_eq!(value["path"], "old.txt", "{value}");
+        assert_eq!(value["startLine"], 2, "{value}");
+        assert_eq!(value["endLine"], 3, "{value}");
+        assert_eq!(value["totalLines"], 4, "{value}");
+        assert_eq!(value["content"], "beta\ngamma", "{value}");
+        assert_eq!(
+            value["commitSha"].as_str().expect("sha").len(),
+            40,
+            "{value}"
+        );
+        assert_eq!(value["truncated"], false, "{value}");
+
+        // The identical second call is served from the read cache.
+        let (_, misses_before) = host.meter.cache_counts();
+        let mut again = host.git_show(req).await.expect("cached gitShow");
+        // The repeat call is the same exploration target, so the guard attaches a hint;
+        // the cached payload itself must be byte-identical underneath it.
+        again
+            .as_object_mut()
+            .expect("object")
+            .remove("explorationHint");
+        assert_eq!(again, value, "cached result must be identical");
+        let (hits_after, _) = host.meter.cache_counts();
+        assert!(
+            hits_after >= 1,
+            "expected a read-cache hit, hits={hits_after} misses_before={misses_before}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_rejects_sensitive_missing_dirs_symlinks_and_outside_paths() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "src/main.rs", "fn main() {}\n", "initial");
+        commit_git_file(ws.path(), ".env", "SECRET=x\n", "add env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let show = |rev: &str, path: &str| GitShowRequest {
+            rev: rev.to_string(),
+            path: Some(path.to_string()),
+            start_line: None,
+            end_line: None,
+        };
+
+        // Sensitive historical paths never reach the tree lookup.
+        let err = host
+            .git_show(show("HEAD", ".env"))
+            .await
+            .expect_err("sensitive path");
+        assert!(matches!(err, CodeModeError::Core(_)), "{err:?}");
+
+        // A path that does not exist at the revision is a plain error, not a listing.
+        let err = host
+            .git_show(show("HEAD", "missing.txt"))
+            .await
+            .expect_err("missing path");
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        // A directory is not a regular file blob.
+        let err = host
+            .git_show(show("HEAD", "src"))
+            .await
+            .expect_err("directory path");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // Object-spec revisions are refused before any git invocation.
+        let err = host
+            .git_show(show("HEAD:.env", "src/main.rs"))
+            .await
+            .expect_err("object spec");
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
+
+        // A path outside the workspace is denied even in file mode.
+        let err = host
+            .git_show(show("HEAD", "../escape.txt"))
+            .await
+            .expect_err("outside path");
+        assert!(!err.to_string().is_empty(), "{err}");
+
+        // A historical symlink is refused by mode, never followed into its target. The
+        // working-tree link is removed first so the call reaches the tree lookup (a live
+        // in-workspace symlink would be canonicalized onto its target by check_read).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("src/main.rs", ws.path().join("link.txt")).expect("symlink");
+            git_test_run(ws.path(), &["add", "--", "link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add symlink"]);
+            std::fs::remove_file(ws.path().join("link.txt")).expect("remove live symlink");
+            let err = host
+                .git_show(show("HEAD", "link.txt"))
+                .await
+                .expect_err("symlink blob");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_rejects_paths_under_extra_read_roots() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        let extra = tempdir().expect("extra");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "src/main.rs", "fn main() {}\n", "initial");
+        let extra_file = extra.path().join("note.txt");
+        std::fs::write(&extra_file, "outside\n").expect("extra fixture");
+
+        // A host whose policy additionally allows reading the extra root: `check_read`
+        // passes, but historical reads must still refuse paths outside the workspace.
+        let mut host = test_host_tools(ws.path(), spills.path());
+        host.policy = Arc::new(
+            PolicyEngine::new(PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: ws.path().to_path_buf(),
+                scope_paths: vec!["**".to_string()],
+                session_temp_dir: Some(spills.path().to_path_buf()),
+                allow_in_place: true,
+                allow_network: false,
+                presets: workbee_core::PresetsConfig::default(),
+                mcp_allowlist: std::collections::BTreeSet::new(),
+                extra_read_roots: vec![extra.path().to_path_buf()],
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: true,
+            })
+            .expect("extra-root policy"),
+        );
+        // Sanity: the path is readable through the extra root...
+        host.policy
+            .check_read(&extra_file)
+            .expect("extra-root path passes check_read");
+        // ...but gitShow historical reads are pinned to the workspace tree.
+        let err = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: Some(extra_file.to_string_lossy().into_owned()),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect_err("extra-root historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_bounds_large_content_and_reports_truncation() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        let big = "x".repeat(GIT_SHOW_MAX_CONTENT_BYTES + 10 * 1024) + "\n";
+        commit_git_file(ws.path(), "big.txt", &big, "add big");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let value = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: Some("big.txt".to_string()),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("gitShow large file");
+        assert_eq!(value["mode"], "file", "{value}");
+        assert_eq!(value["truncated"], true, "{value}");
+        assert!(
+            value["content"].as_str().expect("content").len() <= GIT_SHOW_MAX_CONTENT_BYTES,
+            "{value}"
+        );
     }
 }
