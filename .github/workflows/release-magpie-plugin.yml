@@ -48,9 +48,8 @@ jobs:
       - name: Syntax-check the plugin
         run: |
           set -euo pipefail
-          for f in *.mjs *.js; do
-            node --check "$f"
-          done
+          node --check workbee.agent.js
+          node --check workbee.test.mjs
       - name: Run the plugin tests
         run: npm test
       - name: Resolve and check the version

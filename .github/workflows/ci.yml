@@ -72,12 +72,10 @@ jobs:
       - name: Syntax-check the Magpie WorkBee plugin
         run: |
           set -euo pipefail
-          for f in integrations/magpie-agent-workbee/*.mjs integrations/magpie-agent-workbee/*.js; do
-            echo "node --check $f"
-            node --check "$f"
-          done
+          node --check integrations/magpie-agent-workbee/workbee.agent.js
+          node --check integrations/magpie-agent-workbee/workbee.test.mjs
       - name: Run the Magpie WorkBee plugin tests
-        run: node --test integrations/magpie-agent-workbee/
+        run: npm --prefix integrations/magpie-agent-workbee test
 
   release-config:
     runs-on: ubuntu-latest

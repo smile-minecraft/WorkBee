@@ -1,94 +1,84 @@
 # magpie-agent-workbee
 
-Zero-dependency Magpie Agent plugin for [WorkBee](https://github.com/smile-minecraft/WorkBee).
-Pick a model or route group for WorkBee on the Magpie Agent page; disconnecting restores the
-original WorkBee configuration losslessly.
+A descriptor-only [Magpie](https://usemagpie.ai) Agent plugin for [WorkBee](https://github.com/smile-minecraft/WorkBee). Pick a model or a `group/*` route on the Magpie Agents page; Magpie writes the choice straight into `~/.config/workbee/config.toml` as TOML dot paths and restores the previous bytes when you disconnect. There is no bridge process, no state file and no runtime dependency.
 
-## How it works
+## What it does
 
-Two layers, following the Magpie TOML Agent plugin pattern:
+`workbee.agent.js` declares the WorkBee agent to Magpie:
 
-- `workbee.agent.js` runs in the Magpie moejs sandbox. It declares the agent
-  (id `workbee`, bin `workbee`, dir `~/.config/workbee`) and exports `connect({ gateway, model, models })`,
-  which maps the gateway selection into the JSON document Magpie writes to
-  `~/.config/magpie-workbee/selection.json`.
-- `index.mjs` is the Bun plugin-host entry. It watches `selection.json` and drives the bridge:
-  - `bridge.mjs` resolves the WorkBee config (`$WORKBEE_CONFIG` or `~/.config/workbee/config.toml`,
-    with Windows-to-WSL2 bridging via `wsl.exe`), validates the selection, writes the gateway key
-    to a separate `0600` file (`~/.config/workbee/magpie.key` — never into `config.toml` or the state file),
-    losslessly patches only `[llm]` (and optional `[llm.profiles.scout]` / `[llm.profiles.verifier]`
-    `model` when present in the catalog), runs `workbee config validate` (rolling back on failure),
-    and restarts an idle broker — never with `--force` while bees are running.
-  - `toml-patch.mjs` is the dependency-free, comment-preserving TOML section patcher.
-  - Restore reverts only the managed sections. Edits you make afterwards to other sections
-    (e.g. `[presets]`) are kept. If `config.toml` did not exist before, it is removed again, and
-    `magpie.key` is deleted. Apply and Restore are idempotent.
+- `config: "~/.config/workbee/config.toml"`, `format: "toml"`, `model: "llm.model"` — Magpie edits the real WorkBee config in place.
+- `connect({ gateway, model })` returns `llm.base_url`, `llm.protocol` (`openai_chat`) and `llm.api_key`, using the gateway's `v1` URL and `key`. It rejects missing fields, non-http(s) URLs, embedded credentials, query strings, control characters in the model id, and non-printable keys before Magpie writes anything.
+- `library` points at `~/.config/workbee/managed/AGENTS.md` (instructions), `managed/mcp.json` (`mcpFormat: "claude"`) and `managed/skills/`. Tick the items you want in Magpie's Library; WorkBee reads them from that directory.
+- `bin: "workbee"`, `dir: "~/.config/workbee"`, `wsl: true` and the `workbee` user-agent token are kept.
 
-The bridge records the pre-takeover managed sections and a hash in
-`~/.config/magpie-workbee/state.json` (`0600`, no key material). Optional per-role models come from
-`~/.config/magpie-workbee/profiles.json` (`{ "scout": "...", "verifier": "..." }`) or plugin options;
-each must be present in the selection `catalogIds`.
+WorkBee adds `workbee/<version>` and `X-Magpie-Session` to requests itself. Per-role models (`[llm.profiles.scout]`, `[llm.profiles.editor]`, `[llm.profiles.verifier]`) are no longer managed by this plugin; set them in `config.toml` if you need them.
 
-## Requirements
+## Install
 
-- WorkBee installed (`workbee` on `PATH`) for post-write validation and broker restart.
-- Node 18+ or Bun to run the bridge and tests. No runtime dependencies.
+From npm (once 0.4.0 is published):
 
-## Usage
+```bash
+magpie plugin add npm:magpie-agent-workbee
+```
 
-Install via Magpie (from this repository checkout):
+From a repository checkout:
 
 ```bash
 magpie plugin add ./integrations/magpie-agent-workbee
 ```
 
-Then select a model for WorkBee on the Magpie Agent page. Disconnecting the agent restores the
-original `[llm]` section. After syncing, an idle broker is restarted automatically; if bees are
-running, finish them first and run `workbee broker restart` manually.
+Then choose a model or route group on the Magpie Agents page, or run:
 
-### WSL2 (Windows)
+```bash
+magpie workbee group/default
+magpie workbee disconnect
+```
 
-When no native `~/.config/workbee/config.toml` exists on Windows, the bridge probes the default
-WSL distro (override with `MAGPIE_WORKBEE_WSL_DISTRO`, or pass a POSIX-absolute `configPath`)
-for `$HOME/.config/workbee/config.toml` and bridges through `wsl.exe`:
+Disconnect is Magpie's own restore: it puts the managed keys back byte-for-byte, including comments and any later edits to other sections. `magpie uninstall` does the same. There is no separate restore command and nothing to clean up.
 
-- reads with `wsl.exe [-d <distro>] -- cat <path>` (after a `test -f` existence check);
-- writes `config.toml` and `magpie.key` atomically inside WSL (`umask 077; cat > <tmp> && chmod 0600 <tmp> && mv <tmp> <path>`),
-  with file content passed over stdin — never through argv. WSL paths and distro names are validated
-  before use (absolute POSIX paths only, no quotes, control characters, or shell metacharacters);
-- runs `workbee config validate` and the broker status/restart checks inside WSL via `wsl.exe -- workbee ...`;
-- Restore applies the same guards and paths, so a takeover made through WSL is also reverted through WSL.
+After syncing, an idle broker restarts so the new model takes effect. If bees are running, let them finish and then run `workbee broker restart`; the plugin never forces a broker restart.
 
-Mirrored-networking detection reads `%USERPROFILE%\.wslconfig` (`networkingMode=...`) first, then
-`wslinfo --networking-mode` inside WSL; when neither is available it stays conservative and warns.
-If the Magpie gateway binds to `127.0.0.1` and WSL is not in mirrored networking mode, enable
-Magpie "Share on local network" or switch WSL to mirrored networking mode
-(`.wslconfig`: `networkingMode=mirrored`).
+### Upgrading from 0.3.x
 
-## Supported config forms
+0.3.x ran a Bun bridge that wrote the gateway key to `~/.config/workbee/magpie.key` and pointed `[llm] api_key_file` at it. 0.4.0 writes `[llm] api_key` directly. Do this in order:
 
-- Standard `[llm]` / `[llm.profiles.scout]` / `[llm.profiles.verifier]` headers, including quoted
-  headers such as `["llm"]` or `[ "llm" ]`, are patched in place.
-- Multiline strings/arrays and comments anywhere in the file are preserved; `[[...]]` array tables
-  are section boundaries and are never swallowed into a managed section.
-- The managed tables written as an inline table (`llm = { ... }`, `profiles = { ... }`) or with
-  dotted keys (`llm.model = ...`, `profiles.scout.model = ...`) are **detected before writing and
-  rejected with nothing written** — rewrite them as standard table headers with plain key/value
-  lines first. (Dotted keys outside the managed scope, e.g. `pricing.x = ...` inside `[llm]`, are fine.)
+1. With 0.3.x still installed, disconnect the agent (`magpie workbee disconnect` or Disconnect on the Agents page). The bridge restores `[llm]` and deletes `magpie.key`.
+2. Confirm `~/.config/workbee/magpie.key` is gone and `workbee config validate` passes.
+3. Install 0.4.0 with `magpie plugin add ...`, then select the model again.
 
-## Safety
+Skipping step 1 can leave a stale `api_key_file` next to the new `api_key`; WorkBee then warns about two key sources. The old `~/.config/magpie-workbee/` selection and state files are no longer used by 0.4.0.
 
-- The gateway key is written only to `magpie.key` (`0600`, atomic rename) — never to
-  `config.toml`, `state.json`, or logs.
-- `[limits]`, `[presets]`, `[permissions]`, `[acp]`, `[mcp.servers]`, `[storage]` and all comments
-  outside the managed sections are never modified.
-- Malformed selections (non-http(s) URL, embedded credentials, query string, control characters
-  in the model id, non-printable key) are rejected before anything is written.
+## Library, MCP and skills
+
+The descriptor tells Magpie where WorkBee expects its managed files:
+
+| Library item | Path | Effect |
+| --- | --- | --- |
+| Instructions | `~/.config/workbee/managed/AGENTS.md` | Agent instructions (a symlink into Magpie's library) |
+| MCP | `~/.config/workbee/managed/mcp.json` | `claude` format; stdio servers are imported on config load |
+| Skills | `~/.config/workbee/managed/skills/` | Skill directories linked into WorkBee's skill list |
+
+MCP servers imported this way serve `scout` and `verifier` by default. To let `editor` use one, add a matching policy in `~/.config/workbee/config.toml`:
+
+```toml
+[mcp.policy.github]
+editor_allow_all = true
+```
+
+Replace `github` with the server name from `managed/mcp.json`. For a narrower grant, use `editor_allow = ["tool_name"]` instead. A local `[mcp.servers.<server-name>]` always wins over a managed server of the same name. Review Library instructions, skills and servers before enabling them; they become part of an agent's context and tool set.
+
+## Security notes
+
+- WorkBee supports `[llm] api_key` as plaintext, and this plugin has to use it because Magpie writes values into TOML. WorkBee masks the key in `config validate`, `doctor` and other output, but anyone who can read `config.toml` can read the key. Keep that file private (mode `0600`) and never commit it.
+- The key is validated as printable, non-empty characters and is never placed in a model id, URL, log line or error message.
+- URLs must be http(s) without credentials or a query string; model ids must not contain TOML- or control-character syntax. Invalid input is rejected before the write.
+- MCP policy stays explicit: enabling a server in Magpie's Library does not give `editor` its tools.
 
 ## Tests
 
 ```bash
-node --test workbee.test.mjs   # or: bun test
+npm test                  # node --test workbee.test.mjs
+npm pack --dry-run        # descriptor, README, icon and package.json only
 ```
 
 ## License
