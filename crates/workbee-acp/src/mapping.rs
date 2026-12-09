@@ -242,6 +242,9 @@ pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
         ToolCallOutcome::Failed => ToolCallStatus::Failed,
     };
     let mut fields = ToolCallUpdateFields::new().status(status);
+    if let Some(title) = sandbox_step_title(finished) {
+        fields = fields.title(title);
+    }
     if let Some(output) = finished.output.as_deref() {
         fields = fields
             .raw_output(json!({ "output": output, "truncated": finished.truncated }))
@@ -312,8 +315,10 @@ fn sandbox_tool_kind(kind: SandboxActionKind) -> ToolKind {
         SandboxActionKind::Edit => ToolKind::Edit,
         SandboxActionKind::Delete => ToolKind::Delete,
         SandboxActionKind::Move => ToolKind::Move,
-        SandboxActionKind::Execute | SandboxActionKind::Summary => ToolKind::Execute,
-        SandboxActionKind::PublishPr => ToolKind::Other,
+        SandboxActionKind::Execute => ToolKind::Execute,
+        SandboxActionKind::PublishPr | SandboxActionKind::Other | SandboxActionKind::Unknown => {
+            ToolKind::Other
+        }
     }
 }
 
@@ -364,7 +369,34 @@ fn sandbox_content(action: &BrokerSandboxAction) -> Vec<ToolCallContent> {
     content
 }
 
+/// Raw input for an execute card: T3 Code reads `rawInput.command` to render the real command
+/// line instead of the generic `Ran command`.
+fn sandbox_raw_input(action: &BrokerSandboxAction) -> Option<Value> {
+    action
+        .action
+        .command
+        .as_ref()
+        .map(|command| json!({ "command": command }))
+}
+
+/// Raw output carrying the process exit facts T3 Code renders as the card's exit code.
+fn sandbox_raw_output(action: &BrokerSandboxAction) -> Option<Value> {
+    let detail = &action.action;
+    match (detail.exit_code, detail.timed_out) {
+        (Some(exit_code), timed_out) => Some(json!({
+            "exitCode": exit_code,
+            "timedOut": timed_out.unwrap_or(false),
+        })),
+        (None, Some(true)) => Some(json!({ "timedOut": true })),
+        (None, _) => None,
+    }
+}
+
 /// Maps one broker sandbox action onto an ACP child tool card.
+///
+/// The first event for an action id opens the card (`ToolCall`); every later event for the same
+/// id, including the summary card's final count, updates it (`ToolCallUpdate`). Clients that
+/// upsert by id would tolerate repeated `ToolCall`s, but other clients would render duplicates.
 pub fn sandbox_action_update(action: &BrokerSandboxAction) -> SessionUpdate {
     let detail = &action.action;
     let status = match detail.phase {
@@ -373,21 +405,74 @@ pub fn sandbox_action_update(action: &BrokerSandboxAction) -> SessionUpdate {
         SandboxActionPhase::Finished => ToolCallStatus::Failed,
     };
     let call_id = format!("{}:{}", action.parent_call_id, detail.action_id);
-    let call = AcpToolCall::new(ToolCallId::new(call_id), detail.title.clone())
-        .name(detail.tool_name.clone())
-        .kind(sandbox_tool_kind(detail.kind))
-        .status(status)
-        .locations(sandbox_locations(action))
-        .content(sandbox_content(action))
-        .meta(sandbox_parent_meta(&action.parent_call_id));
-    SessionUpdate::ToolCall(call)
+    let meta = sandbox_parent_meta(&action.parent_call_id);
+    match detail.phase {
+        SandboxActionPhase::Started => {
+            let mut call = AcpToolCall::new(ToolCallId::new(call_id), detail.title.clone())
+                .name(detail.tool_name.clone())
+                .kind(sandbox_tool_kind(detail.kind))
+                .status(status)
+                .locations(sandbox_locations(action))
+                .content(sandbox_content(action))
+                .meta(meta);
+            if let Some(raw_input) = sandbox_raw_input(action) {
+                call = call.raw_input(raw_input);
+            }
+            SessionUpdate::ToolCall(call)
+        }
+        SandboxActionPhase::Finished => {
+            let mut fields = ToolCallUpdateFields::new().status(status);
+            if detail.summary {
+                // The collapsed count grows after the first overflow; the final update carries it.
+                fields = fields.title(detail.title.clone());
+            }
+            let locations = sandbox_locations(action);
+            if !locations.is_empty() {
+                fields = fields.locations(locations);
+            }
+            let content = sandbox_content(action);
+            if !content.is_empty() {
+                fields = fields.content(content);
+            }
+            if let Some(raw_input) = sandbox_raw_input(action) {
+                fields = fields.raw_input(raw_input);
+            }
+            if let Some(raw_output) = sandbox_raw_output(action) {
+                fields = fields.raw_output(raw_output);
+            }
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id), fields).meta(meta),
+            )
+        }
+    }
+}
+
+/// Final title of the outer `execute_code` card: what the step actually did.
+///
+/// Returns `None` when every count is zero or absent, so an older broker without the counters
+/// keeps the opening title instead of replacing it with an empty summary.
+fn sandbox_step_title(finished: &ToolCallFinished) -> Option<String> {
+    let mut parts = Vec::new();
+    for (count, one, many) in [
+        (finished.read_only_calls, "read", "reads"),
+        (finished.changed_files, "change", "changes"),
+        (finished.commands, "command", "commands"),
+    ] {
+        if let Some(count) = count.filter(|count| *count > 0) {
+            let noun = if count == 1 { one } else { many };
+            parts.push(format!("{count} {noun}"));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("Sandbox: {}", parts.join(" · ")))
 }
 
 /// Human-readable card title for one WorkBee meta-tool.
 fn tool_title(tool_name: &str) -> String {
     match tool_name {
         "search_tools" => "Search WorkBee tools".to_string(),
-        "execute_code" => "Run WorkBee sandbox code".to_string(),
+        // The outer sandbox card is a container: its kind is `other`, so clients render this
+        // title, and the child cards below it carry the concrete preset commands.
+        "execute_code" => "Sandbox step".to_string(),
         other => other.to_string(),
     }
 }
@@ -396,7 +481,9 @@ fn tool_title(tool_name: &str) -> String {
 pub fn tool_kind(tool_name: &str) -> ToolKind {
     match tool_name {
         "search_tools" => ToolKind::Search,
-        "execute_code" => ToolKind::Execute,
+        // `execute` cards make clients read `rawInput.command` and fall back to `Ran command`;
+        // `other` cards render the title, which distinguishes the sandbox step from a preset.
+        "execute_code" => ToolKind::Other,
         _ => ToolKind::Other,
     }
 }
@@ -669,6 +756,8 @@ mod tests {
             error: error.map(str::to_string),
             truncated: false,
             read_only_calls: None,
+            changed_files: None,
+            commands: None,
         }
     }
 
@@ -714,9 +803,9 @@ mod tests {
             panic!("expected a tool_call, got {update:?}");
         };
         assert_eq!(call.tool_call_id, ToolCallId::new("call_1"));
-        assert_eq!(call.title, "Run WorkBee sandbox code");
+        assert_eq!(call.title, "Sandbox step");
         assert_eq!(call.name.as_deref(), Some("execute_code"));
-        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.kind, ToolKind::Other);
         assert_eq!(call.status, ToolCallStatus::InProgress);
         assert_eq!(
             call.raw_input,
@@ -727,7 +816,12 @@ mod tests {
         assert_eq!(wire["sessionUpdate"], json!("tool_call"));
         assert_eq!(wire["toolCallId"], json!("call_1"));
         assert_eq!(wire["status"], json!("in_progress"));
-        assert_eq!(wire["kind"], json!("execute"));
+        // `other` is ToolKind's default, so the schema omits it and clients default to it.
+        assert!(
+            wire.get("kind").is_none(),
+            "an Other card must not serialize an execute kind: {wire}"
+        );
+        assert_eq!(wire["title"], json!("Sandbox step"));
     }
 
     #[test]
@@ -802,6 +896,64 @@ mod tests {
             serde_json::to_value(&update).expect("serialize")["status"],
             json!("failed")
         );
+    }
+
+    #[test]
+    fn the_outer_card_settles_with_the_sandbox_step_counts() {
+        let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+        finished.read_only_calls = Some(5);
+        finished.changed_files = Some(2);
+        finished.commands = Some(1);
+        let update = tool_call_finished_update(&finished);
+        let SessionUpdate::ToolCallUpdate(card) = &update else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 5 reads · 2 changes · 1 command")
+        );
+        // The read-only count keeps its own `_meta` slot for clients that read it there.
+        let wire = serde_json::to_value(&update).expect("serialize");
+        assert_eq!(wire["_meta"]["workbee"]["readOnlyCalls"], json!(5));
+
+        finished.read_only_calls = Some(1);
+        finished.changed_files = Some(1);
+        let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 1 read · 1 change · 1 command"),
+            "a single item is singular"
+        );
+
+        finished.read_only_calls = Some(0);
+        finished.changed_files = Some(2);
+        let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 2 changes · 1 command"),
+            "zero counts are omitted"
+        );
+    }
+
+    #[test]
+    fn an_outer_card_without_counts_keeps_its_opening_title() {
+        for (reads, changes, commands) in [(None, None, None), (Some(0), Some(0), Some(0))] {
+            let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+            finished.read_only_calls = reads;
+            finished.changed_files = changes;
+            finished.commands = commands;
+            let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+                panic!("expected a tool_call_update");
+            };
+            assert_eq!(
+                card.fields.title, None,
+                "absent or zero counters must not overwrite the opening title"
+            );
+        }
     }
 
     #[test]
@@ -941,6 +1093,9 @@ mod tests {
                 output_preview: None,
                 error: None,
                 url: None,
+                command: None,
+                exit_code: None,
+                timed_out: None,
                 truncated: false,
                 summary: false,
             },
@@ -975,12 +1130,17 @@ mod tests {
             SandboxActionPhase::Finished,
             true,
         ));
-        let SessionUpdate::ToolCall(call) = &finished else {
-            panic!("expected a tool_call, got {finished:?}");
+        let SessionUpdate::ToolCallUpdate(card) = &finished else {
+            panic!("expected a tool_call_update, got {finished:?}");
         };
-        assert_eq!(call.status, ToolCallStatus::Completed);
-        let [ToolCallContent::Diff(diff)] = call.content.as_slice() else {
-            panic!("expected one diff, got {:?}", call.content);
+        assert_eq!(card.tool_call_id, ToolCallId::new("call_outer:sandbox-2-0"));
+        assert_eq!(card.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(
+            card.fields.locations,
+            Some(vec![ToolCallLocation::new("/workspace/src/lib.rs").line(7)])
+        );
+        let Some([ToolCallContent::Diff(diff)]) = card.fields.content.as_deref() else {
+            panic!("expected one diff, got {:?}", card.fields.content);
         };
         assert_eq!(diff.path, PathBuf::from("/workspace/src/lib.rs"));
         assert_eq!(diff.old_text.as_deref(), Some("old line\n"));
@@ -989,32 +1149,34 @@ mod tests {
 
     #[test]
     fn sandbox_move_delete_execute_and_publish_cards_use_their_acp_kinds() {
+        for (kind, expected) in [
+            (SandboxActionKind::Move, ToolKind::Move),
+            (SandboxActionKind::Delete, ToolKind::Delete),
+            (SandboxActionKind::Execute, ToolKind::Execute),
+            (SandboxActionKind::PublishPr, ToolKind::Other),
+        ] {
+            let started = sandbox_action_update(&sandbox(kind, SandboxActionPhase::Started, true));
+            let SessionUpdate::ToolCall(call) = &started else {
+                panic!("expected a tool_call for {kind:?}, got {started:?}");
+            };
+            assert_eq!(call.kind, expected, "{kind:?}");
+        }
+
         let mut moved = sandbox(SandboxActionKind::Move, SandboxActionPhase::Finished, true);
         moved.action.paths = vec![
             PathBuf::from("/workspace/src/old.rs"),
             PathBuf::from("/workspace/src/new.rs"),
         ];
-        let SessionUpdate::ToolCall(call) = sandbox_action_update(&moved) else {
-            panic!("expected a tool_call");
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&moved) else {
+            panic!("expected a tool_call_update");
         };
-        assert_eq!(call.kind, ToolKind::Move);
         assert_eq!(
-            call.locations,
-            vec![
+            card.fields.locations,
+            Some(vec![
                 ToolCallLocation::new("/workspace/src/old.rs").line(7),
                 ToolCallLocation::new("/workspace/src/new.rs").line(7),
-            ]
+            ])
         );
-
-        let deleted = sandbox_action_update(&sandbox(
-            SandboxActionKind::Delete,
-            SandboxActionPhase::Finished,
-            true,
-        ));
-        let SessionUpdate::ToolCall(call) = &deleted else {
-            panic!("expected a tool_call");
-        };
-        assert_eq!(call.kind, ToolKind::Delete);
 
         let mut preset = sandbox(
             SandboxActionKind::Execute,
@@ -1024,12 +1186,16 @@ mod tests {
         preset.action.tool_name = "runPreset".to_string();
         preset.action.title = "Run preset env FOO=1".to_string();
         preset.action.output_preview = Some("build ok".to_string());
-        let SessionUpdate::ToolCall(call) = sandbox_action_update(&preset) else {
-            panic!("expected a tool_call");
+        preset.action.exit_code = Some(0);
+        preset.action.timed_out = Some(false);
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&preset) else {
+            panic!("expected a tool_call_update");
         };
-        assert_eq!(call.kind, ToolKind::Execute);
-        assert_eq!(call.title, "Run preset env FOO=1");
-        assert_eq!(call.content, vec![tool_content("build ok")]);
+        assert_eq!(card.fields.content, Some(vec![tool_content("build ok")]));
+        assert_eq!(
+            card.fields.raw_output,
+            Some(json!({ "exitCode": 0, "timedOut": false }))
+        );
 
         let mut published = sandbox(
             SandboxActionKind::PublishPr,
@@ -1038,13 +1204,12 @@ mod tests {
         );
         published.action.tool_name = "publishPr".to_string();
         published.action.url = Some("https://example.invalid/pr/1".to_string());
-        let SessionUpdate::ToolCall(call) = sandbox_action_update(&published) else {
-            panic!("expected a tool_call");
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&published) else {
+            panic!("expected a tool_call_update");
         };
-        assert_eq!(call.kind, ToolKind::Other);
         assert_eq!(
-            call.content,
-            vec![tool_content("https://example.invalid/pr/1")]
+            card.fields.content,
+            Some(vec![tool_content("https://example.invalid/pr/1")])
         );
     }
 
@@ -1053,16 +1218,109 @@ mod tests {
         let mut failed = sandbox(SandboxActionKind::Edit, SandboxActionPhase::Finished, false);
         failed.action.new_text = None;
         failed.action.error = Some("policy denied: .env".to_string());
-        let SessionUpdate::ToolCall(call) = sandbox_action_update(&failed) else {
-            panic!("expected a tool_call");
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&failed) else {
+            panic!("expected a tool_call_update");
         };
-        assert_eq!(call.status, ToolCallStatus::Failed);
-        assert_eq!(call.content, vec![tool_content("policy denied: .env")]);
+        assert_eq!(card.fields.status, Some(ToolCallStatus::Failed));
+        assert_eq!(
+            card.fields.content,
+            Some(vec![tool_content("policy denied: .env")])
+        );
 
         let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
         finished.read_only_calls = Some(3);
         let update = tool_call_finished_update(&finished);
         let wire = serde_json::to_value(&update).expect("serialize");
         assert_eq!(wire["_meta"]["workbee"]["readOnlyCalls"], json!(3));
+    }
+
+    #[test]
+    fn preset_cards_expose_the_command_and_exit_facts() {
+        let mut started = sandbox(
+            SandboxActionKind::Execute,
+            SandboxActionPhase::Started,
+            true,
+        );
+        started.action.tool_name = "runPreset".to_string();
+        started.action.title = "Run preset cargo test -p x".to_string();
+        started.action.command = Some("cargo test -p x".to_string());
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&started) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(
+            call.raw_input,
+            Some(json!({ "command": "cargo test -p x" }))
+        );
+
+        let mut finished = sandbox(
+            SandboxActionKind::Execute,
+            SandboxActionPhase::Finished,
+            false,
+        );
+        finished.action.tool_name = "runPreset".to_string();
+        finished.action.title = "Run preset cargo test -p x".to_string();
+        finished.action.command = Some("cargo test -p x".to_string());
+        finished.action.exit_code = Some(101);
+        finished.action.timed_out = Some(false);
+        finished.action.output_preview = Some("thread 'x' panicked".to_string());
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(card.tool_call_id, call.tool_call_id);
+        assert_eq!(card.fields.status, Some(ToolCallStatus::Failed));
+        assert_eq!(
+            card.fields.raw_input,
+            Some(json!({ "command": "cargo test -p x" }))
+        );
+        assert_eq!(
+            card.fields.raw_output,
+            Some(json!({ "exitCode": 101, "timedOut": false }))
+        );
+
+        let mut timed_out = finished.clone();
+        timed_out.action.exit_code = None;
+        timed_out.action.timed_out = Some(true);
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&timed_out) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(card.fields.raw_output, Some(json!({ "timedOut": true })));
+    }
+
+    #[test]
+    fn the_summary_card_updates_with_the_final_collapsed_count() {
+        let mut started = sandbox(SandboxActionKind::Other, SandboxActionPhase::Started, true);
+        started.action.tool_name = "execute_code".to_string();
+        started.action.title = "1 more sandbox actions".to_string();
+        started.action.summary = true;
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&started) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(
+            call.kind,
+            ToolKind::Other,
+            "a summary is not an execute card"
+        );
+
+        let mut finished = started.clone();
+        finished.action.phase = SandboxActionPhase::Finished;
+        finished.action.title = "8 more sandbox actions".to_string();
+        let SessionUpdate::ToolCallUpdate(card) = sandbox_action_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(card.tool_call_id, call.tool_call_id);
+        assert_eq!(card.fields.title.as_deref(), Some("8 more sandbox actions"));
+    }
+
+    #[test]
+    fn an_unknown_action_kind_maps_to_a_generic_card() {
+        let action = sandbox(
+            SandboxActionKind::Unknown,
+            SandboxActionPhase::Started,
+            true,
+        );
+        let SessionUpdate::ToolCall(call) = sandbox_action_update(&action) else {
+            panic!("expected a tool_call");
+        };
+        assert_eq!(call.kind, ToolKind::Other);
     }
 }

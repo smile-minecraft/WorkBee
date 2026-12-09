@@ -117,6 +117,27 @@ pub struct ReadSpillRequest {
     pub start_line: Option<usize>,
     #[serde(default)]
     pub end_line: Option<usize>,
+    /// Read only the last N lines of the spill; mutually exclusive with
+    /// `start_line`/`end_line` and with `query`.
+    #[serde(default)]
+    pub tail_lines: Option<usize>,
+    /// Search the spill for lines matching this pattern; when `regex` is false
+    /// (the default) the pattern is a literal substring matched
+    /// case-insensitively unless `case_sensitive` is set.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Lines of context kept before and after every search hit (search mode only).
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    /// Maximum number of search hits to return (search mode only).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    /// Match the search query case-sensitively; the default is case-insensitive.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Treat the search query as a regular expression instead of a literal substring.
+    #[serde(default)]
+    pub regex: bool,
 }
 
 /// Arguments for `tools.gitDiff`.
@@ -142,6 +163,23 @@ pub struct GitLogRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub path: Option<String>,
+}
+
+/// Arguments for `tools.gitShow`.
+///
+/// Without `path`, the call inspects one commit (metadata plus diff) and must not carry a line
+/// range. With `path`, it reads that path as it existed at `rev`; `start_line`/`end_line` then
+/// slice the historical contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitShowRequest {
+    pub rev: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
 }
 
 /// Treats a missing optional object argument (`undefined` / `null`) as `{}`.
@@ -171,6 +209,20 @@ pub fn validate_git_revision(revision: &str) -> Result<(), String> {
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("base must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validates a revision that must name a commit itself.
+///
+/// Applies every [`validate_git_revision`] rule and additionally rejects `:`: a colon would turn
+/// the value into an object spec such as `HEAD:.env` or `:0:.env`, letting the caller address a
+/// blob or index entry directly instead of a commit. Both forms stay refused even though the
+/// broker resolves the value with `rev-parse --verify <rev>^{commit}`.
+pub fn validate_git_commit_rev(revision: &str) -> Result<(), String> {
+    validate_git_revision(revision)?;
+    if revision.trim().contains(':') {
+        return Err("revision must not contain ':'".to_string());
     }
     Ok(())
 }
@@ -224,6 +276,18 @@ pub struct EditFileRequest {
     pub edits: Option<Vec<EditOperation>>,
 }
 
+/// Arguments for `tools.gitRestore`.
+///
+/// `path` names the single scoped file to restore; `source` optionally names the commit to
+/// restore it from and defaults to `HEAD` on the broker side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitRestoreRequest {
+    pub path: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 /// Arguments for `tools.writeFile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +335,22 @@ pub struct PublishPrRequest {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub draft: Option<bool>,
+}
+/// Runner identifiers accepted by `tools.diagnostics` (stateless, no LSP daemon).
+pub const DIAGNOSTICS_RUNNERS: [&str; 5] = ["cargo", "tsc", "ruff", "mypy", "go"];
+
+/// Arguments for `tools.diagnostics` (optional fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiagnosticsRequest {
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub include_warnings: Option<bool>,
+    #[serde(default)]
+    pub max_diagnostics: Option<usize>,
 }
 
 /// One file section of a unified diff.
@@ -1808,6 +1888,24 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
             })
         })
     }
+    /// Read-only `git show`, never writing to the repository.
+    fn git_show(&self, _req: GitShowRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitShow".to_string(),
+                message: "gitShow is not implemented by this host".to_string(),
+            })
+        })
+    }
+    /// Restore one scoped file from a commit without running a mutating git command.
+    fn git_restore(&self, _req: GitRestoreRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitRestore".to_string(),
+                message: "gitRestore is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
     fn write_file(&self, _req: WriteFileRequest) -> HostFuture<'_, Value> {
@@ -1836,6 +1934,15 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     }
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value>;
+    fn diagnostics(&self, req: DiagnosticsRequest) -> HostFuture<'_, Value> {
+        let _ = req;
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.diagnostics".to_string(),
+                message: "diagnostics is not implemented by this host".to_string(),
+            })
+        })
+    }
 }
 
 /// Enforces the Rust host-layer [`PolicyEngine`] check before dispatching a built-in tool call.
@@ -1999,6 +2106,42 @@ pub(crate) fn enforce_builtin_policy(
                     reason: format!("invalid spill id '{}'", req.id),
                 });
             }
+            if let Some(tail_lines) = req.tail_lines {
+                if req.start_line.is_some() || req.end_line.is_some() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines cannot be combined with startLine or endLine; pass tailLines alone or use a line range".to_string(),
+                    });
+                }
+                if req.query.is_some() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines cannot be combined with query; pass one mode per call"
+                            .to_string(),
+                    });
+                }
+                if tail_lines == 0 {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "tailLines must be at least 1".to_string(),
+                    });
+                }
+            }
+            if let Some(query) = req.query.as_deref() {
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "query must not be empty".to_string(),
+                    });
+                }
+                if trimmed.contains(char::from(0)) {
+                    return Err(CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message: "query must not contain a NUL byte".to_string(),
+                    });
+                }
+            }
             Ok(())
         }
         "gitStatus" => {
@@ -2038,6 +2181,34 @@ pub(crate) fn enforce_builtin_policy(
                     tool: format!("tools.{tool_name}"),
                     message: format!("invalid arguments: {err}"),
                 })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+        "gitShow" => {
+            let req: GitShowRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            validate_git_commit_rev(&req.rev).map_err(|message| CodeModeError::HostToolError {
+                tool: format!("tools.{tool_name}"),
+                message,
+            })?;
+            if req.path.is_none() && (req.start_line.is_some() || req.end_line.is_some()) {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "startLine and endLine require path (commit mode has no line range)"
+                        .to_string(),
+                });
+            }
             if let Some(path) = req.path.as_deref() {
                 policy
                     .check_read(Path::new(path))
@@ -2139,6 +2310,36 @@ pub(crate) fn enforce_builtin_policy(
             })?;
             Ok(())
         }
+        "gitRestore" => {
+            let req: GitRestoreRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if policy.profile() != PolicyProfile::Editor {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: "gitRestore is only permitted under editor profile".to_string(),
+                });
+            }
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            if let Some(source) = req.source.as_deref() {
+                let source = source.trim();
+                validate_git_commit_rev(source).map_err(|message| {
+                    CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message,
+                    }
+                })?;
+            }
+            Ok(())
+        }
         "writeFile" => {
             let req: WriteFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
@@ -2234,6 +2435,44 @@ pub(crate) fn enforce_builtin_policy(
                 return Err(CodeModeError::HostToolError {
                     tool: format!("tools.{tool_name}"),
                     message: "commitMessage and title must not be empty".to_string(),
+                });
+            }
+            Ok(())
+        }
+        "diagnostics" => {
+            if !matches!(
+                policy.profile(),
+                PolicyProfile::Verifier | PolicyProfile::Editor
+            ) {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: "diagnostics is only permitted under verifier and editor profile"
+                        .to_string(),
+                });
+            }
+            let req: DiagnosticsRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            if let Some(runner) = req.runner.as_deref()
+                && !DIAGNOSTICS_RUNNERS.contains(&runner.trim())
+            {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!(
+                        "unsupported diagnostics runner '{runner}'; supported: {}",
+                        DIAGNOSTICS_RUNNERS.join(", ")
+                    ),
                 });
             }
             Ok(())
@@ -2337,6 +2576,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.git_log(req).await
         }
+        "gitShow" => {
+            let req: GitShowRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.git_show(req).await
+        }
         "applyPatch" => {
             let req: ApplyPatchRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -2352,6 +2599,14 @@ pub(crate) async fn dispatch_builtin_tool(
                     message: format!("invalid arguments: {err}"),
                 })?;
             host_tools.edit_file(req).await
+        }
+        "gitRestore" => {
+            let req: GitRestoreRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.git_restore(req).await
         }
         "writeFile" => {
             let req: WriteFileRequest =
@@ -2393,6 +2648,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.publish_pr(req).await
         }
+        "diagnostics" => {
+            let req: DiagnosticsRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.diagnostics(req).await
+        }
         _ => Err(CodeModeError::PolicyDenied {
             tool: format!("tools.{tool_name}"),
             reason: "unknown built-in tool".to_string(),
@@ -2424,6 +2687,126 @@ mod tests {
         .expect("policy")
     }
 
+    fn policy_with_profile(root: &Path, profile: PolicyProfile) -> PolicyEngine {
+        std::fs::create_dir_all(root.join(".session-tmp")).expect("session temp dir");
+        PolicyEngine::new(PolicyConfig {
+            profile,
+            worktree_root: root.to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: Some(root.join(".session-tmp")),
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
+        })
+        .expect("policy")
+    }
+
+    #[test]
+    fn git_restore_enforces_editor_scope_sensitive_git_and_source_rules() {
+        let dir = tempfile::tempdir().expect("dir");
+        let editor = policy(dir.path());
+
+        // In-scope restore, with and without an explicit source, is accepted.
+        enforce_builtin_policy(&editor, "gitRestore", &json!({ "path": "src/a.rs" }))
+            .expect("default HEAD source");
+        enforce_builtin_policy(
+            &editor,
+            "gitRestore",
+            &json!({ "path": "src/a.rs", "source": "HEAD~1" }),
+        )
+        .expect("historical source");
+
+        // Scout and verifier are rejected at the policy layer as well as pre-flight.
+        for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
+            let other = policy_with_profile(dir.path(), profile);
+            let err = enforce_builtin_policy(&other, "gitRestore", &json!({ "path": "src/a.rs" }))
+                .expect_err("gitRestore must stay editor-only");
+            assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+            assert!(err.to_string().contains("editor profile"), "{err}");
+        }
+
+        // Out-of-scope, sensitive and .git paths all fail check_write.
+        for path in [
+            "outside.rs",
+            ".env",
+            "src/../.env",
+            ".git/config",
+            "src/../../escape.rs",
+        ] {
+            let err = enforce_builtin_policy(&editor, "gitRestore", &json!({ "path": path }))
+                .expect_err("path must be denied");
+            assert!(
+                matches!(err, CodeModeError::PolicyDenied { .. }),
+                "{path}: {err:?}"
+            );
+        }
+
+        // An object-spec source must never reach git: ':' is refused outright.
+        for source in ["HEAD:src/a.rs", ":0:src/a.rs", "HEAD:.env"] {
+            let err = enforce_builtin_policy(
+                &editor,
+                "gitRestore",
+                &json!({ "path": "src/a.rs", "source": source }),
+            )
+            .expect_err("object-spec source must be rejected");
+            assert!(err.to_string().contains("must not contain ':'"), "{err}");
+        }
+
+        // Unknown fields are rejected instead of silently ignored.
+        let err = enforce_builtin_policy(
+            &editor,
+            "gitRestore",
+            &json!({ "path": "src/a.rs", "depth": 3 }),
+        )
+        .expect_err("unknown field");
+        assert!(err.to_string().contains("invalid arguments"), "{err}");
+    }
+
+    #[test]
+    fn diagnostics_policy_gates_profile_path_and_runner() {
+        let dir = tempfile::tempdir().expect("dir");
+        let editor = policy(dir.path());
+        // Supported runner + readable path passes;
+        // an unknown runner is rejected before any host dispatch.
+        enforce_builtin_policy(
+            &editor,
+            "diagnostics",
+            &json!({ "runner": "cargo", "path": "src/lib.rs" }),
+        )
+        .expect("supported runner with in-scope path");
+        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "runner": "eslint" }))
+            .expect_err("unsupported runner must fail");
+        assert!(err.to_string().contains("eslint"), "{err}");
+        // A sensitive path is rejected through check_read.
+        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "path": ".env" }))
+            .expect_err("sensitive path must fail");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+
+        // Scout is denied even with an in-scope path (defence in depth beyond the registry).
+        let scout = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Scout,
+            worktree_root: dir.path().to_path_buf(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
+        })
+        .expect("scout policy");
+        let err = enforce_builtin_policy(&scout, "diagnostics", &json!({ "path": "src/lib.rs" }))
+            .expect_err("scout diagnostics must fail");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
     #[test]
     fn read_files_checks_every_requested_path() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2542,6 +2925,56 @@ mod tests {
         enforce_builtin_policy(&policy, "gitDiff", &json!(null)).expect("diff without args");
         enforce_builtin_policy(&policy, "gitLog", &json!({ "limit": 5 })).expect("log limit");
 
+        // readSpill modes: a line range, a tail count, and a search query are each fine
+        // alone, but tailLines cannot mix with a line range or a query, must be >= 1,
+        // and a blank query is rejected.
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "startLine": 1, "endLine": 5 }),
+        )
+        .expect("line-range read");
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5 }),
+        )
+        .expect("tail read");
+        enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "query": "error" }),
+        )
+        .expect("search read");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5, "startLine": 1 }),
+        )
+        .expect_err("tail plus range must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 5, "query": "error" }),
+        )
+        .expect_err("tail plus query must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "tailLines": 0 }),
+        )
+        .expect_err("zero tail must fail");
+        assert!(err.to_string().contains("tailLines"), "{err}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "readSpill",
+            &json!({ "id": "0001-exec.txt", "query": "   " }),
+        )
+        .expect_err("blank query must fail");
+        assert!(err.to_string().contains("query"), "{err}");
+
         // A path argument goes through the sensitive/containment check.
         let err = enforce_builtin_policy(&policy, "gitDiff", &json!({ "path": ".env" }))
             .expect_err("sensitive path");
@@ -2575,6 +3008,67 @@ mod tests {
         let err = enforce_builtin_policy(&policy, "gitStatus", &json!({ "path": "src/a.rs" }))
             .expect_err("status args");
         assert!(err.to_string().contains("takes no arguments"), "{err}");
+    }
+
+    #[test]
+    fn git_show_rejects_object_specs_and_commit_mode_line_ranges() {
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy(dir.path());
+
+        // Commit mode and file mode both accept an ordinary revision.
+        enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": "HEAD" })).expect("commit mode");
+        enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD~1", "path": "src/a.rs", "startLine": 2, "endLine": 4 }),
+        )
+        .expect("file mode with a line range");
+
+        // A colon turns the revision into an object spec (`rev:path` or an index entry), which
+        // would bypass the path policy entirely.
+        for rev in ["HEAD:.env", ":0:.env", "HEAD:src/a.rs"] {
+            let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": rev }))
+                .expect_err("object spec must be rejected");
+            assert!(err.to_string().contains("must not contain ':'"), "{err}");
+        }
+        // Option injection, whitespace and control characters stay rejected too.
+        for rev in ["-n1", "--output=/tmp/pwned", "HEAD -- x", "HEAD\u{7f}"] {
+            let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": rev }))
+                .expect_err("malformed revision must be rejected");
+            assert!(!err.to_string().is_empty(), "{err}");
+        }
+        assert!(validate_git_commit_rev("HEAD~2").is_ok());
+        assert!(validate_git_commit_rev("HEAD:src/a.rs").is_err());
+
+        // A line range only makes sense against one historical file.
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "startLine": 1 }),
+        )
+        .expect_err("commit mode line range");
+        assert!(err.to_string().contains("require path"), "{err}");
+
+        // The historical path goes through the same sensitive/containment check as live reads.
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "path": ".env" }),
+        )
+        .expect_err("sensitive historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "path": "../escape" }),
+        )
+        .expect_err("escaping historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+
+        // Unknown fields are rejected instead of silently ignored.
+        let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": "HEAD", "depth": 3 }))
+            .expect_err("unknown field");
+        assert!(err.to_string().contains("invalid arguments"), "{err}");
     }
 
     fn outline_lines(text: &str, language: OutlineLanguage) -> Vec<String> {

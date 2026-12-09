@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::host::{
     EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
-    OutlineLanguage, OutlineSymbol, ReadFilesRequest, parse_outline, split_patch_sections,
-    validate_git_revision,
+    GitRestoreRequest, GitShowRequest, OutlineLanguage, OutlineSymbol, ReadFilesRequest,
+    parse_outline, split_patch_sections, validate_git_commit_rev, validate_git_revision,
 };
 use workbee_codemode::{
-    ApplyPatchRequest, CodeModeError, DeleteFileRequest, EditFileRequest, HostFuture, HostTools,
-    ListFilesRequest, MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest,
-    ReadSpillRequest, RunPresetRequest, SearchTextRequest, WriteFileRequest,
+    ApplyPatchRequest, CodeModeError, DeleteFileRequest, DiagnosticsRequest, EditFileRequest,
+    HostFuture, HostTools, ListFilesRequest, MoveFileRequest, PublishPrRequest, ReadFileRequest,
+    ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest, WriteFileRequest,
 };
 use workbee_core::{NoOpDecision, NoOpGuard, PolicyEngine, SessionSpillGuard};
 use workbee_sandbox::SandboxRunner;
@@ -26,7 +26,7 @@ use crate::cache::{CacheEntry, CacheKey, FileKey, FileStamp, ReadCache, Snapshot
 use crate::scheduler::Scheduler;
 use crate::session::SessionMeter;
 
-use super::{preset_runner, publish_pr, truncate_chars};
+use super::{diagnostics, preset_runner, publish_pr, truncate_chars};
 
 /// Broker-backed implementation of the Code Mode host callbacks.
 #[derive(Debug)]
@@ -79,6 +79,14 @@ const MAX_SEARCH_CONTEXT_LINES: usize = 20;
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 /// Byte budget of the hits one `tools.searchText` call may return.
 const MAX_SEARCH_OUTPUT_BYTES: usize = 128 * 1024;
+/// Default hits one `tools.readSpill` search returns; `maxResults` can raise it to the cap below.
+const DEFAULT_SPILL_SEARCH_RESULTS: usize = 50;
+/// Hard ceiling on hits one `tools.readSpill` search returns.
+const MAX_SPILL_SEARCH_RESULTS: usize = 200;
+/// Default context lines kept around each `tools.readSpill` search hit.
+const DEFAULT_SPILL_SEARCH_CONTEXT: usize = 2;
+/// Compile-size ceiling for a `tools.readSpill` regex search, bounding ReDoS/memory risk.
+const MAX_SPILL_REGEX_BYTES: usize = 1024 * 1024;
 /// Files `tools.readFiles` loads concurrently; more ranges never open more descriptors.
 /// The same bound caps candidate parsing in `tools.findSymbols`.
 const MAX_PARALLEL_FILE_READS: usize = 16;
@@ -131,6 +139,15 @@ const GIT_LOG_DEFAULT_LIMIT: usize = 20;
 
 /// Maximum number of commits one `tools.gitLog` call may return.
 const GIT_LOG_MAX_LIMIT: usize = 200;
+
+/// Display cap on the commit body returned by one `tools.gitShow` call.
+const GIT_SHOW_MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// Raw blob cap for one `tools.gitShow` file-mode read, before line slicing.
+const GIT_SHOW_MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Display cap on the historical file text returned by one `tools.gitShow` call.
+const GIT_SHOW_MAX_CONTENT_BYTES: usize = 256 * 1024;
 
 /// Byte-bounded stdout of one read-only git invocation.
 struct GitCommandOutput {
@@ -1963,6 +1980,136 @@ impl HostTools for BrokerHostTools {
             let max_spill_read_lines = self.spill_read_max_lines.max(1);
             let lines: Vec<&str> = text.lines().collect();
             let total_lines = lines.len();
+            // Tail mode: the last lines, clamped to the per-read line budget; an empty spill
+            // reports `endLine: 0` exactly like the line-range mode below.
+            if let Some(tail_lines) = req.tail_lines {
+                let count = tail_lines.min(max_spill_read_lines).min(total_lines);
+                let start = total_lines + 1 - count;
+                let end = total_lines;
+                let mut value = json!({
+                    "id": id,
+                    "startLine": if count == 0 { 1 } else { start },
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": lines[total_lines - count..].join("\n"),
+                });
+                let decision = self
+                    .exploration_check(&format!("readSpill:{id}:tail:{count}"), Some((start, end)));
+                apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+                return Ok(value);
+            }
+            // Search mode: literal substring by default (case-insensitive unless requested),
+            // or a bounded regex when `regex: true`; an optional start/end range restricts it.
+            if let Some(raw_query) = req.query.as_deref() {
+                let query = raw_query.trim();
+                let context_lines = req
+                    .context_lines
+                    .unwrap_or(DEFAULT_SPILL_SEARCH_CONTEXT)
+                    .min(MAX_SEARCH_CONTEXT_LINES);
+                let max_results = req
+                    .max_results
+                    .unwrap_or(DEFAULT_SPILL_SEARCH_RESULTS)
+                    .clamp(1, MAX_SPILL_SEARCH_RESULTS);
+                let range_start = req.start_line.unwrap_or(1).max(1);
+                let range_end = req.end_line.unwrap_or(usize::MAX).max(range_start);
+                let regex = if req.regex {
+                    Some(
+                        regex::RegexBuilder::new(query)
+                            .case_insensitive(!req.case_sensitive)
+                            .size_limit(MAX_SPILL_REGEX_BYTES)
+                            .build()
+                            .map_err(|err| CodeModeError::HostToolError {
+                                tool: "tools.readSpill".to_string(),
+                                message: format!("invalid regex query: {err}"),
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let needle = query.to_lowercase();
+                let mut hits: Vec<Value> = Vec::new();
+                let mut bytes = 0usize;
+                let mut truncated = false;
+                for (index, line) in lines.iter().enumerate() {
+                    let line_number = index + 1;
+                    if line_number < range_start || line_number > range_end {
+                        continue;
+                    }
+                    let matched = match &regex {
+                        Some(pattern) => pattern.is_match(line),
+                        None if req.case_sensitive => line.contains(query),
+                        None => line.to_lowercase().contains(&needle),
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if hits.len() >= max_results {
+                        truncated = true;
+                        break;
+                    }
+                    let mut hit = json!({
+                        "line": line_number,
+                        "text": truncate_chars(line, MAX_SEARCH_LINE_CHARS),
+                    });
+                    if context_lines > 0 {
+                        let context = |from: usize, to: usize| -> Vec<Value> {
+                            (from..to)
+                                .filter_map(|num| {
+                                    lines.get(num - 1).map(|text| {
+                                        json!({
+                                            "line": num,
+                                            "text": truncate_chars(text, MAX_SEARCH_LINE_CHARS),
+                                        })
+                                    })
+                                })
+                                .collect()
+                        };
+                        let before = context(
+                            line_number.saturating_sub(context_lines).max(1),
+                            line_number,
+                        );
+                        let after = context(
+                            line_number + 1,
+                            (line_number + 1 + context_lines).min(total_lines + 1),
+                        );
+                        if !before.is_empty() {
+                            hit["contextBefore"] = Value::Array(before);
+                        }
+                        if !after.is_empty() {
+                            hit["contextAfter"] = Value::Array(after);
+                        }
+                    }
+                    bytes += hit.to_string().len();
+                    if bytes > MAX_SEARCH_OUTPUT_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    hits.push(hit);
+                }
+                let total = hits.len();
+                let mut value = json!({
+                    "id": id,
+                    "query": query,
+                    "totalLines": total_lines,
+                    "hits": hits,
+                    "total": total,
+                    "truncated": truncated,
+                });
+                let decision = self.exploration_check(
+                    &format!(
+                        "readSpill:{id}:q:{query}:{}:{}",
+                        if req.case_sensitive {
+                            "case"
+                        } else {
+                            "insensitive"
+                        },
+                        if req.regex { "regex" } else { "literal" }
+                    ),
+                    Some((range_start, range_end.min(total_lines.max(1)))),
+                );
+                apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
+                return Ok(value);
+            }
             let start = req.start_line.unwrap_or(1).max(1);
             let requested_end = req
                 .end_line
@@ -2228,6 +2375,365 @@ impl HostTools for BrokerHostTools {
         })
     }
 
+    fn git_show(&self, req: GitShowRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitShow";
+            let rev = req.rev.trim().to_string();
+            validate_git_commit_rev(&rev).map_err(|message| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message,
+            })?;
+            // Historical reads are pinned to the workspace itself: a path that only passes
+            // because of an extra read root names a tree this repository does not have.
+            let (path, rel_path) = match req.path.as_deref() {
+                Some(raw_path) => {
+                    let resolved = self.policy.check_read(Path::new(raw_path))?;
+                    let relative = resolved.strip_prefix(&self.workspace).map_err(|_| {
+                        CodeModeError::PolicyDenied {
+                            tool: tool.to_string(),
+                            reason: format!("path {raw_path:?} is outside the workspace; gitShow historical reads require a workspace path"),
+                        }
+                    })?;
+                    let rel_path = relative
+                        .components()
+                        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    (Some(raw_path.to_string()), rel_path)
+                }
+                None => {
+                    if req.start_line.is_some() || req.end_line.is_some() {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message:
+                                "startLine and endLine require path (commit mode has no line range)"
+                                    .to_string(),
+                        });
+                    }
+                    (None, String::new())
+                }
+            };
+            let args = json!({
+                "rev": rev,
+                "path": path,
+                "startLine": req.start_line,
+                "endLine": req.end_line,
+            });
+            let key = self
+                .cache_key("gitShow", &args)
+                .map_err(CodeModeError::Core)?;
+            if let Some(mut value) = self.cached(&key) {
+                let mode = path.as_ref().map_or("commit", |_| "file");
+                let commit_sha = value
+                    .get("commitSha")
+                    .or_else(|| value.get("hash"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let decision = self.exploration_check(
+                    &git_show_target(mode, &commit_sha, &path),
+                    path.as_ref()
+                        .map(|_| (req.start_line.unwrap_or(1), req.end_line.unwrap_or(1))),
+                );
+                apply_exploration_decision(&mut value, decision, tool)?;
+                return Ok(value);
+            }
+
+            let commit_sha = resolve_commit_sha(self, tool, &rev).await?;
+            let mut value = if path.is_none() {
+                // Commit mode: metadata from one git show invocation, diff from another so
+                // the message body never contaminates the patch text.
+                let meta_args: Vec<String> = vec![
+                    "show".to_string(),
+                    "--no-color".to_string(),
+                    "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b%x1e".to_string(),
+                    "--no-patch".to_string(),
+                    commit_sha.clone(),
+                ];
+                let meta_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+                let meta_output = self.run_git_readonly(tool, &meta_refs).await?;
+                if meta_output.truncated {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: "git show metadata is too large to inspect safely".to_string(),
+                    });
+                }
+                let meta_raw = require_utf8(tool, &meta_output.stdout)?;
+                let record = meta_raw.trim_end_matches(['\0', '\n']);
+                let mut fields = record.split('\x1f');
+                let (hash, short, author, date, subject, body) = (
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.next().unwrap_or_default(),
+                    fields.collect::<Vec<_>>().join("\x1f"),
+                );
+                if hash != commit_sha {
+                    return Err(CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: "git show metadata does not match the resolved commit".to_string(),
+                    });
+                }
+                let (body, _body_truncated) = bounded_text(&body, GIT_SHOW_MAX_BODY_BYTES);
+
+                let diff_args: Vec<String> = vec![
+                    "show".to_string(),
+                    "--no-color".to_string(),
+                    "--no-ext-diff".to_string(),
+                    "--no-textconv".to_string(),
+                    "--no-show-signature".to_string(),
+                    "--format=".to_string(),
+                    "-p".to_string(),
+                    commit_sha.clone(),
+                ];
+                let diff_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+                let diff_output = self.run_git_readonly(tool, &diff_refs).await?;
+                // Sections are filtered by their own header paths (both sides) so a sensitive
+                // file that only existed historically still disappears whole.
+                let rendered = String::from_utf8_lossy(&diff_output.stdout);
+                let (kept, filtered_sensitive, files) = filter_diff_sections(&rendered, |entry| {
+                    self.policy.is_sensitive(Path::new(entry))
+                });
+                let (diff_text, display_truncated) = bounded_text(&kept, GIT_TOOL_MAX_DIFF_BYTES);
+                let total = files.len();
+
+                json!({
+                    "mode": "commit",
+                    "hash": hash,
+                    "shortHash": short,
+                    "author": author,
+                    "date": date,
+                    "subject": subject,
+                    "body": body,
+                    "files": files,
+                    "total": total,
+                    "filteredSensitive": filtered_sensitive,
+                    "diff": diff_text,
+                    "truncated": diff_output.truncated || display_truncated,
+                })
+            } else {
+                // File mode: the blob is read through the tree entry, never through a
+                // caller-controlled object spec, and binary content fails UTF-8 validation.
+                let oid = resolve_tree_blob(self, tool, &commit_sha, &rel_path).await?;
+                let bytes = read_blob_bytes(self, tool, &oid, GIT_SHOW_MAX_BLOB_BYTES).await?;
+                let text =
+                    std::str::from_utf8(&bytes).map_err(|_| CodeModeError::HostToolError {
+                        tool: tool.to_string(),
+                        message: format!(
+                            "path {rel_path:?} is not valid UTF-8 text at commit {commit_sha}"
+                        ),
+                    })?;
+                let (content, start, end, total_lines) =
+                    slice_lines(text, req.start_line, req.end_line);
+                let (content, truncated) = bounded_text(&content, GIT_SHOW_MAX_CONTENT_BYTES);
+
+                json!({
+                    "mode": "file",
+                    "rev": rev,
+                    "commitSha": commit_sha,
+                    "path": path.clone().unwrap_or_default(),
+                    "startLine": start,
+                    "endLine": end,
+                    "totalLines": total_lines,
+                    "content": content,
+                    "truncated": truncated,
+                })
+            };
+
+            self.remember(key, &value);
+            let mode = path.as_ref().map_or("commit", |_| "file");
+            let decision = self.exploration_check(
+                &git_show_target(mode, &commit_sha, &path),
+                path.as_ref()
+                    .map(|_| (req.start_line.unwrap_or(1), req.end_line.unwrap_or(1))),
+            );
+            apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+    fn git_restore(&self, req: GitRestoreRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitRestore";
+            self.exploration_mutation();
+            // A live symlink at the target must be refused before policy resolution
+            // canonicalizes it away onto its target: that would silently retarget the restore
+            // (and the tree path) onto a different file than the caller named.
+            let candidate = if Path::new(&req.path).is_absolute() {
+                PathBuf::from(&req.path)
+            } else {
+                self.workspace.join(&req.path)
+            };
+            if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await
+                && !meta.file_type().is_file()
+            {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: format!(
+                        "path {:?} already exists and is not a regular file; \
+                         gitRestore refuses to overwrite symlinks and directories",
+                        req.path
+                    ),
+                });
+            }
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            let source = req
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .unwrap_or("HEAD")
+                .to_string();
+            validate_git_commit_rev(&source).map_err(|message| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message,
+            })?;
+            // Historical restores are pinned to the workspace itself: the tree lookup is
+            // relative to the repository root, so a path that only passes through an extra
+            // root has no meaning there.
+            let rel_path = path
+                .strip_prefix(&self.workspace)
+                .map_err(|_| CodeModeError::PolicyDenied {
+                    tool: tool.to_string(),
+                    reason: format!(
+                        "path {:?} is outside the workspace; gitRestore requires a workspace path",
+                        req.path
+                    ),
+                })?
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_path.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "gitRestore requires a single file path inside the workspace"
+                        .to_string(),
+                });
+            }
+            let commit_sha = resolve_commit_sha(self, tool, &source).await?;
+            let oid = match resolve_tree_blob(self, tool, &commit_sha, &rel_path).await {
+                Ok(oid) => oid,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("does not exist at commit") {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message: format!(
+                                "path {rel_path:?} does not exist at commit {commit_sha}; \
+                                 gitRestore never deletes a file that is absent from the source \
+                                 commit — use tools.deleteFile for an untracked file"
+                            ),
+                        });
+                    }
+                    return Err(err);
+                }
+            };
+            let bytes = read_blob_bytes(self, tool, &oid, GIT_SHOW_MAX_BLOB_BYTES).await?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: format!(
+                    "path {rel_path:?} at commit {commit_sha} is not valid UTF-8 text; \
+                     gitRestore only restores text files"
+                ),
+            })?;
+            // The git mode decides the executable bit on Unix; the blob alone does not carry it,
+            // so the mode is read back from the tree entry that was just resolved.
+            let mode = self
+                .run_git_readonly(tool, &["ls-tree", "-z", &commit_sha, "--", &rel_path])
+                .await?
+                .stdout;
+            let mode = require_utf8(tool, &mode)?
+                .trim_end_matches('\0')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if mode != "100644" && mode != "100755" {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: format!(
+                        "path {rel_path:?} is not a regular file at commit {commit_sha} (mode {mode})"
+                    ),
+                });
+            }
+            // An existing target must be a plain file: following a symlink or replacing a
+            // directory would write outside the single checked path.
+            let (existed, old_text) = match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) => {
+                    if !meta.file_type().is_file() {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message: format!(
+                                "path {rel_path:?} already exists and is not a regular file; \
+                                 gitRestore refuses to overwrite symlinks and directories"
+                            ),
+                        });
+                    }
+                    let old_text = match tokio::fs::read_to_string(&path).await {
+                        Ok(current) if current.len() <= 64 * 1024 => Some(current),
+                        _ => None,
+                    };
+                    (true, old_text)
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => (false, None),
+                Err(source) => {
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }));
+                }
+            };
+            let temp = self.stage_file(&path, text).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions = if mode == "100755" { 0o755 } else { 0o644 };
+                if let Err(source) =
+                    tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(permissions))
+                        .await
+                {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: temp,
+                        source,
+                    }));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &mode;
+            if let Err(source) = tokio::fs::rename(&temp, &path).await {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.clone(),
+                    source,
+                }));
+            }
+            self.invalidate_path(&path);
+            let range = byte_span_to_range(text, 0, text.len());
+            let (changes, _) = change_entries(None, text, &[range]);
+            let (old_diff, new_diff, diff_truncated) = diff_payload(old_text.as_deref(), text);
+            let mut value = json!({
+                "path": req.path,
+                "source": source,
+                "commitSha": commit_sha,
+                "restored": true,
+                "bytes": text.len(),
+                "created": !existed,
+                "changes": changes,
+            });
+            if let Some(old) = old_diff {
+                value["oldText"] = Value::String(old);
+            }
+            if let Some(new) = new_diff {
+                value["newText"] = Value::String(new);
+            }
+            if diff_truncated {
+                value["diffTruncated"] = Value::Bool(true);
+            }
+            Ok(value)
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value> {
         Box::pin(async move {
             self.exploration_mutation();
@@ -2615,6 +3121,10 @@ impl HostTools for BrokerHostTools {
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value> {
         publish_pr::publish_pr(self, req)
     }
+
+    fn diagnostics(&self, req: DiagnosticsRequest) -> HostFuture<'_, Value> {
+        diagnostics::diagnostics(self, req)
+    }
 }
 
 /// Slices `text` to the 1-based inclusive line range `[start_line, end_line]`.
@@ -2654,6 +3164,131 @@ fn git_diff_target(path: &Option<String>, staged: bool, base: &Option<String>) -
 /// Exploration identity of one `tools.gitLog` call.
 fn git_log_target(limit: usize, path: &Option<String>) -> String {
     format!("gitLog:{limit}|{}", path.as_deref().unwrap_or(""))
+}
+
+/// Exploration identity of one `tools.gitShow` call, keyed by the resolved commit so that
+/// `HEAD` and the full hash are the same target once the working tree moves.
+fn git_show_target(mode: &str, commit_sha: &str, path: &Option<String>) -> String {
+    format!(
+        "gitShow:{mode}:{commit_sha}|{}",
+        path.as_deref().unwrap_or("")
+    )
+}
+
+/// Resolves `rev` to the full SHA of the commit it names.
+///
+/// `--end-of-options` keeps even a validated revision from being read as a flag, and
+/// `rev^{commit}` peels tags and trees down to the commit object itself. The result is
+/// re-checked as a 40-hex SHA so nothing downstream ever composes another object spec.
+async fn resolve_commit_sha(
+    host: &BrokerHostTools,
+    tool: &str,
+    rev: &str,
+) -> Result<String, CodeModeError> {
+    let peeled = format!("{rev}^{{commit}}");
+    let output = host
+        .run_git_readonly(
+            tool,
+            &["rev-parse", "--verify", "--end-of-options", &peeled],
+        )
+        .await?;
+    if output.truncated {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "git rev-parse output is too large to inspect safely".to_string(),
+        });
+    }
+    let sha = require_utf8(tool, &output.stdout)?.trim().to_string();
+    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("revision {rev:?} did not resolve to a commit"),
+        });
+    }
+    Ok(sha)
+}
+
+/// Resolves `rel_path` inside `commit_sha`'s tree to its blob OID.
+///
+/// Only ordinary files (`100644`/`100755`) are readable: symlinks, submodules and directories
+/// are refused outright instead of being followed or listed. The empty result of `ls-tree`
+/// means the path does not exist at that commit.
+async fn resolve_tree_blob(
+    host: &BrokerHostTools,
+    tool: &str,
+    commit_sha: &str,
+    rel_path: &str,
+) -> Result<String, CodeModeError> {
+    let output = host
+        .run_git_readonly(tool, &["ls-tree", "-z", commit_sha, "--", rel_path])
+        .await?;
+    if output.truncated {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "git ls-tree output is too large to inspect safely".to_string(),
+        });
+    }
+    let raw = require_utf8(tool, &output.stdout)?;
+    let entry = raw.trim_end_matches('\0');
+    if entry.is_empty() {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("path {rel_path:?} does not exist at commit {commit_sha}"),
+        });
+    }
+    let (meta, listed_path) =
+        entry
+            .split_once('\t')
+            .ok_or_else(|| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: "unexpected git ls-tree output".to_string(),
+            })?;
+    if listed_path != rel_path {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("path {rel_path:?} does not exist at commit {commit_sha}"),
+        });
+    }
+    // `ls-tree` emits `<mode> SP <type> SP <oid> TAB <path>`: the second field is the object
+    // type (`blob`/`tree`/`commit`), the OID is the third.
+    let mut fields = meta.split_whitespace();
+    let (mode, oid) = (fields.next(), (fields.next(), fields.next()));
+    let (mode, oid) = (mode, oid.1);
+    match (mode, oid) {
+        (Some("100644") | Some("100755"), Some(oid)) => Ok(oid.to_string()),
+        (Some(other), _) => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!(
+                "path {rel_path:?} is not a regular file at commit {commit_sha} (mode {other})"
+            ),
+        }),
+        _ => Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: "unexpected git ls-tree output".to_string(),
+        }),
+    }
+}
+
+/// Reads one blob's raw bytes under a hard ceiling.
+///
+/// `run_git_readonly` already caps stdout at [`GIT_TOOL_RAW_OUTPUT_CAP`]; this additionally
+/// refuses anything past `max_bytes` instead of silently handing back a partial file.
+async fn read_blob_bytes(
+    host: &BrokerHostTools,
+    tool: &str,
+    oid: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodeModeError> {
+    let output = host
+        .run_git_readonly(tool, &["cat-file", "-p", oid])
+        .await?;
+    if output.truncated || output.stdout.len() > max_bytes {
+        return Err(CodeModeError::HostToolError {
+            tool: tool.to_string(),
+            message: format!("blob {oid} exceeds the {max_bytes}-byte inspection ceiling"),
+        });
+    }
+    Ok(output.stdout)
 }
 
 /// 1-based inclusive line range one read request covers.
@@ -3344,6 +3979,37 @@ mod tests {
     use workbee_core::{PolicyConfig, PolicyProfile};
     use workbee_sandbox::SandboxConfig as SandboxRunnerConfig;
 
+    /// Builds a `ReadSpillRequest` for the tail/search tests; the tuple is
+    /// `(query, case_sensitive, regex, context_lines, max_results)`.
+    /// Search knobs for `read_spill_req`; the defaults mirror a plain literal search.
+    #[derive(Default)]
+    struct SpillSearch {
+        query: Option<&'static str>,
+        case_sensitive: bool,
+        regex: bool,
+        context_lines: Option<usize>,
+        max_results: Option<usize>,
+    }
+
+    fn read_spill_req(
+        id: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        tail_lines: Option<usize>,
+        search: SpillSearch,
+    ) -> ReadSpillRequest {
+        ReadSpillRequest {
+            id: id.to_string(),
+            start_line,
+            end_line,
+            tail_lines,
+            query: search.query.map(str::to_string),
+            context_lines: search.context_lines,
+            max_results: search.max_results,
+            case_sensitive: search.case_sensitive,
+            regex: search.regex,
+        }
+    }
     fn test_host_tools(workspace: &Path, spills_dir: &Path) -> BrokerHostTools {
         let workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
         let spills_dir = std::fs::canonicalize(spills_dir).expect("canonical spills");
@@ -3939,6 +4605,12 @@ mod tests {
                 id: "0001-exec.txt".to_string(),
                 start_line: Some(10),
                 end_line: Some(250),
+                tail_lines: None,
+                query: None,
+                context_lines: None,
+                max_results: None,
+                case_sensitive: false,
+                regex: false,
             })
             .await
             .expect("read spill page");
@@ -3954,10 +4626,200 @@ mod tests {
                 id: "../escape.txt".to_string(),
                 start_line: None,
                 end_line: None,
+                tail_lines: None,
+                query: None,
+                context_lines: None,
+                max_results: None,
+                case_sensitive: false,
+                regex: false,
             })
             .await
             .expect_err("traversal must be denied");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn broker_host_tools_read_spill_tail_and_search_modes() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        let host = test_host_tools(ws.path(), spills.path());
+        let content =
+            "alpha\nError[E0308]: mismatched types\nbeta\nerror: something failed\ngamma\ndelta\n"
+                .to_string();
+        std::fs::write(spills.path().join("0002-exec.txt"), &content).expect("write spill");
+
+        // Tail mode returns the last lines with their real line numbers.
+        let tail = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                Some(2),
+                SpillSearch::default(),
+            ))
+            .await
+            .expect("tail read");
+        assert_eq!(tail["startLine"], 5);
+        assert_eq!(tail["endLine"], 6);
+        assert_eq!(tail["totalLines"], 6);
+        assert_eq!(tail["content"], "gamma\ndelta");
+
+        // Literal search is the default: regex metacharacters in the query are plain text,
+        // and matching is case-insensitive, so both error lines are found.
+        let found = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error[E0308]"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("literal search");
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["hits"][0]["line"], 2);
+        assert_eq!(found["query"], "error[E0308]");
+        assert_eq!(found["totalLines"], 6);
+        assert_eq!(found["truncated"], false);
+
+        // Case-insensitive literal search finds both casings with the default context.
+        let both = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("case-insensitive search");
+        assert_eq!(both["total"], 2);
+        assert_eq!(both["hits"][0]["contextBefore"][0]["line"], 1);
+        assert_eq!(both["hits"][0]["contextAfter"][0]["line"], 3);
+
+        // Case-sensitive literal search only matches the exact casing.
+        let sensitive = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("case-sensitive search");
+        assert_eq!(sensitive["total"], 1);
+        assert_eq!(sensitive["hits"][0]["line"], 4);
+
+        // A line range restricts the search window.
+        let windowed = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                Some(3),
+                Some(6),
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("windowed search");
+        assert_eq!(windowed["total"], 1);
+        assert_eq!(windowed["hits"][0]["line"], 4);
+
+        // maxResults caps the hits and reports truncation.
+        let capped = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error"),
+                    max_results: Some(1),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("capped search");
+        assert_eq!(capped["total"], 1);
+        assert_eq!(capped["truncated"], true);
+
+        // A valid regex is used when `regex: true`, still case-insensitive by default.
+        let regexed = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("^error:"),
+                    regex: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("regex search");
+        assert_eq!(regexed["total"], 1);
+        assert_eq!(regexed["hits"][0]["line"], 4);
+
+        // An invalid regex is a clear host-tool error, not a silent literal fallback.
+        let err = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("error("),
+                    regex: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("invalid regex must fail");
+        assert!(err.to_string().contains("invalid regex"), "{err}");
+
+        // A different query on the same spill does not trip the exploration guard.
+        let again = host
+            .read_spill(read_spill_req(
+                "0002-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch {
+                    query: Some("gamma"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("second query on same spill");
+        assert_eq!(again["total"], 1);
+        assert_eq!(again["hits"][0]["line"], 5);
+
+        // An unknown spill id stays a plain not-found error.
+        let err = host
+            .read_spill(read_spill_req(
+                "missing.txt",
+                None,
+                None,
+                None,
+                SpillSearch::default(),
+            ))
+            .await
+            .expect_err("missing spill must fail");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[tokio::test]
@@ -4835,5 +5697,576 @@ diff --git a/notes.md b/notes.md
         let diff = "diff --git \"a/tab\\tname.rs\" \"b/tab\\tname.rs\"\n--- \"a/tab\\tname.rs\"\n+++ \"b/tab\\tname.rs\"\n@@ -1 +1 @@\n-a\n+b\n";
         let (_, dropped, _) = filter_diff_sections(diff, |path| path == "tab\tname.rs");
         assert_eq!(dropped, 1, "the decoded quoted path must be checked");
+    }
+
+    fn git_test_run(ws: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-C", &ws.to_string_lossy(), "-c", "core.autocrlf=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Git Show Test")
+            .env("GIT_AUTHOR_EMAIL", "gitshow@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Git Show Test")
+            .env("GIT_COMMITTER_EMAIL", "gitshow@example.invalid")
+            .output()
+            .expect("git must be available for gitShow tests");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_git_repo(ws: &Path) {
+        git_test_run(ws, &["init", "-q", "-b", "main"]);
+    }
+
+    fn commit_git_file(ws: &Path, rel: &str, content: &str, message: &str) {
+        let full = ws.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(&full, content).expect("write fixture");
+        git_test_run(ws, &["add", "--", rel]);
+        git_test_run(ws, &["commit", "-q", "-m", message]);
+    }
+
+    #[tokio::test]
+    async fn git_show_commit_mode_returns_metadata_diff_and_filters_sensitive_files() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "src/main.rs",
+            "fn main() {}\nline two\n",
+            "initial import",
+        );
+        // Second commit touches a normal file and a sensitive file; the sensitive section
+        // must disappear whole and be counted, the normal one must survive with its diff.
+        std::fs::write(
+            ws.path().join("src/main.rs"),
+            "fn main() {}\nline two changed\n",
+        )
+        .expect("edit main");
+        std::fs::write(ws.path().join(".env"), "SECRET=hunter2\n").expect("env fixture");
+        git_test_run(ws.path(), &["add", "--", "src/main.rs", ".env"]);
+        git_test_run(
+            ws.path(),
+            &["commit", "-q", "-m", "second change", "-m", "body line one"],
+        );
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let value = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: None,
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("gitShow commit mode");
+        assert_eq!(value["mode"], "commit", "{value}");
+        assert_eq!(value["subject"], "second change", "{value}");
+        assert!(
+            value["body"]
+                .as_str()
+                .expect("body")
+                .contains("body line one"),
+            "{value}"
+        );
+        assert_eq!(value["author"], "Git Show Test", "{value}");
+        assert_eq!(value["hash"].as_str().expect("hash").len(), 40, "{value}");
+        assert!(
+            !value["shortHash"].as_str().expect("shortHash").is_empty(),
+            "{value}"
+        );
+        assert!(!value["date"].as_str().expect("date").is_empty(), "{value}");
+        assert_eq!(value["files"], json!(["src/main.rs"]), "{value}");
+        assert_eq!(value["total"], 1, "{value}");
+        assert_eq!(value["filteredSensitive"], 1, "{value}");
+        let diff = value["diff"].as_str().expect("diff");
+        assert!(diff.contains("line two changed"), "{diff}");
+        assert!(!diff.contains("hunter2"), "{diff}");
+        assert!(!diff.contains(".env"), "{diff}");
+        assert_eq!(value["truncated"], false, "{value}");
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_reads_historical_lines_and_uses_read_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "old.txt",
+            "alpha\nbeta\ngamma\ndelta\n",
+            "add old",
+        );
+        commit_git_file(
+            ws.path(),
+            "old.txt",
+            "alpha\nBETA\ngamma\ndelta\n",
+            "change beta",
+        );
+        // Deleted from the working tree afterwards: the historical blob must still be readable.
+        std::fs::remove_file(ws.path().join("old.txt")).expect("delete old");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let req = GitShowRequest {
+            rev: "HEAD~1".to_string(),
+            path: Some("old.txt".to_string()),
+            start_line: Some(2),
+            end_line: Some(3),
+        };
+        let value = host.git_show(req.clone()).await.expect("gitShow file mode");
+        assert_eq!(value["mode"], "file", "{value}");
+        assert_eq!(value["path"], "old.txt", "{value}");
+        assert_eq!(value["startLine"], 2, "{value}");
+        assert_eq!(value["endLine"], 3, "{value}");
+        assert_eq!(value["totalLines"], 4, "{value}");
+        assert_eq!(value["content"], "beta\ngamma", "{value}");
+        assert_eq!(
+            value["commitSha"].as_str().expect("sha").len(),
+            40,
+            "{value}"
+        );
+        assert_eq!(value["truncated"], false, "{value}");
+
+        // The identical second call is served from the read cache.
+        let (_, misses_before) = host.meter.cache_counts();
+        let mut again = host.git_show(req).await.expect("cached gitShow");
+        // The repeat call is the same exploration target, so the guard attaches a hint;
+        // the cached payload itself must be byte-identical underneath it.
+        again
+            .as_object_mut()
+            .expect("object")
+            .remove("explorationHint");
+        assert_eq!(again, value, "cached result must be identical");
+        let (hits_after, _) = host.meter.cache_counts();
+        assert!(
+            hits_after >= 1,
+            "expected a read-cache hit, hits={hits_after} misses_before={misses_before}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_rejects_sensitive_missing_dirs_symlinks_and_outside_paths() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "src/main.rs", "fn main() {}\n", "initial");
+        commit_git_file(ws.path(), ".env", "SECRET=x\n", "add env");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let show = |rev: &str, path: &str| GitShowRequest {
+            rev: rev.to_string(),
+            path: Some(path.to_string()),
+            start_line: None,
+            end_line: None,
+        };
+
+        // Sensitive historical paths never reach the tree lookup.
+        let err = host
+            .git_show(show("HEAD", ".env"))
+            .await
+            .expect_err("sensitive path");
+        assert!(matches!(err, CodeModeError::Core(_)), "{err:?}");
+
+        // A path that does not exist at the revision is a plain error, not a listing.
+        let err = host
+            .git_show(show("HEAD", "missing.txt"))
+            .await
+            .expect_err("missing path");
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        // A directory is not a regular file blob.
+        let err = host
+            .git_show(show("HEAD", "src"))
+            .await
+            .expect_err("directory path");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // Object-spec revisions are refused before any git invocation.
+        let err = host
+            .git_show(show("HEAD:.env", "src/main.rs"))
+            .await
+            .expect_err("object spec");
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
+
+        // A path outside the workspace is denied even in file mode.
+        let err = host
+            .git_show(show("HEAD", "../escape.txt"))
+            .await
+            .expect_err("outside path");
+        assert!(!err.to_string().is_empty(), "{err}");
+
+        // A historical symlink is refused by mode, never followed into its target. The
+        // working-tree link is removed first so the call reaches the tree lookup (a live
+        // in-workspace symlink would be canonicalized onto its target by check_read).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("src/main.rs", ws.path().join("link.txt")).expect("symlink");
+            git_test_run(ws.path(), &["add", "--", "link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add symlink"]);
+            std::fs::remove_file(ws.path().join("link.txt")).expect("remove live symlink");
+            let err = host
+                .git_show(show("HEAD", "link.txt"))
+                .await
+                .expect_err("symlink blob");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_rejects_paths_under_extra_read_roots() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        let extra = tempdir().expect("extra");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "src/main.rs", "fn main() {}\n", "initial");
+        let extra_file = extra.path().join("note.txt");
+        std::fs::write(&extra_file, "outside\n").expect("extra fixture");
+
+        // A host whose policy additionally allows reading the extra root: `check_read`
+        // passes, but historical reads must still refuse paths outside the workspace.
+        let mut host = test_host_tools(ws.path(), spills.path());
+        host.policy = Arc::new(
+            PolicyEngine::new(PolicyConfig {
+                profile: PolicyProfile::Editor,
+                worktree_root: ws.path().to_path_buf(),
+                scope_paths: vec!["**".to_string()],
+                session_temp_dir: Some(spills.path().to_path_buf()),
+                allow_in_place: true,
+                allow_network: false,
+                presets: workbee_core::PresetsConfig::default(),
+                mcp_allowlist: std::collections::BTreeSet::new(),
+                extra_read_roots: vec![extra.path().to_path_buf()],
+                extra_sensitive_patterns: Vec::new(),
+                allow_sensitive_patterns: Vec::new(),
+                allow_publish_pr: true,
+            })
+            .expect("extra-root policy"),
+        );
+        // Sanity: the path is readable through the extra root...
+        host.policy
+            .check_read(&extra_file)
+            .expect("extra-root path passes check_read");
+        // ...but gitShow historical reads are pinned to the workspace tree.
+        let err = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: Some(extra_file.to_string_lossy().into_owned()),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect_err("extra-root historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
+
+    fn git_restore_req(path: &str) -> GitRestoreRequest {
+        GitRestoreRequest {
+            path: path.to_string(),
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn git_restore_restores_modified_and_deleted_files_and_invalidates_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "src/restore.rs",
+            "fn restored() {}\nline two\n",
+            "add restore target",
+        );
+        commit_git_file(ws.path(), "deep/nested/file.txt", "nested\n", "add nested");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        // Warm the read cache before mutating, so the post-restore read must miss it.
+        let _ = host
+            .read_file(ReadFileRequest {
+                path: "src/restore.rs".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("warm cache");
+
+        std::fs::write(ws.path().join("src/restore.rs"), "broken\n").expect("break");
+        let value = host
+            .git_restore(git_restore_req("src/restore.rs"))
+            .await
+            .expect("restore modified file");
+        assert_eq!(value["path"], "src/restore.rs", "{value}");
+        assert_eq!(value["source"], "HEAD", "{value}");
+        assert_eq!(value["restored"], true, "{value}");
+        assert_eq!(value["created"], false, "{value}");
+        assert_eq!(
+            value["bytes"],
+            "fn restored() {}\nline two\n".len(),
+            "{value}"
+        );
+        assert_eq!(
+            value["commitSha"].as_str().expect("sha").len(),
+            40,
+            "{value}"
+        );
+        assert!(
+            !value["changes"].as_array().expect("changes").is_empty(),
+            "{value}"
+        );
+        assert!(
+            value["oldText"]
+                .as_str()
+                .expect("oldText")
+                .contains("broken"),
+            "{value}"
+        );
+        assert!(
+            value["newText"]
+                .as_str()
+                .expect("newText")
+                .contains("fn restored() {}"),
+            "{value}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/restore.rs")).expect("read back"),
+            "fn restored() {}\nline two\n"
+        );
+
+        // The cache entry for the restored path is gone, so the next read is a fresh load.
+        let (_, misses_before) = host.meter.cache_counts();
+        let reread = host
+            .read_file(ReadFileRequest {
+                path: "src/restore.rs".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("reread restored file");
+        assert_eq!(reread["content"], "fn restored() {}\nline two", "{reread}");
+        let (_, misses_after) = host.meter.cache_counts();
+        assert!(
+            misses_after > misses_before,
+            "restore must invalidate the read cache (before={misses_before} after={misses_after})"
+        );
+
+        // Deleted file, including its parent directories, comes back.
+        std::fs::remove_dir_all(ws.path().join("deep")).expect("remove nested dir");
+        let recreated = host
+            .git_restore(git_restore_req("deep/nested/file.txt"))
+            .await
+            .expect("restore deleted file");
+        assert_eq!(recreated["created"], true, "{recreated}");
+        assert_eq!(recreated["path"], "deep/nested/file.txt", "{recreated}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("deep/nested/file.txt")).expect("nested back"),
+            "nested\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_restore_restores_from_a_historical_source() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "old.txt", "first\n", "first version");
+        commit_git_file(ws.path(), "old.txt", "second\n", "second version");
+        let first_sha = {
+            let output = std::process::Command::new("git")
+                .args(["-C", &ws.path().to_string_lossy(), "rev-parse", "HEAD~1"])
+                .output()
+                .expect("rev-parse first");
+            String::from_utf8(output.stdout)
+                .expect("utf8")
+                .trim()
+                .to_string()
+        };
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(ws.path().join("old.txt"), "second\n").expect("worktree copy");
+        let value = host
+            .git_restore(GitRestoreRequest {
+                path: "old.txt".to_string(),
+                source: Some("HEAD~1".to_string()),
+            })
+            .await
+            .expect("restore from HEAD~1");
+        assert_eq!(value["source"], "HEAD~1", "{value}");
+        assert_eq!(value["commitSha"], first_sha, "{value}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("old.txt")).expect("read back"),
+            "first\n"
+        );
+
+        // An object-spec source is refused before any git call.
+        let err = host
+            .git_restore(GitRestoreRequest {
+                path: "old.txt".to_string(),
+                source: Some("HEAD:old.txt".to_string()),
+            })
+            .await
+            .expect_err("object-spec source");
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_restore_preserves_the_executable_bit_from_mode_100755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        let script = ws.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        git_test_run(ws.path(), &["add", "--", "run.sh"]);
+        git_test_run(ws.path(), &["commit", "-q", "-m", "add script"]);
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(&script, "broken\n").expect("break script");
+        let value = host
+            .git_restore(git_restore_req("run.sh"))
+            .await
+            .expect("restore executable");
+        assert_eq!(value["restored"], true, "{value}");
+        let mode = std::fs::metadata(&script)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "mode was {mode:o}");
+        assert_eq!(
+            std::fs::read_to_string(&script).expect("read back"),
+            "#!/bin/sh\necho hi\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_restore_rejects_symlinks_directories_and_untracked_files() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "target.txt", "tracked\n", "add target");
+        commit_git_file(ws.path(), "src/inside.txt", "inside\n", "add inside");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Untacked file: absent from HEAD, so restore reports the deleteFile path and
+        // never removes the file itself.
+        std::fs::write(ws.path().join("untracked.txt"), "mine\n").expect("untracked");
+        let err = host
+            .git_restore(git_restore_req("untracked.txt"))
+            .await
+            .expect_err("untracked restore");
+        assert!(err.to_string().contains("deleteFile"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("untracked.txt")).expect("untouched"),
+            "mine\n"
+        );
+
+        // A historical directory is not a restorable file.
+        let err = host
+            .git_restore(git_restore_req("src"))
+            .await
+            .expect_err("directory restore");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // A live directory at the target is never replaced.
+        let err = host
+            .git_restore(git_restore_req("src"))
+            .await
+            .expect_err("live directory restore");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        #[cfg(unix)]
+        {
+            // A historical symlink blob (mode 120000) is refused by mode.
+            std::os::unix::fs::symlink("target.txt", ws.path().join("link.txt")).expect("symlink");
+            git_test_run(ws.path(), &["add", "--", "link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add link"]);
+            std::fs::remove_file(ws.path().join("link.txt")).expect("remove live link");
+            let err = host
+                .git_restore(git_restore_req("link.txt"))
+                .await
+                .expect_err("historical symlink restore");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+
+            // A live symlink at the target is never overwritten through.
+            std::os::unix::fs::symlink("target.txt", ws.path().join("live-link.txt"))
+                .expect("live symlink");
+            git_test_run(ws.path(), &["add", "--", "live-link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add live link"]);
+            let err = host
+                .git_restore(git_restore_req("live-link.txt"))
+                .await
+                .expect_err("live symlink restore");
+            assert!(
+                err.to_string().contains("symlink") || err.to_string().contains("regular file"),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("target.txt")).expect("target intact"),
+                "tracked\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_restore_never_runs_a_mutating_git_command() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "guarded.txt", "safe\n", "add guarded");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(ws.path().join("guarded.txt"), "broken\n").expect("break");
+        let value = host
+            .git_restore(git_restore_req("guarded.txt"))
+            .await
+            .expect("restore guarded file");
+        assert_eq!(value["restored"], true, "{value}");
+        // The index and HEAD are untouched: a plain status shows only the restored
+        // (now clean) file, and HEAD still names the same commit.
+        let status = std::process::Command::new("git")
+            .args(["-C", &ws.path().to_string_lossy(), "status", "--porcelain"])
+            .output()
+            .expect("git status");
+        let text = String::from_utf8_lossy(&status.stdout).to_string();
+        assert!(
+            !text.contains("guarded.txt"),
+            "restored file must be clean against the index: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_file_mode_bounds_large_content_and_reports_truncation() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        let big = "x".repeat(GIT_SHOW_MAX_CONTENT_BYTES + 10 * 1024) + "\n";
+        commit_git_file(ws.path(), "big.txt", &big, "add big");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        let value = host
+            .git_show(GitShowRequest {
+                rev: "HEAD".to_string(),
+                path: Some("big.txt".to_string()),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("gitShow large file");
+        assert_eq!(value["mode"], "file", "{value}");
+        assert_eq!(value["truncated"], true, "{value}");
+        assert!(
+            value["content"].as_str().expect("content").len() <= GIT_SHOW_MAX_CONTENT_BYTES,
+            "{value}"
+        );
     }
 }

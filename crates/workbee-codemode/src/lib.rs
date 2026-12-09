@@ -18,9 +18,10 @@ pub use action_observer::{
 pub use engine::{CodeModeEngine, ExecuteCodeOutput, ExecuteCodeRequest, ExecuteCodeResponse};
 pub use error::{CodeModeError, PreflightRejection, PreflightRejectionKind};
 pub use host::{
-    ApplyPatchRequest, DeleteFileRequest, EditFileRequest, HostFuture, HostTools, ListFilesRequest,
+    ApplyPatchRequest, DeleteFileRequest, DiagnosticsRequest, EditFileRequest, GitDiffRequest,
+    GitLogRequest, GitRestoreRequest, GitShowRequest, HostFuture, HostTools, ListFilesRequest,
     MoveFileRequest, PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest,
-    RunPresetRequest, SearchTextRequest, WriteFileRequest,
+    RunPresetRequest, SearchTextRequest, WriteFileRequest, validate_git_commit_rev,
 };
 pub use mcp::{
     DiscoveredMcpTool, McpBridge, McpServerStdioConfig, McpToolKindConfig, classify_mcp_tool,

@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 use workbee_broker::{ChatMessage, LlmClient, LlmClientConfig, LlmError};
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeEngine, CodeModeError, EditFileRequest, ExecuteCodeRequest,
-    HostFuture, HostTools, ListFilesRequest, McpBridge, PublishPrRequest, ReadFileRequest,
-    ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+    GitShowRequest, HostFuture, HostTools, ListFilesRequest, McpBridge, PublishPrRequest,
+    ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
 };
 use workbee_core::{
     CoreError, EnvOverrides, LlmConfig, LlmEndpointOverride, MountChecker, PolicyConfig,
@@ -1168,6 +1168,15 @@ impl HostTools for SmokeHostTools {
             Err(CodeModeError::HostToolError {
                 tool: "tools.runPreset".to_string(),
                 message: "the smoke host runs no presets".to_string(),
+            })
+        })
+    }
+
+    fn git_show(&self, _req: GitShowRequest) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitShow".to_string(),
+                message: "the smoke host cannot inspect git history".to_string(),
             })
         })
     }

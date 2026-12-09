@@ -38,6 +38,7 @@ rquickjs = { version = "0.15", features = ["futures", "classes", "array-buffer"]
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt", "codec"] }
 futures = "0.3"
+regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

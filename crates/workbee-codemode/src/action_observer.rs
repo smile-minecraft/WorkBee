@@ -26,7 +26,11 @@ pub enum SandboxActionKind {
     Move,
     Execute,
     PublishPr,
-    Summary,
+    /// Collapsed summary card; carries no file or command detail.
+    Other,
+    /// Kind added by a newer producer; maps to a generic ACP card instead of failing the event.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Whether an action is opening or settling its card.
@@ -70,6 +74,15 @@ pub struct SandboxActionEvent {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Concrete command line behind an `Execute` action (`runPreset`), already bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Process exit code reported for an `Execute` action, when the host returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Whether an `Execute` action hit its own timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
     /// Set when text was cut for size or safety.
     pub truncated: bool,
     /// Set when many actions in one script were collapsed into this card.
@@ -93,6 +106,9 @@ impl SandboxActionEvent {
             output_preview: None,
             error: None,
             url: None,
+            command: None,
+            exit_code: None,
+            timed_out: None,
             truncated: false,
             summary: false,
         }
@@ -104,6 +120,9 @@ impl SandboxActionEvent {
 pub trait SandboxActionObserver: Debug + Send + Sync {
     fn on_action(&self, event: SandboxActionEvent);
     fn on_read_only_call(&self);
+    /// Called once when the `execute_code` run settles, so a collapsing observer can close its
+    /// summary card with the final count.
+    fn on_finish(&self) {}
 }
 
 impl<T: SandboxActionObserver + ?Sized> SandboxActionObserver for std::sync::Arc<T> {
@@ -113,6 +132,10 @@ impl<T: SandboxActionObserver + ?Sized> SandboxActionObserver for std::sync::Arc
 
     fn on_read_only_call(&self) {
         (**self).on_read_only_call()
+    }
+
+    fn on_finish(&self) {
+        (**self).on_finish()
     }
 }
 
@@ -125,8 +148,10 @@ pub fn is_read_only_builtin(tool_name: &str) -> bool {
             | "writeFile"
             | "deleteFile"
             | "moveFile"
+            | "gitRestore"
             | "runPreset"
             | "publishPr"
+            | "diagnostics"
     )
 }
 
@@ -148,6 +173,20 @@ fn bound_preview(text: &str) -> (String, bool) {
     }
     (
         text.chars().take(MAX_OBSERVED_PREVIEW_CHARS).collect(),
+        true,
+    )
+}
+
+/// Keeps the end of `text`: failures are reported at the tail of a process log.
+fn bound_preview_tail(text: &str) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= MAX_OBSERVED_PREVIEW_CHARS {
+        return (text.to_string(), false);
+    }
+    (
+        text.chars()
+            .skip(total - MAX_OBSERVED_PREVIEW_CHARS)
+            .collect(),
         true,
     )
 }
@@ -192,6 +231,7 @@ pub fn action_events(
         "deleteFile" => (SandboxActionKind::Delete, "Delete file"),
         "moveFile" => (SandboxActionKind::Move, "Move file"),
         "runPreset" => (SandboxActionKind::Execute, "Run preset"),
+        "diagnostics" => (SandboxActionKind::Execute, "Run diagnostics"),
         "publishPr" => (SandboxActionKind::PublishPr, "Publish pull request"),
         _ => (SandboxActionKind::Edit, "Edit file"),
     };
@@ -246,26 +286,59 @@ pub fn action_events(
     }
 
     match tool_name {
-        "runPreset" => {
-            let preset = args.get("preset").and_then(JsonValue::as_str).unwrap_or("");
-            let params = args
-                .get("params")
-                .map(|value| value.to_string())
-                .unwrap_or_default();
-            event.title = if params.is_empty() || params == "null" {
-                format!("Run preset {preset}")
+        "diagnostics" => {
+            let runner = args.get("runner").and_then(JsonValue::as_str).unwrap_or("");
+            event.title = if runner.is_empty() {
+                "Run diagnostics".to_string()
             } else {
-                format!("Run preset {preset} {params}")
+                format!("Diagnostics ({runner})")
             };
             if let Some(result) = result {
-                let text = result
-                    .get("output")
+                event.exit_code = result
+                    .get("exitCode")
+                    .and_then(JsonValue::as_i64)
+                    .map(|code| code.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                event.timed_out = result.get("timedOut").and_then(JsonValue::as_bool);
+            }
+        }
+        "runPreset" => {
+            let preset = args.get("preset").and_then(JsonValue::as_str).unwrap_or("");
+            let preset_args: Vec<&str> = args
+                .get("args")
+                .and_then(JsonValue::as_array)
+                .map(|items| items.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default();
+            let command = if preset_args.is_empty() {
+                preset.to_string()
+            } else {
+                format!("{preset} {}", preset_args.join(" "))
+            };
+            let (command, truncated) = bound_preview(&command);
+            event.truncated |= truncated;
+            event.title = format!("Run preset {command}");
+            event.command = Some(command);
+            if let Some(result) = result {
+                let stderr = result
+                    .get("stderr")
                     .and_then(JsonValue::as_str)
-                    .or_else(|| result.get("stdout").and_then(JsonValue::as_str))
                     .unwrap_or("");
-                let (preview, truncated) = bound_preview(text);
-                event.output_preview = Some(preview);
-                event.truncated |= truncated;
+                let stdout = result
+                    .get("stdout")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                // Failures are explained at the end of stderr; stdout is the fallback when the
+                // process wrote nothing there.
+                let text = if stderr.is_empty() { stdout } else { stderr };
+                if !text.is_empty() {
+                    let (preview, truncated) = bound_preview_tail(text);
+                    event.output_preview = Some(preview);
+                    event.truncated |= truncated;
+                }
+                event.exit_code = result
+                    .get("exitCode")
+                    .and_then(JsonValue::as_i64)
+                    .map(|code| code.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                event.timed_out = result.get("timedOut").and_then(JsonValue::as_bool);
             }
         }
         "publishPr" => {
@@ -283,6 +356,7 @@ pub fn action_events(
                     "deleteFile" => format!("Delete {name}"),
                     "moveFile" => event.title.clone(),
                     "writeFile" => format!("Write {name}"),
+                    "gitRestore" => format!("Restore {name}"),
                     _ => format!("Edit {name}"),
                 };
             }
@@ -297,9 +371,17 @@ pub fn action_events(
 
     let mut started = event.clone();
     started.phase = SandboxActionPhase::Started;
+    // Exit details describe a settled process; the opening card has no result yet.
+    started.exit_code = None;
+    started.timed_out = None;
     let mut finished = event;
     finished.phase = SandboxActionPhase::Finished;
     finished.success = error.is_none();
+    if (tool_name == "runPreset" || tool_name == "diagnostics") && error.is_none() {
+        let failed_exit = finished.exit_code.is_some_and(|code| code != 0);
+        let timed_out = finished.timed_out.unwrap_or(false);
+        finished.success = !failed_exit && !timed_out;
+    }
     vec![started, finished]
 }
 
@@ -360,5 +442,135 @@ mod tests {
     fn read_only_tools_are_not_rendered() {
         assert!(is_read_only_builtin("readFile"));
         assert!(!is_read_only_builtin("editFile"));
+    }
+    #[test]
+    fn diagnostics_events_are_execute_cards() {
+        assert!(!is_read_only_builtin("diagnostics"));
+        let events = action_events(
+            "diagnostics",
+            &json!({ "runner": "cargo" }),
+            Some(&json!({ "exitCode": 101, "timedOut": false })),
+            None,
+            1,
+            0,
+            None,
+        );
+        for event in &events {
+            assert_eq!(event.kind, SandboxActionKind::Execute);
+            assert_eq!(event.title, "Diagnostics (cargo)");
+        }
+        assert_eq!(events[1].exit_code, Some(101));
+        assert!(
+            !events[1].success,
+            "a failing diagnostics run is not a success card"
+        );
+
+        let bare = action_events("diagnostics", &json!({}), None, None, 2, 0, None);
+        assert_eq!(bare[0].title, "Run diagnostics");
+    }
+
+    #[test]
+    fn git_restore_renders_as_an_edit_card_titled_restore() {
+        assert!(!is_read_only_builtin("gitRestore"));
+
+        let args = json!({ "path": "src/lib.rs" });
+        let result = json!({
+            "path": "src/lib.rs",
+            "source": "HEAD",
+            "restored": true,
+            "bytes": 7,
+            "created": false,
+            "changes": [{ "startLine": 1, "endLine": 1 }],
+        });
+        let events = action_events("gitRestore", &args, Some(&result), None, 2, 0, None);
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.kind, SandboxActionKind::Edit);
+            assert_eq!(event.title, "Restore src/lib.rs");
+            assert_eq!(event.paths, vec![PathBuf::from("src/lib.rs")]);
+        }
+        assert_eq!(events[1].lines, vec![1]);
+        assert!(events[1].success);
+    }
+
+    #[test]
+    fn run_preset_events_carry_the_real_command_line() {
+        let args = json!({ "preset": "cargo", "args": ["test", "-p", "x"] });
+        let events = action_events("runPreset", &args, None, None, 1, 0, None);
+        for event in &events {
+            assert_eq!(event.command.as_deref(), Some("cargo test -p x"));
+            assert_eq!(event.title, "Run preset cargo test -p x");
+        }
+
+        let bare = action_events(
+            "runPreset",
+            &json!({ "preset": "make" }),
+            None,
+            None,
+            2,
+            0,
+            None,
+        );
+        assert_eq!(bare[0].command.as_deref(), Some("make"));
+        assert_eq!(bare[0].title, "Run preset make");
+    }
+
+    #[test]
+    fn a_long_preset_command_is_bounded_like_other_previews() {
+        let args = json!({ "preset": "cargo", "args": ["x".repeat(MAX_OBSERVED_PREVIEW_CHARS)] });
+        let events = action_events("runPreset", &args, None, None, 1, 0, None);
+        let command = events[0].command.as_deref().expect("command");
+        assert_eq!(command.chars().count(), MAX_OBSERVED_PREVIEW_CHARS);
+        assert!(events[0].truncated);
+    }
+
+    #[test]
+    fn run_preset_failures_keep_the_exit_facts_and_the_stderr_tail() {
+        let args = json!({ "preset": "cargo", "args": ["test"] });
+        let stderr = format!(
+            "{}boom: test failed",
+            "x".repeat(MAX_OBSERVED_PREVIEW_CHARS)
+        );
+        let result = json!({
+            "preset": "cargo",
+            "exitCode": 1,
+            "stdout": "stdout text",
+            "stderr": stderr,
+            "timedOut": false,
+        });
+        let events = action_events("runPreset", &args, Some(&result), None, 1, 0, None);
+        let finished = &events[1];
+        assert!(!finished.success);
+        assert_eq!(finished.exit_code, Some(1));
+        assert_eq!(finished.timed_out, Some(false));
+        let preview = finished.output_preview.as_deref().expect("preview");
+        assert!(preview.ends_with("boom: test failed"), "{preview}");
+        assert_eq!(preview.chars().count(), MAX_OBSERVED_PREVIEW_CHARS);
+        assert!(finished.truncated);
+
+        let timed_out = json!({
+            "exitCode": 0,
+            "stdout": "partial",
+            "stderr": "",
+            "timedOut": true,
+        });
+        let events = action_events("runPreset", &args, Some(&timed_out), None, 2, 0, None);
+        assert!(!events[1].success, "a timeout is a failed card");
+        assert_eq!(events[1].output_preview.as_deref(), Some("partial"));
+
+        let ok = json!({ "exitCode": 0, "stdout": "all good", "stderr": "", "timedOut": false });
+        let events = action_events("runPreset", &args, Some(&ok), None, 3, 0, None);
+        assert!(events[1].success);
+        assert_eq!(events[1].output_preview.as_deref(), Some("all good"));
+    }
+
+    #[test]
+    fn unknown_action_kinds_deserialize_to_the_fallback() {
+        let kind: SandboxActionKind = serde_json::from_value(json!("teleport")).expect("kind");
+        assert_eq!(kind, SandboxActionKind::Unknown);
+        assert_eq!(
+            serde_json::from_value::<SandboxActionKind>(json!("execute")).expect("known kind"),
+            SandboxActionKind::Execute
+        );
     }
 }

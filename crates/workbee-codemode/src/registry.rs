@@ -34,6 +34,8 @@ pub enum BuiltinTool {
     GitStatus,
     GitDiff,
     GitLog,
+    GitShow,
+    GitRestore,
     ApplyPatch,
     EditFile,
     WriteFile,
@@ -41,11 +43,12 @@ pub enum BuiltinTool {
     MoveFile,
     RunPreset,
     PublishPr,
+    Diagnostics,
 }
 
 impl BuiltinTool {
-    /// All 18 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 18] = [
+    /// All 21 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 21] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
@@ -57,6 +60,8 @@ impl BuiltinTool {
         BuiltinTool::GitStatus,
         BuiltinTool::GitDiff,
         BuiltinTool::GitLog,
+        BuiltinTool::GitShow,
+        BuiltinTool::GitRestore,
         BuiltinTool::ApplyPatch,
         BuiltinTool::EditFile,
         BuiltinTool::WriteFile,
@@ -64,6 +69,7 @@ impl BuiltinTool {
         BuiltinTool::MoveFile,
         BuiltinTool::RunPreset,
         BuiltinTool::PublishPr,
+        BuiltinTool::Diagnostics,
     ];
 
     /// JavaScript property name under `tools`.
@@ -80,6 +86,8 @@ impl BuiltinTool {
             Self::GitStatus => "gitStatus",
             Self::GitDiff => "gitDiff",
             Self::GitLog => "gitLog",
+            Self::GitShow => "gitShow",
+            Self::GitRestore => "gitRestore",
             Self::ApplyPatch => "applyPatch",
             Self::EditFile => "editFile",
             Self::WriteFile => "writeFile",
@@ -87,6 +95,7 @@ impl BuiltinTool {
             Self::MoveFile => "moveFile",
             Self::RunPreset => "runPreset",
             Self::PublishPr => "publishPr",
+            Self::Diagnostics => "diagnostics",
         }
     }
 
@@ -104,6 +113,8 @@ impl BuiltinTool {
             Self::GitStatus => "tools.gitStatus",
             Self::GitDiff => "tools.gitDiff",
             Self::GitLog => "tools.gitLog",
+            Self::GitShow => "tools.gitShow",
+            Self::GitRestore => "tools.gitRestore",
             Self::ApplyPatch => "tools.applyPatch",
             Self::EditFile => "tools.editFile",
             Self::WriteFile => "tools.writeFile",
@@ -111,6 +122,7 @@ impl BuiltinTool {
             Self::MoveFile => "tools.moveFile",
             Self::RunPreset => "tools.runPreset",
             Self::PublishPr => "tools.publishPr",
+            Self::Diagnostics => "tools.diagnostics",
         }
     }
 
@@ -128,6 +140,8 @@ impl BuiltinTool {
             "gitStatus" => Some(Self::GitStatus),
             "gitDiff" => Some(Self::GitDiff),
             "gitLog" => Some(Self::GitLog),
+            "gitShow" => Some(Self::GitShow),
+            "gitRestore" => Some(Self::GitRestore),
             "applyPatch" => Some(Self::ApplyPatch),
             "editFile" => Some(Self::EditFile),
             "writeFile" => Some(Self::WriteFile),
@@ -135,6 +149,7 @@ impl BuiltinTool {
             "moveFile" => Some(Self::MoveFile),
             "runPreset" => Some(Self::RunPreset),
             "publishPr" => Some(Self::PublishPr),
+            "diagnostics" => Some(Self::Diagnostics),
             _ => None,
         }
     }
@@ -165,7 +180,7 @@ impl BuiltinTool {
                 "tools.readSkill(args: { name: string }): Promise<{ name, path, content }>"
             }
             Self::ReadSpill => {
-                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number }): Promise<{ id, startLine, endLine, totalLines, content }>"
+                "tools.readSpill(args: { id: string, startLine?: number, endLine?: number, tailLines?: number, query?: string, contextLines?: number, maxResults?: number, caseSensitive?: boolean, regex?: boolean }): Promise<{ id, startLine, endLine, totalLines, content } | { id, query, totalLines, hits: { line, text, contextBefore?, contextAfter? }[], total, truncated }>"
             }
             Self::GitStatus => {
                 "tools.gitStatus(): Promise<{ branch, upstream, ahead, behind, entries: { status, path, origPath? }[], total, filteredSensitive }>"
@@ -175,6 +190,12 @@ impl BuiltinTool {
             }
             Self::GitLog => {
                 "tools.gitLog(args?: { limit?: number, path?: string }): Promise<{ commits: { hash, shortHash, author, date, subject }[], total, limit, path, truncated }>"
+            }
+            Self::GitShow => {
+                "tools.gitShow(args: { rev: string, path?: string, startLine?: number, endLine?: number }): Promise<{ mode: \"commit\", hash, shortHash, author, date, subject, body, files: string[], total, filteredSensitive, diff, truncated } | { mode: \"file\", rev, commitSha, path, startLine, endLine, totalLines, content, truncated }>"
+            }
+            Self::GitRestore => {
+                "tools.gitRestore(args: { path: string, source?: string }): Promise<{ path, source, commitSha, restored, bytes, created, changes: { startLine, endLine, before?, after? }[] }>"
             }
             Self::ApplyPatch => {
                 "tools.applyPatch(args: { path?: string, patch: string }): Promise<{ files: { path, bytes, created }[], total, changes: { path, startLine, endLine, before?, after? }[], path?, bytes?, created? }>"
@@ -197,6 +218,9 @@ impl BuiltinTool {
             Self::PublishPr => {
                 "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created }>"
             }
+            Self::Diagnostics => {
+                "tools.diagnostics(args?: { runner?: string, path?: string, includeWarnings?: boolean, maxDiagnostics?: number }): Promise<{ runner, preset, exitCode, timedOut, errorCount, warningCount, diagnostics: { path, line, column?, severity, code?, message }[], filteredSensitive, truncated, rawSpillId? }>"
+            }
         }
     }
 
@@ -218,7 +242,9 @@ impl BuiltinTool {
             }
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
-            Self::ReadSpill => "Read line ranges from a spilled tool output in this session",
+            Self::ReadSpill => {
+                "Read line ranges, the last lines, or matching lines (with context) from a spilled tool output in this session"
+            }
             Self::GitStatus => {
                 "Show git working tree status (read-only, runs directly in the broker)"
             }
@@ -226,6 +252,12 @@ impl BuiltinTool {
                 "Show git diff of the working tree or index (read-only, optional path, staged or base revision)"
             }
             Self::GitLog => "Show recent git commits (read-only, optional limit or path)",
+            Self::GitShow => {
+                "Show one historical commit's metadata and diff, or one file's contents at a revision (read-only)"
+            }
+            Self::GitRestore => {
+                "Restore one scoped file from a commit (default HEAD) by writing its historical blob back, without running git checkout"
+            }
             Self::ApplyPatch => {
                 "Apply a unified diff (single-file or multi-file) to update or create files within allowed scope paths"
             }
@@ -243,6 +275,9 @@ impl BuiltinTool {
             Self::PublishPr => {
                 "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"
             }
+            Self::Diagnostics => {
+                "Run a stateless structured diagnostics check (cargo/tsc/ruff/mypy/go) and return machine-readable diagnostics"
+            }
         }
     }
 
@@ -251,8 +286,10 @@ impl BuiltinTool {
     /// Fail-closed: file mutation and PR publishing tools are only exposed under
     /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
     /// already call `readFile` may call it too, and the read-only git inspection tools add no
-    /// write capability. Publishing additionally requires the session's `allowPublishPr`
-    /// resolution; see [`BuiltinTool::is_allowed_with_policy`].
+    /// write capability. `diagnostics` runs compiler/linter presets, so it is limited to
+    /// [`PolicyProfile::Verifier`] and [`PolicyProfile::Editor`] (never Scout). Publishing
+    /// additionally requires the session's `allowPublishPr` resolution; see
+    /// [`BuiltinTool::is_allowed_with_policy`].
     pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
         match self {
             Self::ReadFile
@@ -266,12 +303,15 @@ impl BuiltinTool {
             | Self::GitStatus
             | Self::GitDiff
             | Self::GitLog
+            | Self::GitShow
             | Self::RunPreset => true,
+            Self::Diagnostics => matches!(profile, PolicyProfile::Verifier | PolicyProfile::Editor),
             Self::ApplyPatch
             | Self::EditFile
             | Self::WriteFile
             | Self::DeleteFile
             | Self::MoveFile
+            | Self::GitRestore
             | Self::PublishPr => {
                 matches!(profile, PolicyProfile::Editor)
             }
@@ -705,6 +745,56 @@ mod tests {
     }
 
     #[test]
+    fn git_restore_is_editor_only_with_its_scoped_signature() {
+        use crate::action_observer::is_read_only_builtin;
+
+        assert!(!BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Scout));
+        assert!(!BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Verifier));
+        assert!(BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Editor));
+        assert!(!is_read_only_builtin("gitRestore"));
+
+        for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.gitRestore"),
+                SymbolStatus::DeniedByProfile,
+                "gitRestore must stay hidden under {profile:?}"
+            );
+            assert!(
+                search(&registry, "gitRestore").tools.is_empty(),
+                "search_tools must not surface gitRestore under {profile:?}"
+            );
+            assert!(
+                !registry
+                    .builtin_signatures()
+                    .contains("- tools.gitRestore("),
+                "the frozen prefix must not list gitRestore under {profile:?}"
+            );
+        }
+
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        assert_eq!(
+            editor.check_symbol("tools.gitRestore"),
+            SymbolStatus::Allowed
+        );
+        let hit = search(&editor, "gitRestore")
+            .tools
+            .into_iter()
+            .find(|hit| hit.name == "tools.gitRestore")
+            .expect("gitRestore is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitRestore(args: { path: string, source?: string }): Promise<{ path, source, commitSha, restored, bytes, created, changes: { startLine, endLine, before?, after? }[] }>"
+        );
+        assert_eq!(
+            BuiltinTool::from_js_name("gitRestore"),
+            Some(BuiltinTool::GitRestore)
+        );
+        assert_eq!(BuiltinTool::GitRestore.js_name(), "gitRestore");
+        assert_eq!(BuiltinTool::GitRestore.qualified_name(), "tools.gitRestore");
+    }
+
+    #[test]
     fn search_tools_hides_editor_only_tools_from_scout() {
         let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
         let hits = search(&scout, "readFiles");
@@ -805,6 +895,33 @@ mod tests {
     }
 
     #[test]
+    fn git_show_is_read_only_in_every_profile_with_its_dual_mode_signature() {
+        use crate::action_observer::is_read_only_builtin;
+
+        for profile in PolicyProfile::ALL {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.gitShow"),
+                SymbolStatus::Allowed,
+                "gitShow must be a read primitive in {profile:?}"
+            );
+        }
+        assert!(is_read_only_builtin("gitShow"));
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        let show = search(&scout, "gitShow");
+        let hit = show
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.gitShow")
+            .expect("gitShow is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitShow(args: { rev: string, path?: string, startLine?: number, endLine?: number }): Promise<{ mode: \"commit\", hash, shortHash, author, date, subject, body, files: string[], total, filteredSensitive, diff, truncated } | { mode: \"file\", rev, commitSha, path, startLine, endLine, totalLines, content, truncated }>"
+        );
+    }
+
+    #[test]
     fn symbol_navigation_tools_are_read_only_and_listed_with_full_signatures() {
         for profile in PolicyProfile::ALL {
             let registry = ToolRegistry::build(&policy(profile), Vec::new());
@@ -885,6 +1002,7 @@ mod tests {
             "writeFile",
             "deleteFile",
             "moveFile",
+            "gitRestore",
             "publishPr",
         ] {
             assert!(
@@ -944,5 +1062,49 @@ mod tests {
         // An exact query still ranks its tool first.
         let exact = search(&editor, "readFiles");
         assert_eq!(exact.tools[0].name, "tools.readFiles", "{exact:?}");
+    }
+
+    #[test]
+    fn diagnostics_is_exposed_only_to_verifier_and_editor() {
+        assert!(!BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Scout));
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Verifier));
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Editor));
+        assert_eq!(BuiltinTool::Diagnostics.js_name(), "diagnostics");
+        assert_eq!(
+            BuiltinTool::Diagnostics.qualified_name(),
+            "tools.diagnostics"
+        );
+        assert_eq!(
+            BuiltinTool::from_js_name("diagnostics"),
+            Some(BuiltinTool::Diagnostics)
+        );
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        assert_eq!(
+            scout.check_symbol("tools.diagnostics"),
+            SymbolStatus::DeniedByProfile,
+            "scout must not call diagnostics"
+        );
+        assert!(search(&scout, "diagnostics").tools.is_empty());
+        assert!(!scout.builtin_signatures().contains("- tools.diagnostics("));
+
+        let verifier = ToolRegistry::build(&policy(PolicyProfile::Verifier), Vec::new());
+        assert_eq!(
+            verifier.check_symbol("tools.diagnostics"),
+            SymbolStatus::Allowed,
+            "verifier may run diagnostics presets"
+        );
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        assert_eq!(
+            editor.check_symbol("tools.diagnostics"),
+            SymbolStatus::Allowed
+        );
+        assert!(
+            search(&editor, "diagnostics")
+                .tools
+                .iter()
+                .any(|hit| hit.name == "tools.diagnostics")
+        );
+        assert!(editor.builtin_signatures().contains("- tools.diagnostics("));
     }
 }

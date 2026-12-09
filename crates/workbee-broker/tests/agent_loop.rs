@@ -1541,7 +1541,7 @@ async fn consecutive_ineffective_compactions_end_with_context_exhausted() {
     let (events, _rx) = broadcast::channel(64);
     let runner = harness.runner(&server, events);
     let mut task = harness.task("sess_ineffective", CancellationToken::new());
-    task.limits.max_context_tokens = 4_000;
+    task.limits.max_context_tokens = 8_000;
 
     let outcome = runner
         .run(task, Arc::new(SessionMeter::new()))
@@ -4517,7 +4517,7 @@ async fn oversized_diffs_and_action_floods_stay_bounded_on_the_side_channel() {
     .expect("big file");
     let code = json!({
         "code": "await tools.editFile({ path: 'src/big.txt', oldText: 'marker', newText: 'y'.repeat(70000) });\n\
-                 for (let index = 0; index < 20; index += 1) { await tools.editFile({ path: `src/flood_${index}.txt`, oldText: '', newText: 'line\\n' }); }\n\
+                 for (let index = 0; index < 40; index += 1) { await tools.editFile({ path: `src/flood_${index}.txt`, oldText: '', newText: 'line\\n' }); }\n\
                  return 'done';"
     });
     let server = MockLlmServer::start(vec![

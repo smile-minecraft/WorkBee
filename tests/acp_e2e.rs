@@ -102,6 +102,9 @@ fn scripted_action(
         output_preview: None,
         error: None,
         url: None,
+        command: None,
+        exit_code: None,
+        timed_out: None,
         truncated: false,
         summary: false,
     }
@@ -341,6 +344,8 @@ impl SessionRunner for ScriptedRunner {
                     error: None,
                     truncated: false,
                     read_only_calls: Some(2),
+                    changed_files: Some(2),
+                    commands: Some(1),
                 })));
             }
         }
@@ -2501,43 +2506,74 @@ async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
         .iter()
         .find(|call| call.tool_call_id == outer_id)
         .expect("the outer execute card");
-    assert_eq!(outer.kind, ToolKind::Execute);
+    assert_eq!(
+        outer.kind,
+        ToolKind::Other,
+        "an execute card would render as the generic `Ran command`"
+    );
+    assert_eq!(outer.title, "Sandbox step");
+    assert_eq!(
+        outer.raw_input,
+        Some(json!({ "code": "return 'scripted';" })),
+        "the script stays expandable on the outer card"
+    );
 
     let edits: Vec<_> = calls
         .iter()
-        .filter(|call| call.kind == ToolKind::Edit && call.status == ToolCallStatus::Completed)
+        .filter(|call| call.kind == ToolKind::Edit)
         .collect();
-    assert_eq!(edits.len(), 2, "one settled edit card per file: {calls:?}");
+    assert_eq!(edits.len(), 2, "one edit card per file: {calls:?}");
     for (card, path) in edits.iter().zip(["/workspace/a.rs", "/workspace/b.rs"]) {
+        assert_eq!(card.status, ToolCallStatus::InProgress);
         assert_eq!(card.locations[0].path, PathBuf::from(path));
         assert_eq!(card.locations[0].line, Some(1));
-        let [ToolCallContent::Diff(diff)] = card.content.as_slice() else {
-            panic!("expected one diff on {card:?}");
-        };
-        assert_eq!(diff.path, PathBuf::from(path));
-        assert!(diff.old_text.is_some() && !diff.new_text.is_empty());
+        assert!(card.content.is_empty(), "no diff before the result");
         let parent = card
             .meta
             .as_ref()
             .and_then(|meta| meta.get("workbee"))
             .and_then(|workbee| workbee.get("parentToolCallId"));
         assert_eq!(parent, Some(&json!("call_exec_1")), "{card:?}");
+
+        let settled = updates
+            .iter()
+            .find_map(|update| match update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == card.tool_call_id =>
+                {
+                    Some(update)
+                }
+                _ => None,
+            })
+            .expect("every edit card must settle through a tool_call_update");
+        assert_eq!(settled.fields.status, Some(ToolCallStatus::Completed));
+        let Some([ToolCallContent::Diff(diff)]) = settled.fields.content.as_deref() else {
+            panic!("expected one diff on {settled:?}");
+        };
+        assert_eq!(diff.path, PathBuf::from(path));
+        assert!(diff.old_text.is_some() && !diff.new_text.is_empty());
     }
 
     let preset = calls
         .iter()
-        .find(|call| {
-            call.tool_call_id != outer_id
-                && call.kind == ToolKind::Execute
-                && call.status == ToolCallStatus::Completed
-        })
+        .find(|call| call.tool_call_id != outer_id && call.kind == ToolKind::Execute)
         .expect("the preset card");
+    assert_eq!(preset.status, ToolCallStatus::InProgress);
     assert_eq!(preset.title, "runPreset /workspace");
+    let preset_settled = updates
+        .iter()
+        .find_map(|update| match update {
+            SessionUpdate::ToolCallUpdate(update) if update.tool_call_id == preset.tool_call_id => {
+                Some(update)
+            }
+            _ => None,
+        })
+        .expect("the preset card must settle");
     assert_eq!(
-        preset.content,
-        vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-            TextContent::new("preset output")
-        )))]
+        preset_settled.fields.content,
+        Some(vec![ToolCallContent::Content(Content::new(
+            ContentBlock::Text(TextContent::new("preset output"))
+        ))])
     );
 
     // The outer card settles with the read-only call count in its `_meta`.
@@ -2555,6 +2591,11 @@ async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
         Some(ToolCallStatus::Completed)
     );
     assert_eq!(
+        outer_finished.fields.title.as_deref(),
+        Some("Sandbox: 2 reads · 2 changes · 1 command"),
+        "the settled card summarizes the step instead of keeping the generic title"
+    );
+    assert_eq!(
         outer_finished
             .meta
             .as_ref()
@@ -2564,4 +2605,32 @@ async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
     );
 
     harness.stop().await;
+}
+
+/// The command assembled by the code-mode observer survives the broker event and the ACP mapping,
+/// which is what T3 Code reads as `rawInput.command`.
+#[test]
+fn preset_action_events_reach_acp_with_the_real_command() {
+    let args = json!({ "preset": "cargo", "args": ["test", "-p", "x"] });
+    let events = workbee_codemode::action_events("runPreset", &args, None, None, 1, 0, None);
+    let action = BrokerSandboxAction {
+        session_id: "sess_test".to_string(),
+        run_id: "run_test".to_string(),
+        parent_call_id: "call_exec_1".to_string(),
+        workspace_root: PathBuf::from("/workspace"),
+        action: events[0].clone(),
+    };
+    let update = workbee_acp::mapping::sandbox_action_update(&action);
+    let SessionUpdate::ToolCall(call) = update else {
+        panic!("expected a tool_call, got {update:?}");
+    };
+    assert_eq!(
+        call.tool_call_id,
+        ToolCallId::new("call_exec_1:sandbox-1-0")
+    );
+    assert_eq!(call.title, "Run preset cargo test -p x");
+    assert_eq!(
+        call.raw_input,
+        Some(json!({ "command": "cargo test -p x" }))
+    );
 }
