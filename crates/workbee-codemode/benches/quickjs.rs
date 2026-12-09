@@ -13,8 +13,9 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::engine::{CodeModeEngine, ExecuteCodeRequest};
 use workbee_codemode::host::{
-    ApplyPatchRequest, EditFileRequest, HostFuture, HostTools, ListFilesRequest, PublishPrRequest,
-    ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+    ApplyPatchRequest, EditFileRequest, GitShowRequest, HostFuture, HostTools, ListFilesRequest,
+    PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest,
+    SearchTextRequest,
 };
 use workbee_codemode::mcp::McpBridge;
 use workbee_codemode::registry::SearchToolsRequest;
@@ -52,6 +53,9 @@ impl HostTools for NullHost {
         null()
     }
     fn run_preset(&self, _req: RunPresetRequest) -> HostFuture<'_, Value> {
+        null()
+    }
+    fn git_show(&self, _req: GitShowRequest) -> HostFuture<'_, Value> {
         null()
     }
     fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, Value> {

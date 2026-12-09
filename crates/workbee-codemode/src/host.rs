@@ -165,6 +165,23 @@ pub struct GitLogRequest {
     pub path: Option<String>,
 }
 
+/// Arguments for `tools.gitShow`.
+///
+/// Without `path`, the call inspects one commit (metadata plus diff) and must not carry a line
+/// range. With `path`, it reads that path as it existed at `rev`; `start_line`/`end_line` then
+/// slice the historical contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitShowRequest {
+    pub rev: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
 /// Treats a missing optional object argument (`undefined` / `null`) as `{}`.
 fn optional_object_args(args: Value) -> Value {
     if args.is_null() {
@@ -192,6 +209,20 @@ pub fn validate_git_revision(revision: &str) -> Result<(), String> {
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("base must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validates a revision that must name a commit itself.
+///
+/// Applies every [`validate_git_revision`] rule and additionally rejects `:`: a colon would turn
+/// the value into an object spec such as `HEAD:.env` or `:0:.env`, letting the caller address a
+/// blob or index entry directly instead of a commit. Both forms stay refused even though the
+/// broker resolves the value with `rev-parse --verify <rev>^{commit}`.
+pub fn validate_git_commit_rev(revision: &str) -> Result<(), String> {
+    validate_git_revision(revision)?;
+    if revision.trim().contains(':') {
+        return Err("revision must not contain ':'".to_string());
     }
     Ok(())
 }
@@ -1829,6 +1860,15 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
             })
         })
     }
+    /// Read-only `git show`, never writing to the repository.
+    fn git_show(&self, _req: GitShowRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitShow".to_string(),
+                message: "gitShow is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
     fn write_file(&self, _req: WriteFileRequest) -> HostFuture<'_, Value> {
@@ -2095,6 +2135,34 @@ pub(crate) fn enforce_builtin_policy(
                     tool: format!("tools.{tool_name}"),
                     message: format!("invalid arguments: {err}"),
                 })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+        "gitShow" => {
+            let req: GitShowRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            validate_git_commit_rev(&req.rev).map_err(|message| CodeModeError::HostToolError {
+                tool: format!("tools.{tool_name}"),
+                message,
+            })?;
+            if req.path.is_none() && (req.start_line.is_some() || req.end_line.is_some()) {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: "startLine and endLine require path (commit mode has no line range)"
+                        .to_string(),
+                });
+            }
             if let Some(path) = req.path.as_deref() {
                 policy
                     .check_read(Path::new(path))
@@ -2394,6 +2462,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.git_log(req).await
         }
+        "gitShow" => {
+            let req: GitShowRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.git_show(req).await
+        }
         "applyPatch" => {
             let req: ApplyPatchRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -2682,6 +2758,67 @@ mod tests {
         let err = enforce_builtin_policy(&policy, "gitStatus", &json!({ "path": "src/a.rs" }))
             .expect_err("status args");
         assert!(err.to_string().contains("takes no arguments"), "{err}");
+    }
+
+    #[test]
+    fn git_show_rejects_object_specs_and_commit_mode_line_ranges() {
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy(dir.path());
+
+        // Commit mode and file mode both accept an ordinary revision.
+        enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": "HEAD" })).expect("commit mode");
+        enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD~1", "path": "src/a.rs", "startLine": 2, "endLine": 4 }),
+        )
+        .expect("file mode with a line range");
+
+        // A colon turns the revision into an object spec (`rev:path` or an index entry), which
+        // would bypass the path policy entirely.
+        for rev in ["HEAD:.env", ":0:.env", "HEAD:src/a.rs"] {
+            let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": rev }))
+                .expect_err("object spec must be rejected");
+            assert!(err.to_string().contains("must not contain ':'"), "{err}");
+        }
+        // Option injection, whitespace and control characters stay rejected too.
+        for rev in ["-n1", "--output=/tmp/pwned", "HEAD -- x", "HEAD\u{7f}"] {
+            let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": rev }))
+                .expect_err("malformed revision must be rejected");
+            assert!(!err.to_string().is_empty(), "{err}");
+        }
+        assert!(validate_git_commit_rev("HEAD~2").is_ok());
+        assert!(validate_git_commit_rev("HEAD:src/a.rs").is_err());
+
+        // A line range only makes sense against one historical file.
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "startLine": 1 }),
+        )
+        .expect_err("commit mode line range");
+        assert!(err.to_string().contains("require path"), "{err}");
+
+        // The historical path goes through the same sensitive/containment check as live reads.
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "path": ".env" }),
+        )
+        .expect_err("sensitive historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+        let err = enforce_builtin_policy(
+            &policy,
+            "gitShow",
+            &json!({ "rev": "HEAD", "path": "../escape" }),
+        )
+        .expect_err("escaping historical path");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+
+        // Unknown fields are rejected instead of silently ignored.
+        let err = enforce_builtin_policy(&policy, "gitShow", &json!({ "rev": "HEAD", "depth": 3 }))
+            .expect_err("unknown field");
+        assert!(err.to_string().contains("invalid arguments"), "{err}");
     }
 
     fn outline_lines(text: &str, language: OutlineLanguage) -> Vec<String> {

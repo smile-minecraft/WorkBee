@@ -34,6 +34,7 @@ pub enum BuiltinTool {
     GitStatus,
     GitDiff,
     GitLog,
+    GitShow,
     ApplyPatch,
     EditFile,
     WriteFile,
@@ -44,8 +45,8 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
-    /// All 18 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 18] = [
+    /// All 19 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 19] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
@@ -57,6 +58,7 @@ impl BuiltinTool {
         BuiltinTool::GitStatus,
         BuiltinTool::GitDiff,
         BuiltinTool::GitLog,
+        BuiltinTool::GitShow,
         BuiltinTool::ApplyPatch,
         BuiltinTool::EditFile,
         BuiltinTool::WriteFile,
@@ -80,6 +82,7 @@ impl BuiltinTool {
             Self::GitStatus => "gitStatus",
             Self::GitDiff => "gitDiff",
             Self::GitLog => "gitLog",
+            Self::GitShow => "gitShow",
             Self::ApplyPatch => "applyPatch",
             Self::EditFile => "editFile",
             Self::WriteFile => "writeFile",
@@ -104,6 +107,7 @@ impl BuiltinTool {
             Self::GitStatus => "tools.gitStatus",
             Self::GitDiff => "tools.gitDiff",
             Self::GitLog => "tools.gitLog",
+            Self::GitShow => "tools.gitShow",
             Self::ApplyPatch => "tools.applyPatch",
             Self::EditFile => "tools.editFile",
             Self::WriteFile => "tools.writeFile",
@@ -128,6 +132,7 @@ impl BuiltinTool {
             "gitStatus" => Some(Self::GitStatus),
             "gitDiff" => Some(Self::GitDiff),
             "gitLog" => Some(Self::GitLog),
+            "gitShow" => Some(Self::GitShow),
             "applyPatch" => Some(Self::ApplyPatch),
             "editFile" => Some(Self::EditFile),
             "writeFile" => Some(Self::WriteFile),
@@ -175,6 +180,9 @@ impl BuiltinTool {
             }
             Self::GitLog => {
                 "tools.gitLog(args?: { limit?: number, path?: string }): Promise<{ commits: { hash, shortHash, author, date, subject }[], total, limit, path, truncated }>"
+            }
+            Self::GitShow => {
+                "tools.gitShow(args: { rev: string, path?: string, startLine?: number, endLine?: number }): Promise<{ mode: \"commit\", hash, shortHash, author, date, subject, body, files: string[], total, filteredSensitive, diff, truncated } | { mode: \"file\", rev, commitSha, path, startLine, endLine, totalLines, content, truncated }>"
             }
             Self::ApplyPatch => {
                 "tools.applyPatch(args: { path?: string, patch: string }): Promise<{ files: { path, bytes, created }[], total, changes: { path, startLine, endLine, before?, after? }[], path?, bytes?, created? }>"
@@ -228,6 +236,9 @@ impl BuiltinTool {
                 "Show git diff of the working tree or index (read-only, optional path, staged or base revision)"
             }
             Self::GitLog => "Show recent git commits (read-only, optional limit or path)",
+            Self::GitShow => {
+                "Show one historical commit's metadata and diff, or one file's contents at a revision (read-only)"
+            }
             Self::ApplyPatch => {
                 "Apply a unified diff (single-file or multi-file) to update or create files within allowed scope paths"
             }
@@ -268,6 +279,7 @@ impl BuiltinTool {
             | Self::GitStatus
             | Self::GitDiff
             | Self::GitLog
+            | Self::GitShow
             | Self::RunPreset => true,
             Self::ApplyPatch
             | Self::EditFile
@@ -803,6 +815,33 @@ mod tests {
         assert_eq!(
             hit.signature,
             "tools.gitStatus(): Promise<{ branch, upstream, ahead, behind, entries: { status, path, origPath? }[], total, filteredSensitive }>"
+        );
+    }
+
+    #[test]
+    fn git_show_is_read_only_in_every_profile_with_its_dual_mode_signature() {
+        use crate::action_observer::is_read_only_builtin;
+
+        for profile in PolicyProfile::ALL {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.gitShow"),
+                SymbolStatus::Allowed,
+                "gitShow must be a read primitive in {profile:?}"
+            );
+        }
+        assert!(is_read_only_builtin("gitShow"));
+
+        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        let show = search(&scout, "gitShow");
+        let hit = show
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.gitShow")
+            .expect("gitShow is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitShow(args: { rev: string, path?: string, startLine?: number, endLine?: number }): Promise<{ mode: \"commit\", hash, shortHash, author, date, subject, body, files: string[], total, filteredSensitive, diff, truncated } | { mode: \"file\", rev, commitSha, path, startLine, endLine, totalLines, content, truncated }>"
         );
     }
 
