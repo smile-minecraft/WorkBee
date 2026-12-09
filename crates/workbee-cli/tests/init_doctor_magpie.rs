@@ -541,14 +541,18 @@ fn config_show_masks_mcp_environment_values() {
     std::fs::create_dir_all(&managed).expect("mkdir");
     let local_secret = ["local-", "must-not-leak"].concat();
     let managed_secret = ["managed-", "must-not-leak"].concat();
+    let header_secret = "header-must-not-leak";
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
             "[storage]\ndata_dir = \"{}\"\n\n\
              [mcp.servers.local]\ncommand = \"/bin/true\"\n\
-             env = {{ LOCAL_SECRET = \"{}\" }}\n",
+             env = {{ LOCAL_SECRET = \"{}\" }}\n\n\
+             [mcp.servers.remote]\nurl = \"https://mcp.example.test/mcp\"\n\
+             headers = {{ X-Token = \"{}\" }}\n",
             tmp.path().join("data").display(),
-            local_secret
+            local_secret,
+            header_secret
         ),
     )
     .expect("write config");
@@ -559,6 +563,11 @@ fn config_show_masks_mcp_environment_values() {
                 "from_magpie": {
                     "command": "/bin/true",
                     "env": { "MANAGED_SECRET": managed_secret }
+                },
+                "remote_from_magpie": {
+                    "type": "http",
+                    "url": "https://mcp.example.test/mcp",
+                    "headers": { "X-Token": header_secret }
                 }
             }
         })
@@ -580,8 +589,10 @@ fn config_show_masks_mcp_environment_values() {
     let stdout = String::from_utf8(shown.stdout).expect("utf8");
     assert!(!stdout.contains(&local_secret), "{stdout}");
     assert!(!stdout.contains(&managed_secret), "{stdout}");
+    assert!(!stdout.contains(header_secret), "{stdout}");
     assert!(stdout.contains("LOCAL_SECRET"), "{stdout}");
     assert!(stdout.contains("MANAGED_SECRET"), "{stdout}");
+    assert!(stdout.contains("X-Token"), "{stdout}");
     assert!(
         stdout.contains(&format!("<masked, {} chars>", local_secret.chars().count())),
         "{stdout}"
@@ -601,6 +612,7 @@ fn config_show_masks_mcp_environment_values() {
     let stdout = String::from_utf8(json.stdout).expect("utf8");
     assert!(!stdout.contains(&local_secret), "{stdout}");
     assert!(!stdout.contains(&managed_secret), "{stdout}");
+    assert!(!stdout.contains(header_secret), "{stdout}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(
         value["config"]["mcp"]["servers"]["local"]["env"]["LOCAL_SECRET"],
@@ -613,4 +625,11 @@ fn config_show_masks_mcp_environment_values() {
             managed_secret.chars().count()
         ))
     );
+    for name in ["remote", "remote_from_magpie"] {
+        assert_eq!(
+            value["config"]["mcp"]["servers"][name]["headers"]["X-Token"],
+            serde_json::Value::String(format!("<masked, {} chars>", header_secret.chars().count())),
+            "{name} must render with a masked header: {stdout}"
+        );
+    }
 }

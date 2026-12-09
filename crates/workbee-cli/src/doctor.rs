@@ -1575,37 +1575,32 @@ mod tests {
     }
 
     #[test]
-    fn the_managed_check_reports_skipped_mcp_servers_without_printing_env_values() {
+    fn the_managed_check_reports_mcp_servers_without_printing_secret_values() {
         use workbee_core::{WorkbeeConfig, import_managed_mcp};
 
         let tmp = tempfile::tempdir().expect("tmp");
         let managed = tmp.path().join("managed");
         std::fs::create_dir_all(&managed).expect("mkdir");
         let secret = "token-do-not-print-in-doctor";
+        let header_secret = "header-must-not-leak";
         std::fs::write(
             managed.join("mcp.json"),
             format!(
-                r#"{{"mcpServers":{{"remote":{{"type":"http","url":"https://mcp.example.test"}},"local":{{"command":"/bin/sh","env":{{"TOKEN":"{secret}"}}}}}}}}"#
+                r#"{{"mcpServers":{{"remote":{{"type":"http","url":"https://mcp.example.test/mcp","headers":{{"X-Token":"{header_secret}"}}}},"local":{{"command":"/bin/sh","env":{{"TOKEN":"{secret}"}}}}}}}}"#
             ),
         )
         .expect("write mcp.json");
         let mut config = WorkbeeConfig::default();
         config.mcp.servers.insert(
             "local".to_string(),
-            workbee_core::McpServerConfig {
-                command: "/local/mcp".to_string(),
-                args: Vec::new(),
-                env: std::collections::BTreeMap::new(),
-                env_passthrough: Vec::new(),
-                profiles: None,
-                tools: std::collections::BTreeMap::new(),
-                editor_allow: Vec::new(),
-                editor_allow_all: false,
-                connect_timeout_secs: workbee_core::DEFAULT_MCP_CONNECT_TIMEOUT_SECS,
-            },
+            workbee_core::McpServerConfig::stdio("/local/mcp"),
         );
         let mcp_import = import_managed_mcp(&mut config, Some(&managed));
         assert!(!mcp_import.describe().contains(secret), "{mcp_import:?}");
+        assert!(
+            !mcp_import.describe().contains(header_secret),
+            "{mcp_import:?}"
+        );
 
         let mut state = state_at(tmp.path().to_path_buf());
         state.managed_dir = Some(managed);
@@ -1614,8 +1609,8 @@ mod tests {
         let check = find(&report, "managed");
         assert_eq!(check.level, Level::Warn, "{}", check.detail);
         assert!(
-            check.detail.contains("needs HTTP transport, skipped"),
-            "{}",
+            check.detail.contains("remote"),
+            "the HTTP server is imported: {}",
             check.detail
         );
         assert!(
@@ -1626,6 +1621,7 @@ mod tests {
             check.detail
         );
         assert!(!check.detail.contains(secret), "{}", check.detail);
+        assert!(!check.detail.contains(header_secret), "{}", check.detail);
     }
 
     #[test]

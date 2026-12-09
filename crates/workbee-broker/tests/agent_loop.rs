@@ -3123,18 +3123,16 @@ fn limits_default_to_128k_context_with_a_96k_compaction_threshold() {
 fn probe_server(editor_allow: &[&str]) -> McpServerConfig {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe_mcp.sh");
     McpServerConfig {
-        command: "/bin/sh".to_string(),
         args: vec![script.display().to_string()],
         env: BTreeMap::from([("PROBE_LITERAL".to_string(), "lit".to_string())]),
         env_passthrough: vec!["CARGO_PKG_NAME".to_string()],
-        profiles: None,
         tools: BTreeMap::from([("run_check".to_string(), McpToolKind::Verification)]),
         editor_allow: editor_allow
             .iter()
             .map(|tool| (*tool).to_string())
             .collect(),
-        editor_allow_all: false,
         connect_timeout_secs: 10,
+        ..McpServerConfig::stdio("/bin/sh")
     }
 }
 
@@ -3371,7 +3369,7 @@ async fn mcp_calls_count_toward_the_host_call_limit() {
 async fn unavailable_mcp_servers_are_skipped_and_reported() {
     let mut harness = Harness::new(TranscriptsMode::All);
     let mut missing = probe_server(&[]);
-    missing.command = "/nonexistent/workbee-mcp-server".to_string();
+    missing.command = Some("/nonexistent/workbee-mcp-server".to_string());
     missing.args.clear();
     let mut silent = probe_server(&[]);
     silent.args = vec!["-c".to_string(), "sleep 30".to_string()];
