@@ -28,8 +28,8 @@ WorkBee는 **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Pi**, **A
 
 - **단일 바이너리, 이중 프로토콜 인터페이스**: 하나의 `workbee` 실행 파일이 stdio 기반 ACP v1 에이전트(`workbee`), Orchestrator MCP 서버(`workbee mcp`), 그리고 필요 시 자기 재실행으로 구동되는 공유 로컬 Unix Domain Socket 브로커(`workbee --broker`) 역할을 모두 수행합니다.
 - **실패-닫힘 OS 샌드박스**: macOS Seatbelt(`.sb`) 및 Linux Landlock/`rlimit` 격리를 적용하고 `process_group(0)` 프로세스 트리 정리, 정규화 경로 및 `scopePaths` 경계 검사, 세 가지 내장 프로필(`scout`, `editor`, `verifier`)을 제공합니다.
-- **내장 Code Mode 샌드박스**: 모델에는 `search_tools`와 `execute_code` 두 가지 고정 도구만 노출하며, `rquickjs`(QuickJS-NG) 기반으로 사전 검증(pre-flight), 64 MiB / 60초 / 64회 호스트 호출 상한, 24 KB 출력 스필을 강제합니다.
-- **editor 결과 자율 게시**: `editor` 워커는 격리·재사용·제자리 워크스페이스에서 작업하며, `tools.writeFile`, `tools.editFile`, `tools.moveFile`, `tools.deleteFile`로 파일을 다루고 `tools.readSpill`로 스필된 출력을 읽고 `tools.publishPr`로 커밋·기능 브랜치 푸시·PR 생성을 한 번에 수행할 수 있습니다. 쓰기 범위, 보호 브랜치, 민감 경로, 커밋 메시지 검사가 적용됩니다.
+- **내장 Code Mode 샌드박스**: 모델에는 `search_tools`와 `execute_code` 두 가지 고정 도구만 노출하며, `rquickjs`(QuickJS-NG) 기반으로 사전 검증(pre-flight), 64 MiB / 60초 / 64회 호스트 호출 상한, 출력 스필, 그리고 프로필별로 필터링되는 **21개** 내장 호스트 도구를 제공합니다.
+- **editor 결과 자율 게시**: `editor` 워커는 격리·재사용·제자리 워크스페이스에서 작업하며, `tools.writeFile`, `tools.editFile`, `tools.applyPatch`, `tools.gitRestore`, `tools.moveFile`, `tools.deleteFile`로 파일을 수정·안전 복원하고 `tools.readSpill`로 행 범위·끝줄·문자열/정규식 검색을 수행하며 `tools.diagnostics`로 무상태 구조화 진단을 실행하고 `tools.publishPr`로 커밋·기능 브랜치 푸시·PR 생성을 한 번에 처리할 수 있습니다. 쓰기 범위, 보호 브랜치, 민감 경로, 커밋 메시지 검사가 적용됩니다.
 - **KV-캐시 거버넌스**: 스웜 워커 전반에서 프롬프트 프리픽스를 바이트 단위로 동일하게 유지하고(`.workbee/RULES.md` 1,500토큰 상한), `blake3` Prefix Hash Guard로 드리프트를 감지하며, Loop Breaker로 반복 오류를 차단하고 읽기 전용 호출을 브로커 RAM에 캐시합니다.
 - **호스트 보호 및 제한된 스토리지**: I/O(`max_io_concurrency = 32`)와 무거운 로컬 실행(`max_exec_concurrency = 8`) 풀을 분리하고, RAM 압박 시(`min_free_ram_ratio = 0.20`) 실행 허가를 제한하며, macOS `/Volumes/` 마운트 지점 검증과 `workbee gc` 보존 정책을 적용합니다.
 
@@ -90,7 +90,7 @@ flowchart LR
     Model["고속 LLM 루프 (search_tools + execute_code)"]
     Breaker["Loop Breaker (반복 오류 차단)"]
     JS["rquickjs Code Mode (사전 검증 · 64 MiB · 60s · 64회 호스트 호출 · 출력 스필)"]
-    Bridge["호스트 도구 브리지 (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
+    Bridge["호스트 도구 브리지 (21개 도구: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
     Sandbox["실패-닫힘 OS 샌드박스 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -130,11 +130,17 @@ sequenceDiagram
 
 ## 프로필과 안전 경계
 
-| 프로필 | 파일시스템 접근 | 명령 실행 | Git Worktree | `tools.publishPr` | 네트워크 송신 | 주요 용도 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | 읽기 전용 프리셋만 허용 | 없음 | 비활성 | 기본 차단 | 코드베이스 매핑, 심볼 검색, 영향 분석 |
-| `verifier` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | 설정된 검증 프리셋 | 없음 | 비활성 | 기본 차단 | 다각도 diff 리뷰, 테스트·린트 실행 |
-| `editor` | 읽기/쓰기 (쓰기는 `scopePaths` 엄격 제한) | 설정된 빌드/테스트 프리셋 | 격리·재사용 linked·제자리 | 선택 (`[permissions]` 및 `allowPublishPr` 제어) | 샌드박스 내 기본 차단, `publishPr`만 브로커 경유 | 병렬 기능 구현, 리팩터링, 버그 수정 |
+| 프로필 | 파일시스템 접근 | 내장 도구 | 명령 실행 | Git Worktree | `tools.publishPr` | 네트워크 송신 | 주요 용도 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | **13** (읽기, 검색, 심볼, 읽기 전용 git 및 `gitShow`, `runPreset`) | 읽기 전용 프리셋만 허용 | 없음 | 비활성 | 기본 차단 | 코드베이스 매핑, 심볼 검색, 영향 분석 |
+| `verifier` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | **14** (`scout` 도구 + `diagnostics`) | 설정된 검증 프리셋 | 없음 | 비활성 | 기본 차단 | 다각도 diff 리뷰, 테스트·린트 실행 |
+| `editor` | 읽기/쓰기 (쓰기는 `scopePaths` 엄격 제한) | **21** (`verifier` 도구 + 범위 제한 쓰기, `gitRestore`, `publishPr`; `allowPublishPr` 비활성 시 **20**) | 설정된 빌드/테스트 프리셋 | 격리·재사용 linked·제자리 | 선택 (`[permissions]` 및 `allowPublishPr` 제어) | 샌드박스 내 기본 차단, `publishPr`만 브로커 경유 | 병렬 기능 구현, 리팩터링, 버그 수정 |
+
+**21개 내장 호스트 도구** — 각 프로필에서 허용된 시그니처는 고정 프롬프트 프리픽스에 직접 포함됩니다(자세한 동작은 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) 참고):
+
+- **모든 프로필(`scout`, `verifier`, `editor` — 13개)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill`(행 범위, `tailLines` 끝줄 읽기, 컨텍스트 포함 리터럴/정규식 `query` 검색), `gitStatus`, `gitDiff`, `gitLog`, `gitShow`(과거 커밋 diff 또는 `rev` 시점 파일 읽기 전용 조회), `runPreset`(프로필별 `[presets]` 허용 목록).
+- **`verifier` 및 `editor`(+1)**: `diagnostics`(`PresetAllowlist`와 OS 샌드박스로 제어되는 무상태 구조화 진단: `cargo`, `tsc`, `ruff`, `mypy`, `go`).
+- **`editor` 전용(+7)**: `gitRestore`(읽기 전용 blob 조회 + 원자적 덮어쓰기로 `scopePaths` 내 단일 파일 안전 복원), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, `publishPr`(`allowPublishPr`가 `true`일 때).
 
 ## 빠른 시작
 

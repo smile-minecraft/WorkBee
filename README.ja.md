@@ -28,8 +28,8 @@ WorkBee は **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Pi**
 
 - **単一バイナリで 2 つのプロトコルに対応**: 1 つの `workbee` バイナリだけで、stdio 経由の ACP v1 エージェント（`workbee`）、Orchestrator MCP サーバー（`workbee mcp`）、および共有ローカル Unix Domain Socket ブローカー（`workbee --broker`）を必要時に自己再実行で提供します。
 - **フェイルクローズな OS サンドボックス**: macOS Seatbelt（`.sb`）および Linux Landlock/`rlimit` による隔離、`process_group(0)` によるプロセスツリー一括クリーンアップ、正規化パスと `scopePaths` 境界チェック、3 つのプロファイル（`scout`、`editor`、`verifier`）を備えています。
-- **組み込み Code Mode サンドボックス**: モデルに公開するツールを `search_tools` と `execute_code` の 2 つだけに固定し、`rquickjs`（QuickJS-NG）上でプリフライト検証、64 MiB / 60 秒 / 64 ホスト呼び出し上限、24 KB 出力スピルを適用します。
-- **editor 成果の自律公開**: `editor` ワーカーは分離・再利用・インプレースのワークスペースで動作し、`tools.writeFile`・`tools.editFile`・`tools.moveFile`・`tools.deleteFile` によるファイル操作と `tools.readSpill` によるスピル出力の読み取り、`tools.publishPr` によるコミット・機能ブランチのプッシュ・PR 作成を実行できます。書き込み範囲、保護ブランチ、機密パス、コミットメッセージの検査で制限されます。
+- **組み込み Code Mode サンドボックス**: モデルに公開するツールを `search_tools` と `execute_code` の 2 つだけに固定し、`rquickjs`（QuickJS-NG）上でプリフライト検証、64 MiB / 60 秒 / 64 ホスト呼び出し上限、出力スピル、さらにプロファイルで絞り込まれる **21 個**の組み込みホストツールを提供します。
+- **editor 成果の自律公開**: `editor` ワーカーは分離・再利用・インプレースのワークスペースで動作し、`tools.writeFile`・`tools.editFile`・`tools.applyPatch`・`tools.gitRestore`・`tools.moveFile`・`tools.deleteFile` によるファイル操作と安全な単一ファイル復元、`tools.readSpill` による行範囲・末尾・文字列/正規表現検索、`tools.diagnostics` によるステートレスな構造化診断、そして `tools.publishPr` によるコミット・機能ブランチのプッシュ・PR 作成を実行できます。書き込み範囲、保護ブランチ、機密パス、コミットメッセージの検査で制限されます。
 - **KV キャッシュ統制**: ワーカー間でプロンプトプレフィックスをバイト単位で一致させ（`.workbee/RULES.md` は 1,500 トークン上限）、`blake3` Prefix Hash Guard でドリフトを検知、Loop Breaker で反復エラーを遮断し、読み取り専用結果をブローカー RAM にキャッシュします。
 - **ホスト保護と有界ストレージ**: I/O（`max_io_concurrency = 32`）と重いローカル実行（`max_exec_concurrency = 8`）の同時実行プールを分離し、RAM 圧迫時（`min_free_ram_ratio = 0.20`）に実行許可を抑制、macOS の `/Volumes/` マウント検証と `workbee gc` による保持上限管理を行います。
 
@@ -90,7 +90,7 @@ flowchart LR
     Model["高速 LLM ループ (search_tools + execute_code)"]
     Breaker["Loop Breaker (反復エラー遮断)"]
     JS["rquickjs Code Mode (プリフライト · 64 MiB · 60s · 64 回ホスト呼出 · 出力スピル)"]
-    Bridge["ホストツール橋渡し (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
+    Bridge["ホストツール橋渡し (21 ツール: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
     Sandbox["フェイルクローズ OS サンドボックス (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -130,11 +130,17 @@ sequenceDiagram
 
 ## プロファイルと安全境界
 
-| プロファイル | ファイルアクセス | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | 読み取り専用プリセットのみ | なし | 無効 | 既定で遮断 | コードベース調査、シンボル検索、影響分析 |
-| `verifier` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | 設定済み検証プリセット | なし | 無効 | 既定で遮断 | 多角的な差分レビュー、テスト・lint 実行 |
-| `editor` | 読み書き（書き込みは厳密に `scopePaths` 内） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は既定で遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
+| プロファイル | ファイルアクセス | 組み込みツール | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | **13**（読み取り、検索、シンボル、読み取り専用 git と `gitShow`、`runPreset`） | 読み取り専用プリセットのみ | なし | 無効 | 既定で遮断 | コードベース調査、シンボル検索、影響分析 |
+| `verifier` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | **14**（`scout` のツール + `diagnostics`） | 設定済み検証プリセット | なし | 無効 | 既定で遮断 | 多角的な差分レビュー、テスト・lint 実行 |
+| `editor` | 読み書き（書き込みは厳密に `scopePaths` 内） | **21**（`verifier` のツール + 範囲限定書き込み、`gitRestore`、`publishPr`；`allowPublishPr` 無効時は **20**） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は既定で遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
+
+**21 個の組み込みホストツール** — 各プロファイルで許可されたシグネチャは固定プロンプトプレフィックスへ直接埋め込まれます（詳細は [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) を参照）：
+
+- **全プロファイル（`scout` / `verifier` / `editor` — 13 個）**: `readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（行範囲、`tailLines` による末尾取得、コンテキスト付きリテラル/正規表現 `query` 検索）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（履歴コミットの差分または `rev` 時点のファイルを読み取り専用で取得）、`runPreset`（プロファイル別 `[presets]` 許可リスト）。
+- **`verifier` と `editor`（+1）**: `diagnostics`（`PresetAllowlist` と OS サンドボックス制約下のステートレス構造化診断：`cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **`editor` のみ（+7）**: `gitRestore`（読み取り専用 blob 取得＋アトミック書き戻しによる `scopePaths` 内の安全な単一ファイル復元）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`、`publishPr`（`allowPublishPr` が `true` の場合）。
 
 ## クイックスタート
 
