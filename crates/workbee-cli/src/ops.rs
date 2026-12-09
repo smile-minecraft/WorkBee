@@ -812,10 +812,12 @@ pub fn config(action: ConfigAction) -> ExitCode {
                 Err(err) => return fail(err),
             };
             // Every rendering of `[llm]` goes through `redacted()`, so a stored key is printed as
-            // its masked form and never as the token itself.
+            // its masked form and never as the token itself. MCP `env` values are masked the same
+            // way: `managed/mcp.json` may hold a downstream API token.
             let redacted = context.config().llm.redacted();
             let mut shown = context.config().clone();
             shown.llm = redacted;
+            shown.mcp = context.config().mcp.redacted();
             if json {
                 return print_json(&serde_json::json!({
                     "configPath": context.config_path(),

@@ -113,9 +113,30 @@ impl McpServerConfig {
             .as_ref()
             .is_none_or(|profiles| profiles.contains(&profile))
     }
+
+    /// Copy of this server with `env` values replaced by length-only masks.
+    pub fn redacted(&self) -> Self {
+        let mut redacted = self.clone();
+        for value in redacted.env.values_mut() {
+            *value = format!("<masked, {} chars>", value.chars().count());
+        }
+        redacted
+    }
 }
 
 impl McpConfig {
+    /// Copy of this configuration with downstream `env` values replaced by length-only masks.
+    ///
+    /// Diagnostics can still show which variable is set, but never its literal value, which may
+    /// be a token written by Magpie into `managed/mcp.json`.
+    pub fn redacted(&self) -> Self {
+        let mut redacted = self.clone();
+        for server in redacted.servers.values_mut() {
+            *server = server.redacted();
+        }
+        redacted
+    }
+
     /// Servers that a session running as `profile` connects to, in name order.
     pub fn servers_for(
         &self,
@@ -151,6 +172,12 @@ impl McpConfig {
             }
             server.validate(name)?;
         }
+        self.validate_policy()
+    }
+
+    /// Policy rules are checked before managed import so an operator's explicit profile list is
+    /// reported against `[mcp.policy.<name>]`, not against the derived server.
+    pub(crate) fn validate_policy(&self) -> Result<(), CoreError> {
         for (name, policy) in &self.policy {
             if !is_valid_server_name(name) {
                 return Err(invalid(format!(
@@ -177,6 +204,18 @@ impl McpPolicyConfig {
         if self.profiles.as_ref().is_some_and(Vec::is_empty) {
             return Err(invalid(format!(
                 "{} must list at least one profile",
+                at("profiles")
+            )));
+        }
+        if self
+            .profiles
+            .as_ref()
+            .is_some_and(|profiles| !profiles.contains(&PolicyProfile::Editor))
+            && (!self.editor_allow.is_empty() || self.editor_allow_all)
+        {
+            return Err(invalid(format!(
+                "{} is set but `{}` excludes editor",
+                at("editor_allow"),
                 at("profiles")
             )));
         }
@@ -379,5 +418,33 @@ mod tests {
         assert_eq!(config.servers.len(), 25);
         assert!(config.editor_allowlist().contains("s0.*"));
         assert!(config.editor_allowlist().contains("s24.*"));
+    }
+
+    #[test]
+    fn a_policy_excluding_editor_cannot_grant_editor_tools() {
+        for raw in [
+            "[policy.x]\nprofiles = [\"scout\"]\neditor_allow = [\"t\"]\n",
+            "[policy.x]\nprofiles = [\"verifier\"]\neditor_allow_all = true\n",
+        ] {
+            let err = parse(raw)
+                .expect_err("explicit profiles must be honoured")
+                .to_string();
+            assert!(err.contains("[mcp.policy.x]"), "{raw}: {err}");
+            assert!(err.contains("excludes editor"), "{raw}: {err}");
+        }
+        parse("[policy.x]\neditor_allow = [\"t\"]\n").expect("managed default may add editor");
+    }
+
+    #[test]
+    fn mcp_redaction_keeps_env_names_and_masks_values() {
+        let config =
+            parse("[servers.local]\ncommand = \"x\"\nenv = { TOKEN = \"do-not-print\" }\n")
+                .expect("valid server");
+        let redacted = config.redacted();
+        assert_eq!(redacted.servers["local"].env["TOKEN"], "<masked, 12 chars>");
+        assert_eq!(config.servers["local"].env["TOKEN"], "do-not-print");
+        assert_eq!(redacted.servers["local"].command, "x");
+        let json = serde_json::to_string(&redacted).expect("serialize redacted config");
+        assert!(!json.contains("do-not-print"), "{json}");
     }
 }

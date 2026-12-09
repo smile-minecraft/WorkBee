@@ -997,7 +997,8 @@ impl WorkbeeConfig {
         let managed_dir = crate::managed::resolve_managed_dir(env);
         // Managed stdio servers join the normal MCP table before validation, so an operator's
         // `[mcp.policy]` is checked exactly like a local `[mcp.servers]` entry. Skipped entries
-        // are reported, never fatal.
+        // are reported, never fatal. Policy errors are reported first, against their own table.
+        config.mcp.validate_policy()?;
         let mcp_import =
             crate::managed_mcp::import_managed_mcp(&mut config, managed_dir.as_deref());
         config.validate()?;
