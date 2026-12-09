@@ -454,6 +454,12 @@ pub struct ToolCallFinished {
     /// Number of read-only sandbox host calls observed while this meta-tool ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only_calls: Option<u32>,
+    /// Number of successful file-changing sandbox host calls (edit, delete, move).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u32>,
+    /// Number of sandbox commands executed, successful or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<u32>,
 }
 
 /// Terminal status of one meta-tool call.
@@ -1647,6 +1653,8 @@ mod tests {
             error: Some("policy denied".to_string()),
             truncated: false,
             read_only_calls: None,
+            changed_files: None,
+            commands: None,
         }
     }
 
@@ -1685,6 +1693,55 @@ mod tests {
             ServerFrame::Event(decoded) => assert_eq!(decoded, finished),
             ServerFrame::Response(other) => panic!("expected event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_call_finished_counts_are_optional_on_the_wire() {
+        // A broker from before the counters existed sends no fields at all.
+        let legacy = json!({
+            "type": "toolCallFinished",
+            "protocolVersion": PROTOCOL_VERSION,
+            "sessionId": "sess_01J",
+            "runId": "run_01J",
+            "step": 2,
+            "callId": "call_1",
+            "toolName": "execute_code",
+            "status": "completed",
+            "output": "ok",
+            "truncated": false,
+        });
+        let line = serde_json::to_string(&legacy).expect("serialize legacy frame");
+        let ServerFrame::Event(frame) = decode_server_frame(&line).expect("decode legacy frame")
+        else {
+            panic!("expected a tool call finish event");
+        };
+        let Event::ToolCallFinished(finished) = frame.event else {
+            panic!("expected a tool call finish event");
+        };
+        assert_eq!(finished.read_only_calls, None);
+        assert_eq!(finished.changed_files, None);
+        assert_eq!(finished.commands, None);
+
+        let mut counted = tool_call_finished();
+        counted.read_only_calls = Some(5);
+        counted.changed_files = Some(2);
+        counted.commands = Some(1);
+        let line = serde_json::to_string(&EventFrame::new(Event::ToolCallFinished(Box::new(
+            counted.clone(),
+        ))))
+        .expect("serialize counted frame");
+        let value: Value = serde_json::from_str(&line).expect("parse frame");
+        assert_eq!(value["readOnlyCalls"], json!(5));
+        assert_eq!(value["changedFiles"], json!(2));
+        assert_eq!(value["commands"], json!(1));
+        let ServerFrame::Event(frame) = decode_server_frame(&line).expect("decode counted frame")
+        else {
+            panic!("expected a tool call finish event");
+        };
+        let Event::ToolCallFinished(decoded) = frame.event else {
+            panic!("expected a tool call finish event");
+        };
+        assert_eq!(*decoded, counted);
     }
 
     #[test]

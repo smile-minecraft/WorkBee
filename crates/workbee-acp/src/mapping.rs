@@ -242,6 +242,9 @@ pub fn tool_call_finished_update(finished: &ToolCallFinished) -> SessionUpdate {
         ToolCallOutcome::Failed => ToolCallStatus::Failed,
     };
     let mut fields = ToolCallUpdateFields::new().status(status);
+    if let Some(title) = sandbox_step_title(finished) {
+        fields = fields.title(title);
+    }
     if let Some(output) = finished.output.as_deref() {
         fields = fields
             .raw_output(json!({ "output": output, "truncated": finished.truncated }))
@@ -444,11 +447,32 @@ pub fn sandbox_action_update(action: &BrokerSandboxAction) -> SessionUpdate {
     }
 }
 
+/// Final title of the outer `execute_code` card: what the step actually did.
+///
+/// Returns `None` when every count is zero or absent, so an older broker without the counters
+/// keeps the opening title instead of replacing it with an empty summary.
+fn sandbox_step_title(finished: &ToolCallFinished) -> Option<String> {
+    let mut parts = Vec::new();
+    for (count, one, many) in [
+        (finished.read_only_calls, "read", "reads"),
+        (finished.changed_files, "change", "changes"),
+        (finished.commands, "command", "commands"),
+    ] {
+        if let Some(count) = count.filter(|count| *count > 0) {
+            let noun = if count == 1 { one } else { many };
+            parts.push(format!("{count} {noun}"));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("Sandbox: {}", parts.join(" · ")))
+}
+
 /// Human-readable card title for one WorkBee meta-tool.
 fn tool_title(tool_name: &str) -> String {
     match tool_name {
         "search_tools" => "Search WorkBee tools".to_string(),
-        "execute_code" => "Run WorkBee sandbox code".to_string(),
+        // The outer sandbox card is a container: its kind is `other`, so clients render this
+        // title, and the child cards below it carry the concrete preset commands.
+        "execute_code" => "Sandbox step".to_string(),
         other => other.to_string(),
     }
 }
@@ -457,7 +481,9 @@ fn tool_title(tool_name: &str) -> String {
 pub fn tool_kind(tool_name: &str) -> ToolKind {
     match tool_name {
         "search_tools" => ToolKind::Search,
-        "execute_code" => ToolKind::Execute,
+        // `execute` cards make clients read `rawInput.command` and fall back to `Ran command`;
+        // `other` cards render the title, which distinguishes the sandbox step from a preset.
+        "execute_code" => ToolKind::Other,
         _ => ToolKind::Other,
     }
 }
@@ -730,6 +756,8 @@ mod tests {
             error: error.map(str::to_string),
             truncated: false,
             read_only_calls: None,
+            changed_files: None,
+            commands: None,
         }
     }
 
@@ -775,9 +803,9 @@ mod tests {
             panic!("expected a tool_call, got {update:?}");
         };
         assert_eq!(call.tool_call_id, ToolCallId::new("call_1"));
-        assert_eq!(call.title, "Run WorkBee sandbox code");
+        assert_eq!(call.title, "Sandbox step");
         assert_eq!(call.name.as_deref(), Some("execute_code"));
-        assert_eq!(call.kind, ToolKind::Execute);
+        assert_eq!(call.kind, ToolKind::Other);
         assert_eq!(call.status, ToolCallStatus::InProgress);
         assert_eq!(
             call.raw_input,
@@ -788,7 +816,12 @@ mod tests {
         assert_eq!(wire["sessionUpdate"], json!("tool_call"));
         assert_eq!(wire["toolCallId"], json!("call_1"));
         assert_eq!(wire["status"], json!("in_progress"));
-        assert_eq!(wire["kind"], json!("execute"));
+        // `other` is ToolKind's default, so the schema omits it and clients default to it.
+        assert!(
+            wire.get("kind").is_none(),
+            "an Other card must not serialize an execute kind: {wire}"
+        );
+        assert_eq!(wire["title"], json!("Sandbox step"));
     }
 
     #[test]
@@ -863,6 +896,64 @@ mod tests {
             serde_json::to_value(&update).expect("serialize")["status"],
             json!("failed")
         );
+    }
+
+    #[test]
+    fn the_outer_card_settles_with_the_sandbox_step_counts() {
+        let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+        finished.read_only_calls = Some(5);
+        finished.changed_files = Some(2);
+        finished.commands = Some(1);
+        let update = tool_call_finished_update(&finished);
+        let SessionUpdate::ToolCallUpdate(card) = &update else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 5 reads · 2 changes · 1 command")
+        );
+        // The read-only count keeps its own `_meta` slot for clients that read it there.
+        let wire = serde_json::to_value(&update).expect("serialize");
+        assert_eq!(wire["_meta"]["workbee"]["readOnlyCalls"], json!(5));
+
+        finished.read_only_calls = Some(1);
+        finished.changed_files = Some(1);
+        let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 1 read · 1 change · 1 command"),
+            "a single item is singular"
+        );
+
+        finished.read_only_calls = Some(0);
+        finished.changed_files = Some(2);
+        let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+            panic!("expected a tool_call_update");
+        };
+        assert_eq!(
+            card.fields.title.as_deref(),
+            Some("Sandbox: 2 changes · 1 command"),
+            "zero counts are omitted"
+        );
+    }
+
+    #[test]
+    fn an_outer_card_without_counts_keeps_its_opening_title() {
+        for (reads, changes, commands) in [(None, None, None), (Some(0), Some(0), Some(0))] {
+            let mut finished = tool_finished(ToolCallOutcome::Completed, Some("ok"), None);
+            finished.read_only_calls = reads;
+            finished.changed_files = changes;
+            finished.commands = commands;
+            let SessionUpdate::ToolCallUpdate(card) = tool_call_finished_update(&finished) else {
+                panic!("expected a tool_call_update");
+            };
+            assert_eq!(
+                card.fields.title, None,
+                "absent or zero counters must not overwrite the opening title"
+            );
+        }
     }
 
     #[test]

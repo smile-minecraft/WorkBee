@@ -40,6 +40,8 @@ pub struct SandboxActionEmitter {
     workspace_root: PathBuf,
     tally: Mutex<ActionTally>,
     read_only_calls: AtomicU32,
+    changed_files: AtomicU32,
+    commands: AtomicU32,
 }
 
 impl SandboxActionEmitter {
@@ -58,12 +60,47 @@ impl SandboxActionEmitter {
             workspace_root,
             tally: Mutex::new(ActionTally::default()),
             read_only_calls: AtomicU32::new(0),
+            changed_files: AtomicU32::new(0),
+            commands: AtomicU32::new(0),
         }
     }
 
     /// Read-only host calls counted for the outer card's `_meta.workbee`.
     pub fn read_only_calls(&self) -> u32 {
         self.read_only_calls.load(Ordering::Acquire)
+    }
+
+    /// Successful file-changing actions, collapsed ones included.
+    pub fn changed_files(&self) -> u32 {
+        self.changed_files.load(Ordering::Acquire)
+    }
+
+    /// Commands executed by the script, successful or not.
+    pub fn commands(&self) -> u32 {
+        self.commands.load(Ordering::Acquire)
+    }
+
+    /// Counts one settled action for the outer card's summary.
+    ///
+    /// This runs before the collapse decision on purpose: an action folded into the summary card
+    /// still happened, and the counts describe the script's real work, not what was rendered.
+    fn count(&self, event: &SandboxActionEvent) {
+        if event.phase != SandboxActionPhase::Finished {
+            return;
+        }
+        match event.kind {
+            SandboxActionKind::Edit | SandboxActionKind::Delete | SandboxActionKind::Move => {
+                if event.success {
+                    self.changed_files.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            SandboxActionKind::Execute => {
+                self.commands.fetch_add(1, Ordering::Relaxed);
+            }
+            SandboxActionKind::PublishPr
+            | SandboxActionKind::Other
+            | SandboxActionKind::Unknown => {}
+        }
     }
 
     fn send(&self, mut action: SandboxActionEvent) {
@@ -137,6 +174,8 @@ impl SandboxActionEmitter {
 
 impl SandboxActionObserver for SandboxActionEmitter {
     fn on_action(&self, event: SandboxActionEvent) {
+        self.count(&event);
+
         enum Outcome {
             Send,
             Collapsed,
@@ -411,5 +450,83 @@ mod tests {
         };
         assert!(action.action.new_text.is_none());
         assert!(action.action.truncated);
+    }
+
+    fn observe(
+        emitter: &SandboxActionEmitter,
+        tool_name: &str,
+        args: serde_json::Value,
+        result: serde_json::Value,
+    ) {
+        for event in action_events(tool_name, &args, Some(&result), None, 1, 0, None) {
+            emitter.on_action(event);
+        }
+    }
+
+    #[test]
+    fn two_edits_and_one_preset_are_counted_for_the_outer_card() {
+        use serde_json::json;
+        let (emitter, _rx) = emitter();
+        for path in ["src/a.rs", "src/b.rs"] {
+            observe(
+                &emitter,
+                "editFile",
+                json!({ "path": path }),
+                json!({ "path": path, "oldText": "", "newText": "x\n" }),
+            );
+        }
+        observe(
+            &emitter,
+            "runPreset",
+            json!({ "preset": "cargo", "args": ["test"] }),
+            json!({ "exitCode": 1, "stdout": "", "stderr": "boom", "timedOut": false }),
+        );
+
+        assert_eq!(emitter.changed_files(), 2);
+        assert_eq!(emitter.commands(), 1, "a failed command still ran");
+    }
+
+    #[test]
+    fn collapsed_actions_still_count_and_failed_edits_and_publishes_do_not() {
+        use serde_json::json;
+        let (emitter, _rx) = emitter();
+        let settled = action_events(
+            "editFile",
+            &json!({}),
+            Some(&json!({ "path": "src/x.rs" })),
+            None,
+            1,
+            0,
+            None,
+        )[1]
+        .clone();
+        let total = (MAX_OBSERVED_ACTIONS + 5) as u32;
+        for index in 0..total {
+            let mut event = settled.clone();
+            event.action_id = format!("action-{index}");
+            emitter.on_action(event);
+        }
+        assert_eq!(
+            emitter.changed_files(),
+            total,
+            "actions folded into the summary card still happened"
+        );
+
+        let mut failed = settled.clone();
+        failed.action_id = "failed".to_string();
+        failed.success = false;
+        emitter.on_action(failed);
+        assert_eq!(
+            emitter.changed_files(),
+            total,
+            "a failed edit changed nothing"
+        );
+
+        let mut published = settled;
+        published.action_id = "published".to_string();
+        published.kind = SandboxActionKind::PublishPr;
+        emitter.on_action(published);
+        assert_eq!(emitter.changed_files(), total);
+        assert_eq!(emitter.commands(), 0);
     }
 }

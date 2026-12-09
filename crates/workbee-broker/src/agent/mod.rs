@@ -711,6 +711,8 @@ impl AgentLoopRunner {
             ),
             policy_denies: 0,
             last_read_only_calls: 0,
+            last_changed_files: 0,
+            last_commands: 0,
             consecutive_policy_denies: 0,
             max_consecutive_policy_denies: self
                 .config
@@ -823,6 +825,10 @@ struct AgentSession {
     policy_denies: u32,
     /// Read-only sandbox calls observed during the current tool call, for outer-card `_meta`.
     last_read_only_calls: u32,
+    /// Successful file-changing sandbox actions during the current tool call.
+    last_changed_files: u32,
+    /// Sandbox commands executed during the current tool call.
+    last_commands: u32,
     consecutive_policy_denies: u32,
     max_consecutive_policy_denies: u32,
     /// Preset denials since the last successful tool call.
@@ -1096,6 +1102,8 @@ impl AgentSession {
 
                 let call_step = steps;
                 self.last_read_only_calls = 0;
+                self.last_changed_files = 0;
+                self.last_commands = 0;
                 self.emit_tool_started(call_step, &call, &args);
                 self.activity.touch();
                 match self.execute_tool(&call, &args).await {
@@ -1631,6 +1639,8 @@ impl AgentSession {
                     )
                     .await;
                 self.last_read_only_calls = observer.read_only_calls();
+                self.last_changed_files = observer.changed_files();
+                self.last_commands = observer.commands();
                 match exec_result {
                     Ok(response) => {
                         let output = match response.output {
@@ -1705,6 +1715,8 @@ impl AgentSession {
             error,
             truncated,
             read_only_calls: (self.last_read_only_calls > 0).then_some(self.last_read_only_calls),
+            changed_files: (self.last_changed_files > 0).then_some(self.last_changed_files),
+            commands: (self.last_commands > 0).then_some(self.last_commands),
         })));
     }
 
