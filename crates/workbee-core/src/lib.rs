@@ -58,9 +58,9 @@ pub use mcp_config::{
 };
 pub use platform::{WslKind, classify_wsl, windows_drive_mount};
 pub use policy::{
-    McpToolKind, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS, SensitivePathPolicy,
-    describe_presets, escape_glob_literal, is_sensitive_path, resolve_and_validate_path,
-    resolve_and_validate_path_with_policy,
+    McpToolKind, NetworkAccess, PolicyConfig, PolicyEngine, PresetAllowlist, SCOUT_PRESETS,
+    SensitivePathPolicy, describe_presets, escape_glob_literal, is_sensitive_path,
+    resolve_and_validate_path, resolve_and_validate_path_with_policy,
 };
 pub use prompt::{
     BYTES_PER_TOKEN, DEFAULT_SYSTEM_PROMPT, DynamicTaskPrompt, FrozenPrefix, LoadedRules,

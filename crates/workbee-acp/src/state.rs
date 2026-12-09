@@ -607,6 +607,16 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::{TempDir, tempdir_in};
+
+    /// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+    /// paths under the limit outside the sandbox), falls back to the default temp dir when
+    /// `/tmp` is not writable (inside a sandbox).
+    fn short_tempdir() -> std::io::Result<TempDir> {
+        match tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
+    }
     use workbee_broker::RuntimePaths;
     use workbee_core::PolicyProfile;
 
@@ -618,7 +628,7 @@ mod tests {
     /// replaces the real one, but `session/new` still refuses to open a session for a profile
     /// with no endpoint, exactly as a production connection would.
     fn state() -> (ConnectionState, TempDir) {
-        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
         config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
@@ -677,7 +687,7 @@ mod tests {
 
     #[test]
     fn session_new_without_an_llm_endpoint_is_auth_required() {
-        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let unconfigured = ConnectionState::new(
             WorkbeeConfig::default(),
@@ -926,7 +936,7 @@ mod tests {
 
     #[test]
     fn config_changes_re_resolve_and_respect_the_profile_ceiling() {
-        let tmp = tempdir_in("/tmp").expect("tmp");
+        let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let defaults = AcpDefaults::new(workbee_core::AcpConfig {
             default_profile: PolicyProfile::Scout,
@@ -1004,7 +1014,7 @@ mod tests {
 
     #[test]
     fn non_git_editor_restriction_defers_to_prompt_so_profile_can_be_switched() {
-        let tmp = tempdir_in("/tmp").expect("tmp");
+        let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
         config.permissions.allow_non_git_editor = false;

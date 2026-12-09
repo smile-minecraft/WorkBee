@@ -14,6 +14,16 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tempfile::{TempDir, tempdir_in};
+
+/// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+/// paths under the limit outside the sandbox), falls back to the default temp dir when
+/// `/tmp` is not writable (inside a sandbox).
+fn short_tempdir() -> std::io::Result<TempDir> {
+    match tempdir_in("/tmp") {
+        Ok(dir) => Ok(dir),
+        Err(_) => tempfile::tempdir(),
+    }
+}
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
@@ -480,7 +490,7 @@ impl Harness {
     }
 
     fn prepare() -> Self {
-        let tmp = tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("run"));
         let layout = StorageLayout::resolve(
             tmp.path().join("data"),

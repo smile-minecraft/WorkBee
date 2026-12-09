@@ -19,7 +19,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tempfile::TempDir;
 use tokio::task::JoinHandle;
+
+/// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+/// paths under the limit outside the sandbox), falls back to the default temp dir when
+/// `/tmp` is not writable (inside a sandbox).
+fn short_tempdir() -> std::io::Result<TempDir> {
+    match tempfile::tempdir_in("/tmp") {
+        Ok(dir) => Ok(dir),
+        Err(_) => tempfile::tempdir(),
+    }
+}
 use tokio::time::timeout;
 
 use workbee_acp::protocol as acp;
@@ -85,7 +96,7 @@ fn workbee_cli_binary_reports_version_and_help() {
 fn workbee_gc_works_without_a_broker() {
     // Operator commands must not require a running daemon: they are what you run when the swarm
     // is wedged. A separate data dir keeps this off the developer's real storage.
-    let tmp = tempfile::tempdir_in("/tmp").expect("short /tmp dir");
+    let tmp = short_tempdir().expect("short /tmp dir");
     let output = Command::new(built_binary())
         .arg("gc")
         .env("WORKBEE_DATA_DIR", tmp.path().join("data"))
@@ -103,7 +114,7 @@ fn workbee_gc_works_without_a_broker() {
 
 #[test]
 fn workbee_init_creates_a_config_and_refuses_to_overwrite_it() {
-    let tmp = tempfile::tempdir_in("/tmp").expect("short /tmp dir");
+    let tmp = short_tempdir().expect("short /tmp dir");
     let config = tmp.path().join("config.toml");
     let data = tmp.path().join("data");
 
@@ -390,7 +401,7 @@ struct Swarm {
 impl Swarm {
     /// Prepares a swarm with **no broker running**: the first client must start it.
     fn prepare() -> Self {
-        let tmp = tempfile::tempdir_in("/tmp").expect("short /tmp dir for the UDS path");
+        let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("run"));
         let layout = StorageLayout::resolve(
             tmp.path().join("data"),

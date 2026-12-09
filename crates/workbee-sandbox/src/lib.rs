@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use workbee_core::{PolicyProfile, PresetsConfig, SensitivePathPolicy};
+use workbee_core::{NetworkAccess, PolicyProfile, PresetsConfig, SensitivePathPolicy};
 
 pub mod env;
 pub mod error;
@@ -30,6 +30,7 @@ pub mod process;
 pub use error::SandboxError;
 pub use preset::{ResolvedPreset, resolve_executable, validate_and_resolve_preset};
 pub use process::{DEFAULT_MAX_OUTPUT_BYTES, ProcessRunResult, kill_process_group, process_exists};
+pub use workbee_core::NetworkAccess as SandboxNetworkAccess;
 
 /// Embedded macOS Seatbelt read-only profile template.
 pub const SEATBELT_READONLY_PROFILE: &str = include_str!("../../../profiles/seatbelt-readonly.sb");
@@ -43,6 +44,9 @@ pub const SEATBELT_WORKSPACE_PROFILE: &str =
 pub enum NetworkIsolationStatus {
     /// Outbound/inbound network access is actively denied by the OS sandbox.
     Enforced,
+    /// Only loopback TCP and Unix-domain sockets under the session temp dir are permitted;
+    /// external network access stays denied (macOS `Editor`/`Verifier` loopback mode).
+    LoopbackOnly,
     /// The host OS/kernel does not support OS-level network isolation (e.g. Linux kernel < 6.7
     /// without Landlock ABI v4). Never silently misrepresented as enforced.
     Unavailable { reason: String },
@@ -52,6 +56,11 @@ impl NetworkIsolationStatus {
     /// Returns `true` if network isolation is actively enforced by the OS.
     pub fn is_enforced(&self) -> bool {
         matches!(self, Self::Enforced)
+    }
+
+    /// Returns `true` if the run permits loopback-only networking (external access denied).
+    pub fn is_loopback_only(&self) -> bool {
+        matches!(self, Self::LoopbackOnly)
     }
 }
 
@@ -111,9 +120,9 @@ pub struct SandboxConfig {
     /// When `true`, fail closed with [`SandboxError::NetworkIsolationUnavailable`] if the host
     /// kernel cannot enforce OS network isolation.
     pub require_network_isolation: bool,
-    /// When `true`, permit outbound/inbound network access inside the OS sandbox (configured via
-    /// `[permissions].allow_network`).
-    pub allow_network: bool,
+    /// Effective sandbox network mode, derived from `[permissions].allow_network` /
+    /// `allow_loopback` (see [`NetworkAccess::from_flags`]).
+    pub network_access: NetworkAccess,
     /// Linux `pre_exec` resource limits and optional cgroup v2 slice.
     pub linux_limits: LinuxResourceLimits,
     /// Sensitive-path policy applied to path-like preset arguments (shared with host file tools).
@@ -130,7 +139,7 @@ impl SandboxConfig {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         }
@@ -254,7 +263,7 @@ pub struct SandboxRunner {
     presets: PresetsConfig,
     sensitive: SensitivePathPolicy,
     require_network_isolation: bool,
-    allow_network: bool,
+    network_access: NetworkAccess,
     linux_limits: LinuxResourceLimits,
     capabilities: SandboxCapabilities,
 }
@@ -356,7 +365,7 @@ impl SandboxRunner {
             presets: config.presets,
             sensitive: config.sensitive,
             require_network_isolation: config.require_network_isolation,
-            allow_network: config.allow_network,
+            network_access: config.network_access,
             linux_limits: config.linux_limits,
             capabilities,
         })
@@ -541,7 +550,7 @@ impl SandboxRunner {
                 program,
                 args,
                 env,
-                allow_network: self.allow_network,
+                network_access: self.network_access,
             })
         }
         #[cfg(target_os = "linux")]
@@ -556,7 +565,7 @@ impl SandboxRunner {
                 env,
                 limits: &self.linux_limits,
                 require_network_isolation: self.require_network_isolation,
-                allow_network: self.allow_network,
+                network_access: self.network_access,
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -634,7 +643,7 @@ mod tests {
                 ..PresetsConfig::default()
             },
             require_network_isolation: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         };
@@ -682,7 +691,7 @@ mod tests {
                 ..PresetsConfig::default()
             },
             require_network_isolation: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         };
@@ -747,7 +756,7 @@ mod tests {
             build_cache_dir: None,
             presets: PresetsConfig::default(),
             require_network_isolation: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         };
@@ -814,7 +823,7 @@ mod tests {
             build_cache_dir: Some(cache.clone()),
             presets: PresetsConfig::default(),
             require_network_isolation: false,
-            allow_network: false,
+            network_access: NetworkAccess::Deny,
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         };

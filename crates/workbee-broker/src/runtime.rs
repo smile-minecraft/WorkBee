@@ -187,8 +187,11 @@ mod tests {
     use super::*;
     use tempfile::tempdir_in;
 
-    fn short_tempdir() -> tempfile::TempDir {
-        tempdir_in("/tmp").expect("create /tmp test dir")
+    fn short_tempdir() -> std::io::Result<tempfile::TempDir> {
+        match tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
     }
 
     #[cfg(unix)]
@@ -196,7 +199,7 @@ mod tests {
     fn runtime_dir_is_user_only_and_socket_path_is_short() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = short_tempdir();
+        let tmp = short_tempdir().expect("create runtime test dir");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         runtime.ensure_dir().expect("ensure runtime dir");
 
@@ -219,7 +222,7 @@ mod tests {
     fn runtime_dir_tightens_loose_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = short_tempdir();
+        let tmp = short_tempdir().expect("create runtime test dir");
         let dir = tmp.path().join("loose");
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
@@ -235,7 +238,7 @@ mod tests {
 
     #[test]
     fn lock_is_exclusive_and_reacquirable_after_drop() {
-        let tmp = short_tempdir();
+        let tmp = short_tempdir().expect("create runtime test dir");
         let lock_path = tmp.path().join("broker.lock");
 
         let first = SingleInstanceLock::try_acquire(&lock_path)
@@ -257,7 +260,7 @@ mod tests {
 
     #[test]
     fn removing_a_missing_socket_is_not_an_error() {
-        let tmp = short_tempdir();
+        let tmp = short_tempdir().expect("create runtime test dir");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         runtime.ensure_dir().expect("ensure");
         runtime.remove_socket().expect("missing socket is fine");

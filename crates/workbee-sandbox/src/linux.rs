@@ -10,7 +10,7 @@ use landlock::{
     RulesetAttr, RulesetCreated, RulesetCreatedAttr,
 };
 use tokio::process::Command;
-use workbee_core::PolicyProfile;
+use workbee_core::{NetworkAccess, PolicyProfile};
 
 use crate::error::SandboxError;
 use crate::{LinuxResourceLimits, NetworkIsolationStatus, SandboxCapabilities};
@@ -55,7 +55,7 @@ pub struct LinuxCommandSpec<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub limits: &'a LinuxResourceLimits,
     pub require_network_isolation: bool,
-    pub allow_network: bool,
+    pub network_access: NetworkAccess,
 }
 
 /// Builds a Linux sandboxed [`Command`] whose `pre_exec` hook applies optional cgroup v2 slice
@@ -64,12 +64,13 @@ pub fn build_sandboxed_command(
     spec: LinuxCommandSpec<'_>,
 ) -> Result<(Command, NetworkIsolationStatus), SandboxError> {
     let caps = probe_capabilities();
-    if !spec.allow_network
-        && spec.require_network_isolation
-        && !caps.network_isolation.is_enforced()
-    {
+    let full_network = spec.network_access.is_full();
+    if !full_network && spec.require_network_isolation && !caps.network_isolation.is_enforced() {
         let reason = match &caps.network_isolation {
             NetworkIsolationStatus::Unavailable { reason } => reason.clone(),
+            NetworkIsolationStatus::LoopbackOnly => {
+                "loopback-only mode is unsupported on Linux (Landlock ABI v4 filters by port, not by address)".to_string()
+            }
             NetworkIsolationStatus::Enforced => unreachable!(),
         };
         return Err(SandboxError::NetworkIsolationUnavailable { reason });
@@ -96,7 +97,9 @@ pub fn build_sandboxed_command(
         None => None,
     };
 
-    let enforce_net = !spec.allow_network && caps.network_isolation.is_enforced();
+    // Landlock ABI v4 filters TCP by port only and cannot permit loopback addresses alone,
+    // so Loopback relaxes nothing on Linux: it enforces exactly like Deny.
+    let enforce_net = !full_network && caps.network_isolation.is_enforced();
     let mut ruleset = Some(prepare_landlock_ruleset(
         spec.profile,
         spec.canonical_workspace,
@@ -123,12 +126,16 @@ pub fn build_sandboxed_command(
         ruleset.take(),
     );
 
-    let net_status = if spec.allow_network {
+    let net_status = if full_network {
         NetworkIsolationStatus::Unavailable {
             reason: "network access explicitly enabled by [permissions].allow_network".to_string(),
         }
+    } else if spec.network_access.is_loopback() && caps.network_isolation.is_enforced() {
+        NetworkIsolationStatus::Unavailable {
+            reason: "loopback-only networking ([permissions] allow_loopback) is unsupported on Linux: Landlock ABI v4 filters TCP by port, not by address, so no loopback access was granted".to_string(),
+        }
     } else {
-        caps.network_isolation
+        caps.network_isolation.clone()
     };
     Ok((cmd, net_status))
 }

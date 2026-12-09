@@ -780,6 +780,9 @@ fn windows_mount_check(wsl: WslKind, data_dir: &Path, cwd: Option<&Path>) -> Opt
 fn sandbox_check(capabilities: SandboxCapabilities) -> Check {
     let network = match &capabilities.network_isolation {
         NetworkIsolationStatus::Enforced => "OS network isolation is enforced".to_string(),
+        NetworkIsolationStatus::LoopbackOnly => {
+            "OS network isolation is loopback-only (loopback TCP + session-tmp Unix sockets; external access denied)".to_string()
+        }
         NetworkIsolationStatus::Unavailable { reason } => {
             format!("OS network isolation is unavailable ({reason})")
         }

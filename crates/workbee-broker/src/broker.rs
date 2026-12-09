@@ -1732,6 +1732,16 @@ mod tests {
 
     use serde_json::Value;
     use tempfile::{TempDir, tempdir_in};
+
+    /// Short-path tempdir for Unix-socket-length-sensitive tests: prefers `/tmp` (keeps UDS
+    /// paths under the limit outside the sandbox), falls back to the default temp dir when
+    /// `/tmp` is not writable (inside a sandbox).
+    fn short_tempdir() -> std::io::Result<TempDir> {
+        match tempdir_in("/tmp") {
+            Ok(dir) => Ok(dir),
+            Err(_) => tempfile::tempdir(),
+        }
+    }
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
@@ -1855,7 +1865,7 @@ mod tests {
         }
 
         async fn start_with(customize: impl FnOnce(BrokerConfig) -> BrokerConfig) -> Self {
-            let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+            let tmp = short_tempdir().expect("short /tmp test dir");
             let runtime = RuntimePaths::new(tmp.path().join("runtime"));
             let layout = StorageLayout::resolve(
                 tmp.path().join("data"),
@@ -2363,7 +2373,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_with_cleanup_removes_editor_worktree() {
-        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo_tmp = short_tempdir().expect("short /tmp test dir");
         let repo = repo_tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         init_repo(&repo);
@@ -2427,7 +2437,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_session_status_flags_lockfile_changes_for_reinstall() {
-        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo_tmp = short_tempdir().expect("short /tmp test dir");
         let repo = repo_tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         std::fs::write(repo.join("package-lock.json"), "{\"lockfileVersion\": 3}\n")
@@ -2508,7 +2518,7 @@ mod tests {
 
     #[tokio::test]
     async fn in_place_editor_in_a_repo_subdirectory_can_write_its_default_scope() {
-        let root = tempdir_in("/tmp").expect("short /tmp test dir");
+        let root = short_tempdir().expect("short /tmp test dir");
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         init_repo(&repo);
@@ -2562,7 +2572,7 @@ mod tests {
 
     #[tokio::test]
     async fn reused_linked_worktree_runs_in_place_and_survives_cleanup() {
-        let root = tempdir_in("/tmp").expect("short /tmp test dir");
+        let root = short_tempdir().expect("short /tmp test dir");
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         init_repo(&repo);
@@ -2637,7 +2647,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_rejects_invalid_tags_before_admission() {
-        let tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let tmp = short_tempdir().expect("short /tmp test dir");
         let test = TestBroker::start().await;
         let mut task = spawn_task("fast", tmp.path(), None);
         task.tags = workbee_core::Tags::from([("bad key".to_string(), "x".to_string())]);
@@ -2652,7 +2662,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_worktree_reports_base_and_only_a_moved_completed_commit() {
-        let repo_tmp = tempdir_in("/tmp").expect("short /tmp test dir");
+        let repo_tmp = short_tempdir().expect("short /tmp test dir");
         let repo = repo_tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         init_repo(&repo);
@@ -2786,7 +2796,7 @@ mod tests {
     #[tokio::test]
     async fn list_sessions_shows_callers_and_shutdown_needs_force_while_bees_run() {
         let harness = TestBroker::start().await;
-        let repo = tempdir_in("/tmp").expect("repo");
+        let repo = short_tempdir().expect("repo");
         let mut task = spawn_task("hold\nsecond line", repo.path(), None);
         task.work_id = Some("W-1".to_string());
         task.caller = Some(crate::protocol::CallerInfo {
@@ -2868,7 +2878,7 @@ mod tests {
         assert_eq!(info.daily_tokens.used, 110);
         assert_eq!(info.daily_tokens.budget, Some(100));
 
-        let repo = tempdir_in("/tmp").expect("repo");
+        let repo = short_tempdir().expect("repo");
         let err = harness
             .client
             .spawn_session(SpawnSessionParams {
@@ -2913,7 +2923,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_git_editor_runs_in_place_by_default_and_respects_permission_toggle() {
-        let dir = tempdir_in("/tmp").expect("plain dir");
+        let dir = short_tempdir().expect("plain dir");
 
         let harness = TestBroker::start().await;
         let mut task = spawn_task("edit plain dir", dir.path(), Some(PolicyProfile::Editor));
@@ -2966,7 +2976,7 @@ mod tests {
     #[tokio::test]
     async fn batch_status_answers_compact_fan_in_with_deterministic_diffs() {
         let mut test = TestBroker::start().await;
-        let repo = tempdir_in("/tmp").expect("repo");
+        let repo = short_tempdir().expect("repo");
         init_repo(repo.path());
         let batch = "batch_fan_in";
         let first = spawn_batch_bee(
@@ -3061,7 +3071,7 @@ mod tests {
     #[tokio::test]
     async fn session_ids_keep_the_full_detail_and_batch_queries_never_mix_selectors() {
         let mut test = TestBroker::start().await;
-        let repo = tempdir_in("/tmp").expect("repo");
+        let repo = short_tempdir().expect("repo");
         init_repo(repo.path());
         let spawned = spawn_batch_bee(
             &mut test.client,
@@ -3110,7 +3120,7 @@ mod tests {
     #[tokio::test]
     async fn merge_conflicts_are_dry_run_without_touching_refs_or_worktrees() {
         let mut test = TestBroker::start().await;
-        let repo = tempdir_in("/tmp").expect("repo");
+        let repo = short_tempdir().expect("repo");
         init_repo(repo.path());
 
         let conflicting = "batch_conflicting";
