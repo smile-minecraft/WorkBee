@@ -147,8 +147,9 @@ describe("package metadata", () => {
     assert.equal(pkg.name, "magpie-agent-workbee");
     assert.equal(pkg.version, "0.4.0");
     assert.equal(pkg.type, "module");
+    assert.equal(pkg.license, "MIT OR Apache-2.0");
     assert.equal(Object.hasOwn(pkg, "main"), false, "there is no plugin host entry point");
-    assert.deepEqual(pkg.files, ["workbee.agent.js", "assets/icon.svg", "README.md"]);
+    assert.deepEqual(pkg.files, ["workbee.agent.js", "assets/icon.svg", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]);
     assert.equal(pkg.magpie.agent, "./workbee.agent.js");
     for (const keyword of ["magpie", "magpie-agent", "magpie-plugin", "workbee"]) {
       assert.ok(pkg.keywords.includes(keyword), `keywords must include ${keyword}`);

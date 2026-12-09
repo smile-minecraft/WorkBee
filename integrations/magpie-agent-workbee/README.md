@@ -15,7 +15,7 @@ WorkBee adds `workbee/<version>` and `X-Magpie-Session` to requests itself. Per-
 
 ## Install
 
-From npm (once 0.4.0 is published):
+From npm:
 
 ```bash
 magpie plugin add npm:magpie-agent-workbee
@@ -86,9 +86,14 @@ Replace `github` with the server name from `managed/mcp.json`. For a narrower gr
 
 ```bash
 npm test                  # node --test workbee.test.mjs
-npm pack --dry-run        # descriptor, README, icon and package.json only
+npm pack --dry-run        # descriptor, README, icon and license files only
 ```
 
 ## License
 
-MIT
+Licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)
+
+at your option.

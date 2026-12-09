@@ -628,7 +628,7 @@ If you route models through [Magpie](https://usemagpie.ai), WorkBee ships a zero
 ### Installing and Switching
 
 ```sh
-# Install from npm (once v0.4.0 publishes the package):
+# Install from npm:
 magpie plugin add npm:magpie-agent-workbee
 
 # Or install directly from a local WorkBee repository checkout:

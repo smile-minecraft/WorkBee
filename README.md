@@ -188,7 +188,7 @@ workbee doctor --json
 If you use [Magpie](https://usemagpie.ai), WorkBee includes a zero-dependency descriptor plugin in [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md):
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # once v0.4.0 is published on npm
+magpie plugin add npm:magpie-agent-workbee          # from npm
 magpie plugin add ./integrations/magpie-agent-workbee # from a local repository checkout
 magpie workbee group/default                        # or pick a model on Magpie's Agents page
 magpie workbee disconnect                           # restores config.toml byte-for-byte

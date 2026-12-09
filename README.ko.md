@@ -188,7 +188,7 @@ workbee doctor --json
 [Magpie](https://usemagpie.ai)를 사용 중이라면 WorkBee에 내장된 무의존성 디스크립터 플러그인([`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md))을 바로 쓸 수 있습니다:
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # v0.4.0 npm 패키지 배포 후
+magpie plugin add npm:magpie-agent-workbee          # npm에서 설치
 magpie plugin add ./integrations/magpie-agent-workbee # 로컬 저장소 체크아웃에서 설치
 magpie workbee group/default                        # 또는 Magpie Agents 페이지에서 모델/라우트 그룹 선택
 magpie workbee disconnect                           # config.toml을 바이트 단위로 복원

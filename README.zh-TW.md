@@ -188,7 +188,7 @@ workbee doctor --json
 如果你使用 [Magpie](https://usemagpie.ai)，WorkBee 內建零外部依賴的描述檔插件於 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md)：
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # v0.4.0 發布至 npm 後使用
+magpie plugin add npm:magpie-agent-workbee          # 從 npm 安裝
 magpie plugin add ./integrations/magpie-agent-workbee # 從本機 repo checkout 安裝
 magpie workbee group/default                        # 或在 Magpie Agent 頁選擇模型／路由組
 magpie workbee disconnect                           # 逐位元組還原 config.toml
