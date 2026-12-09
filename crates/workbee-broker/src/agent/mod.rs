@@ -10,6 +10,7 @@
 //! preset execution, [`publish_pr`] branch publishing, and [`telemetry_sink`] the run record.
 
 mod compaction;
+mod diagnostics;
 mod host_tools;
 mod preset_runner;
 mod publish_pr;

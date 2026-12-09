@@ -324,6 +324,22 @@ pub struct PublishPrRequest {
     #[serde(default)]
     pub draft: Option<bool>,
 }
+/// Runner identifiers accepted by `tools.diagnostics` (stateless, no LSP daemon).
+pub const DIAGNOSTICS_RUNNERS: [&str; 5] = ["cargo", "tsc", "ruff", "mypy", "go"];
+
+/// Arguments for `tools.diagnostics` (optional fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiagnosticsRequest {
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub include_warnings: Option<bool>,
+    #[serde(default)]
+    pub max_diagnostics: Option<usize>,
+}
 
 /// One file section of a unified diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1897,6 +1913,15 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     }
     fn run_preset(&self, req: RunPresetRequest) -> HostFuture<'_, Value>;
     fn publish_pr(&self, req: PublishPrRequest) -> HostFuture<'_, Value>;
+    fn diagnostics(&self, req: DiagnosticsRequest) -> HostFuture<'_, Value> {
+        let _ = req;
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.diagnostics".to_string(),
+                message: "diagnostics is not implemented by this host".to_string(),
+            })
+        })
+    }
 }
 
 /// Enforces the Rust host-layer [`PolicyEngine`] check before dispatching a built-in tool call.
@@ -2363,6 +2388,44 @@ pub(crate) fn enforce_builtin_policy(
             }
             Ok(())
         }
+        "diagnostics" => {
+            if !matches!(
+                policy.profile(),
+                PolicyProfile::Verifier | PolicyProfile::Editor
+            ) {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: "diagnostics is only permitted under verifier and editor profile"
+                        .to_string(),
+                });
+            }
+            let req: DiagnosticsRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if let Some(path) = req.path.as_deref() {
+                policy
+                    .check_read(Path::new(path))
+                    .map_err(|err| CodeModeError::PolicyDenied {
+                        tool: format!("tools.{tool_name}"),
+                        reason: err.to_string(),
+                    })?;
+            }
+            if let Some(runner) = req.runner.as_deref()
+                && !DIAGNOSTICS_RUNNERS.contains(&runner.trim())
+            {
+                return Err(CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!(
+                        "unsupported diagnostics runner '{runner}'; supported: {}",
+                        DIAGNOSTICS_RUNNERS.join(", ")
+                    ),
+                });
+            }
+            Ok(())
+        }
         _ => Err(CodeModeError::PolicyDenied {
             tool: format!("tools.{tool_name}"),
             reason: "unknown built-in tool".to_string(),
@@ -2526,6 +2589,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.publish_pr(req).await
         }
+        "diagnostics" => {
+            let req: DiagnosticsRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.diagnostics(req).await
+        }
         _ => Err(CodeModeError::PolicyDenied {
             tool: format!("tools.{tool_name}"),
             reason: "unknown built-in tool".to_string(),
@@ -2557,6 +2628,46 @@ mod tests {
         .expect("policy")
     }
 
+    #[test]
+    fn diagnostics_policy_gates_profile_path_and_runner() {
+        let dir = tempfile::tempdir().expect("dir");
+        let editor = policy(dir.path());
+        // Supported runner + readable path passes;
+        // an unknown runner is rejected before any host dispatch.
+        enforce_builtin_policy(
+            &editor,
+            "diagnostics",
+            &json!({ "runner": "cargo", "path": "src/lib.rs" }),
+        )
+        .expect("supported runner with in-scope path");
+        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "runner": "eslint" }))
+            .expect_err("unsupported runner must fail");
+        assert!(err.to_string().contains("eslint"), "{err}");
+        // A sensitive path is rejected through check_read.
+        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "path": ".env" }))
+            .expect_err("sensitive path must fail");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+
+        // Scout is denied even with an in-scope path (defence in depth beyond the registry).
+        let scout = PolicyEngine::new(PolicyConfig {
+            profile: PolicyProfile::Scout,
+            worktree_root: dir.path().to_path_buf(),
+            scope_paths: vec!["**".to_string()],
+            session_temp_dir: None,
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
+        })
+        .expect("scout policy");
+        let err = enforce_builtin_policy(&scout, "diagnostics", &json!({ "path": "src/lib.rs" }))
+            .expect_err("scout diagnostics must fail");
+        assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
     #[test]
     fn read_files_checks_every_requested_path() {
         let dir = tempfile::tempdir().expect("dir");

@@ -207,8 +207,9 @@ mod tests {
 
     use super::*;
     use crate::host::{
-        ApplyPatchRequest, EditFileRequest, HostFuture, ListFilesRequest, PublishPrRequest,
-        ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest, SearchTextRequest,
+        ApplyPatchRequest, DiagnosticsRequest, EditFileRequest, HostFuture, ListFilesRequest,
+        PublishPrRequest, ReadFileRequest, ReadSkillRequest, ReadSpillRequest, RunPresetRequest,
+        SearchTextRequest,
     };
 
     /// Host whose `readFile` and `runPreset` each take `delay` before succeeding.
@@ -253,6 +254,9 @@ mod tests {
         }
         fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, Value> {
             self.after_delay(json!({}))
+        }
+        fn diagnostics(&self, req: DiagnosticsRequest) -> HostFuture<'_, Value> {
+            self.after_delay(json!({ "runner": req.runner.as_deref().unwrap_or("cargo") }))
         }
     }
 
@@ -309,6 +313,23 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diagnostics_may_outlast_the_script_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = engine(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(1_500),
+            Duration::from_secs(1),
+        );
+        let response = run(
+            &engine,
+            "const d = await tools.diagnostics({ runner: 'cargo' });\n\
+             return d.runner;",
+        )
+        .await
+        .expect("time spent inside diagnostics must not count against the script timeout");
+        assert!(inline(&response).contains("cargo"), "{}", inline(&response));
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_preset_may_outlast_the_script_timeout() {
         let tmp = tempfile::tempdir().expect("tempdir");

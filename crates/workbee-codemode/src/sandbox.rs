@@ -880,8 +880,10 @@ fn inject_tools_object<'js>(
 
     for builtin in allowed_builtins {
         let js_name = builtin.js_name();
-        let pauses_script_clock =
-            matches!(builtin, BuiltinTool::RunPreset | BuiltinTool::PublishPr);
+        let pauses_script_clock = matches!(
+            builtin,
+            BuiltinTool::RunPreset | BuiltinTool::PublishPr | BuiltinTool::Diagnostics
+        );
         let policy = Arc::clone(policy);
         let host_tools = Arc::clone(host_tools);
         let state = Arc::clone(state);
@@ -1406,6 +1408,23 @@ mod tests {
         fn publish_pr(&self, _req: PublishPrRequest) -> HostFuture<'_, Value> {
             Box::pin(async { Ok(json!({})) })
         }
+        fn diagnostics(&self, _req: crate::host::DiagnosticsRequest) -> HostFuture<'_, Value> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(json!({
+                    "runner": "cargo",
+                    "preset": "cargo",
+                    "exitCode": 0,
+                    "timedOut": false,
+                    "errorCount": 0,
+                    "warningCount": 0,
+                    "diagnostics": [],
+                    "filteredSensitive": 0,
+                    "truncated": false,
+                }))
+            })
+        }
     }
 
     fn test_engine(root: PathBuf, host: Arc<dyn HostTools>) -> CodeModeEngine {
@@ -1441,6 +1460,43 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diagnostics_card_starts_before_the_host_call_returns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(BlockingPresetHost::default());
+        let engine = test_engine(tmp.path().to_path_buf(), host.clone());
+        let observer = Arc::new(RecordingObserver::default());
+        let run_observer = Arc::clone(&observer);
+        let running = tokio::spawn(async move {
+            engine
+                .execute_code_with_observer(
+                    &request("return await tools.diagnostics({ runner: 'cargo' });"),
+                    None,
+                    CancellationToken::new(),
+                    Some(run_observer),
+                )
+                .await
+        });
+
+        host.entered.notified().await;
+        let during = observer.events();
+        let started = during
+            .iter()
+            .find(|event| event.tool_name == "diagnostics")
+            .expect("diagnostics emits an Execute card");
+        assert_eq!(
+            started.kind,
+            crate::action_observer::SandboxActionKind::Execute
+        );
+        assert_eq!(started.title, "Diagnostics (cargo)");
+        assert_eq!(
+            started.phase,
+            crate::action_observer::SandboxActionPhase::Started
+        );
+
+        host.release.notify_waiters();
+        let _ = running.await.expect("spawned run joins");
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_preset_card_starts_before_the_host_call_returns() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -150,6 +150,7 @@ pub fn is_read_only_builtin(tool_name: &str) -> bool {
             | "moveFile"
             | "runPreset"
             | "publishPr"
+            | "diagnostics"
     )
 }
 
@@ -229,6 +230,7 @@ pub fn action_events(
         "deleteFile" => (SandboxActionKind::Delete, "Delete file"),
         "moveFile" => (SandboxActionKind::Move, "Move file"),
         "runPreset" => (SandboxActionKind::Execute, "Run preset"),
+        "diagnostics" => (SandboxActionKind::Execute, "Run diagnostics"),
         "publishPr" => (SandboxActionKind::PublishPr, "Publish pull request"),
         _ => (SandboxActionKind::Edit, "Edit file"),
     };
@@ -283,6 +285,21 @@ pub fn action_events(
     }
 
     match tool_name {
+        "diagnostics" => {
+            let runner = args.get("runner").and_then(JsonValue::as_str).unwrap_or("");
+            event.title = if runner.is_empty() {
+                "Run diagnostics".to_string()
+            } else {
+                format!("Diagnostics ({runner})")
+            };
+            if let Some(result) = result {
+                event.exit_code = result
+                    .get("exitCode")
+                    .and_then(JsonValue::as_i64)
+                    .map(|code| code.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                event.timed_out = result.get("timedOut").and_then(JsonValue::as_bool);
+            }
+        }
         "runPreset" => {
             let preset = args.get("preset").and_then(JsonValue::as_str).unwrap_or("");
             let preset_args: Vec<&str> = args
@@ -358,7 +375,7 @@ pub fn action_events(
     let mut finished = event;
     finished.phase = SandboxActionPhase::Finished;
     finished.success = error.is_none();
-    if tool_name == "runPreset" && error.is_none() {
+    if (tool_name == "runPreset" || tool_name == "diagnostics") && error.is_none() {
         let failed_exit = finished.exit_code.is_some_and(|code| code != 0);
         let timed_out = finished.timed_out.unwrap_or(false);
         finished.success = !failed_exit && !timed_out;
@@ -423,6 +440,31 @@ mod tests {
     fn read_only_tools_are_not_rendered() {
         assert!(is_read_only_builtin("readFile"));
         assert!(!is_read_only_builtin("editFile"));
+    }
+    #[test]
+    fn diagnostics_events_are_execute_cards() {
+        assert!(!is_read_only_builtin("diagnostics"));
+        let events = action_events(
+            "diagnostics",
+            &json!({ "runner": "cargo" }),
+            Some(&json!({ "exitCode": 101, "timedOut": false })),
+            None,
+            1,
+            0,
+            None,
+        );
+        for event in &events {
+            assert_eq!(event.kind, SandboxActionKind::Execute);
+            assert_eq!(event.title, "Diagnostics (cargo)");
+        }
+        assert_eq!(events[1].exit_code, Some(101));
+        assert!(
+            !events[1].success,
+            "a failing diagnostics run is not a success card"
+        );
+
+        let bare = action_events("diagnostics", &json!({}), None, None, 2, 0, None);
+        assert_eq!(bare[0].title, "Run diagnostics");
     }
 
     #[test]
