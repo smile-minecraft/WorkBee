@@ -89,8 +89,8 @@ flowchart LR
     Prefix["固定提示词前缀 (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
     Model["快速模型循环 (search_tools + execute_code)"]
     Breaker["Loop Breaker (重复错误熔断)"]
-    JS["rquickjs Code Mode (预检 · 64 MiB · 60s · 64 次宿主调用 · 24 KB 溢写)"]
-    Bridge["宿主工具桥接 (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    JS["rquickjs Code Mode (预检 · 64 MiB · 60s · 64 次宿主调用 · 输出溢写)"]
+    Bridge["宿主工具桥接 (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
     Sandbox["失败关闭 OS 沙箱 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -132,9 +132,9 @@ sequenceDiagram
 
 | 配置文件 | 文件系统权限 | 命令执行 | Git Worktree | `tools.publishPr` | 网络出站 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 只读（受 `scopePaths` 限制） | 仅限只读预设命令 | 无 | 禁用 | 阻断 | 代码库测绘、符号搜索、影响面分析 |
-| `verifier` | 只读（受 `scopePaths` 限制） | 已配置的验证预设命令 | 无 | 禁用 | 阻断 | 多视角 diff 审查、运行测试与 lint |
-| `editor` | 读写（严格限于 `scopePaths`） | 已配置的构建／测试预设命令 | 独立、复用 linked 或就地 | 可选（受 `[permissions]` 与 `allowPublishPr` 管控） | 沙箱内阻断；仅 `publishPr` 经 broker 放行 | 并行功能实现、重构、缺陷修复 |
+| `scout` | 只读（受工作区根目录与敏感路径策略限制） | 仅限只读预设命令 | 无 | 禁用 | 默认阻断 | 代码库测绘、符号搜索、影响面分析 |
+| `verifier` | 只读（受工作区根目录与敏感路径策略限制） | 已配置的验证预设命令 | 无 | 禁用 | 默认阻断 | 多视角 diff 审查、运行测试与 lint |
+| `editor` | 读写（写入严格限于 `scopePaths`） | 已配置的构建／测试预设命令 | 独立、复用 linked 或就地 | 可选（受 `[permissions]` 与 `allowPublishPr` 管控） | 沙箱内默认阻断；仅 `publishPr` 经 broker 放行 | 并行功能实现、重构、缺陷修复 |
 
 ## 快速开始
 

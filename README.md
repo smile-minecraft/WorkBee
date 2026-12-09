@@ -89,8 +89,8 @@ flowchart LR
     Prefix["Frozen Prompt Prefix (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
     Model["Fast LLM Loop (search_tools + execute_code)"]
     Breaker["Loop Breaker (trips on repeated errors)"]
-    JS["rquickjs Code Mode (Pre-flight · 64 MiB · 60s · 64 host calls · 24 KB spill)"]
-    Bridge["Host Tool Bridge (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    JS["rquickjs Code Mode (Pre-flight · 64 MiB · 60s · 64 host calls · output spill)"]
+    Bridge["Host Tool Bridge (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
     Sandbox["Fail-Closed OS Sandbox (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -132,9 +132,9 @@ sequenceDiagram
 
 | Profile | Filesystem Access | Command Execution | Git Worktree | `tools.publishPr` | Network Egress | Typical Use Case |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | Read-only (bounded by `scopePaths`) | Read-only presets only | None | Disabled | Blocked | Codebase mapping, symbol search, impact analysis |
-| `verifier` | Read-only (bounded by `scopePaths`) | Configured verification presets | None | Disabled | Blocked | Multi-angle diff review, running tests/linters |
-| `editor` | Read/write (strictly within `scopePaths`) | Configured build/test presets | Isolated, reused linked, or in-place | Optional (guarded by `[permissions]` & `allowPublishPr`) | Blocked in sandbox; broker-mediated only for `publishPr` | Parallel feature implementation, refactors, bugfixes |
+| `scout` | Read-only (workspace root & sensitive-path policy) | Read-only presets only | None | Disabled | Blocked by default | Codebase mapping, symbol search, impact analysis |
+| `verifier` | Read-only (workspace root & sensitive-path policy) | Configured verification presets | None | Disabled | Blocked by default | Multi-angle diff review, running tests/linters |
+| `editor` | Read/write (writes strictly within `scopePaths`) | Configured build/test presets | Isolated, reused linked, or in-place | Optional (guarded by `[permissions]` & `allowPublishPr`) | Blocked by default in sandbox; broker-mediated only for `publishPr` | Parallel feature implementation, refactors, bugfixes |
 
 ## Quick Start
 

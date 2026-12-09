@@ -89,8 +89,8 @@ flowchart LR
     Prefix["고정 프롬프트 프리픽스 (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
     Model["고속 LLM 루프 (search_tools + execute_code)"]
     Breaker["Loop Breaker (반복 오류 차단)"]
-    JS["rquickjs Code Mode (사전 검증 · 64 MiB · 60s · 64회 호스트 호출 · 24 KB 스필)"]
-    Bridge["호스트 도구 브리지 (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    JS["rquickjs Code Mode (사전 검증 · 64 MiB · 60s · 64회 호스트 호출 · 출력 스필)"]
+    Bridge["호스트 도구 브리지 (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
     Sandbox["실패-닫힘 OS 샌드박스 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -132,9 +132,9 @@ sequenceDiagram
 
 | 프로필 | 파일시스템 접근 | 명령 실행 | Git Worktree | `tools.publishPr` | 네트워크 송신 | 주요 용도 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 읽기 전용 (`scopePaths` 내) | 읽기 전용 프리셋만 허용 | 없음 | 비활성 | 차단 | 코드베이스 매핑, 심볼 검색, 영향 분석 |
-| `verifier` | 읽기 전용 (`scopePaths` 내) | 설정된 검증 프리셋 | 없음 | 비활성 | 차단 | 다각도 diff 리뷰, 테스트·린트 실행 |
-| `editor` | 읽기/쓰기 (`scopePaths` 엄격 제한) | 설정된 빌드/테스트 프리셋 | 격리·재사용 linked·제자리 | 선택 (`[permissions]` 및 `allowPublishPr` 제어) | 샌드박스 내 차단, `publishPr`만 브로커 경유 | 병렬 기능 구현, 리팩터링, 버그 수정 |
+| `scout` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | 읽기 전용 프리셋만 허용 | 없음 | 비활성 | 기본 차단 | 코드베이스 매핑, 심볼 검색, 영향 분석 |
+| `verifier` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | 설정된 검증 프리셋 | 없음 | 비활성 | 기본 차단 | 다각도 diff 리뷰, 테스트·린트 실행 |
+| `editor` | 읽기/쓰기 (쓰기는 `scopePaths` 엄격 제한) | 설정된 빌드/테스트 프리셋 | 격리·재사용 linked·제자리 | 선택 (`[permissions]` 및 `allowPublishPr` 제어) | 샌드박스 내 기본 차단, `publishPr`만 브로커 경유 | 병렬 기능 구현, 리팩터링, 버그 수정 |
 
 ## 빠른 시작
 

@@ -89,8 +89,8 @@ flowchart LR
     Prefix["固定プロンプトプレフィックス (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
     Model["高速 LLM ループ (search_tools + execute_code)"]
     Breaker["Loop Breaker (反復エラー遮断)"]
-    JS["rquickjs Code Mode (プリフライト · 64 MiB · 60s · 64 回ホスト呼出 · 24 KB スピル)"]
-    Bridge["ホストツール橋渡し (readFile · searchText · editFile · writeFile · runPreset · publishPr)"]
+    JS["rquickjs Code Mode (プリフライト · 64 MiB · 60s · 64 回ホスト呼出 · 出力スピル)"]
+    Bridge["ホストツール橋渡し (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
     Sandbox["フェイルクローズ OS サンドボックス (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -132,9 +132,9 @@ sequenceDiagram
 
 | プロファイル | ファイルアクセス | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 読み取り専用（`scopePaths` 内） | 読み取り専用プリセットのみ | なし | 無効 | 遮断 | コードベース調査、シンボル検索、影響分析 |
-| `verifier` | 読み取り専用（`scopePaths` 内） | 設定済み検証プリセット | なし | 無効 | 遮断 | 多角的な差分レビュー、テスト・lint 実行 |
-| `editor` | 読み書き（厳密に `scopePaths` 内） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
+| `scout` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | 読み取り専用プリセットのみ | なし | 無効 | 既定で遮断 | コードベース調査、シンボル検索、影響分析 |
+| `verifier` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | 設定済み検証プリセット | なし | 無効 | 既定で遮断 | 多角的な差分レビュー、テスト・lint 実行 |
+| `editor` | 読み書き（書き込みは厳密に `scopePaths` 内） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は既定で遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
 
 ## クイックスタート
 
