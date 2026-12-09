@@ -344,6 +344,8 @@ impl SessionRunner for ScriptedRunner {
                     error: None,
                     truncated: false,
                     read_only_calls: Some(2),
+                    changed_files: Some(2),
+                    commands: Some(1),
                 })));
             }
         }
@@ -2504,7 +2506,17 @@ async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
         .iter()
         .find(|call| call.tool_call_id == outer_id)
         .expect("the outer execute card");
-    assert_eq!(outer.kind, ToolKind::Execute);
+    assert_eq!(
+        outer.kind,
+        ToolKind::Other,
+        "an execute card would render as the generic `Ran command`"
+    );
+    assert_eq!(outer.title, "Sandbox step");
+    assert_eq!(
+        outer.raw_input,
+        Some(json!({ "code": "return 'scripted';" })),
+        "the script stays expandable on the outer card"
+    );
 
     let edits: Vec<_> = calls
         .iter()
@@ -2577,6 +2589,11 @@ async fn sandbox_actions_reach_the_client_as_child_cards_with_parent_meta() {
     assert_eq!(
         outer_finished.fields.status,
         Some(ToolCallStatus::Completed)
+    );
+    assert_eq!(
+        outer_finished.fields.title.as_deref(),
+        Some("Sandbox: 2 reads · 2 changes · 1 command"),
+        "the settled card summarizes the step instead of keeping the generic title"
     );
     assert_eq!(
         outer_finished
