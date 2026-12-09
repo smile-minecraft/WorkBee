@@ -192,8 +192,15 @@ struct ChangeRange {
 }
 
 /// Line number (1-based) of the line containing byte `offset`.
+///
+/// Counts newlines on raw bytes so an offset inside a multi-byte UTF-8
+/// character does not panic on a non-char-boundary `&str` slice.
 fn line_at(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())].matches('\n').count() + 1
+    text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 /// Maps a byte span of `text` to its 1-based inclusive line range.
@@ -991,9 +998,10 @@ impl BrokerHostTools {
                     let start = offset + position;
                     let end = (start + needle.len()).min(haystack.len());
                     let line_at = |offset: usize| {
-                        haystack
-                            .get(..offset.min(haystack.len()))
-                            .map_or(lines.len(), |prefix| prefix.matches('\n').count())
+                        haystack.as_bytes()[..offset.min(haystack.len())]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
                             + 1
                     };
                     let start_line = line_at(start);
@@ -5246,6 +5254,59 @@ diff --git a/src/b.rs b/src/b.rs
         assert_eq!(deletion[0].target.as_deref(), Some("gone.rs"));
     }
 
+    #[test]
+    fn line_at_handles_offsets_inside_multibyte_chars() {
+        // \u{3002} is a 3-byte UTF-8 character; offsets inside it are not char boundaries.
+        let text = "a\u{3002}\nb\u{3002}\n";
+        assert_eq!(line_at(text, 0), 1);
+        assert_eq!(line_at(text, 2), 1);
+        assert_eq!(line_at(text, 3), 1);
+        assert_eq!(line_at(text, 4), 1);
+        assert_eq!(line_at(text, 5), 2);
+        assert_eq!(line_at(text, 7), 2);
+        assert_eq!(line_at(text, 9), 2);
+        assert_eq!(line_at(text, text.len()), 3);
+        assert_eq!(line_at(text, text.len() + 100), 3);
+    }
+
+    #[test]
+    fn byte_span_to_range_handles_spans_ending_on_multibyte_chars() {
+        // Single-line span ending on a multi-byte character.
+        let single = "alpha\u{3002}\nbeta\n";
+        let single_end = "alpha".len() + "\u{3002}".len();
+        assert_eq!(
+            byte_span_to_range(single, 0, single_end),
+            ChangeRange {
+                start_line: 1,
+                end_line: 1
+            }
+        );
+        assert_eq!(
+            byte_span_to_range(single, "alpha".len(), single_end),
+            ChangeRange {
+                start_line: 1,
+                end_line: 1
+            }
+        );
+
+        // Multi-line span ending on a multi-byte character on the second line.
+        let multi = "one\ntwo\u{3002}\nthree\n";
+        let multi_end = "one\ntwo".len() + "\u{3002}".len();
+        assert_eq!(
+            byte_span_to_range(multi, 0, multi_end),
+            ChangeRange {
+                start_line: 1,
+                end_line: 2
+            }
+        );
+        assert_eq!(
+            byte_span_to_range(multi, "one\n".len(), multi_end),
+            ChangeRange {
+                start_line: 2,
+                end_line: 2
+            }
+        );
+    }
     #[test]
     fn apply_edit_operations_are_sequential_anchored_and_all_or_nothing() {
         let original = "alpha\nbeta\ngamma\nbeta\n";
