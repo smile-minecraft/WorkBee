@@ -1521,7 +1521,7 @@ async fn consecutive_ineffective_compactions_end_with_context_exhausted() {
     let (events, _rx) = broadcast::channel(64);
     let runner = harness.runner(&server, events);
     let mut task = harness.task("sess_ineffective", CancellationToken::new());
-    task.limits.max_context_tokens = 4_000;
+    task.limits.max_context_tokens = 8_000;
 
     let outcome = runner
         .run(task, Arc::new(SessionMeter::new()))
