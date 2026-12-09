@@ -258,6 +258,9 @@ async fn network_connections_are_blocked_or_explicitly_reported_unavailable() {
                     SandboxError::NetworkIsolationUnavailable { .. }
                 ));
             }
+            NetworkIsolationStatus::LoopbackOnly => {
+                panic!("Linux never grants loopback-only networking, least of all to Scout")
+            }
         }
     }
 
