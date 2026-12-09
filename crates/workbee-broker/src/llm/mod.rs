@@ -451,6 +451,31 @@ fn first_line(raw: &str) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
+/// A token read from `[llm] api_key`, trimmed like every other source.
+fn stored_key(key: &workbee_core::PlaintextApiKey) -> Option<String> {
+    let trimmed = key.as_str().trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Picks the exported key when the variable holds one, and otherwise the stored key.
+///
+/// Split out from the provider so the precedence is testable without mutating the process
+/// environment, which an edition-2024 test cannot do safely.
+fn pick_key(exported: Option<&str>, stored: &workbee_core::PlaintextApiKey) -> Option<String> {
+    exported
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| stored_key(stored))
+}
+
+impl SourceApiKeyProvider {
+    /// Reads the exported variable if it holds a key, and otherwise the stored one.
+    fn read_env_then_stored(env: &str, key: &workbee_core::PlaintextApiKey) -> Option<String> {
+        pick_key(std::env::var(env).ok().as_deref(), key)
+    }
+}
+
 impl ApiKeyProvider for SourceApiKeyProvider {
     fn api_key(&self) -> ApiKeyFuture<'_> {
         Box::pin(async move {
@@ -461,6 +486,7 @@ impl ApiKeyProvider for SourceApiKeyProvider {
                     .filter(|value| !value.is_empty()),
                 ApiKeySource::File { path } => Self::read_file(path).await,
                 ApiKeySource::Command { argv } => self.run_command(argv).await,
+                ApiKeySource::EnvThenStored { env, key } => Self::read_env_then_stored(env, key),
             }
         })
     }

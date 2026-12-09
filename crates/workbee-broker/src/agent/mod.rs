@@ -76,6 +76,8 @@ pub struct AgentLoopConfig {
     pub storage: workbee_core::StorageLayout,
     /// Home directory used to expand `~/` skill directories.
     pub home_dir: Option<PathBuf>,
+    /// Directory Magpie's Library writes (`AGENTS.md`, `skills/`), when one was resolved.
+    pub managed_dir: Option<PathBuf>,
     /// How long a session may keep wrapping up after crossing a spending ceiling before it is
     /// cancelled.
     pub budget_grace: Duration,
@@ -89,8 +91,16 @@ impl AgentLoopConfig {
             workbee,
             storage,
             home_dir: env::var_os("HOME").map(PathBuf::from),
+            managed_dir: None,
             budget_grace: crate::broker::DEFAULT_CANCEL_GRACE,
         }
+    }
+
+    /// Points the loop at Magpie's managed directory, which appends its instructions to the frozen
+    /// prefix for every session. `None` (the default) appends nothing.
+    pub fn with_managed_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.managed_dir = dir;
+        self
     }
 
     /// Overrides the LLM client configuration (used by tests pointing at a local mock server).
@@ -290,7 +300,10 @@ impl AgentLoopRunner {
             }
         };
 
-        for warning in std::mem::take(&mut session.mcp_warnings) {
+        for warning in std::mem::take(&mut session.mcp_warnings)
+            .into_iter()
+            .chain(std::mem::take(&mut session.managed_warnings))
+        {
             session.emit(0, "mcp", &warning, None);
         }
 
@@ -446,6 +459,10 @@ impl AgentLoopRunner {
         })?);
 
         let rules = load_project_rules(&repo_root, &self.config.workbee.rules)?;
+        let managed = managed_information(
+            self.config.managed_dir.as_deref(),
+            self.config.workbee.rules.rules_max_tokens,
+        );
         let skills = load_explicit_skills(
             &task.limits.skills,
             &self.config.workbee.rules,
@@ -465,10 +482,11 @@ impl AgentLoopRunner {
         // `search_tools` is then only needed to discover MCP tools. The block is derived from the
         // permitted registry entries, so narrowing the policy narrows the prompt too.
         let builtin_tools_block = ToolRegistry::build(&policy, Vec::new()).builtin_signatures();
-        let prefix = FrozenPrefix::assemble_with_append(
+        let prefix = FrozenPrefix::assemble_with_managed(
             &rules,
             &repo_summary,
             self.config.workbee.rules.system_prompt_append.as_deref(),
+            managed.instructions.as_deref(),
             &builtin_tools_block,
         );
         let dynamic = DynamicTaskPrompt {
@@ -686,6 +704,7 @@ impl AgentLoopRunner {
             engine,
             mcp_bridge,
             mcp_warnings,
+            managed_warnings: managed.warnings,
             registry_fingerprint,
             cache: Arc::clone(&self.cache),
             cache_rejections,
@@ -787,6 +806,8 @@ struct AgentSession {
     mcp_bridge: Arc<McpBridge>,
     /// Servers that could not be connected, reported as progress events once the loop starts.
     mcp_warnings: Vec<String>,
+    /// Advisories about Magpie's managed directory (an oversized `AGENTS.md`), reported once.
+    managed_warnings: Vec<String>,
     /// Profile plus the MCP tools this session can call; scopes cached `search_tools` results.
     registry_fingerprint: String,
     cache: Arc<ReadCache>,
@@ -1963,6 +1984,38 @@ fn tool_error_from_code_mode(err: CodeModeError) -> ToolError {
         CodeModeError::PresetNotAllowed { .. } => ToolError::PresetNotAllowed(err.to_string()),
         CodeModeError::PreflightRejected(rejection) => ToolError::Preflight(rejection.message),
         other => ToolError::Failed(other.to_string()),
+    }
+}
+
+/// Magpie's managed instructions for one session, plus the advisories about them.
+struct ManagedInformation {
+    /// Text appended to the frozen system prompt, `None` when Magpie wrote none.
+    instructions: Option<String>,
+    /// Advisories worth surfacing as progress events (an oversized file was truncated).
+    warnings: Vec<String>,
+}
+
+/// Reads `managed/AGENTS.md` under the same budget as `.workbee/RULES.md`.
+///
+/// A missing directory or file is not an error: it is what every machine without Magpie looks
+/// like, and such a host must keep behaving exactly as it did before.
+fn managed_information(managed_dir: Option<&Path>, max_tokens: usize) -> ManagedInformation {
+    match workbee_core::managed::load_managed_instructions(managed_dir, max_tokens) {
+        Ok(Some(instructions)) => ManagedInformation {
+            warnings: instructions
+                .truncation_warning(max_tokens)
+                .into_iter()
+                .collect(),
+            instructions: Some(instructions.content),
+        },
+        Ok(None) => ManagedInformation {
+            instructions: None,
+            warnings: Vec::new(),
+        },
+        Err(err) => ManagedInformation {
+            instructions: None,
+            warnings: vec![format!("managed instructions were skipped: {err}")],
+        },
     }
 }
 

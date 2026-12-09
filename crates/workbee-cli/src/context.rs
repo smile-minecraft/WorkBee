@@ -68,6 +68,11 @@ impl RuntimeContext {
         &self.layout
     }
 
+    /// Returns the directory Magpie's Library writes, when one could be resolved.
+    pub fn managed_dir(&self) -> Option<&Path> {
+        self.loaded.managed_dir.as_deref()
+    }
+
     /// Returns the runtime IPC directory (`WORKBEE_RUNTIME_DIR` or `/tmp/workbee-<uid>`).
     pub fn runtime(&self) -> RuntimePaths {
         runtime_paths_from_env()
@@ -145,6 +150,7 @@ mod tests {
             config: config.clone(),
             config_path: Some(tmp.path().join("config.toml")),
             raw_data_dir: layout.data_dir().to_path_buf(),
+            managed_dir: None,
             env_overrides: Vec::new(),
         };
         let context = RuntimeContext::from_parts(loaded, layout.clone());

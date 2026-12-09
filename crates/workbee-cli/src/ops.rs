@@ -785,6 +785,23 @@ pub fn config(action: ConfigAction) -> ExitCode {
                 if !context.config().llm.is_enabled() {
                     println!("workbee: note: [llm] base_url is not set, so no session can run");
                 }
+                // Advisories only: a stored key beside a named source is legal and the stored key
+                // wins, but the user should not have to discover that from a failing request.
+                for warning in context.config().llm.api_key_warnings() {
+                    println!("workbee: note: {warning}");
+                }
+                if let Some(managed) = &context.managed_dir() {
+                    match workbee_core::managed::inspect_managed_dir_at(
+                        Some(managed.to_path_buf()),
+                        context.config().rules.rules_max_tokens,
+                    ) {
+                        Ok(report) => println!("workbee: managed: {}", report.describe()),
+                        Err(err) => println!(
+                            "workbee: note: managed directory {} could not be read: {err}",
+                            managed.display()
+                        ),
+                    }
+                }
                 ExitCode::SUCCESS
             }
             Err(err) => fail(err),
@@ -794,17 +811,23 @@ pub fn config(action: ConfigAction) -> ExitCode {
                 Ok(context) => context,
                 Err(err) => return fail(err),
             };
+            // Every rendering of `[llm]` goes through `redacted()`, so a stored key is printed as
+            // its masked form and never as the token itself.
+            let redacted = context.config().llm.redacted();
+            let mut shown = context.config().clone();
+            shown.llm = redacted;
             if json {
                 return print_json(&serde_json::json!({
                     "configPath": context.config_path(),
                     "configExists": context.config_path().is_some_and(Path::exists),
                     "envOverrides": context.env_overrides(),
                     "dataDir": context.layout().data_dir(),
+                    "managedDir": context.managed_dir(),
                     "fingerprint": context.fingerprint(),
-                    "config": context.config(),
+                    "config": shown,
                 }));
             }
-            let body = match toml::to_string_pretty(context.config()) {
+            let body = match toml::to_string_pretty(&shown) {
                 Ok(body) => body,
                 Err(err) => return fail(err),
             };
@@ -827,6 +850,20 @@ pub fn config(action: ConfigAction) -> ExitCode {
                 context.layout().data_dir().display()
             );
             println!("# fingerprint: {}", context.fingerprint());
+            if let Some(managed) = context.managed_dir() {
+                match workbee_core::managed::inspect_managed_dir_at(
+                    Some(managed.to_path_buf()),
+                    context.config().rules.rules_max_tokens,
+                ) {
+                    Ok(report) => println!("# managed: {}", report.describe()),
+                    Err(err) => {
+                        println!("# managed: {} could not be read: {err}", managed.display())
+                    }
+                }
+            }
+            for warning in context.config().llm.api_key_warnings() {
+                println!("# note: {warning}");
+            }
             print!("{body}");
             ExitCode::SUCCESS
         }

@@ -405,3 +405,129 @@ fn init_ignores_a_magpie_url_override_without_an_http_scheme() {
     let endpoints = value["detected_endpoints"].as_array().expect("endpoints");
     assert_eq!(endpoints[0]["base_url"], "http://127.0.0.1:3425/v1");
 }
+
+/// A key assembled only in the test, so no fixture holds a literal token.
+fn gateway_key() -> String {
+    ["gw", "-test-", "0123456789", "abcdef"].concat()
+}
+
+fn masked(key: &str) -> String {
+    let prefix: String = key.chars().take(4).collect();
+    format!("{prefix}\u{2026}<masked, {} chars>", key.chars().count())
+}
+
+#[test]
+fn a_magpie_written_config_shows_its_managed_state_and_masks_the_stored_key() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".config/workbee");
+    let managed = config_dir.join("managed");
+    std::fs::create_dir_all(managed.join("skills/academy-guide")).expect("mkdir");
+    std::fs::write(
+        managed.join("AGENTS.md"),
+        "<!-- magpie:begin \u{b7} written by magpie from its Library -->\n\
+         Always answer in the user's language.\n\
+         <!-- magpie:end -->\n",
+    )
+    .expect("write agents");
+    std::fs::write(managed.join("skills/academy-guide/SKILL.md"), "guide body")
+        .expect("write skill");
+    let key = gateway_key();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[storage]\n\
+             data_dir = \"{}\"\n\
+             \n\
+             [rules]\n\
+             skill_dirs = [\"~/.claude/skills\"]\n\
+             \n\
+             [llm]\n\
+             # magpie: points at magpie's local gateway; Disconnect in magpie undoes it\n\
+             base_url = \"http://127.0.0.1:3425/v1\"\n\
+             model = \"group/workbee\"\n\
+             api_key = \"{key}\"\n",
+            tmp.path().join("data").display()
+        ),
+    )
+    .expect("write config");
+
+    let shown = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .args(["config", "show"])
+        .output()
+        .expect("config show");
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let stdout = String::from_utf8(shown.stdout).expect("utf8");
+    assert!(
+        !stdout.contains(&key),
+        "config show must never print the stored key: {stdout}"
+    );
+    assert!(stdout.contains(&masked(&key)), "{stdout}");
+    assert!(
+        stdout.contains("managed:") && stdout.contains("1 skill"),
+        "the managed summary is reported: {stdout}"
+    );
+
+    let json = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .args(["config", "show", "--json"])
+        .output()
+        .expect("config show --json");
+    let stdout = String::from_utf8(json.stdout).expect("utf8");
+    assert!(!stdout.contains(&key), "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(
+        value["config"]["llm"]["api_key"],
+        serde_json::Value::String(masked(&key))
+    );
+    assert!(
+        value["managedDir"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("managed")),
+        "{stdout}"
+    );
+
+    let validated = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .arg("config")
+        .arg("validate")
+        .output()
+        .expect("validate");
+    assert!(
+        validated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&validated.stderr);
+    assert!(!stderr.contains(&key), "{stderr}");
+
+    let doctor = workbee()
+        .env("HOME", &home)
+        .env_remove("WORKBEE_MAGPIE_URL")
+        .args(["doctor", "--json", "--offline"])
+        .output()
+        .expect("doctor");
+    let stdout = String::from_utf8(doctor.stdout).expect("utf8");
+    assert!(
+        !stdout.contains(&key),
+        "doctor must never print the stored key: {stdout}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let checks = value["checks"].as_array().expect("checks");
+    let managed_check = checks
+        .iter()
+        .find(|check| check["name"] == "managed")
+        .expect("managed check");
+    let detail = managed_check["detail"].as_str().expect("detail");
+    assert!(detail.contains("1 skill"), "{detail}");
+    assert!(detail.contains("AGENTS.md"), "{detail}");
+    assert_eq!(managed_check["level"], "ok");
+}

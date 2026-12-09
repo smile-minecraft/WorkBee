@@ -452,6 +452,26 @@ impl Harness {
         .into()
     }
 
+    /// Builds a runner pointed at Magpie's managed directory.
+    fn runner_with_managed_dir(
+        &self,
+        server: &MockLlmServer,
+        events: broadcast::Sender<EventFrame>,
+        workbee: WorkbeeConfig,
+        managed_dir: Option<PathBuf>,
+    ) -> Arc<AgentLoopRunner> {
+        let scheduler = Arc::new(Scheduler::new(
+            4,
+            2,
+            Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
+        ));
+        let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
+        let config = AgentLoopConfig::new(workbee, self.layout.clone())
+            .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"))
+            .with_managed_dir(managed_dir);
+        Arc::new(AgentLoopRunner::new(config, scheduler, cache, events))
+    }
+
     /// Builds a runner over an explicit scheduler, so a test can observe or saturate one pool.
     fn runner_with_scheduler(
         &self,
@@ -4764,6 +4784,97 @@ async fn loop_breaker_reports_cause_and_failure_summary() {
             .is_some_and(|summary| summary.contains("missing-spill")),
         "{:?}",
         detail.failure_summary
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magpies_managed_instructions_ride_the_frozen_prefix_and_its_skills_resolve() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let managed = harness.root.join("managed");
+    std::fs::create_dir_all(managed.join("skills/guide")).expect("mkdir");
+    std::fs::write(
+        managed.join("AGENTS.md"),
+        "<!-- magpie:begin \u{b7} written by magpie from its Library -->\n\
+         Always answer in the user's language.\n\
+         <!-- magpie:end -->\n",
+    )
+    .expect("write agents");
+    std::fs::write(managed.join("skills/guide/SKILL.md"), "guide body").expect("write skill");
+
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(256);
+    // `WorkbeeConfig::load_with_env` prepends the managed skills directory; this harness builds
+    // its configuration directly, so it does the same prepend here.
+    let mut workbee = harness.workbee.clone();
+    workbee.rules.skill_dirs.insert(0, managed.join("skills"));
+    let runner = harness.runner_with_managed_dir(&server, events, workbee, Some(managed));
+    let mut task = harness.task("sess_managed", CancellationToken::new());
+    task.limits.skills = vec!["guide".to_string()];
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(
+        outcome.stop_reason,
+        StopReason::Completed,
+        "managed instructions and a managed skill must not break the session: {:?}",
+        outcome.summary
+    );
+
+    let requests = server.requests();
+    let system = requests[0]["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    assert!(
+        system.contains("Always answer in the user's language."),
+        "{system}"
+    );
+    assert!(
+        !system.contains("magpie:begin"),
+        "Magpie's markers are stripped, not sent: {system}"
+    );
+    let tail = requests[0]["messages"].to_string();
+    assert!(
+        tail.contains("guide body"),
+        "the managed skill is loaded into the dynamic tail: {tail}"
+    );
+    assert!(
+        !system.contains("guide body"),
+        "skills never enter the frozen prefix: {system}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_without_a_managed_directory_sends_the_prompt_it_always_did() {
+    let harness = Harness::new(TranscriptsMode::All);
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "done",
+        usage(10, 0, 0, 1),
+    ))])
+    .await;
+    let (events, _rx) = broadcast::channel(256);
+    let runner = harness.runner_with_managed_dir(&server, events, harness.workbee.clone(), None);
+    runner
+        .run(
+            harness.task("sess_no_managed", CancellationToken::new()),
+            Arc::new(SessionMeter::new()),
+        )
+        .await
+        .expect("session runs");
+
+    let requests = server.requests();
+    let system = requests[0]["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    assert!(
+        !system.contains("[MANAGED_INSTRUCTIONS]"),
+        "nothing is appended when Magpie wrote nothing: {system}"
     );
     server.stop().await;
 }

@@ -141,6 +141,11 @@ fn client(base: &str, protocol: LlmProtocol, retries: u32) -> LlmClient {
     client_with_key(base, protocol, retries, Some("test-key"))
 }
 
+/// A key assembled only in the test, so no fixture holds a literal token.
+fn gateway_key() -> String {
+    ["gw", "-test-", "0123456789", "abcdef"].concat()
+}
+
 fn client_with_key(
     base: &str,
     protocol: LlmProtocol,
@@ -1012,6 +1017,106 @@ async fn key_sources_read_files_and_commands_without_storing_them_in_config() {
         }
         .describe(),
         "command:security"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_config_key_is_sent_as_the_bearer_token() {
+    let (base, captured) = scripted_server(vec![sse(&format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}))
+    ))])
+    .await;
+    let key = gateway_key();
+    let mut llm = workbee_core::LlmConfig {
+        base_url: Some(format!("{base}/v1")),
+        model: "group/workbee".to_string(),
+        api_key: Some(workbee_core::PlaintextApiKey::new(key.clone())),
+        max_retries: 0,
+        ..workbee_core::LlmConfig::default()
+    };
+    llm.api_key_env = None;
+    let endpoint = llm
+        .resolve(workbee_core::PolicyProfile::Scout, None)
+        .expect("endpoint");
+    let config = LlmClientConfig::from_resolved(&endpoint);
+    let client = LlmClient::new(config).expect("client");
+    client
+        .stream_chat_with(
+            &user("hi"),
+            &tool_schema(),
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("completes");
+
+    let requests = captured.lock().expect("captured").clone();
+    let request = requests.first().expect("one request");
+    assert_eq!(
+        request.header("authorization"),
+        Some(format!("Bearer {key}").as_str()),
+        "the stored key authenticates the request"
+    );
+}
+
+#[test]
+fn an_exported_key_outranks_the_stored_one_and_a_blank_export_falls_through() {
+    let stored = workbee_core::PlaintextApiKey::new(gateway_key());
+    assert_eq!(
+        pick_key(Some("exported-key"), &stored).as_deref(),
+        Some("exported-key")
+    );
+    assert_eq!(
+        pick_key(Some("   "), &stored).as_deref(),
+        Some(gateway_key().as_str()),
+        "a variable that exports whitespace must not win"
+    );
+    assert_eq!(
+        pick_key(None, &stored).as_deref(),
+        Some(gateway_key().as_str())
+    );
+    let blank = workbee_core::PlaintextApiKey::new("  ");
+    assert_eq!(pick_key(None, &blank), None);
+    assert_eq!(
+        pick_key(Some("  exported  "), &blank).as_deref(),
+        Some("exported"),
+        "the exported key is trimmed like every other source"
+    );
+}
+
+#[tokio::test]
+async fn a_key_from_config_is_read_and_an_exported_variable_still_wins() {
+    let key = workbee_core::PlaintextApiKey::new(format!("  {}  ", gateway_key()));
+    let stored = SourceApiKeyProvider::new(ApiKeySource::EnvThenStored {
+        // A variable no test or shell exports, so the stored key is what answers.
+        env: "WORKBEE_TEST_STORED_KEY_ONLY".to_string(),
+        key: key.clone(),
+    });
+    assert_eq!(
+        stored.api_key().await.as_deref(),
+        Some(gateway_key().as_str())
+    );
+
+    // A blank stored key never authenticates.
+    let blank = SourceApiKeyProvider::new(ApiKeySource::EnvThenStored {
+        env: "WORKBEE_TEST_STORED_KEY_ONLY".to_string(),
+        key: workbee_core::PlaintextApiKey::new("   "),
+    });
+    assert_eq!(blank.api_key().await, None);
+
+    // The description names the variable and the masked key, never the key itself.
+    assert_eq!(
+        ApiKeySource::EnvThenStored {
+            env: "WORKBEE_TEST_STORED_KEY_ONLY".to_string(),
+            key,
+        }
+        .describe(),
+        format!(
+            "env:WORKBEE_TEST_STORED_KEY_ONLY|config:{}",
+            workbee_core::PlaintextApiKey::new(gateway_key()).masked()
+        )
     );
 }
 
