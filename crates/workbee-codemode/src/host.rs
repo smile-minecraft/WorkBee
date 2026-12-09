@@ -276,6 +276,18 @@ pub struct EditFileRequest {
     pub edits: Option<Vec<EditOperation>>,
 }
 
+/// Arguments for `tools.gitRestore`.
+///
+/// `path` names the single scoped file to restore; `source` optionally names the commit to
+/// restore it from and defaults to `HEAD` on the broker side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitRestoreRequest {
+    pub path: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 /// Arguments for `tools.writeFile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1885,6 +1897,15 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
             })
         })
     }
+    /// Restore one scoped file from a commit without running a mutating git command.
+    fn git_restore(&self, _req: GitRestoreRequest) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.gitRestore".to_string(),
+                message: "gitRestore is not implemented by this host".to_string(),
+            })
+        })
+    }
     fn apply_patch(&self, req: ApplyPatchRequest) -> HostFuture<'_, Value>;
     fn edit_file(&self, req: EditFileRequest) -> HostFuture<'_, Value>;
     fn write_file(&self, _req: WriteFileRequest) -> HostFuture<'_, Value> {
@@ -2289,6 +2310,36 @@ pub(crate) fn enforce_builtin_policy(
             })?;
             Ok(())
         }
+        "gitRestore" => {
+            let req: GitRestoreRequest = serde_json::from_value(args.clone()).map_err(|err| {
+                CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                }
+            })?;
+            if policy.profile() != PolicyProfile::Editor {
+                return Err(CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: "gitRestore is only permitted under editor profile".to_string(),
+                });
+            }
+            policy.check_write(Path::new(&req.path)).map_err(|err| {
+                CodeModeError::PolicyDenied {
+                    tool: format!("tools.{tool_name}"),
+                    reason: err.to_string(),
+                }
+            })?;
+            if let Some(source) = req.source.as_deref() {
+                let source = source.trim();
+                validate_git_commit_rev(source).map_err(|message| {
+                    CodeModeError::HostToolError {
+                        tool: format!("tools.{tool_name}"),
+                        message,
+                    }
+                })?;
+            }
+            Ok(())
+        }
         "writeFile" => {
             let req: WriteFileRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
@@ -2549,6 +2600,14 @@ pub(crate) async fn dispatch_builtin_tool(
                 })?;
             host_tools.edit_file(req).await
         }
+        "gitRestore" => {
+            let req: GitRestoreRequest =
+                serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
+                    tool: format!("tools.{tool_name}"),
+                    message: format!("invalid arguments: {err}"),
+                })?;
+            host_tools.git_restore(req).await
+        }
         "writeFile" => {
             let req: WriteFileRequest =
                 serde_json::from_value(args).map_err(|err| CodeModeError::HostToolError {
@@ -2626,6 +2685,86 @@ mod tests {
             allow_publish_pr: true,
         })
         .expect("policy")
+    }
+
+    fn policy_with_profile(root: &Path, profile: PolicyProfile) -> PolicyEngine {
+        std::fs::create_dir_all(root.join(".session-tmp")).expect("session temp dir");
+        PolicyEngine::new(PolicyConfig {
+            profile,
+            worktree_root: root.to_path_buf(),
+            scope_paths: vec!["src/**".to_string()],
+            session_temp_dir: Some(root.join(".session-tmp")),
+            allow_in_place: true,
+            allow_network: false,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: Default::default(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: true,
+        })
+        .expect("policy")
+    }
+
+    #[test]
+    fn git_restore_enforces_editor_scope_sensitive_git_and_source_rules() {
+        let dir = tempfile::tempdir().expect("dir");
+        let editor = policy(dir.path());
+
+        // In-scope restore, with and without an explicit source, is accepted.
+        enforce_builtin_policy(&editor, "gitRestore", &json!({ "path": "src/a.rs" }))
+            .expect("default HEAD source");
+        enforce_builtin_policy(
+            &editor,
+            "gitRestore",
+            &json!({ "path": "src/a.rs", "source": "HEAD~1" }),
+        )
+        .expect("historical source");
+
+        // Scout and verifier are rejected at the policy layer as well as pre-flight.
+        for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
+            let other = policy_with_profile(dir.path(), profile);
+            let err = enforce_builtin_policy(&other, "gitRestore", &json!({ "path": "src/a.rs" }))
+                .expect_err("gitRestore must stay editor-only");
+            assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+            assert!(err.to_string().contains("editor profile"), "{err}");
+        }
+
+        // Out-of-scope, sensitive and .git paths all fail check_write.
+        for path in [
+            "outside.rs",
+            ".env",
+            "src/../.env",
+            ".git/config",
+            "src/../../escape.rs",
+        ] {
+            let err = enforce_builtin_policy(&editor, "gitRestore", &json!({ "path": path }))
+                .expect_err("path must be denied");
+            assert!(
+                matches!(err, CodeModeError::PolicyDenied { .. }),
+                "{path}: {err:?}"
+            );
+        }
+
+        // An object-spec source must never reach git: ':' is refused outright.
+        for source in ["HEAD:src/a.rs", ":0:src/a.rs", "HEAD:.env"] {
+            let err = enforce_builtin_policy(
+                &editor,
+                "gitRestore",
+                &json!({ "path": "src/a.rs", "source": source }),
+            )
+            .expect_err("object-spec source must be rejected");
+            assert!(err.to_string().contains("must not contain ':'"), "{err}");
+        }
+
+        // Unknown fields are rejected instead of silently ignored.
+        let err = enforce_builtin_policy(
+            &editor,
+            "gitRestore",
+            &json!({ "path": "src/a.rs", "depth": 3 }),
+        )
+        .expect_err("unknown field");
+        assert!(err.to_string().contains("invalid arguments"), "{err}");
     }
 
     #[test]

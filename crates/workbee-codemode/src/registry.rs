@@ -35,6 +35,7 @@ pub enum BuiltinTool {
     GitDiff,
     GitLog,
     GitShow,
+    GitRestore,
     ApplyPatch,
     EditFile,
     WriteFile,
@@ -46,8 +47,8 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
-    /// All 20 built-in tools in deterministic order.
-    pub const ALL: [BuiltinTool; 20] = [
+    /// All 21 built-in tools in deterministic order.
+    pub const ALL: [BuiltinTool; 21] = [
         BuiltinTool::ReadFile,
         BuiltinTool::ReadFiles,
         BuiltinTool::SearchText,
@@ -60,6 +61,7 @@ impl BuiltinTool {
         BuiltinTool::GitDiff,
         BuiltinTool::GitLog,
         BuiltinTool::GitShow,
+        BuiltinTool::GitRestore,
         BuiltinTool::ApplyPatch,
         BuiltinTool::EditFile,
         BuiltinTool::WriteFile,
@@ -85,6 +87,7 @@ impl BuiltinTool {
             Self::GitDiff => "gitDiff",
             Self::GitLog => "gitLog",
             Self::GitShow => "gitShow",
+            Self::GitRestore => "gitRestore",
             Self::ApplyPatch => "applyPatch",
             Self::EditFile => "editFile",
             Self::WriteFile => "writeFile",
@@ -111,6 +114,7 @@ impl BuiltinTool {
             Self::GitDiff => "tools.gitDiff",
             Self::GitLog => "tools.gitLog",
             Self::GitShow => "tools.gitShow",
+            Self::GitRestore => "tools.gitRestore",
             Self::ApplyPatch => "tools.applyPatch",
             Self::EditFile => "tools.editFile",
             Self::WriteFile => "tools.writeFile",
@@ -137,6 +141,7 @@ impl BuiltinTool {
             "gitDiff" => Some(Self::GitDiff),
             "gitLog" => Some(Self::GitLog),
             "gitShow" => Some(Self::GitShow),
+            "gitRestore" => Some(Self::GitRestore),
             "applyPatch" => Some(Self::ApplyPatch),
             "editFile" => Some(Self::EditFile),
             "writeFile" => Some(Self::WriteFile),
@@ -188,6 +193,9 @@ impl BuiltinTool {
             }
             Self::GitShow => {
                 "tools.gitShow(args: { rev: string, path?: string, startLine?: number, endLine?: number }): Promise<{ mode: \"commit\", hash, shortHash, author, date, subject, body, files: string[], total, filteredSensitive, diff, truncated } | { mode: \"file\", rev, commitSha, path, startLine, endLine, totalLines, content, truncated }>"
+            }
+            Self::GitRestore => {
+                "tools.gitRestore(args: { path: string, source?: string }): Promise<{ path, source, commitSha, restored, bytes, created, changes: { startLine, endLine, before?, after? }[] }>"
             }
             Self::ApplyPatch => {
                 "tools.applyPatch(args: { path?: string, patch: string }): Promise<{ files: { path, bytes, created }[], total, changes: { path, startLine, endLine, before?, after? }[], path?, bytes?, created? }>"
@@ -247,6 +255,9 @@ impl BuiltinTool {
             Self::GitShow => {
                 "Show one historical commit's metadata and diff, or one file's contents at a revision (read-only)"
             }
+            Self::GitRestore => {
+                "Restore one scoped file from a commit (default HEAD) by writing its historical blob back, without running git checkout"
+            }
             Self::ApplyPatch => {
                 "Apply a unified diff (single-file or multi-file) to update or create files within allowed scope paths"
             }
@@ -300,6 +311,7 @@ impl BuiltinTool {
             | Self::WriteFile
             | Self::DeleteFile
             | Self::MoveFile
+            | Self::GitRestore
             | Self::PublishPr => {
                 matches!(profile, PolicyProfile::Editor)
             }
@@ -733,6 +745,56 @@ mod tests {
     }
 
     #[test]
+    fn git_restore_is_editor_only_with_its_scoped_signature() {
+        use crate::action_observer::is_read_only_builtin;
+
+        assert!(!BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Scout));
+        assert!(!BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Verifier));
+        assert!(BuiltinTool::GitRestore.is_allowed_in_profile(PolicyProfile::Editor));
+        assert!(!is_read_only_builtin("gitRestore"));
+
+        for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
+            let registry = ToolRegistry::build(&policy(profile), Vec::new());
+            assert_eq!(
+                registry.check_symbol("tools.gitRestore"),
+                SymbolStatus::DeniedByProfile,
+                "gitRestore must stay hidden under {profile:?}"
+            );
+            assert!(
+                search(&registry, "gitRestore").tools.is_empty(),
+                "search_tools must not surface gitRestore under {profile:?}"
+            );
+            assert!(
+                !registry
+                    .builtin_signatures()
+                    .contains("- tools.gitRestore("),
+                "the frozen prefix must not list gitRestore under {profile:?}"
+            );
+        }
+
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        assert_eq!(
+            editor.check_symbol("tools.gitRestore"),
+            SymbolStatus::Allowed
+        );
+        let hit = search(&editor, "gitRestore")
+            .tools
+            .into_iter()
+            .find(|hit| hit.name == "tools.gitRestore")
+            .expect("gitRestore is listed");
+        assert_eq!(
+            hit.signature,
+            "tools.gitRestore(args: { path: string, source?: string }): Promise<{ path, source, commitSha, restored, bytes, created, changes: { startLine, endLine, before?, after? }[] }>"
+        );
+        assert_eq!(
+            BuiltinTool::from_js_name("gitRestore"),
+            Some(BuiltinTool::GitRestore)
+        );
+        assert_eq!(BuiltinTool::GitRestore.js_name(), "gitRestore");
+        assert_eq!(BuiltinTool::GitRestore.qualified_name(), "tools.gitRestore");
+    }
+
+    #[test]
     fn search_tools_hides_editor_only_tools_from_scout() {
         let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
         let hits = search(&scout, "readFiles");
@@ -940,6 +1002,7 @@ mod tests {
             "writeFile",
             "deleteFile",
             "moveFile",
+            "gitRestore",
             "publishPr",
         ] {
             assert!(

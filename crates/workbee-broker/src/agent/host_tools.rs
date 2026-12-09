@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use workbee_codemode::host::{
     EditOperation, FindSymbolsRequest, GetOutlineRequest, GitDiffRequest, GitLogRequest,
-    GitShowRequest, OutlineLanguage, OutlineSymbol, ReadFilesRequest, parse_outline,
-    split_patch_sections, validate_git_commit_rev, validate_git_revision,
+    GitRestoreRequest, GitShowRequest, OutlineLanguage, OutlineSymbol, ReadFilesRequest,
+    parse_outline, split_patch_sections, validate_git_commit_rev, validate_git_revision,
 };
 use workbee_codemode::{
     ApplyPatchRequest, CodeModeError, DeleteFileRequest, DiagnosticsRequest, EditFileRequest,
@@ -2549,6 +2549,188 @@ impl HostTools for BrokerHostTools {
                     .map(|_| (req.start_line.unwrap_or(1), req.end_line.unwrap_or(1))),
             );
             apply_exploration_decision(&mut value, decision, tool)?;
+            Ok(value)
+        })
+    }
+    fn git_restore(&self, req: GitRestoreRequest) -> HostFuture<'_, Value> {
+        Box::pin(async move {
+            let tool = "tools.gitRestore";
+            self.exploration_mutation();
+            // A live symlink at the target must be refused before policy resolution
+            // canonicalizes it away onto its target: that would silently retarget the restore
+            // (and the tree path) onto a different file than the caller named.
+            let candidate = if Path::new(&req.path).is_absolute() {
+                PathBuf::from(&req.path)
+            } else {
+                self.workspace.join(&req.path)
+            };
+            if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await
+                && !meta.file_type().is_file()
+            {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: format!(
+                        "path {:?} already exists and is not a regular file; \
+                         gitRestore refuses to overwrite symlinks and directories",
+                        req.path
+                    ),
+                });
+            }
+            let path = self.policy.check_write(Path::new(&req.path))?;
+            let source = req
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .unwrap_or("HEAD")
+                .to_string();
+            validate_git_commit_rev(&source).map_err(|message| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message,
+            })?;
+            // Historical restores are pinned to the workspace itself: the tree lookup is
+            // relative to the repository root, so a path that only passes through an extra
+            // root has no meaning there.
+            let rel_path = path
+                .strip_prefix(&self.workspace)
+                .map_err(|_| CodeModeError::PolicyDenied {
+                    tool: tool.to_string(),
+                    reason: format!(
+                        "path {:?} is outside the workspace; gitRestore requires a workspace path",
+                        req.path
+                    ),
+                })?
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_path.is_empty() {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: "gitRestore requires a single file path inside the workspace"
+                        .to_string(),
+                });
+            }
+            let commit_sha = resolve_commit_sha(self, tool, &source).await?;
+            let oid = match resolve_tree_blob(self, tool, &commit_sha, &rel_path).await {
+                Ok(oid) => oid,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("does not exist at commit") {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message: format!(
+                                "path {rel_path:?} does not exist at commit {commit_sha}; \
+                                 gitRestore never deletes a file that is absent from the source \
+                                 commit — use tools.deleteFile for an untracked file"
+                            ),
+                        });
+                    }
+                    return Err(err);
+                }
+            };
+            let bytes = read_blob_bytes(self, tool, &oid, GIT_SHOW_MAX_BLOB_BYTES).await?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| CodeModeError::HostToolError {
+                tool: tool.to_string(),
+                message: format!(
+                    "path {rel_path:?} at commit {commit_sha} is not valid UTF-8 text; \
+                     gitRestore only restores text files"
+                ),
+            })?;
+            // The git mode decides the executable bit on Unix; the blob alone does not carry it,
+            // so the mode is read back from the tree entry that was just resolved.
+            let mode = self
+                .run_git_readonly(tool, &["ls-tree", "-z", &commit_sha, "--", &rel_path])
+                .await?
+                .stdout;
+            let mode = require_utf8(tool, &mode)?
+                .trim_end_matches('\0')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if mode != "100644" && mode != "100755" {
+                return Err(CodeModeError::HostToolError {
+                    tool: tool.to_string(),
+                    message: format!(
+                        "path {rel_path:?} is not a regular file at commit {commit_sha} (mode {mode})"
+                    ),
+                });
+            }
+            // An existing target must be a plain file: following a symlink or replacing a
+            // directory would write outside the single checked path.
+            let (existed, old_text) = match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) => {
+                    if !meta.file_type().is_file() {
+                        return Err(CodeModeError::HostToolError {
+                            tool: tool.to_string(),
+                            message: format!(
+                                "path {rel_path:?} already exists and is not a regular file; \
+                                 gitRestore refuses to overwrite symlinks and directories"
+                            ),
+                        });
+                    }
+                    let old_text = match tokio::fs::read_to_string(&path).await {
+                        Ok(current) if current.len() <= 64 * 1024 => Some(current),
+                        _ => None,
+                    };
+                    (true, old_text)
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => (false, None),
+                Err(source) => {
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }));
+                }
+            };
+            let temp = self.stage_file(&path, text).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions = if mode == "100755" { 0o755 } else { 0o644 };
+                if let Err(source) =
+                    tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(permissions))
+                        .await
+                {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                        path: temp,
+                        source,
+                    }));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &mode;
+            if let Err(source) = tokio::fs::rename(&temp, &path).await {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(CodeModeError::Core(workbee_core::CoreError::Io {
+                    path: path.clone(),
+                    source,
+                }));
+            }
+            self.invalidate_path(&path);
+            let range = byte_span_to_range(text, 0, text.len());
+            let (changes, _) = change_entries(None, text, &[range]);
+            let (old_diff, new_diff, diff_truncated) = diff_payload(old_text.as_deref(), text);
+            let mut value = json!({
+                "path": req.path,
+                "source": source,
+                "commitSha": commit_sha,
+                "restored": true,
+                "bytes": text.len(),
+                "created": !existed,
+                "changes": changes,
+            });
+            if let Some(old) = old_diff {
+                value["oldText"] = Value::String(old);
+            }
+            if let Some(new) = new_diff {
+                value["newText"] = Value::String(new);
+            }
+            if diff_truncated {
+                value["diffTruncated"] = Value::Bool(true);
+            }
             Ok(value)
         })
     }
@@ -5781,6 +5963,285 @@ diff --git a/notes.md b/notes.md
             .await
             .expect_err("extra-root historical path");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
+
+    fn git_restore_req(path: &str) -> GitRestoreRequest {
+        GitRestoreRequest {
+            path: path.to_string(),
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn git_restore_restores_modified_and_deleted_files_and_invalidates_cache() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(
+            ws.path(),
+            "src/restore.rs",
+            "fn restored() {}\nline two\n",
+            "add restore target",
+        );
+        commit_git_file(ws.path(), "deep/nested/file.txt", "nested\n", "add nested");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        // Warm the read cache before mutating, so the post-restore read must miss it.
+        let _ = host
+            .read_file(ReadFileRequest {
+                path: "src/restore.rs".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("warm cache");
+
+        std::fs::write(ws.path().join("src/restore.rs"), "broken\n").expect("break");
+        let value = host
+            .git_restore(git_restore_req("src/restore.rs"))
+            .await
+            .expect("restore modified file");
+        assert_eq!(value["path"], "src/restore.rs", "{value}");
+        assert_eq!(value["source"], "HEAD", "{value}");
+        assert_eq!(value["restored"], true, "{value}");
+        assert_eq!(value["created"], false, "{value}");
+        assert_eq!(
+            value["bytes"],
+            "fn restored() {}\nline two\n".len(),
+            "{value}"
+        );
+        assert_eq!(
+            value["commitSha"].as_str().expect("sha").len(),
+            40,
+            "{value}"
+        );
+        assert!(
+            !value["changes"].as_array().expect("changes").is_empty(),
+            "{value}"
+        );
+        assert!(
+            value["oldText"]
+                .as_str()
+                .expect("oldText")
+                .contains("broken"),
+            "{value}"
+        );
+        assert!(
+            value["newText"]
+                .as_str()
+                .expect("newText")
+                .contains("fn restored() {}"),
+            "{value}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("src/restore.rs")).expect("read back"),
+            "fn restored() {}\nline two\n"
+        );
+
+        // The cache entry for the restored path is gone, so the next read is a fresh load.
+        let (_, misses_before) = host.meter.cache_counts();
+        let reread = host
+            .read_file(ReadFileRequest {
+                path: "src/restore.rs".to_string(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .expect("reread restored file");
+        assert_eq!(reread["content"], "fn restored() {}\nline two", "{reread}");
+        let (_, misses_after) = host.meter.cache_counts();
+        assert!(
+            misses_after > misses_before,
+            "restore must invalidate the read cache (before={misses_before} after={misses_after})"
+        );
+
+        // Deleted file, including its parent directories, comes back.
+        std::fs::remove_dir_all(ws.path().join("deep")).expect("remove nested dir");
+        let recreated = host
+            .git_restore(git_restore_req("deep/nested/file.txt"))
+            .await
+            .expect("restore deleted file");
+        assert_eq!(recreated["created"], true, "{recreated}");
+        assert_eq!(recreated["path"], "deep/nested/file.txt", "{recreated}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("deep/nested/file.txt")).expect("nested back"),
+            "nested\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_restore_restores_from_a_historical_source() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "old.txt", "first\n", "first version");
+        commit_git_file(ws.path(), "old.txt", "second\n", "second version");
+        let first_sha = {
+            let output = std::process::Command::new("git")
+                .args(["-C", &ws.path().to_string_lossy(), "rev-parse", "HEAD~1"])
+                .output()
+                .expect("rev-parse first");
+            String::from_utf8(output.stdout)
+                .expect("utf8")
+                .trim()
+                .to_string()
+        };
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(ws.path().join("old.txt"), "second\n").expect("worktree copy");
+        let value = host
+            .git_restore(GitRestoreRequest {
+                path: "old.txt".to_string(),
+                source: Some("HEAD~1".to_string()),
+            })
+            .await
+            .expect("restore from HEAD~1");
+        assert_eq!(value["source"], "HEAD~1", "{value}");
+        assert_eq!(value["commitSha"], first_sha, "{value}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("old.txt")).expect("read back"),
+            "first\n"
+        );
+
+        // An object-spec source is refused before any git call.
+        let err = host
+            .git_restore(GitRestoreRequest {
+                path: "old.txt".to_string(),
+                source: Some("HEAD:old.txt".to_string()),
+            })
+            .await
+            .expect_err("object-spec source");
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_restore_preserves_the_executable_bit_from_mode_100755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        let script = ws.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        git_test_run(ws.path(), &["add", "--", "run.sh"]);
+        git_test_run(ws.path(), &["commit", "-q", "-m", "add script"]);
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(&script, "broken\n").expect("break script");
+        let value = host
+            .git_restore(git_restore_req("run.sh"))
+            .await
+            .expect("restore executable");
+        assert_eq!(value["restored"], true, "{value}");
+        let mode = std::fs::metadata(&script)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "mode was {mode:o}");
+        assert_eq!(
+            std::fs::read_to_string(&script).expect("read back"),
+            "#!/bin/sh\necho hi\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_restore_rejects_symlinks_directories_and_untracked_files() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "target.txt", "tracked\n", "add target");
+        commit_git_file(ws.path(), "src/inside.txt", "inside\n", "add inside");
+
+        let host = test_host_tools(ws.path(), spills.path());
+
+        // Untacked file: absent from HEAD, so restore reports the deleteFile path and
+        // never removes the file itself.
+        std::fs::write(ws.path().join("untracked.txt"), "mine\n").expect("untracked");
+        let err = host
+            .git_restore(git_restore_req("untracked.txt"))
+            .await
+            .expect_err("untracked restore");
+        assert!(err.to_string().contains("deleteFile"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("untracked.txt")).expect("untouched"),
+            "mine\n"
+        );
+
+        // A historical directory is not a restorable file.
+        let err = host
+            .git_restore(git_restore_req("src"))
+            .await
+            .expect_err("directory restore");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // A live directory at the target is never replaced.
+        let err = host
+            .git_restore(git_restore_req("src"))
+            .await
+            .expect_err("live directory restore");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        #[cfg(unix)]
+        {
+            // A historical symlink blob (mode 120000) is refused by mode.
+            std::os::unix::fs::symlink("target.txt", ws.path().join("link.txt")).expect("symlink");
+            git_test_run(ws.path(), &["add", "--", "link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add link"]);
+            std::fs::remove_file(ws.path().join("link.txt")).expect("remove live link");
+            let err = host
+                .git_restore(git_restore_req("link.txt"))
+                .await
+                .expect_err("historical symlink restore");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+
+            // A live symlink at the target is never overwritten through.
+            std::os::unix::fs::symlink("target.txt", ws.path().join("live-link.txt"))
+                .expect("live symlink");
+            git_test_run(ws.path(), &["add", "--", "live-link.txt"]);
+            git_test_run(ws.path(), &["commit", "-q", "-m", "add live link"]);
+            let err = host
+                .git_restore(git_restore_req("live-link.txt"))
+                .await
+                .expect_err("live symlink restore");
+            assert!(
+                err.to_string().contains("symlink") || err.to_string().contains("regular file"),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("target.txt")).expect("target intact"),
+                "tracked\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_restore_never_runs_a_mutating_git_command() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        init_git_repo(ws.path());
+        commit_git_file(ws.path(), "guarded.txt", "safe\n", "add guarded");
+
+        let host = test_host_tools(ws.path(), spills.path());
+        std::fs::write(ws.path().join("guarded.txt"), "broken\n").expect("break");
+        let value = host
+            .git_restore(git_restore_req("guarded.txt"))
+            .await
+            .expect("restore guarded file");
+        assert_eq!(value["restored"], true, "{value}");
+        // The index and HEAD are untouched: a plain status shows only the restored
+        // (now clean) file, and HEAD still names the same commit.
+        let status = std::process::Command::new("git")
+            .args(["-C", &ws.path().to_string_lossy(), "status", "--porcelain"])
+            .output()
+            .expect("git status");
+        let text = String::from_utf8_lossy(&status.stdout).to_string();
+        assert!(
+            !text.contains("guarded.txt"),
+            "restored file must be clean against the index: {text}"
+        );
     }
 
     #[tokio::test]
