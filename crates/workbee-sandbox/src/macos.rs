@@ -246,22 +246,18 @@ mod tests {
                     render_seatbelt_profile(template, profile, NetworkAccess::Deny),
                     template
                 );
-                assert_eq!(
-                    render_seatbelt_profile(template, profile, NetworkAccess::Deny).as_str(),
-                    template
-                );
             }
         }
     }
 
     #[test]
     fn loopback_injects_rules_for_editor_and_verifier_but_never_scout() {
-        for profile in [PolicyProfile::Verifier, PolicyProfile::Editor] {
-            let rendered = render_seatbelt_profile(
-                SEATBELT_WORKSPACE_PROFILE,
-                profile,
-                NetworkAccess::Loopback,
-            );
+        // Each profile is rendered from the template `build_sandboxed_command` uses for it.
+        for (profile, template) in [
+            (PolicyProfile::Verifier, SEATBELT_READONLY_PROFILE),
+            (PolicyProfile::Editor, SEATBELT_WORKSPACE_PROFILE),
+        ] {
+            let rendered = render_seatbelt_profile(template, profile, NetworkAccess::Loopback);
             assert!(
                 rendered.contains(LOOPBACK_NETWORK_RULES),
                 "{profile:?} must inject loopback rules"

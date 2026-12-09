@@ -49,11 +49,6 @@ impl NetworkAccess {
     pub const fn is_full(self) -> bool {
         matches!(self, Self::Full)
     }
-
-    /// Returns `true` only for [`NetworkAccess::Loopback`].
-    pub const fn is_loopback(self) -> bool {
-        matches!(self, Self::Loopback)
-    }
 }
 
 /// Default read-only command presets for [`PolicyProfile::Scout`].

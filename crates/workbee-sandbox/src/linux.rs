@@ -130,11 +130,9 @@ pub fn build_sandboxed_command(
         NetworkIsolationStatus::Unavailable {
             reason: "network access explicitly enabled by [permissions].allow_network".to_string(),
         }
-    } else if spec.network_access.is_loopback() && caps.network_isolation.is_enforced() {
-        NetworkIsolationStatus::Unavailable {
-            reason: "loopback-only networking ([permissions] allow_loopback) is unsupported on Linux: Landlock ABI v4 filters TCP by port, not by address, so no loopback access was granted".to_string(),
-        }
     } else {
+        // Loopback relaxes nothing on Linux, so the run is exactly as isolated as Deny and
+        // reports the same status. `workbee doctor` explains that allow_loopback has no effect.
         caps.network_isolation.clone()
     };
     Ok((cmd, net_status))
