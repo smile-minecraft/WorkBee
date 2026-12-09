@@ -640,7 +640,10 @@ impl AgentLoopRunner {
         let http = self.http_client(llm_config.connect_timeout)?;
         let io = Arc::new(SchedulerAttemptIo::new(Arc::clone(&self.scheduler)));
         let pricing = llm_config.pricing;
-        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http, io)?;
+        // One bee per session: every turn and the compaction summary reuse this client, so the
+        // Magpie session header is bound here instead of on the broker-wide HTTP pool.
+        let llm = LlmClient::with_api_key_provider_and_http(llm_config, keys, http, io)?
+            .for_session(task.session_id.clone());
 
         // Started last so a session that cannot run never spawns server processes.
         let (mcp_bridge, mcp_warnings) = connect_mcp_servers(
