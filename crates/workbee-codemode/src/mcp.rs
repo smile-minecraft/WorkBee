@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use workbee_core::{McpToolKind, PolicyEngine};
+use workbee_core::{McpToolKind, PolicyEngine, mask_mcp_secrets};
 
 use crate::error::CodeModeError;
 use crate::registry::{ToolEntry, ToolNamespace};
@@ -106,6 +106,9 @@ struct ConnectedServer {
     raw_server: String,
     service: Mutex<Option<RunningService<RoleClient, WorkbeeMcpClientHandler>>>,
     tools: BTreeMap<String, DiscoveredMcpTool>,
+    /// Resolved values that must never be echoed back in a call error: literal `env` and
+    /// `headers` values, resolved passthrough values, and URL query values.
+    secret_values: Vec<String>,
 }
 
 impl fmt::Debug for ConnectedServer {
@@ -138,6 +141,12 @@ impl McpBridge {
         &mut self,
         config: McpServerStdioConfig,
     ) -> Result<(), CodeModeError> {
+        let mut secret_values: Vec<String> = config.env.values().cloned().collect();
+        for key in &config.inherit_env {
+            if let Ok(value) = std::env::var(key) {
+                secret_values.push(value);
+            }
+        }
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args).env_clear();
         for key in &config.inherit_env {
@@ -166,7 +175,7 @@ impl McpBridge {
             .into_iter()
             .map(|(k, v)| (k, v.into()))
             .collect();
-        self.connect_transport(config.name, transport, overrides)
+        self.connect_transport_with_secrets(config.name, transport, overrides, secret_values)
             .await
     }
 
@@ -177,6 +186,24 @@ impl McpBridge {
         server_name: impl Into<String>,
         transport: T,
         tool_kind_overrides: BTreeMap<String, McpToolKind>,
+    ) -> Result<(), CodeModeError>
+    where
+        T: IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.connect_transport_with_secrets(server_name, transport, tool_kind_overrides, Vec::new())
+            .await
+    }
+
+    /// Breaks [Self::connect_transport] into the part that remembers secret values, so a caller
+    /// (the broker) can hand the bridge the resolved `env`, header, passthrough, and URL query
+    /// values that a later `call_tool` error must never echo back.
+    pub async fn connect_transport_with_secrets<T, E, A>(
+        &mut self,
+        server_name: impl Into<String>,
+        transport: T,
+        tool_kind_overrides: BTreeMap<String, McpToolKind>,
+        secret_values: Vec<String>,
     ) -> Result<(), CodeModeError>
     where
         T: IntoTransport<RoleClient, E, A>,
@@ -256,6 +283,7 @@ impl McpBridge {
                 raw_server,
                 service: Mutex::new(Some(service)),
                 tools,
+                secret_values,
             },
         );
         Ok(())
@@ -343,14 +371,18 @@ impl McpBridge {
             .as_ref()
             .ok_or_else(|| CodeModeError::Mcp(format!("MCP server '{js_server}' is shut down")))?;
 
+        let secrets = server.secret_values.clone();
         let result = service.call_tool(params).await.map_err(|err| {
-            CodeModeError::Mcp(format!(
-                "MCP call '{}.{}' failed: {err}",
-                tool.raw_server, tool.raw_tool
+            CodeModeError::Mcp(mask_mcp_secrets(
+                &format!(
+                    "MCP call '{}.{}' failed: {err}",
+                    tool.raw_server, tool.raw_tool
+                ),
+                &secrets,
             ))
         })?;
 
-        call_tool_result_to_json(&qualified, result)
+        call_tool_result_to_json(&qualified, result, &secrets)
     }
 
     /// Gracefully shuts down all connected downstream MCP clients.
@@ -403,6 +435,7 @@ fn is_mcp_tool_allowed(policy: &PolicyEngine, tool: &DiscoveredMcpTool) -> bool 
 fn call_tool_result_to_json(
     qualified: &str,
     result: CallToolResult,
+    secrets: &[String],
 ) -> Result<Value, CodeModeError> {
     if result.is_error == Some(true) {
         let text = extract_text_summary(&result);
@@ -411,7 +444,7 @@ fn call_tool_result_to_json(
             message: if text.is_empty() {
                 "MCP tool returned isError=true".to_string()
             } else {
-                text
+                mask_mcp_secrets(&text, secrets)
             },
         });
     }

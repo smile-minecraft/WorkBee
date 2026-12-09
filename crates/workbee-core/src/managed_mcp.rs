@@ -187,6 +187,17 @@ pub fn import_managed_mcp(
                     report.warn(name, "legacy SSE transport, skipped");
                     continue;
                 }
+                if http_kind && has_command && !has_url {
+                    report.warn(
+                        name,
+                        "type is 'http' but only a stdio command is set, skipped",
+                    );
+                    continue;
+                }
+                if is_stdio_transport(entry) && has_url && !has_command {
+                    report.warn(name, "type is 'stdio' but only a url is set, skipped");
+                    continue;
+                }
                 if http_kind || has_url {
                     if has_command {
                         report.warn(name, "stdio command and url cannot be combined, skipped");
@@ -772,6 +783,37 @@ mod tests {
                 loaded.mcp_import
             );
         }
+    }
+
+    #[test]
+    fn managed_type_mismatch_entries_are_skipped_with_warnings() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {
+                "stdio_only_url": {"type": "stdio", "url": "https://mcp.example.test/mcp?api_key=query-secret"},
+                "http_only_command": {"type": "http", "command": "/bin/mcp"},
+                "ok_stdio": {"type": "stdio", "command": "/bin/mcp"},
+                "ok_http": {"type": "http", "url": "https://mcp.example.test/mcp"}
+            }}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        assert_eq!(loaded.mcp_import.imported, vec!["ok_http", "ok_stdio"]);
+        assert!(!loaded.config.mcp.servers.contains_key("stdio_only_url"));
+        assert!(!loaded.config.mcp.servers.contains_key("http_only_command"));
+        let warnings = loaded.mcp_import.describe();
+        assert!(
+            warnings.contains("type is 'stdio' but only a url is set, skipped"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("type is 'http' but only a stdio command is set, skipped"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("query-secret"), "{warnings}");
+        assert!(!warnings.contains("https://mcp.example.test"), "{warnings}");
     }
 
     #[test]

@@ -1583,10 +1583,11 @@ mod tests {
         std::fs::create_dir_all(&managed).expect("mkdir");
         let secret = "token-do-not-print-in-doctor";
         let header_secret = "header-must-not-leak";
+        let query_secret = "query-must-not-leak";
         std::fs::write(
             managed.join("mcp.json"),
             format!(
-                r#"{{"mcpServers":{{"remote":{{"type":"http","url":"https://mcp.example.test/mcp","headers":{{"X-Token":"{header_secret}"}}}},"local":{{"command":"/bin/sh","env":{{"TOKEN":"{secret}"}}}}}}}}"#
+                r#"{{"mcpServers":{{"remote":{{"type":"http","url":"https://mcp.example.test/mcp?api_key={query_secret}","headers":{{"X-Token":"{header_secret}"}}}},"local":{{"command":"/bin/sh","env":{{"TOKEN":"{secret}"}}}}}}}}"#
             ),
         )
         .expect("write mcp.json");
@@ -1599,6 +1600,10 @@ mod tests {
         assert!(!mcp_import.describe().contains(secret), "{mcp_import:?}");
         assert!(
             !mcp_import.describe().contains(header_secret),
+            "{mcp_import:?}"
+        );
+        assert!(
+            !mcp_import.describe().contains(query_secret),
             "{mcp_import:?}"
         );
 
@@ -1622,6 +1627,7 @@ mod tests {
         );
         assert!(!check.detail.contains(secret), "{}", check.detail);
         assert!(!check.detail.contains(header_secret), "{}", check.detail);
+        assert!(!check.detail.contains(query_secret), "{}", check.detail);
     }
 
     #[test]

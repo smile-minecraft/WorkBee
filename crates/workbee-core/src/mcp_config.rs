@@ -142,14 +142,148 @@ fn masked_map(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Renders a URL for diagnostics: scheme, host, port, path, and query keys stay visible,
+/// every query value is replaced by its length-only mask, and any fragment is dropped
+/// (fragments are never sent to a server, so showing one could only echo a secret).
+/// A URL carrying credentials, or one that does not parse, is never echoed at all.
+fn mask_url_query(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return "<unprintable url>".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return "<unprintable url>".to_string();
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), mask_value(&value)))
+        .collect();
+    if pairs.is_empty() {
+        let mut printable = parsed;
+        printable.set_fragment(None);
+        return printable.to_string();
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let query = pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!(
+        "{}://{}{}{}?{}",
+        parsed.scheme(),
+        host,
+        port,
+        parsed.path(),
+        query
+    )
+}
+
+/// Every query value in a URL, decoded and raw (still percent-encoded), for secret scrubbing.
+/// A transport may echo either form back in an error message.
+pub fn url_secret_values(url: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(url) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for (_, value) in parsed.query_pairs() {
+        if !value.is_empty() {
+            values.push(value.into_owned());
+        }
+    }
+    if let Some(query) = parsed.query() {
+        for pair in query.split('&') {
+            if let Some((_, value)) = pair.split_once('=')
+                && !value.is_empty()
+                && !values.iter().any(|seen| seen.as_str() == value)
+            {
+                values.push(value.to_string());
+            }
+        }
+    }
+    values
+}
+
+/// Replaces every occurrence of each secret in a message with its length-only mask, then
+/// masks every query value of any http(s) URL the message contains, known or not. The second
+/// pass keeps a token placed in a URL from leaking through a transport that echoes the
+/// endpoint, even if the caller forgot to list it.
+pub fn mask_mcp_secrets(message: &str, secrets: &[String]) -> String {
+    let mut ordered: Vec<&String> = secrets.iter().filter(|secret| !secret.is_empty()).collect();
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
+    ordered.dedup();
+    let mut masked = message.to_string();
+    for secret in ordered {
+        masked = masked.replace(secret.as_str(), &mask_value(secret));
+    }
+    mask_url_query_values(&masked)
+}
+
+fn mask_url_query_values(text: &str) -> String {
+    if !text.contains('?') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    loop {
+        let rest = &text[cursor..];
+        let next = ["http://", "https://"]
+            .iter()
+            .filter_map(|scheme| rest.find(*scheme).map(|index| (index, scheme.len())))
+            .min_by_key(|(index, _)| *index);
+        let Some((relative, scheme_len)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        let start = cursor + relative;
+        out.push_str(&text[cursor..start]);
+        let after_scheme = start + scheme_len;
+        let mut end = after_scheme;
+        while end < bytes.len()
+            && !matches!(
+                bytes[end],
+                b' ' | b'\n' | b'\r' | b'\t' | b'"' | b'<' | b'>'
+            )
+        {
+            end += 1;
+        }
+        let mut trimmed = end;
+        while trimmed > after_scheme
+            && matches!(
+                bytes[trimmed - 1],
+                b')' | b']' | b'}' | b'.' | b',' | b';' | b':'
+            )
+        {
+            trimmed -= 1;
+        }
+        let candidate = &text[start..trimmed];
+        if candidate.contains('?') {
+            out.push_str(&mask_url_query(candidate));
+        } else {
+            out.push_str(candidate);
+        }
+        cursor = trimmed;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+    out
+}
+
 /// `Debug` is a diagnostic surface too: env and header values may be tokens written by Magpie,
 /// so they are masked here rather than relying on every caller to remember `redacted()`.
 impl fmt::Debug for McpServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let printable_url = self.url.as_deref().map(|url| match Url::parse(url) {
-            Ok(parsed) if parsed.username().is_empty() && parsed.password().is_none() => url,
-            _ => "<unprintable url>",
-        });
+        let printable_url = self.url.as_deref().map(mask_url_query);
         f.debug_struct("McpServerConfig")
             .field("command", &self.command)
             .field("args", &self.args)
@@ -200,7 +334,8 @@ impl McpServerConfig {
             .is_none_or(|profiles| profiles.contains(&profile))
     }
 
-    /// Copy of this server with `env` and `headers` values replaced by length-only masks.
+    /// Copy of this server with `env`, `headers`, and URL query values replaced by
+    /// length-only masks. The URL keeps its scheme, host, path, and query keys.
     pub fn redacted(&self) -> Self {
         let mut redacted = self.clone();
         for value in redacted.env.values_mut() {
@@ -209,7 +344,23 @@ impl McpServerConfig {
         for value in redacted.headers.values_mut() {
             *value = mask_value(value);
         }
+        if let Some(url) = redacted.url.as_deref() {
+            redacted.url = Some(mask_url_query(url));
+        }
         redacted
+    }
+
+    /// Literal values that must never be echoed into a warning, log, or error derived from
+    /// this server: `env` and `headers` values plus every URL query value (decoded and raw).
+    /// `env_passthrough` and `headers_env_passthrough` hold names, not values; a caller that
+    /// resolves them adds the resolved values itself.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut values: Vec<String> = self.env.values().cloned().collect();
+        values.extend(self.headers.values().cloned());
+        if let Some(url) = self.url.as_deref() {
+            values.extend(url_secret_values(url));
+        }
+        values
     }
 }
 
@@ -233,8 +384,8 @@ impl Default for McpServerConfig {
 }
 
 impl McpConfig {
-    /// Copy of this configuration with downstream `env` and `headers` values replaced by
-    /// length-only masks.
+    /// Copy of this configuration with downstream `env`, `headers`, and URL query values
+    /// replaced by length-only masks.
     ///
     /// Diagnostics can still show which variable or header is set, but never its literal value,
     /// which may be a token written by Magpie into `managed/mcp.json`.
@@ -385,6 +536,40 @@ impl McpServerConfig {
                 "{} must list at least one profile; remove the server to disable it",
                 at("profiles")
             )));
+        }
+        if has_url {
+            let mut misplaced: Vec<&str> = Vec::new();
+            if !self.args.is_empty() {
+                misplaced.push("args");
+            }
+            if !self.env.is_empty() {
+                misplaced.push("env");
+            }
+            if !self.env_passthrough.is_empty() {
+                misplaced.push("env_passthrough");
+            }
+            if !misplaced.is_empty() {
+                return Err(invalid(format!(
+                    "{} must not be set with `url` (HTTP transport): {}",
+                    at("url"),
+                    misplaced.join(", ")
+                )));
+            }
+        } else if has_command {
+            let mut misplaced: Vec<&str> = Vec::new();
+            if !self.headers.is_empty() {
+                misplaced.push("headers");
+            }
+            if !self.headers_env_passthrough.is_empty() {
+                misplaced.push("headers_env_passthrough");
+            }
+            if !misplaced.is_empty() {
+                return Err(invalid(format!(
+                    "{} must not be set with `command` (stdio transport): {}",
+                    at("command"),
+                    misplaced.join(", ")
+                )));
+            }
         }
         if has_command {
             for key in self.env.keys().chain(&self.env_passthrough) {
@@ -711,6 +896,93 @@ mod tests {
         assert_eq!(redacted.servers["local"].command.as_deref(), Some("x"));
         let json = serde_json::to_string(&redacted).expect("serialize redacted config");
         assert!(!json.contains("do-not-print"), "{json}");
+    }
+
+    #[test]
+    fn url_query_values_are_masked_in_debug_redacted_and_secret_lists() {
+        let secret = "query-token-must-not-leak";
+        let other = "second-value";
+        let raw = "[servers.remote]\nurl = \"https://mcp.example.test:8443/mcp?api_key=query-token-must-not-leak&foo=second-value\"\n";
+        let config = parse(raw).expect("valid http server");
+        let server = &config.servers["remote"];
+        let debugged = format!("{server:?}");
+        assert!(!debugged.contains(secret), "{debugged}");
+        assert!(!debugged.contains(other), "{debugged}");
+        assert!(
+            debugged.contains("https://mcp.example.test:8443/mcp"),
+            "{debugged}"
+        );
+        assert!(debugged.contains("api_key="), "{debugged}");
+        assert!(debugged.contains("<masked,"), "{debugged}");
+        let redacted = config.redacted();
+        let url = redacted.servers["remote"].url.as_deref().expect("url");
+        assert!(!url.contains(secret), "{url}");
+        assert!(!url.contains(other), "{url}");
+        assert!(url.contains("api_key="), "{url}");
+        assert!(url.contains("foo="), "{url}");
+        assert!(
+            config.servers["remote"]
+                .url
+                .as_deref()
+                .expect("url")
+                .contains(secret)
+        );
+        let json = serde_json::to_string(&redacted).expect("json");
+        assert!(!json.contains(secret), "{json}");
+        let secrets = server.secret_values();
+        assert!(secrets.contains(&secret.to_string()), "{secrets:?}");
+        assert!(secrets.contains(&other.to_string()), "{secrets:?}");
+        let leaky = "failed at https://mcp.example.test:8443/mcp?api_key=query-token-must-not-leak&foo=second-value retry";
+        let scrubbed = mask_mcp_secrets(leaky, &secrets);
+        assert!(!scrubbed.contains(secret), "{scrubbed}");
+        assert!(!scrubbed.contains(other), "{scrubbed}");
+    }
+
+    #[test]
+    fn transport_fields_are_rejected_when_mixed_with_the_wrong_transport() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "[servers.a]\nurl = \"https://mcp.example.test/mcp\"\nargs = [\"--x\"]",
+                "args",
+            ),
+            (
+                "[servers.a]\nurl = \"https://mcp.example.test/mcp\"\nenv = { TOKEN = \"v\" }",
+                "env",
+            ),
+            (
+                "[servers.a]\nurl = \"https://mcp.example.test/mcp\"\nenv_passthrough = [\"TOKEN\"]",
+                "env_passthrough",
+            ),
+            (
+                "[servers.a]\ncommand = \"x\"\nheaders = { X-Token = \"v\" }",
+                "headers",
+            ),
+            (
+                "[servers.a]\ncommand = \"x\"\nheaders_env_passthrough = [\"TOKEN\"]",
+                "headers_env_passthrough",
+            ),
+        ];
+        for (raw, field) in cases {
+            let err = parse(raw).expect_err("mixed transport fields must fail");
+            let message = err.to_string();
+            assert!(message.contains(field), "field missing: {message}");
+            assert!(message.contains("[mcp.servers.a]"), "{message}");
+        }
+        parse("[servers.a]\nurl = \"https://mcp.example.test/mcp\"\nargs = []\nenv = {}")
+            .expect("empty lists are absent");
+        parse("[servers.a]\ncommand = \"x\"\nheaders = {}").expect("empty header map is absent");
+    }
+
+    #[test]
+    fn mask_mcp_secrets_covers_unknown_urls_and_known_values() {
+        let scrubbed = mask_mcp_secrets(
+            "endpoint https://other.example.test/mcp?key=unknown-secret failed with bearer header-token",
+            &["header-token".to_string()],
+        );
+        assert!(!scrubbed.contains("unknown-secret"), "{scrubbed}");
+        assert!(!scrubbed.contains("header-token"), "{scrubbed}");
+        assert!(scrubbed.contains("key="), "{scrubbed}");
+        assert!(scrubbed.contains("other.example.test"), "{scrubbed}");
     }
 
     #[test]

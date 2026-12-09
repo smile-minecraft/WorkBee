@@ -45,6 +45,7 @@ use workbee_core::{
     PrefixHashGuard, PresetAllowlist, SessionSpillGuard, StepLimit, StopReason, TokenMetrics,
     TranscriptEntry, TranscriptRole, WorkbeeConfig, error_fingerprint, estimate_tokens,
     generate_run_id, is_valid_http_header, load_explicit_skills, load_project_rules,
+    mask_mcp_secrets,
 };
 use workbee_sandbox::{SandboxConfig as SandboxRunnerConfig, SandboxRunner};
 
@@ -2167,9 +2168,12 @@ async fn connect_mcp_servers(
 
 /// Values that must never be echoed into a warning, log, or telemetry record.
 fn mcp_secret_values(server: &McpServerConfig) -> Vec<String> {
-    let mut values: Vec<String> = server.env.values().cloned().collect();
-    values.extend(server.headers.values().cloned());
-    for key in &server.headers_env_passthrough {
+    let mut values = server.secret_values();
+    for key in server
+        .env_passthrough
+        .iter()
+        .chain(&server.headers_env_passthrough)
+    {
         if let Some(value) = env::var_os(key)
             && let Ok(value) = value.into_string()
         {
@@ -2181,15 +2185,7 @@ fn mcp_secret_values(server: &McpServerConfig) -> Vec<String> {
 
 /// Builds a session warning, replacing any secret the transport may have echoed back.
 fn mcp_warning(name: &str, message: impl Into<String>, secrets: &[String]) -> String {
-    let mut message = message.into();
-    for secret in secrets {
-        if !secret.is_empty() {
-            message = message.replace(
-                secret,
-                &format!("<masked, {} chars>", secret.chars().count()),
-            );
-        }
-    }
+    let message = mask_mcp_secrets(&message.into(), secrets);
     format!("MCP server '{name}' skipped: {message}")
 }
 
@@ -2204,8 +2200,10 @@ async fn connect_http_mcp(
     timeout: Duration,
 ) -> Result<(), String> {
     let mut request_headers = HashMap::new();
+    let mut collected_header_values: Vec<String> = Vec::new();
     for (header, value) in headers {
         insert_mcp_header(&mut request_headers, header, value)?;
+        collected_header_values.push(value.clone());
     }
     for key in headers_env_passthrough {
         let Some(value) = env::var_os(key) else {
@@ -2215,6 +2213,7 @@ async fn connect_http_mcp(
             .into_string()
             .map_err(|_| format!("environment variable '{key}' is not UTF-8"))?;
         insert_mcp_header(&mut request_headers, key, &value)?;
+        collected_header_values.push(value);
     }
     // Only the TCP/TLS connect is bounded here. A total request timeout would also cut slow
     // `tools/call` responses and rmcp's long-lived SSE stream; connecting and listing tools are
@@ -2228,9 +2227,27 @@ async fn connect_http_mcp(
         .custom_headers(request_headers);
     let transport = StreamableHttpClientTransport::<reqwest::Client>::with_client(client, config);
     bridge
-        .connect_transport(name, transport, tool_kinds)
+        .connect_transport_with_secrets(
+            name,
+            transport,
+            tool_kinds,
+            mcp_http_secret_values(url, headers, collected_header_values),
+        )
         .await
         .map_err(|err| err.to_string())
+}
+
+/// Resolved values an HTTP server must never echo back: URL query values plus the literal
+/// and passthrough header values that were actually sent.
+fn mcp_http_secret_values(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    collected: Vec<String>,
+) -> Vec<String> {
+    let mut values = workbee_core::url_secret_values(url);
+    values.extend(headers.values().cloned());
+    values.extend(collected);
+    values
 }
 
 fn insert_mcp_header(
@@ -2402,6 +2419,38 @@ mod tests {
         // The same warning is the only MCP detail that reaches a session transcript or telemetry.
         let serialized = serde_json::to_string(&warnings).expect("serialize warnings");
         assert!(!serialized.contains(&secret), "{serialized}");
+    }
+
+    #[test]
+    fn mcp_warning_masks_url_query_header_and_passthrough_values() {
+        let query_secret = "query-token-must-not-leak";
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "remote".to_string(),
+            workbee_core::McpServerConfig {
+                url: Some(format!(
+                    "https://mcp.example.test/mcp?api_key={query_secret}"
+                )),
+                headers: std::collections::BTreeMap::from([(
+                    "X-Token".to_string(),
+                    "header-secret-value".to_string(),
+                )]),
+                headers_env_passthrough: vec!["WORKBEE_TEST_MCP_HEADER_UNSET".to_string()],
+                profiles: Some(vec![PolicyProfile::Scout]),
+                connect_timeout_secs: 1,
+                ..workbee_core::McpServerConfig::http("https://mcp.example.test/mcp")
+            },
+        );
+        let server = &config.servers["remote"];
+        let mut secrets = mcp_secret_values(server);
+        secrets.push("passthrough-secret".to_string());
+        let leaky = "failed at https://mcp.example.test/mcp?api_key=query-token-must-not-leak with header-secret-value and passthrough-secret";
+        let warning = mcp_warning("remote", leaky, &secrets);
+        assert!(!warning.contains(query_secret), "{warning}");
+        assert!(!warning.contains("header-secret-value"), "{warning}");
+        assert!(!warning.contains("passthrough-secret"), "{warning}");
+        assert!(warning.contains("api_key="), "{warning}");
+        assert!(warning.contains("MCP server 'remote' skipped"), "{warning}");
     }
 
     /// Minimal streamable HTTP MCP server: SSE responses, `Mcp-Session-Id`, and a custom header.
