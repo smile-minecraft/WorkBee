@@ -42,6 +42,33 @@ pub const MCP_BASE_ENV: [&str; 3] = ["PATH", "HOME", "TMPDIR"];
 pub struct McpConfig {
     /// Servers keyed by the name exposed to scripts as `mcp.<name>.*`.
     pub servers: BTreeMap<String, McpServerConfig>,
+    /// Overrides for servers imported from Magpie's `managed/mcp.json`.
+    ///
+    /// A policy named `x` only ever changes a server that came from the managed file. A local
+    /// `[mcp.servers.x]` wins over the managed server, so `[mcp.policy.x]` has no effect on it.
+    #[serde(default)]
+    pub policy: BTreeMap<String, McpPolicyConfig>,
+}
+
+/// One `[mcp.policy.<name>]` entry: overrides for a managed server of the same name.
+///
+/// Every field is optional. Omitted fields keep the safe managed defaults (scout and verifier
+/// only, no editor tools, no environment passthrough, default connect timeout).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpPolicyConfig {
+    /// Profiles that may connect. Omitted keeps the managed default.
+    pub profiles: Option<Vec<PolicyProfile>>,
+    /// Per-tool classification; omitted keeps MCP annotations.
+    pub tools: BTreeMap<String, McpToolKind>,
+    /// Tools an `editor` session may call.
+    pub editor_allow: Vec<String>,
+    /// Whether an `editor` session may call every tool.
+    pub editor_allow_all: bool,
+    /// Host variables copied into the managed server.
+    pub env_passthrough: Vec<String>,
+    /// Omitted keeps [`DEFAULT_MCP_CONNECT_TIMEOUT_SECS`].
+    pub connect_timeout_secs: Option<u64>,
 }
 
 /// One `[mcp.servers.<name>]` entry.
@@ -117,12 +144,54 @@ impl McpConfig {
 
     pub(crate) fn validate(&self) -> Result<(), CoreError> {
         for (name, server) in &self.servers {
-            if !is_identifier(name) {
+            if !is_valid_server_name(name) {
                 return Err(invalid(format!(
                     "[mcp.servers.{name}] name must match [A-Za-z_][A-Za-z0-9_]{{0,63}}"
                 )));
             }
             server.validate(name)?;
+        }
+        for (name, policy) in &self.policy {
+            if !is_valid_server_name(name) {
+                return Err(invalid(format!(
+                    "[mcp.policy.{name}] name must match [A-Za-z_][A-Za-z0-9_]{{0,63}}"
+                )));
+            }
+            policy.validate(name)?;
+        }
+        Ok(())
+    }
+}
+
+impl McpPolicyConfig {
+    fn validate(&self, name: &str) -> Result<(), CoreError> {
+        let at = |field: &str| format!("[mcp.policy.{name}].{field}");
+        if let Some(timeout) = self.connect_timeout_secs
+            && (timeout == 0 || timeout > MAX_MCP_CONNECT_TIMEOUT_SECS)
+        {
+            return Err(invalid(format!(
+                "{} must be between 1 and {MAX_MCP_CONNECT_TIMEOUT_SECS}",
+                at("connect_timeout_secs")
+            )));
+        }
+        if self.profiles.as_ref().is_some_and(Vec::is_empty) {
+            return Err(invalid(format!(
+                "{} must list at least one profile",
+                at("profiles")
+            )));
+        }
+        for key in &self.env_passthrough {
+            if !is_env_name(key) {
+                return Err(invalid(format!(
+                    "{} has invalid variable name '{key}'",
+                    at("env_passthrough")
+                )));
+            }
+        }
+        for tool in self.tools.keys().chain(&self.editor_allow) {
+            if tool.trim().is_empty() || tool.chars().any(char::is_control) {
+                return Err(invalid(format!("{} has an invalid tool name", at("tools"))));
+            }
         }
         Ok(())
     }
@@ -177,14 +246,15 @@ fn invalid(message: String) -> CoreError {
     CoreError::Config(message)
 }
 
-fn is_identifier(name: &str) -> bool {
+/// Whether `name` is safe to expose as the `mcp.<name>.*` script namespace.
+pub fn is_valid_server_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && name.len() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_env_name(name: &str) -> bool {
+pub(crate) fn is_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -279,6 +349,25 @@ mod tests {
             let err = parse(raw).expect_err(raw).to_string();
             assert!(err.contains(needle), "{raw}: {err}");
         }
+    }
+
+    #[test]
+    fn policy_tables_parse_with_unknown_fields_rejected() {
+        let config = parse(
+            "[policy.x]\neditor_allow = [\"t\"]\nenv_passthrough = [\"TOKEN\"]\n\
+             connect_timeout_secs = 12\n[policy.x.tools]\nt = \"read_only\"\n",
+        )
+        .expect("valid policy");
+        assert_eq!(config.policy["x"].editor_allow, vec!["t"]);
+        assert_eq!(config.policy["x"].connect_timeout_secs, Some(12));
+        assert_eq!(config.policy["x"].tools["t"], McpToolKind::ReadOnly);
+
+        let err = parse("[policy.x]\nunknown = true\n").expect_err("deny unknown fields");
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        let err = parse("[policy.x]\nconnect_timeout_secs = 0\n").expect_err("timeout");
+        assert!(err.to_string().contains("connect_timeout"), "{err}");
+        let err = parse("[policy.x]\nenv_passthrough = [\"BAD-KEY\"]\n").expect_err("env");
+        assert!(err.to_string().contains("variable name"), "{err}");
     }
 
     #[test]

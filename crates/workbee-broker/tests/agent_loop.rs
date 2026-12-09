@@ -3241,6 +3241,78 @@ async fn each_profile_sees_only_the_mcp_tools_it_may_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_stdio_server_serves_scout_but_not_editor_without_a_policy() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    let managed = harness.root.join("managed");
+    std::fs::create_dir_all(&managed).expect("mkdir managed");
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe_mcp.sh");
+    let secret = "managed-token-must-not-be-logged";
+    std::fs::write(
+        managed.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "probe": {
+                    "type": "stdio",
+                    "command": "/bin/sh",
+                    "args": [script.display().to_string()],
+                    "env": { "PROBE_LITERAL": secret }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write managed mcp.json");
+    let report = workbee_core::import_managed_mcp(&mut harness.workbee, Some(&managed));
+    assert_eq!(report.imported, vec!["probe"], "{:?}", report.warnings);
+    assert!(!format!("{report:?}").contains(secret));
+
+    // The fixture annotates `probe_env` with readOnlyHint, so the imported server's empty
+    // `[mcp.servers.*].tools` table lets a scout session call it.
+    let code = json!({"code": "return JSON.stringify(await mcp.probe.probe_env({}));"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_managed_scout",
+        CancellationToken::new(),
+        |task| task.limits.profile = PolicyProfile::Scout,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    let output = tool_outputs(&harness, "sess_managed_scout")
+        .into_iter()
+        .find(|content| content.contains("\"pid\""))
+        .expect("probe_env result");
+    let probe: Value = serde_json::from_str(&output).expect("probe JSON");
+    assert_eq!(probe["literal"], json!(secret), "managed env is passed");
+    server.stop().await;
+
+    // No policy: editor cannot even see the server, let alone call a tool on it.
+    let query = json!({"query": "probe", "namespace": "mcp"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("search_tools", &query, "", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(10, 0, 0, 1))),
+    ])
+    .await;
+    let (reason, _, _) = run_once(
+        &harness,
+        &server,
+        "sess_managed_editor",
+        CancellationToken::new(),
+        |task| task.limits.profile = PolicyProfile::Editor,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    let listing = tool_outputs(&harness, "sess_managed_editor").join("\n");
+    assert!(!listing.contains("mcp.probe."), "{listing}");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_calls_count_toward_the_host_call_limit() {
     let mut harness = Harness::new(TranscriptsMode::All);
     harness.workbee.code_mode.max_host_calls = 12;

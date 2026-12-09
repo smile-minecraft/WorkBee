@@ -1,0 +1,580 @@
+//! Importing stdio MCP servers from Magpie's `managed/mcp.json`.
+//!
+//! Magpie's Library is the only writer of that file. WorkBee reads it on every configuration
+//! load and turns its stdio entries into ordinary [`McpServerConfig`] entries with one crucial
+//! difference: managed servers serve `scout` and `verifier` only, until an operator explicitly
+//! grants tools to `editor` in `[mcp.policy.<name>]`. A local `[mcp.servers.<name>]` always wins
+//! over a managed server of the same name.
+//!
+//! Everything here is tolerant by design. A missing file, an empty `mcpServers` table, a broken
+//! JSON document, an unsupported transport and an unsafe server name are normal states on a host
+//! whose Magpie connection changed; none of them may stop configuration loading. The reasons are
+//! collected in [`ManagedMcpReport`] so `doctor` can show them without ever printing an `env`
+//! value, which may hold a token.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use crate::PolicyProfile;
+use crate::config::WorkbeeConfig;
+use crate::mcp_config::{
+    DEFAULT_MCP_CONNECT_TIMEOUT_SECS, McpServerConfig, is_env_name, is_valid_server_name,
+};
+
+/// File Magpie writes into the managed directory with the servers ticked in its Library.
+pub const MANAGED_MCP_FILE: &str = "mcp.json";
+
+/// What the managed MCP import did, for `doctor` and diagnostics.
+///
+/// Only names and reasons are kept. Literal `env` values never enter this report.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ManagedMcpReport {
+    /// Path of the managed file, when a managed directory was resolved.
+    pub path: Option<PathBuf>,
+    /// Names of the stdio servers actually imported.
+    pub imported: Vec<String>,
+    /// Why a server, a policy or the whole file was skipped.
+    pub warnings: Vec<String>,
+}
+
+impl ManagedMcpReport {
+    /// One-line summary with every warning appended, used by `doctor`.
+    pub fn describe(&self) -> String {
+        let summary = match self.imported.len() {
+            0 => "no imported MCP servers".to_string(),
+            1 => "1 imported MCP server".to_string(),
+            count => format!("{count} imported MCP servers"),
+        };
+        let mut detail = format!("mcp.json: {summary}");
+        if !self.imported.is_empty() {
+            detail.push_str(&format!(" ({})", self.imported.join(", ")));
+        }
+        for warning in &self.warnings {
+            detail.push_str("; ");
+            detail.push_str(warning);
+        }
+        detail
+    }
+
+    fn warn(&mut self, name: &str, reason: &str) {
+        // An untrusted name must not carry newlines or control characters into a log line.
+        let safe: String = name.chars().flat_map(char::escape_default).collect();
+        self.warnings
+            .push(format!("managed MCP server '{safe}' skipped: {reason}"));
+    }
+}
+
+/// Reads `managed/mcp.json` and merges its stdio servers into `config.mcp.servers`.
+///
+/// The returned report is diagnostic only: even an unreadable or malformed file leaves the rest
+/// of the configuration untouched. Validation of the resulting servers is left to
+/// [`WorkbeeConfig::validate`], which `load_with_env` calls after this merge.
+pub fn import_managed_mcp(
+    config: &mut WorkbeeConfig,
+    managed_dir: Option<&Path>,
+) -> ManagedMcpReport {
+    let mut report = ManagedMcpReport::default();
+    let Some(dir) = managed_dir else {
+        return report;
+    };
+    let path = dir.join(MANAGED_MCP_FILE);
+    report.path = Some(path.clone());
+    let mut managed = BTreeMap::new();
+    let parsed = std::fs::read_to_string(&path).ok().and_then(|raw| {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                // serde's message can quote source text; keep only the position so no env value
+                // can ever reach a log or `doctor` output.
+                report.warnings.push(format!(
+                    "managed/mcp.json is not valid JSON (line {}, column {}); nothing imported",
+                    err.line(),
+                    err.column()
+                ));
+                None
+            }
+        }
+    });
+    let entries = match parsed.as_ref().and_then(|value| value.get("mcpServers")) {
+        Some(Value::Object(entries)) => Some(entries),
+        Some(_) => {
+            report.warnings.push(
+                "managed/mcp.json 'mcpServers' is not an object; nothing imported".to_string(),
+            );
+            None
+        }
+        None => None,
+    };
+    if let Some(entries) = entries {
+        for (name, entry) in entries {
+            if !is_valid_server_name(name) {
+                report.warn(
+                    name,
+                    "name is not a valid MCP server name and was not imported",
+                );
+                continue;
+            }
+            let Some(entry) = entry.as_object() else {
+                report.warn(name, "entry is not an object");
+                continue;
+            };
+            if needs_http_transport(entry) {
+                report.warn(name, "needs HTTP transport, skipped");
+                continue;
+            }
+            if !is_stdio_transport(entry) {
+                report.warn(name, "unsupported transport type, skipped");
+                continue;
+            }
+            let Some(command) = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|command| !command.trim().is_empty())
+            else {
+                report.warn(name, "no stdio command");
+                continue;
+            };
+            let Some(args) = string_array(entry.get("args"), name, &mut report) else {
+                continue;
+            };
+            let Some(env) = string_map(entry.get("env"), name, &mut report) else {
+                continue;
+            };
+            if env.keys().any(|key| !is_env_name(key)) {
+                report.warn(name, "invalid environment variable name");
+                continue;
+            }
+            if config.mcp.servers.contains_key(name) {
+                report.warn(name, "config.toml server of the same name wins");
+                continue;
+            }
+            managed.insert(
+                name.clone(),
+                McpServerConfig {
+                    command: command.to_string(),
+                    args,
+                    env,
+                    env_passthrough: Vec::new(),
+                    profiles: Some(vec![PolicyProfile::Scout, PolicyProfile::Verifier]),
+                    tools: BTreeMap::new(),
+                    editor_allow: Vec::new(),
+                    editor_allow_all: false,
+                    connect_timeout_secs: DEFAULT_MCP_CONNECT_TIMEOUT_SECS,
+                },
+            );
+        }
+    }
+    apply_policies(config, &mut managed, &mut report);
+    for (name, server) in managed {
+        config.mcp.servers.insert(name.clone(), server);
+        report.imported.push(name);
+    }
+    report.imported.sort();
+    report
+}
+
+/// Applies `[mcp.policy.<name>]` only to servers that came from the managed file.
+///
+/// This runs even when the managed file was absent or broken, so a stale policy is still
+/// reported by `doctor` instead of silently doing nothing.
+fn apply_policies(
+    config: &mut WorkbeeConfig,
+    managed: &mut BTreeMap<String, McpServerConfig>,
+    report: &mut ManagedMcpReport,
+) {
+    for (name, policy) in &config.mcp.policy {
+        let Some(server) = managed.get_mut(name) else {
+            report.warnings.push(format!(
+                "[mcp.policy.{name}] has no managed server; policy ignored"
+            ));
+            continue;
+        };
+        if let Some(profiles) = &policy.profiles {
+            server.profiles = Some(profiles.clone());
+        }
+        if !policy.tools.is_empty() {
+            server.tools = policy.tools.clone();
+        }
+        server.editor_allow = policy.editor_allow.clone();
+        server.editor_allow_all = policy.editor_allow_all;
+        server.env_passthrough = policy.env_passthrough.clone();
+        if let Some(timeout) = policy.connect_timeout_secs {
+            server.connect_timeout_secs = timeout;
+        }
+        // Naming editor tools is itself the opt-in. Without this, the inherited managed profile
+        // list would make `editor_allow` fail validation while the operator's intent was clear.
+        if (!server.editor_allow.is_empty() || server.editor_allow_all)
+            && !server.serves(PolicyProfile::Editor)
+        {
+            let mut profiles = server
+                .profiles
+                .clone()
+                .unwrap_or_else(|| PolicyProfile::ALL.to_vec());
+            profiles.push(PolicyProfile::Editor);
+            server.profiles = Some(profiles);
+        }
+    }
+}
+
+/// A `url` field, or an explicit HTTP/SSE transport, needs the work that comes later.
+fn needs_http_transport(entry: &Map<String, Value>) -> bool {
+    let has_url = entry.get("url").is_some_and(|url| match url {
+        Value::String(url) => !url.trim().is_empty(),
+        Value::Null => false,
+        _ => true,
+    });
+    has_url
+        || matches!(
+            entry.get("type").and_then(Value::as_str),
+            Some(kind) if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("sse")
+        )
+}
+
+/// Magpie omits `type` for stdio servers; a `type` set to something else is not a command.
+fn is_stdio_transport(entry: &Map<String, Value>) -> bool {
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|kind| kind.eq_ignore_ascii_case("stdio"))
+}
+
+/// Missing means empty; a well-formed array of strings is copied verbatim.
+fn string_array(
+    value: Option<&Value>,
+    name: &str,
+    report: &mut ManagedMcpReport,
+) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        ),
+        Some(_) => {
+            report.warn(name, "args must be an array of strings");
+            None
+        }
+    }
+}
+
+fn string_map(
+    value: Option<&Value>,
+    name: &str,
+    report: &mut ManagedMcpReport,
+) -> Option<BTreeMap<String, String>> {
+    match value {
+        None | Some(Value::Null) => Some(BTreeMap::new()),
+        Some(Value::Object(items)) if items.values().all(Value::is_string) => Some(
+            items
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect(),
+        ),
+        Some(_) => {
+            report.warn(name, "env must be an object of strings");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::config::EnvOverrides;
+    use crate::policy::McpToolKind;
+
+    fn write_managed(dir: &Path, body: Value) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join(MANAGED_MCP_FILE), body.to_string()).expect("write");
+    }
+
+    fn load_config(config_path: &Path, managed_dir: &Path) -> crate::LoadedConfig {
+        crate::WorkbeeConfig::load_with_env(&EnvOverrides {
+            workbee_config: Some(config_path.to_path_buf()),
+            workbee_managed_dir: Some(managed_dir.to_path_buf()),
+            home_dir: Some(config_path.parent().expect("tmp").to_path_buf()),
+            ..EnvOverrides::default()
+        })
+        .expect("load")
+    }
+
+    #[test]
+    fn a_managed_stdio_server_defaults_to_scout_and_verifier_only() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"context7": {"type": "stdio", "command": "/bin/mcp", "args": ["--stdio"], "env": {"TOKEN": "do-not-print"}}}}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        let server = &loaded.config.mcp.servers["context7"];
+        assert_eq!(server.command, "/bin/mcp");
+        assert_eq!(server.args, vec!["--stdio"]);
+        assert_eq!(server.env["TOKEN"], "do-not-print");
+        assert!(server.serves(PolicyProfile::Scout));
+        assert!(server.serves(PolicyProfile::Verifier));
+        assert!(!server.serves(PolicyProfile::Editor));
+        assert!(server.tools.is_empty(), "MCP annotations decide tool kinds");
+        assert_eq!(
+            server.connect_timeout_secs,
+            DEFAULT_MCP_CONNECT_TIMEOUT_SECS
+        );
+        assert!(!loaded.config.mcp.editor_allowlist().contains("context7.*"));
+        assert_eq!(loaded.mcp_import.imported, vec!["context7"]);
+        assert!(loaded.mcp_import.describe().contains("context7"));
+        assert!(!loaded.mcp_import.describe().contains("do-not-print"));
+    }
+
+    #[test]
+    fn a_policy_grants_exactly_the_named_editor_tools() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.policy.x]\neditor_allow = [\"t\"]\nenv_passthrough = [\"API_TOKEN\"]\nconnect_timeout_secs = 20\n\
+             [mcp.policy.x.tools]\nt = \"read_only\"\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"x": {"command": "/bin/mcp"}}}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        let server = &loaded.config.mcp.servers["x"];
+        assert!(server.serves(PolicyProfile::Editor));
+        assert_eq!(server.tools["t"], McpToolKind::ReadOnly);
+        assert_eq!(server.env_passthrough, vec!["API_TOKEN"]);
+        assert_eq!(server.connect_timeout_secs, 20);
+        assert_eq!(
+            loaded.config.mcp.editor_allowlist(),
+            std::collections::BTreeSet::from(["x.t".to_string()])
+        );
+        assert!(
+            loaded.mcp_import.warnings.is_empty(),
+            "{:?}",
+            loaded.mcp_import
+        );
+    }
+
+    #[test]
+    fn local_servers_win_and_unsupported_entries_are_skipped_with_warnings() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.servers.local]\ncommand = \"/local/mcp\"\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {
+                "local": {"command": "/managed/mcp"},
+                "remote": {"type": "http", "url": "https://mcp.example.test/mcp"},
+                "by_url": {"command": "/bin/mcp", "url": "https://mcp.example.test/mcp"},
+                "bad-name": {"command": "/bin/mcp"},
+                "ok": {"command": "/bin/mcp"}
+            }}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        assert_eq!(loaded.config.mcp.servers["local"].command, "/local/mcp");
+        assert_eq!(loaded.mcp_import.imported, vec!["ok"]);
+        let warnings = loaded.mcp_import.warnings.join("\n");
+        assert!(
+            warnings.contains("config.toml server of the same name wins"),
+            "{warnings}"
+        );
+        assert_eq!(
+            warnings.matches("needs HTTP transport, skipped").count(),
+            2,
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("not a valid MCP server name"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn a_broken_file_or_a_policy_without_a_server_does_not_stop_loading() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.policy.ghost]\neditor_allow = [\"t\"]\n\n[mcp.servers.keep]\ncommand = \"/bin/keep\"\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed).expect("mkdir");
+        std::fs::write(managed.join(MANAGED_MCP_FILE), "{not json").expect("write");
+        let loaded = load_config(&config_path, &managed);
+        assert_eq!(loaded.config.mcp.servers["keep"].command, "/bin/keep");
+        assert!(loaded.mcp_import.imported.is_empty());
+        let warnings = loaded.mcp_import.warnings.join("\n");
+        assert!(warnings.contains("not valid JSON"), "{warnings}");
+        assert!(
+            warnings.contains("[mcp.policy.ghost] has no managed server"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("not json"), "{warnings}");
+
+        for body in [json!({}), json!({"mcpServers": {}})] {
+            write_managed(&managed, body);
+            let loaded = load_config(&config_path, &managed);
+            assert!(loaded.mcp_import.imported.is_empty());
+            assert!(
+                loaded
+                    .mcp_import
+                    .warnings
+                    .iter()
+                    .all(|warning| !warning.contains("not valid JSON")),
+                "{:?}",
+                loaded.mcp_import
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_policy_field_fails_configuration_loading() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[mcp.policy.x]\nfoo = true\n").expect("write config");
+        let err = crate::WorkbeeConfig::load_with_env(&EnvOverrides {
+            workbee_config: Some(config_path),
+            home_dir: Some(tmp.path().to_path_buf()),
+            ..EnvOverrides::default()
+        })
+        .expect_err("unknown fields are rejected");
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn the_imported_servers_are_part_of_the_configuration_fingerprint() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        write_managed(&managed, json!({"mcpServers": {}}));
+        let without = load_config(&config_path, &managed).fingerprint();
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"x": {"command": "/bin/mcp"}}}),
+        );
+        let with = load_config(&config_path, &managed).fingerprint();
+        assert_ne!(without, with);
+    }
+
+    #[test]
+    fn a_malformed_managed_entry_is_skipped_without_echoing_its_values() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {
+                "bad_args": {"command": "/bin/mcp", "args": [1]},
+                "bad_env": {"command": "/bin/mcp", "env": {"K": 7}},
+                "bad_key": {"command": "/bin/mcp", "env": {"BAD-KEY": "v"}},
+                "no_command": {"type": "stdio"},
+                "strange": {"type": "websocket", "command": "/bin/mcp"},
+                "http": {"type": "http", "url": "https://mcp.example.test"}
+            }}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        assert!(loaded.mcp_import.imported.is_empty());
+        assert_eq!(loaded.mcp_import.warnings.len(), 6);
+        let warnings = loaded.mcp_import.describe();
+        assert!(!warnings.contains("/bin/mcp"), "{warnings}");
+        assert!(!warnings.contains("bad-key"), "{warnings}");
+        assert!(
+            warnings.contains("needs HTTP transport, skipped"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("unsupported transport type, skipped"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_name_cannot_inject_a_newline_into_a_warning() {
+        let tmp = tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"bad\nname": {"command": "/bin/mcp"}}}),
+        );
+        let mut config = WorkbeeConfig::default();
+        let report = import_managed_mcp(&mut config, Some(&managed));
+        let detail = report.describe();
+        assert!(report.imported.is_empty());
+        assert!(!detail.contains('\n'), "{detail:?}");
+        assert!(detail.contains("bad\\nname"), "{detail:?}");
+    }
+
+    #[test]
+    fn managed_policy_does_not_override_a_local_server() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp.servers.x]\ncommand = \"/local/mcp\"\nprofiles = [\"scout\", \"editor\"]\n\
+             [mcp.policy.x]\neditor_allow_all = true\n",
+        )
+        .expect("write config");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"x": {"command": "/managed/mcp"}}}),
+        );
+        let loaded = load_config(&config_path, &managed);
+        let server = &loaded.config.mcp.servers["x"];
+        assert_eq!(server.command, "/local/mcp");
+        assert!(!server.editor_allow_all);
+        assert!(
+            loaded
+                .mcp_import
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("[mcp.policy.x] has no managed server")),
+            "{:?}",
+            loaded.mcp_import
+        );
+    }
+
+    #[test]
+    fn an_empty_policy_keeps_the_safe_managed_defaults() {
+        let mut config = WorkbeeConfig::default();
+        let mut policy = crate::mcp_config::McpPolicyConfig::default();
+        policy
+            .tools
+            .insert("t".to_string(), McpToolKind::Verification);
+        config.mcp.policy.insert("x".to_string(), policy);
+        let tmp = tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        write_managed(
+            &managed,
+            json!({"mcpServers": {"x": {"command": "/bin/mcp"}}}),
+        );
+        let report = import_managed_mcp(&mut config, Some(&managed));
+        assert_eq!(report.imported, vec!["x"]);
+        let server = &config.mcp.servers["x"];
+        assert_eq!(server.tools["t"], McpToolKind::Verification);
+        assert!(!server.serves(PolicyProfile::Editor));
+        assert!(config.mcp.editor_allowlist().is_empty());
+        config.validate().expect("valid");
+    }
+}
