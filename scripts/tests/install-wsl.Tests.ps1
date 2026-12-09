@@ -141,7 +141,7 @@ function New-Scenario {
         [string]$ListOutput,
         [string[]]$MissingTools = @(),
         [string]$WorkbeePath = "/home/tester/.cargo/bin/workbee",
-        [string]$VersionOutput = "workbee 0.3.1",
+        [string]$VersionOutput = "workbee 0.4.0",
         [string]$DoctorOutput = "doctor ok",
         [bool]$WslExePresent = $true
     )
@@ -187,7 +187,7 @@ Run-Case "wsl1-is-blocked-with-upgrade-command" {
 Run-Case "happy-path-installs-and-verifies" {
     $r = Invoke-Case -Name "ok" -Scenario (New-Scenario -ListOutput $ListDefaultWsl2)
     if ($r.ExitCode -ne 0) { throw "expected success, got exit $($r.ExitCode): $($r.Stdout) $($r.Stderr)" }
-    Assert-Contains $r.Stdout "workbee 0.3.1" "version verification"
+    Assert-Contains $r.Stdout "workbee 0.4.0" "version verification"
     Assert-Contains $r.Stdout "doctor ok" "doctor run"
     Assert-Contains $r.Stdout "connect --wsl" "next-step hint"
     Assert-Contains $r.Calls '"/home/tester/.cargo/bin/workbee"' "verification uses the resolved absolute path"
@@ -228,7 +228,7 @@ Run-Case "noninteractive-never-reads-stdin" {
     if ($r.ExitCode -ne 0) { throw "expected success under -NonInteractive, got exit $($r.ExitCode): $($r.Stdout) $($r.Stderr)" }
 }
 
-foreach ($payload in @("v0.3.1;id", "v0.3.1|id", 'v0.3.1$(id)', "v0.3.1 && id")) {
+foreach ($payload in @("v0.4.0;id", "v0.4.0|id", 'v0.4.0$(id)', "v0.4.0 && id")) {
     Run-Case "malicious-version-rejected-$payload" {
         $r = Invoke-Case -Name "evil-version" -Scenario (New-Scenario -ListOutput $ListDefaultWsl2) -Version $payload
         if ($r.ExitCode -eq 0) { throw "expected non-zero exit for malicious -Version '$payload'" }

@@ -185,18 +185,19 @@ workbee doctor --json
 
 ### Magpie Agent Plugin (`magpie-agent-workbee`)
 
-If you use [Magpie](https://usemagpie.ai), WorkBee includes a zero-dependency Magpie Agent plugin in [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md):
+If you use [Magpie](https://usemagpie.ai), WorkBee includes a zero-dependency descriptor plugin in [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md):
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # once published on npm
+magpie plugin add npm:magpie-agent-workbee          # once v0.4.0 is published on npm
 magpie plugin add ./integrations/magpie-agent-workbee # from a local repository checkout
 magpie workbee group/default                        # or pick a model on Magpie's Agents page
-magpie workbee disconnect                           # restores original [llm] losslessly
+magpie workbee disconnect                           # restores config.toml byte-for-byte
 ```
 
-- **Key isolation (`0600`)**: Writes the gateway key atomically to `~/.config/workbee/magpie.key` (`0600`) and sets `api_key_file` in `[llm]` — keys never touch `config.toml`, `state.json`, or logs.
-- **Lossless TOML patching & restore**: Updates only `[llm]` (plus optional `scout` / `verifier` models from `~/.config/magpie-workbee/profiles.json`), preserves all comments and other sections, validates via `workbee config validate` with automatic rollback, and restarts only an idle broker.
-- **WSL2 support**: Automatically bridges to `$HOME/.config/workbee/config.toml` inside WSL2 (`MAGPIE_WORKBEE_WSL_DISTRO`) when no native Windows config exists.
+- **In-place TOML sync & masked `api_key`**: Magpie 0.4.0 writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and the gateway `llm.api_key` directly into `~/.config/workbee/config.toml` (no bridge process, `selection.json`, `state.json`, or `magpie.key`) and restores those bytes verbatim on disconnect. WorkBee masks `api_key` in `Debug`, `config show`, `doctor`, and logs (`WORKBEE_LLM_API_KEY` still overrides it); keep `config.toml` at `0600`.
+- **Magpie Library sync (`~/.config/workbee/managed/`)**: Magpie writes `managed/AGENTS.md` (marker lines stripped, appended to the frozen system prompt), `managed/skills/` (symlinked and prepended to `[rules] skill_dirs`), and `managed/mcp.json` (stdio and streamable HTTP servers). Managed MCP names containing hyphens are normalized automatically (for example `mc-asset` → `mc_asset`), and managed servers expose tools **only to `scout` and `verifier` by default**. Grant `editor` access in `config.toml` with `[mcp.policy.<name>]` (for example `editor_allow_all = true` or `editor_allow = ["tool_name"]`).
+- **Session headers & broker restart**: WorkBee sends `User-Agent: workbee/<version>` on HTTP calls and attaches `X-Magpie-Session: <sessionId>` to every bee completion request. After syncing in Magpie, run `workbee broker restart` when no bees are active so the broker picks up the new model.
+- **Upgrading from 0.3.x**: Disconnect **before** upgrading (`magpie workbee disconnect` while 0.3.x is still installed so the bridge restores `[llm]` and deletes `magpie.key`), verify `workbee config validate`, then install 0.4.0 and re-select your model. See [Magpie integration](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee) for manual cleanup if you already upgraded.
 
 ### Step 2 — Connect your main agent with `workbee connect`
 
@@ -328,7 +329,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` override `[llm] base_url` / `model`; `WORKBEE_DATA_DIR` overrides `storage.data_dir` (falling back to `~/.workbee`); `WORKBEE_RUNTIME_DIR` overrides `/tmp/workbee-<uid>` for `broker.sock` and `broker.lock`.
 - `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, and `WORKBEE_REUSE_LINKED_WORKTREE` override the `[acp]` launch defaults (same as `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, `--reuse-linked-worktree`).
 - `[budgets.quick]`, `[budgets.standard]`, and `[budgets.deep]` override built-in `budget` scaling (`1/3` with an 8-step floor, `2/3`, `1x`), always clamped to `[limits]`.
-- `[mcp.servers.<name>]` lets workers call that stdio MCP server's tools from Code Mode as `mcp.<name>.<tool>()`, filtered by profile. Only the operator can declare servers; see [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers).
+- `[mcp.servers.<name>]` lets workers call that stdio or streamable HTTP (`url`) MCP server's tools from Code Mode as `mcp.<name>.<tool>()`, filtered by profile (and `[mcp.policy.<name>]` controls `editor` access for servers imported from Magpie's `managed/mcp.json`). Only the operator can declare or allowlist servers; see [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers).
 - `.workbee/RULES.md` at a repository root provides concise, hash-versioned worker rules (capped at 1,500 tokens). `AGENTS.md` and `skills/` directories are not auto-loaded into the shared prefix by default.
 
 ## Workspace Layout

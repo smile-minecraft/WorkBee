@@ -26,7 +26,7 @@ One `workbee` binary exposes both protocol faces over stdio and routes both to t
 
 ### The LLM Endpoint Both Faces Share
 
-Bees talk to the OpenAI-compatible endpoint in `[llm]` of `config.toml` (`base_url`, `model`, and where the key comes from: `api_key_env`, `api_key_file`, or `api_key_command`). `[llm.profiles.<profile>]` can route `scout`, `verifier`, or `editor` to another model or endpoint. Because every ACP and MCP process shares one broker, the endpoint belongs in `config.toml` rather than in each client registration's `env`: the broker reports a fingerprint of the configuration it loaded, clients with a different configuration log a warning, and `workbee broker restart` applies an edited file. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file for the process that starts the broker.
+Bees talk to the LLM endpoint in `[llm]` of `config.toml` (`base_url`, `protocol`, `model`, and where the key comes from: `api_key_env`, `api_key_file`, `api_key_command`, or `api_key` written directly by Magpie and masked in every diagnostic view; an exported `WORKBEE_LLM_API_KEY` still takes precedence over `[llm] api_key`). `[llm.profiles.<profile>]` can route `scout`, `verifier`, or `editor` to another model or endpoint. Because every ACP and MCP process shares one broker, the endpoint belongs in `config.toml` rather than in each client registration's `env`: the broker reports a fingerprint of the configuration it loaded, clients with a different configuration log a warning, and `workbee broker restart` applies an edited file. `WORKBEE_LLM_BASE_URL` and `WORKBEE_LLM_MODEL` still override the file for the process that starts the broker.
 
 ### Authentication: Terminal Auth (`workbee init`)
 
@@ -531,9 +531,12 @@ Each finished run appends a single JSON line (`schemaVersion: 1`) to `<data_dir>
 
 ## Downstream MCP Servers in Code Mode (`[mcp.servers]`)
 
-Workers call tools from inside the Code Mode sandbox. Besides the built-in `tools.*` functions, a script can call downstream MCP tools as `mcp.<server>.<tool>(args)` when the operator declares the server in `config.toml`. Nothing else can add a server: ACP `mcpServers`, `bee_spawn` arguments (rejected as unknown fields), and prompt directives have no way to attach one.
+Workers call tools from inside the Code Mode sandbox. Besides the built-in `tools.*` functions, a script can call downstream MCP tools as `mcp.<server>.<tool>(args)` when the operator declares the server in `config.toml` or enables a server in Magpie's Library (`~/.config/workbee/managed/mcp.json`). Nothing else can add a server: ACP `mcpServers`, `bee_spawn` arguments (rejected as unknown fields), and prompt directives have no way to attach one.
+
+Each server uses **either** a stdio `command` **or** a streamable HTTP `url` (never both):
 
 ```toml
+# Stdio MCP server
 [mcp.servers.docs]
 command = "/usr/local/bin/docs-mcp"   # stdio MCP server; resolved through PATH if not absolute
 args = ["--stdio"]
@@ -546,6 +549,14 @@ connect_timeout_secs = 10             # 1-60, default 10
 [mcp.servers.docs.tools]
 lookup = "read_only"                  # read_only | verification | mutating
 publish = "mutating"
+
+# Streamable HTTP MCP server
+[mcp.servers.remote]
+url = "https://mcp.example.test/mcp"  # https:// required for non-loopback hosts; http:// allowed for loopback
+headers = { X-Api-Key = "token" }     # literal HTTP headers (masked in Debug / config show / errors)
+headers_env_passthrough = ["MCP_TOKEN"] # forwarded as same-named HTTP headers when set in broker env
+profiles = ["scout", "verifier"]
+connect_timeout_secs = 10
 ```
 
 Which tools a session sees depends on its profile:
@@ -558,14 +569,14 @@ Which tools a session sees depends on its profile:
 
 A tool's class comes from `[mcp.servers.<name>.tools]` first. A tool not listed there is `read_only` only when the server marks it `readOnlyHint: true` without `destructiveHint: true`; everything else is `mutating`. `editor_allow` entries match the tool name the server reports (or `"*"` to allow every tool on that server; `editor_allow_all = true` has the same effect). Tool names that are not valid JavaScript identifiers are exposed with every other character replaced by `_` (`read-note` becomes `mcp.docs.read_note`), and when two tools on one server map to the same name, neither is exposed. There is **no hard cap on the number of configured MCP servers**: `search_tools` discovers tools on demand inside Code Mode so MCP schemas do not bloat the model context window. Every MCP call counts toward `[code_mode].max_host_calls` (default `64`) per `execute_code`; time spent waiting on downstream MCP I/O does not consume the JavaScript execution clock.
 
-Lifecycle and process environment:
+Lifecycle, transport rules, and environment:
 
-- Each session starts its own server processes when it begins and shuts them down when it ends. The processes are killed if the session is cancelled or times out.
-- A server runs with the session's workspace as its working directory. Its environment starts empty and receives only `PATH`, `HOME`, `TMPDIR`, the `env_passthrough` variables, and `env`. The broker's LLM API key is not passed. Server stderr is discarded.
-- If a server cannot start, finish the MCP handshake, or list its tools within `connect_timeout_secs` (or before the session deadline), the session runs without it and emits an `agentProgress` event with `phase: "mcp"` naming the skipped server.
-- WorkBee validates the `[mcp]` table at startup and refuses to start on invalid server names, empty commands, unknown fields or tool classes, an empty `profiles` list, or `editor_allow` / `editor_allow_all` on a server whose `profiles` excludes `editor`.
+- **Stdio servers**: Each session starts its own server processes when it begins and shuts them down when it ends (killed on cancellation or timeout). A server runs with the session's workspace as its working directory, starting with an empty environment that receives only `PATH`, `HOME`, `TMPDIR`, `env_passthrough`, and `env`. The broker's LLM API key is not passed, and server stderr is discarded.
+- **Streamable HTTP servers**: WorkBee uses the `rmcp` streamable HTTP client transport (supporting `Mcp-Session-Id` and SSE responses) with redirects disabled (`Policy::none()`). `https://` is required for non-loopback hosts (`http://` is permitted only for `127.0.0.1`/loopback, `localhost`, `*.localhost`, and `::1`), and URLs with embedded credentials (`user:pass@host`) are rejected. `connect_timeout_secs` bounds connecting and listing tools only — slow tool calls and long-lived SSE streams are bounded by the session deadline and cancellation, not cut off at `connect_timeout_secs`. Literal `env` and `headers` values are masked as `<masked, N chars>` in `Debug`, `workbee config show`, and diagnostic warnings.
+- **Startup failures and validation**: If a server cannot connect, finish the MCP handshake, or list its tools within `connect_timeout_secs` (or before the session deadline), the session runs without it and emits an `agentProgress` event with `phase: "mcp"` naming the skipped server. WorkBee validates `[mcp.servers]` and `[mcp.policy]` at startup and refuses invalid server names (`[A-Za-z_][A-Za-z0-9_]{0,63}`), missing or dual transports, unsafe HTTP URLs or headers, empty `profiles`, or `editor_allow` / `editor_allow_all` when `profiles` excludes `editor`.
+- **Managed import & `[mcp.policy.<name>]`**: Servers listed in Magpie's `managed/mcp.json` are imported automatically with `scout` and `verifier` access only (server names such as `mc-asset` are normalized to `mc_asset`); see [Magpie Library Sync](#magpie-library-sync-managed) for granting `editor` access via `[mcp.policy.<name>]`.
 
-Trust boundary: downstream servers run as ordinary host processes, outside the OS sandbox that confines `tools.runPreset`. WorkBee only decides which tools a worker may call, not what those tools do. Declare only servers you trust as much as the broker itself, and keep `mutating` tools out of `editor_allow` unless you intend workers to use them.
+Trust boundary: downstream servers run as ordinary host processes or external HTTP endpoints, outside the OS sandbox that confines `tools.runPreset`. WorkBee only decides which tools a worker may call, not what those tools do. Declare only servers you trust as much as the broker itself, and keep `mutating` tools out of `editor_allow` unless you intend workers to use them.
 
 ---
 
@@ -612,12 +623,12 @@ A bee runs commands only through `tools.runPreset({ preset, args? })`, and `pres
 
 ## Magpie Agent Plugin (`magpie-agent-workbee`)
 
-If you route models through [Magpie](https://usemagpie.ai), WorkBee ships a zero-dependency Magpie Agent plugin in [`integrations/magpie-agent-workbee/`](../integrations/magpie-agent-workbee/README.md). Instead of hand-editing `[llm]` in `config.toml`, you can switch models or `group/*` routing groups directly from Magpie's Agents page or CLI, and disconnecting restores your original configuration losslessly.
+If you route models through [Magpie](https://usemagpie.ai), WorkBee ships a zero-dependency Magpie Agent plugin in [`integrations/magpie-agent-workbee/`](../integrations/magpie-agent-workbee/README.md). Instead of hand-editing `[llm]` in `config.toml`, you can pick a model or `group/*` routing group on Magpie's Agents page or CLI, and sync Magpie Library instructions, skills, and MCP servers straight to WorkBee.
 
 ### Installing and Switching
 
 ```sh
-# Install from npm (once v0.3.1 publishes the package):
+# Install from npm (once v0.4.0 publishes the package):
 magpie plugin add npm:magpie-agent-workbee
 
 # Or install directly from a local WorkBee repository checkout:
@@ -626,21 +637,57 @@ magpie plugin add ./integrations/magpie-agent-workbee
 # Switch WorkBee to a Magpie model or routing group:
 magpie workbee group/default
 
-# Disconnect and restore the original [llm] section:
+# Disconnect and restore config.toml byte-for-byte:
 magpie workbee disconnect
 ```
 
-### How the Two-Layer TOML Bridge Works
+A running broker keeps the configuration it loaded at startup. After syncing in Magpie, finish any active bees and run `workbee broker restart` so the new model or managed settings take effect (the 0.4.0 plugin never restarts the broker by itself).
 
-Magpie's `moejs` sandbox edits JSON/YAML/`.env` directly and does not mutate TOML directly, so `magpie-agent-workbee` uses Magpie's standard two-layer pattern:
+### Native In-Place TOML Sync and Request Headers
 
-1. **`workbee.agent.js` (`moejs` sandbox)**: Declares the `workbee` agent (`id: "workbee"`, `bin: "workbee"`, `dir: "~/.config/workbee"`, `wsl: true`) and maps `connect({ gateway, model, models })` to `~/.config/magpie-workbee/selection.json`.
-2. **`index.mjs` + `bridge.mjs` + `toml-patch.mjs` (Magpie Bun plugin host)**: Watches `selection.json` and reconciles `config.toml` (`$WORKBEE_CONFIG` or `~/.config/workbee/config.toml`):
-   - **Key isolation (`0600`)**: Writes the gateway key atomically to `~/.config/workbee/magpie.key` (`0600`) and sets `api_key_file = "~/.config/workbee/magpie.key"` in `[llm]`. Keys never appear in `config.toml`, `state.json`, or logs.
-   - **Lossless section patching**: Updates only `[llm]` (and optional `[llm.profiles.scout]` / `[llm.profiles.verifier]` models from `~/.config/magpie-workbee/profiles.json` when present in `catalogIds`), preserving all comments, formatting, and non-managed sections (`[limits]`, `[presets]`, `[permissions]`, `[acp]`, `[mcp.servers]`, `[storage]`).
-   - **Validation and rollback**: Runs `workbee config validate` after writing; any failure immediately rolls back `config.toml`.
-   - **Idle-safe broker restart**: Checks running sessions and runs `workbee broker restart` only when idle (never with `--force` while bees are running).
-   - **Reversible restore**: Saves the pre-takeover managed sections and hash in `~/.config/magpie-workbee/state.json` (`0600`). Disconnecting (`magpie workbee disconnect` or removing the selection) reverts only the managed `[llm]` / `[llm.profiles.*]` sections—keeping any edits you later made to other sections—and deletes `magpie.key`.
+In `0.4.0`, `magpie-agent-workbee` is a pure descriptor (`workbee.agent.js` only — no Bun bridge process, no `selection.json`, no `state.json`, and no `magpie.key` sidecar):
+
+- **In-place `[llm]` writes and byte-for-byte restore**: Magpie applies dot paths directly into `~/.config/workbee/config.toml`: `llm.base_url`, `llm.protocol` (`"openai_chat"`), `llm.model`, and `llm.api_key` (the plaintext gateway key), preserving comments and every other section. Disconnecting (`magpie workbee disconnect`, Disconnect on the Agents page, or `magpie uninstall`) restores the modified bytes via Magpie's native restore. Per-role `[llm.profiles.*]` models are no longer managed by the plugin; set them directly in `config.toml` if needed.
+- **Masking and key precedence**: WorkBee masks `[llm] api_key` (and per-profile `api_key`) in `Debug`, `workbee config show`, `workbee doctor`, `workbee config validate`, logs, and error messages (`<masked, N chars>` for keys up to 12 characters, or `XXXX…<masked, N chars>` with a 4-character prefix for longer keys). An exported `WORKBEE_LLM_API_KEY` still takes precedence over `[llm] api_key`; `workbee doctor` and `config validate` warn if `api_key` coexists with `api_key_env` / `api_key_file` / `api_key_command`, is empty, or is paired with a non-loopback `base_url`. Keep `config.toml` private (`chmod 600`) and never commit it.
+- **Session and client headers**: WorkBee's shared HTTP client sends `User-Agent: workbee/<version>` (for example `workbee/0.4.0`) on LLM requests, and binds every bee's completion requests (including retries and compaction summaries) with `X-Magpie-Session: <sessionId>` so Magpie can group turns by bee session (probes remain untagged).
+
+### Magpie Library Sync (`managed/`)
+
+WorkBee reads `~/.config/workbee/managed/` (overridable via `WORKBEE_MANAGED_DIR`, or resolved as `managed/` beside `$WORKBEE_CONFIG` when `WORKBEE_CONFIG` is set). A missing directory is normal and changes nothing:
+
+| Library item | Path | Effect in WorkBee |
+| :--- | :--- | :--- |
+| Instructions | `~/.config/workbee/managed/AGENTS.md` | Magpie's `<!-- magpie:begin` / `<!-- magpie:end` marker lines are stripped (preserving the KV-cache prefix across marker updates), then appended to the frozen system prompt after `[rules] system_prompt_append` under its own `rules_max_tokens` budget. |
+| Skills | `~/.config/workbee/managed/skills/` | Prepended to `[rules] skill_dirs` so Library skills outrank same-named skills in generic directories; symlinks are followed and still checked against `SensitivePathPolicy`. |
+| MCP servers | `~/.config/workbee/managed/mcp.json` | `claude`-format `mcpServers` supporting both **stdio** and **streamable HTTP** (`type: "http"` / `"streamable-http"` or `url`; legacy `"sse"` is skipped). |
+
+#### Managed MCP Name Normalization and `[mcp.policy.<name>]`
+
+- **Automatic name normalization**: Managed MCP server names containing hyphens or other non-identifier characters are normalized to valid `mcp.<name>.*` identifiers (for example `mc-asset` becomes `mc_asset`; a leading digit gets an `_` prefix; names exceeding 64 characters are skipped). If two managed names normalize to the same identifier, both are skipped; if a normalized name matches a local `[mcp.servers.<name>]` entry, the local `config.toml` server always wins. `workbee doctor` and `workbee config show` report the managed directory summary, imported servers, and any `from → to` rename mappings.
+- **Least-privilege defaults and `[mcp.policy.<name>]` opt-in**: Managed MCP servers are exposed **only to `scout` and `verifier` by default** (`editor` receives none of their tools, with no `env_passthrough` or `headers_env_passthrough`). To grant an `editor` session access (or tune `profiles`, `tools`, `env_passthrough`, `headers_env_passthrough`, or `connect_timeout_secs`), add `[mcp.policy.<name>]` in `config.toml` using the **normalized** server name:
+
+```toml
+# Grant every tool on the managed `github` server to editor sessions
+[mcp.policy.github]
+editor_allow_all = true
+
+# Normalized name for a Library server named `mc-asset`
+[mcp.policy.mc_asset]
+editor_allow = ["search_assets"]
+connect_timeout_secs = 15
+```
+
+When `[mcp.policy.<name>]` sets `editor_allow` or `editor_allow_all = true` without overriding `profiles`, WorkBee automatically adds `editor` to that managed server's `profiles`.
+
+### Upgrading from 0.3.x
+
+In `0.3.x`, `magpie-agent-workbee` ran a Bun bridge that wrote `~/.config/workbee/magpie.key` (`api_key_file`) and `~/.config/magpie-workbee/{selection,state}.json`. In `0.4.0`, Magpie writes `[llm] api_key` directly in TOML:
+
+1. **While `0.3.x` is still installed**, disconnect WorkBee (`magpie workbee disconnect` or click Disconnect on Magpie's Agents page) so the `0.3.x` bridge restores `[llm]` and deletes `~/.config/workbee/magpie.key`.
+2. Confirm `~/.config/workbee/magpie.key` is gone and `workbee config validate` passes.
+3. Upgrade to `0.4.0` (`magpie plugin add ...`) and select your model or route group again in Magpie.
+
+If you already upgraded without disconnecting first: disconnect in Magpie, restore `[llm]` (and any `[llm.profiles.*]`) in `~/.config/workbee/config.toml` from `~/.config/magpie-workbee/state.json` (removing the stale `api_key_file` line pointing at `magpie.key`), delete `~/.config/workbee/magpie.key` and `~/.config/magpie-workbee/`, run `workbee config validate`, and re-connect in Magpie.
 
 ---
 
@@ -697,7 +744,7 @@ workbee connect --wsl Ubuntu-24.04    # pins a specific WSL2 distro
 
 ### Magpie on Windows with WorkBee in WSL2
 
-When no native `~/.config/workbee/config.toml` exists on Windows, `magpie-agent-workbee` probes the default WSL distro (override via `MAGPIE_WORKBEE_WSL_DISTRO`) and writes `config.toml` and `magpie.key` (`0600`) atomically into WSL over stdin (`wsl.exe -- ...`), validating with `workbee config validate` inside WSL.
+When no native `~/.config/workbee/config.toml` exists on Windows, `magpie-agent-workbee` (`wsl: true`) lets Magpie target the default WSL distro's `$HOME/.config/workbee/config.toml` (for `[llm]` TOML writes and byte-for-byte restore) and `$HOME/.config/workbee/managed/` (for Library sync).
 
 If Magpie binds only to `127.0.0.1` on Windows and WSL2 is in default NAT networking mode, `127.0.0.1:3425` inside WSL2 will not reach Windows Magpie. Either enable **"Share on local network"** in Magpie or set `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`.
 

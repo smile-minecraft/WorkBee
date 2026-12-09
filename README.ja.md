@@ -185,18 +185,19 @@ workbee doctor --json
 
 ### Magpie エージェントプラグイン（`magpie-agent-workbee`）
 
-[Magpie](https://usemagpie.ai) をお使いの場合、WorkBee にはランタイム依存関係ゼロの Magpie Agent プラグインが [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md) に同梱されています：
+[Magpie](https://usemagpie.ai) をお使いの場合、WorkBee にはランタイム依存関係ゼロの記述子プラグインが [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md) に同梱されています：
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # npm パッケージ公開後
+magpie plugin add npm:magpie-agent-workbee          # v0.4.0 の npm 公開後
 magpie plugin add ./integrations/magpie-agent-workbee # ローカルリポジトリのチェックアウトから導入
 magpie workbee group/default                        # または Magpie の Agents ページでモデル/ルートグループを選択
-magpie workbee disconnect                           # 元の [llm] 設定をロスレス復元
+magpie workbee disconnect                           # config.toml をバイト単位で復元
 ```
 
-- **キー隔離（`0600`）**: ゲートウェイキーを `~/.config/workbee/magpie.key`（`0600`）へアトミックに書き込み、`[llm]` には `api_key_file` のみを設定します（`config.toml`、`state.json`、ログには一切記録しません）。
-- **ロスレス TOML パッチ＆復元**: `[llm]`（および任意の `~/.config/magpie-workbee/profiles.json` に指定した `scout` / `verifier` モデル）のみを更新し、コメントや他のセクションを保持したまま `workbee config validate` で検証（失敗時は即ロールバック）、アイドル状態のブローカーのみ再起動します。
-- **WSL2 対応**: Windows 上にネイティブ設定がない場合、`wsl.exe` 経由で WSL2 内の `$HOME/.config/workbee/config.toml` に自動ブリッジします（`MAGPIE_WORKBEE_WSL_DISTRO` でディストロ指定可）。
+- **インプレース TOML 書き込みと `api_key` のマスク表示**: Magpie 0.4.0 は `~/.config/workbee/config.toml` に `llm.base_url`、`llm.protocol`（`openai_chat`）、`llm.model`、ゲートウェイの `llm.api_key` を直接書き込みます（ブリッジプロセスや `selection.json`、`state.json`、`magpie.key` は不要）。切断時は元のバイト列がそのまま復元され、WorkBee 側は `Debug`・`config show`・`doctor`・ログすべてで `api_key` をマスクします（`WORKBEE_LLM_API_KEY` 環境変数が引き続き優先されます）。`config.toml` は `0600` に保ってください。
+- **Magpie Library 同期（`~/.config/workbee/managed/`）**: Magpie は選択した項目を `managed/AGENTS.md`（マーカー行を除去し固定システムプロンプト末尾へ追加）、`managed/skills/`（シンボリックリンク経由で `[rules] skill_dirs` の先頭に配置）、`managed/mcp.json`（stdio および streamable HTTP サーバー対応）へ同期します。ハイフンなどを含むサーバー名は自動正規化され（例: `mc-asset` → `mc_asset`）、既定では **`scout` と `verifier` のみ**に公開されます。`editor` に許可するには `config.toml` へ `[mcp.policy.<name>]`（`editor_allow_all = true` や `editor_allow = ["tool_name"]` など）を追記してください。
+- **セッションヘッダーとブローカー再起動**: WorkBee は HTTP リクエストに `User-Agent: workbee/<version>` を付け、各 bee の推論リクエスト（リトライとコンパクション要約を含む）に `X-Magpie-Session: <sessionId>` を付与します。Magpie で同期した後は、稼働中の bee が終わってから `workbee broker restart` を実行してください。
+- **0.3.x からのアップグレード**: 必ず **0.3.x のまま** `magpie workbee disconnect` を実行し（旧ブリッジに `[llm]` を復元させ `magpie.key` を削除させてから）、`workbee config validate` が通ることを確認したうえで 0.4.0 へ更新し、再度モデルを選択してください。先に更新してしまった場合の手動復旧手順は[統合ガイドの Magpie セクション](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)を参照してください。
 
 ### ステップ 2 — `workbee connect` でメインエージェントを接続する
 
@@ -328,7 +329,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `WORKBEE_LLM_BASE_URL` と `WORKBEE_LLM_MODEL` は `[llm] base_url`／`model` を、`WORKBEE_DATA_DIR` は `storage.data_dir`（どちらも未設定なら `~/.workbee`）を、`WORKBEE_RUNTIME_DIR` は `broker.sock` と `broker.lock` の置き場所 `/tmp/workbee-<uid>` を上書きします。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree` と同じ）。
 - `config.toml` の `[budgets.quick]`、`[budgets.standard]`、`[budgets.deep]` で既定の予算比率（`1/3` かつ最小 8 ステップ、`2/3`、`1x`）を上書きできます（常に `[limits]` の上限以下にクランプされます）。
-- `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み）。サーバーを宣言できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
+- `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio または streamable HTTP（`url`）MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み、Magpie の `managed/mcp.json` 由来のサーバーに対する `editor` 権限は `[mcp.policy.<name>]` で制御）。サーバーを宣言・許可できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
 - リポジトリ直下の `.workbee/RULES.md` に簡潔なワーカー向けルールを置くと、ハッシュでバージョン管理されて共有プレフィックスへ組み込まれます（上限 1,500 トークン）。`AGENTS.md` や `skills/` ディレクトリは既定では自動読み込みされません。
 
 ## ワークスペース構成

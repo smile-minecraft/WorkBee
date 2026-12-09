@@ -185,18 +185,19 @@ workbee doctor --json
 
 ### Magpie Agent 插件（`magpie-agent-workbee`）
 
-如果你使用 [Magpie](https://usemagpie.ai)，WorkBee 內建零外部依賴的 Magpie Agent 插件於 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md)：
+如果你使用 [Magpie](https://usemagpie.ai)，WorkBee 內建零外部依賴的描述檔插件於 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md)：
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # npm 套件發布後使用
+magpie plugin add npm:magpie-agent-workbee          # v0.4.0 發布至 npm 後使用
 magpie plugin add ./integrations/magpie-agent-workbee # 從本機 repo checkout 安裝
 magpie workbee group/default                        # 或在 Magpie Agent 頁選擇模型／路由組
-magpie workbee disconnect                           # 無損還原原本的 [llm] 設定
+magpie workbee disconnect                           # 逐位元組還原 config.toml
 ```
 
-- **金鑰隔離（`0600`）**：把閘道金鑰以原子寫入存至 `~/.config/workbee/magpie.key`（`0600`），並在 `[llm]` 設定 `api_key_file`——金鑰絕不會寫入 `config.toml`、`state.json` 或日誌。
-- **無損 TOML 修補與還原**：只修改 `[llm]`（以及可選的 `~/.config/magpie-workbee/profiles.json` 中 `scout`／`verifier` 模型），完整保留所有註解與其他區段，寫入後以 `workbee config validate` 驗證（失敗立即回滾），並僅在閒置時重啟 broker。
-- **WSL2 支援**：在 Windows 無原生設定檔時自動透過 `wsl.exe` 橋接至 WSL2 內的 `$HOME/.config/workbee/config.toml`（可用 `MAGPIE_WORKBEE_WSL_DISTRO` 指定發行版）。
+- **就地寫入 TOML 與遮蔽 `api_key`**：Magpie 0.4.0 直接把 `llm.base_url`、`llm.protocol`（`openai_chat`）、`llm.model` 與閘道 `llm.api_key` 寫入 `~/.config/workbee/config.toml`（不再需要 bridge 行程、`selection.json`、`state.json` 或 `magpie.key`），斷開時會逐位元組還原原本內容。WorkBee 會在 `Debug`、`config show`、`doctor` 與日誌一律遮蔽 `api_key`（環境變數 `WORKBEE_LLM_API_KEY` 仍優先於檔案）；請維持 `config.toml` 為 `0600` 權限。
+- **Magpie Library 同步（`~/.config/workbee/managed/`）**：Magpie 會把勾選的資源同步到 `managed/AGENTS.md`（去除標記註解後接在凍結系統提示詞尾端）、`managed/skills/`（透過符號連結優先排進 `[rules] skill_dirs`）與 `managed/mcp.json`（支援 stdio 與 streamable HTTP 伺服器）。含連字號等字元的伺服器名稱會自動正規化（例如 `mc-asset` → `mc_asset`），且預設**只開放給 `scout` 與 `verifier`**；要讓 `editor` 使用，須在 `config.toml` 加上 `[mcp.policy.<name>]`（例如 `editor_allow_all = true` 或 `editor_allow = ["tool_name"]`）。
+- **工作階段標頭與重啟 broker**：WorkBee 發送的 HTTP 請求會帶上 `User-Agent: workbee/<版本>`，每筆工蜂對話請求（含重試與壓縮摘要）皆附帶 `X-Magpie-Session: <sessionId>`。在 Magpie 切換模型後，請等手邊工蜂跑完再執行 `workbee broker restart` 套用新設定。
+- **從 0.3.x 升級**：請先在 **0.3.x 尚未移除前**執行 `magpie workbee disconnect`（由舊版 bridge 還原 `[llm]` 並刪除 `magpie.key`），確認 `workbee config validate` 通過後再安裝 0.4.0 並重新連線。若已先行升級，手動清理步驟見[整合指南的 Magpie 章節](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)。
 
 ### 步驟 2 — 用 `workbee connect` 接上主代理
 
@@ -328,7 +329,7 @@ carry_turns = 3                         # earlier ACP turns replayed into a foll
 - `WORKBEE_LLM_BASE_URL` 與 `WORKBEE_LLM_MODEL` 覆寫 `[llm] base_url`／`model`；`WORKBEE_DATA_DIR` 覆寫 `storage.data_dir`（皆未設定時回退至 `~/.workbee`）；`WORKBEE_RUNTIME_DIR` 覆寫 `broker.sock` 與 `broker.lock` 所在的 `/tmp/workbee-<uid>`。
 - `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE` 與 `WORKBEE_REUSE_LINKED_WORKTREE` 會覆蓋 `config.toml` 中 `[acp]` 的 ACP 啟動預設值（對應 `--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree`）。
 - `config.toml` 的 `[budgets.quick]`、`[budgets.standard]` 與 `[budgets.deep]` 可覆寫內建預算比例（`1/3` 且步數下限為 8、`2/3`、`1x`），且一律夾限在 `[limits]` 內。
-- `config.toml` 的 `[mcp.servers.<name>]` 讓工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 呼叫該 stdio MCP 伺服器的工具，並依角色過濾。只有本機管理者能宣告伺服器，詳見[下游 MCP 伺服器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
+- `config.toml` 的 `[mcp.servers.<name>]` 讓工蜂能在 Code Mode 中以 `mcp.<name>.<tool>()` 呼叫該 stdio 或 streamable HTTP（`url`）MCP 伺服器的工具，並依角色過濾（從 Magpie `managed/mcp.json` 匯入的伺服器則透過 `[mcp.policy.<name>]` 控制 `editor` 權限）。只有本機管理者能宣告或放行伺服器，詳見[下游 MCP 伺服器](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)。
 - 專案根目錄下的 `.workbee/RULES.md` 可放精簡的專案規則，並依內容雜湊納入共用前綴（上限 1,500 tokens）。預設不會自動把 `AGENTS.md` 或 `skills/` 目錄載入共用前綴。
 
 ## Workspace 結構
