@@ -36,7 +36,7 @@ magpie workbee disconnect
 
 Disconnect is Magpie's own restore: it puts the managed keys back byte-for-byte, including comments and any later edits to other sections. `magpie uninstall` does the same. There is no separate restore command and nothing to clean up.
 
-After syncing, an idle broker restarts so the new model takes effect. If bees are running, let them finish and then run `workbee broker restart`; the plugin never forces a broker restart.
+A running broker keeps the model it started with. After syncing, run `workbee broker restart` once no bees are running so the new model takes effect; the plugin never restarts the broker by itself.
 
 ### Upgrading from 0.3.x
 
@@ -46,7 +46,15 @@ After syncing, an idle broker restarts so the new model takes effect. If bees ar
 2. Confirm `~/.config/workbee/magpie.key` is gone and `workbee config validate` passes.
 3. Install 0.4.0 with `magpie plugin add ...`, then select the model again.
 
-Skipping step 1 can leave a stale `api_key_file` next to the new `api_key`; WorkBee then warns about two key sources. The old `~/.config/magpie-workbee/` selection and state files are no longer used by 0.4.0.
+If you already upgraded without step 1, clean up by hand before connecting again:
+
+1. Disconnect WorkBee in Magpie if it is connected.
+2. In `~/.config/workbee/config.toml`, restore `[llm]` (and any `[llm.profiles.*]` tables) to what you had before Magpie. The 0.3.x bridge kept that snapshot in `~/.config/magpie-workbee/state.json`. Remove the `api_key_file` line that points at `magpie.key`.
+3. Delete `~/.config/workbee/magpie.key`.
+4. Run `workbee config validate`, then delete `~/.config/magpie-workbee/`, which 0.4.0 no longer uses.
+5. Select the model again in Magpie.
+
+Otherwise the stale `api_key_file` stays next to the new `api_key` and WorkBee warns about two key sources.
 
 ## Library, MCP and skills
 
@@ -54,7 +62,7 @@ The descriptor tells Magpie where WorkBee expects its managed files:
 
 | Library item | Path | Effect |
 | --- | --- | --- |
-| Instructions | `~/.config/workbee/managed/AGENTS.md` | Agent instructions (a symlink into Magpie's library) |
+| Instructions | `~/.config/workbee/managed/AGENTS.md` | Shared instructions, written between Magpie's marker lines and appended to WorkBee's system prompt |
 | MCP | `~/.config/workbee/managed/mcp.json` | `claude` format; stdio servers are imported on config load |
 | Skills | `~/.config/workbee/managed/skills/` | Skill directories linked into WorkBee's skill list |
 
