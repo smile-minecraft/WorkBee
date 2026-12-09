@@ -28,8 +28,8 @@ WorkBee is the parallel worker-bee execution layer that runs under a main AI cod
 
 - **Single binary, dual protocol faces**: One `workbee` executable serves ACP v1 over stdio (`workbee`), the Orchestrator MCP server (`workbee mcp`), and the shared local Unix Domain Socket broker (`workbee --broker`) by re-executing itself on demand.
 - **Fail-closed OS sandboxing**: Enforces macOS Seatbelt (`.sb`) and Linux Landlock/`rlimit` isolation with `process_group(0)` process-tree cleanup, canonicalized `scopePaths` boundaries, and three profiles (`scout`, `editor`, `verifier`).
-- **Embedded Code Mode sandbox**: Exposes only two fixed agent tools (`search_tools` and `execute_code`) backed by `rquickjs` (QuickJS-NG), pre-flight validation, 64 MiB / 60s / 64-host-call caps, and 24 KB output spill.
-- **Autonomous editor publishing**: `editor` bees work in isolated, reused linked, or in-place workspaces, can create, edit, move, and delete files (`tools.writeFile`, `tools.editFile`, `tools.moveFile`, `tools.deleteFile`) and read spilled output (`tools.readSpill`), and can commit, push a feature branch, and open a pull request with `tools.publishPr`, guarded by scope, protected-branch, secret-path, and commit-message checks.
+- **Embedded Code Mode sandbox**: Exposes only two fixed agent tools (`search_tools` and `execute_code`) backed by `rquickjs` (QuickJS-NG), pre-flight validation, 64 MiB / 60s / 64-host-call caps, output spill, and **21** profile-filtered built-in host tools.
+- **Autonomous editor publishing**: `editor` bees work in isolated, reused linked, or in-place workspaces, can create, edit, patch, restore, move, and delete files (`tools.writeFile`, `tools.editFile`, `tools.applyPatch`, `tools.gitRestore`, `tools.moveFile`, `tools.deleteFile`), inspect spilled output (`tools.readSpill` ranges, tail, and literal/regex search), run stateless structured diagnostics (`tools.diagnostics`), and commit, push a feature branch, and open a pull request with `tools.publishPr`, guarded by scope, protected-branch, secret-path, and commit-message checks.
 - **KV-cache governance**: Keeps prompt prefixes deterministic across swarm sessions (`.workbee/RULES.md` capped at 1,500 tokens), detects drift with a `blake3` Prefix Hash Guard, trips on repeated errors via Loop Breaker, and serves read-only hits from broker RAM.
 - **Host protection and bounded storage**: Separates I/O (`max_io_concurrency = 32`) and local heavy execution (`max_exec_concurrency = 8`) pools, throttles exec permits under RAM pressure (`min_free_ram_ratio = 0.20`), verifies macOS `/Volumes/` mountpoints before writing, and bounds retention with `workbee gc`.
 
@@ -90,7 +90,7 @@ flowchart LR
     Model["Fast LLM Loop (search_tools + execute_code)"]
     Breaker["Loop Breaker (trips on repeated errors)"]
     JS["rquickjs Code Mode (Pre-flight · 64 MiB · 60s · 64 host calls · output spill)"]
-    Bridge["Host Tool Bridge (readFile · searchText · editFile · writeFile · runPreset · publishPr · ...)"]
+    Bridge["Host Tool Bridge (21 tools: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
     Sandbox["Fail-Closed OS Sandbox (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -130,11 +130,17 @@ sequenceDiagram
 
 ## Profiles & Safety Boundaries
 
-| Profile | Filesystem Access | Command Execution | Git Worktree | `tools.publishPr` | Network Egress | Typical Use Case |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | Read-only (workspace root & sensitive-path policy) | Read-only presets only | None | Disabled | Blocked by default | Codebase mapping, symbol search, impact analysis |
-| `verifier` | Read-only (workspace root & sensitive-path policy) | Configured verification presets | None | Disabled | Blocked by default | Multi-angle diff review, running tests/linters |
-| `editor` | Read/write (writes strictly within `scopePaths`) | Configured build/test presets | Isolated, reused linked, or in-place | Optional (guarded by `[permissions]` & `allowPublishPr`) | Blocked by default in sandbox; broker-mediated only for `publishPr` | Parallel feature implementation, refactors, bugfixes |
+| Profile | Filesystem Access | Built-in Tools | Command Execution | Git Worktree | `tools.publishPr` | Network Egress | Typical Use Case |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `scout` | Read-only (workspace root & sensitive-path policy) | **13** (read, search, symbols, read-only git + `gitShow`, `runPreset`) | Read-only presets only | None | Disabled | Blocked by default | Codebase mapping, symbol search, impact analysis |
+| `verifier` | Read-only (workspace root & sensitive-path policy) | **14** (`scout` tools + `diagnostics`) | Configured verification presets | None | Disabled | Blocked by default | Multi-angle diff review, running tests/linters |
+| `editor` | Read/write (writes strictly within `scopePaths`) | **21** (`verifier` tools + scoped writes, `gitRestore`, `publishPr`; **20** if `allowPublishPr` is off) | Configured build/test presets | Isolated, reused linked, or in-place | Optional (guarded by `[permissions]` & `allowPublishPr`) | Blocked by default in sandbox; broker-mediated only for `publishPr` | Parallel feature implementation, refactors, bugfixes |
+
+**Built-in Host Tools (21)** — all permitted signatures are embedded directly in the frozen prompt prefix per profile (see [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) for full semantics):
+
+- **All profiles (`scout`, `verifier`, `editor` — 13)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill` (line ranges, `tailLines`, and literal/regex `query` search with context), `gitStatus`, `gitDiff`, `gitLog`, `gitShow` (read-only historical commit diff or file version at `rev`), and `runPreset` (per-profile `[presets]` allowlist).
+- **`verifier` and `editor` (+1)**: `diagnostics` (stateless structured checks for `cargo`, `tsc`, `ruff`, `mypy`, `go` gated by `PresetAllowlist` inside the OS sandbox).
+- **`editor` only (+7)**: `gitRestore` (safe single-file restore inside `scopePaths` via read-only blob read + atomic write), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, and `publishPr` (when `allowPublishPr` resolves `true`).
 
 ## Quick Start
 

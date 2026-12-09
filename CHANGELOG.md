@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`tools.gitShow` (all profiles, read-only).** Inspects a historical commit's metadata and diff (`rev` without `path`) or reads a workspace file's UTF-8 contents at a commit (`rev` + `path`, with optional `startLine`/`endLine`), cached in the broker and filtered by `SensitivePathPolicy`.
+- **`tools.gitRestore` (`editor` only).** Safely restores a single UTF-8 file inside `scopePaths` from a commit (`source`, default `HEAD`) via read-only blob reading and atomic write-back (preserving executable mode), without running mutating `git` commands, deleting untracked files, or overwriting symlinks/directories.
+- **`tools.diagnostics` (`verifier` and `editor`).** Runs stateless structured diagnostics checks (`cargo`, `tsc`, `ruff`, `mypy`, `go`) through the matching `[presets]` allowlist inside the OS sandbox, filtering sensitive/out-of-workspace paths and spilling raw output above 64 KiB to `rawSpillId` for `tools.readSpill`.
+
+### Changed
+
+- **`tools.readSpill` search and tail reading.** Added `tailLines` (reading the end of a spill up to `spill_read_max_lines`) and `query` search mode (case-insensitive literal matching by default, or `caseSensitive: true` / bounded `regex: true` with `contextLines` and `maxResults`).
+
 ## [0.3.1] - 2026-12-08
 
 ### Added
