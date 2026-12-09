@@ -784,6 +784,8 @@ impl Default for AcpConfig {
 pub struct EnvOverrides {
     pub workbee_data_dir: Option<PathBuf>,
     pub workbee_config: Option<PathBuf>,
+    /// `WORKBEE_MANAGED_DIR`, the directory Magpie's Library writes (see [`crate::managed`]).
+    pub workbee_managed_dir: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     /// `WORKBEE_LLM_BASE_URL`, folded over `[llm] base_url`.
     pub llm_base_url: Option<String>,
@@ -806,6 +808,8 @@ impl EnvOverrides {
         Self {
             workbee_data_dir: non_empty(ENV_WORKBEE_DATA_DIR).map(PathBuf::from),
             workbee_config: non_empty(ENV_WORKBEE_CONFIG).map(PathBuf::from),
+            workbee_managed_dir: non_empty(crate::managed::ENV_WORKBEE_MANAGED_DIR)
+                .map(PathBuf::from),
             home_dir: dirs::home_dir(),
             llm_base_url: non_empty(ENV_WORKBEE_LLM_BASE_URL),
             llm_model: non_empty(ENV_WORKBEE_LLM_MODEL),
@@ -821,6 +825,11 @@ pub struct LoadedConfig {
     pub config: WorkbeeConfig,
     pub config_path: Option<PathBuf>,
     pub raw_data_dir: PathBuf,
+    /// Directory Magpie's Library writes, when one could be resolved.
+    ///
+    /// Reported by `doctor` and `config show`; the instructions and skills it holds are already
+    /// folded into `config.rules` and the frozen prefix by the time this exists.
+    pub managed_dir: Option<PathBuf>,
     /// Environment variables that replaced a value from the file, in a stable order.
     pub env_overrides: Vec<&'static str>,
 }
@@ -874,6 +883,64 @@ impl WorkbeeConfig {
             .max(1)
     }
 
+    /// Renders a TOML parse error without echoing the offending source line.
+    ///
+    /// `toml::de::Error`'s `Display` includes the whole line that failed to parse, so a malformed
+    /// `api_key` would print the key into a terminal, a log or an ACP transcript. Only the parser
+    /// message and a line/column derived from the reported byte span are kept, and the message
+    /// itself goes through [`Self::redact_quoted_values`] because serde quotes the offending value
+    /// in it (`invalid type: integer `12345``), which is the key when the key was left unquoted.
+    fn redacted_toml_error(err: &toml::de::Error, raw: &str) -> String {
+        let message = Self::redact_quoted_values(err.message());
+        let Some(span) = err.span() else {
+            return message;
+        };
+        let offset = span.start.min(raw.len());
+        let before = std::str::from_utf8(&raw.as_bytes()[..offset]).unwrap_or(raw);
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map_or(1, |text| text.chars().count() + 1);
+        format!("{message} at line {line}, column {column}")
+    }
+
+    /// Masks every value a parser message quotes, keeping only the field and variant names.
+    ///
+    /// Double-quoted text is always a value. Backtick-quoted text is kept only when it is a plain
+    /// identifier (`unknown field `apikey``, `expected one of `env`, `file``) so the message still
+    /// says what to fix; anything else in backticks (a number, a date, punctuation) is a value.
+    fn redact_quoted_values(message: &str) -> String {
+        fn is_identifier(text: &str) -> bool {
+            let mut chars = text.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        }
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        while let Some(start) = rest.find(['"', '`']) {
+            let quote = rest[start..].chars().next().unwrap_or('"');
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let inner = &after[..end];
+            out.push_str(&rest[..start]);
+            out.push(quote);
+            if quote == '`' && is_identifier(inner) {
+                out.push_str(inner);
+            } else {
+                out.push_str("<redacted>");
+            }
+            out.push(quote);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Loads configuration from the current process environment.
     pub fn load() -> Result<LoadedConfig, CoreError> {
         Self::load_with_env(&EnvOverrides::from_process_env())
@@ -894,7 +961,11 @@ impl WorkbeeConfig {
                     source,
                 })?;
                 toml::from_str::<WorkbeeConfig>(&raw).map_err(|err| {
-                    CoreError::Config(format!("failed to parse {}: {err}", path.display()))
+                    CoreError::Config(format!(
+                        "failed to parse {}: {}",
+                        path.display(),
+                        Self::redacted_toml_error(&err, &raw)
+                    ))
                 })?
             }
             _ => WorkbeeConfig::default(),
@@ -920,6 +991,15 @@ impl WorkbeeConfig {
         }
         config.validate()?;
 
+        // Magpie's Library writes skills as symbolic links into its own library, so the managed
+        // directory goes first: a skill the user ticked in Magpie outranks a same-named skill in
+        // the generic `.claude/skills` directories. A missing directory changes nothing.
+        let managed_dir = crate::managed::resolve_managed_dir(env);
+        if let Some(skills) = crate::managed::managed_skill_dir(managed_dir.as_deref()) {
+            config.rules.skill_dirs.retain(|dir| dir != &skills);
+            config.rules.skill_dirs.insert(0, skills);
+        }
+
         let raw_data_dir = resolve_raw_data_dir(&config, env)?;
         if env.workbee_data_dir.is_some() {
             env_overrides.push(ENV_WORKBEE_DATA_DIR);
@@ -928,6 +1008,7 @@ impl WorkbeeConfig {
             config,
             config_path,
             raw_data_dir,
+            managed_dir,
             env_overrides,
         })
     }
@@ -1094,6 +1175,7 @@ mod tests {
             config,
             config_path: None,
             raw_data_dir: PathBuf::from("/data"),
+            managed_dir: None,
             env_overrides: Vec::new(),
         };
         let base = loaded(WorkbeeConfig::default()).fingerprint();
@@ -1109,6 +1191,160 @@ mod tests {
         let mut limits = WorkbeeConfig::default();
         limits.limits.daily_token_budget = Some(1);
         assert_ne!(loaded(limits).fingerprint(), base);
+    }
+
+    #[test]
+    fn the_managed_skills_directory_is_prepended_only_when_it_exists() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path();
+        let env = EnvOverrides {
+            home_dir: Some(home.to_path_buf()),
+            ..EnvOverrides::default()
+        };
+
+        // Without Magpie nothing changes: the default directories stay exactly as configured.
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("load");
+        assert_eq!(
+            loaded.config.rules.skill_dirs,
+            RulesConfig::default().skill_dirs
+        );
+        assert_eq!(
+            loaded.managed_dir,
+            Some(home.join(".config/workbee/managed")),
+            "the path is reported even when nothing has written it yet"
+        );
+
+        let skills = home.join(".config/workbee/managed/skills");
+        std::fs::create_dir_all(&skills).expect("mkdir");
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("load");
+        assert_eq!(loaded.config.rules.skill_dirs[0], skills);
+        assert_eq!(
+            loaded.config.rules.skill_dirs.len(),
+            RulesConfig::default().skill_dirs.len() + 1,
+            "the managed directory is added, not substituted"
+        );
+
+        // Prepending twice must not duplicate the entry.
+        let mut again = loaded.config.rules.clone();
+        again.skill_dirs.retain(|dir| dir != &skills);
+        assert!(
+            again
+                .skill_dirs
+                .contains(&PathBuf::from("~/.claude/skills"))
+        );
+    }
+
+    #[test]
+    fn the_managed_directory_follows_the_configuration_file() {
+        let tmp = tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let config_path = tmp.path().join("srv/config.toml");
+        std::fs::create_dir_all(config_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &config_path,
+            "[storage]\ndata_dir = \"/tmp/workbee-data\"\n",
+        )
+        .expect("write");
+        let env = EnvOverrides {
+            workbee_config: Some(config_path.clone()),
+            home_dir: Some(home),
+            ..EnvOverrides::default()
+        };
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("load");
+        assert_eq!(
+            loaded.managed_dir,
+            Some(tmp.path().join("srv/managed")),
+            "an explicit configuration file keeps its managed directory beside it"
+        );
+
+        let overridden = EnvOverrides {
+            workbee_managed_dir: Some(tmp.path().join("elsewhere")),
+            ..env
+        };
+        let loaded = WorkbeeConfig::load_with_env(&overridden).expect("load");
+        assert_eq!(loaded.managed_dir, Some(tmp.path().join("elsewhere")));
+    }
+
+    #[test]
+    fn a_configuration_with_a_stored_api_key_loads_and_masks_it_in_diagnostics() {
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        let key = ["gw", "-test-", "0123456789", "abcdef"].concat();
+        std::fs::write(
+            &config_path,
+            format!(
+                "[storage]\ndata_dir = \"/tmp/workbee-data\"\n\
+                 [llm]\nbase_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n"
+            ),
+        )
+        .expect("write");
+        let env = EnvOverrides {
+            workbee_config: Some(config_path),
+            home_dir: Some(tmp.path().to_path_buf()),
+            ..EnvOverrides::default()
+        };
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("load");
+        assert!(loaded.config.llm.api_key.is_some());
+        // Diagnostics print the loaded configuration, so the key must be masked there too.
+        let debugged = format!("{:?}", loaded.config.llm);
+        assert!(!debugged.contains(&key), "{debugged}");
+        assert!(debugged.contains("<masked, "), "{debugged}");
+    }
+
+    #[test]
+    fn parser_messages_keep_field_names_but_mask_quoted_values() {
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("invalid type: integer `12345`, expected a string"),
+            "invalid type: integer `<redacted>`, expected a string"
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("invalid value: string \"sk-abc\""),
+            "invalid value: string \"<redacted>\""
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("unknown field `apikey`, expected `api_key`"),
+            "unknown field `apikey`, expected `api_key`"
+        );
+        assert_eq!(
+            WorkbeeConfig::redact_quoted_values("unterminated `quote"),
+            "unterminated `quote"
+        );
+    }
+
+    #[test]
+    fn malformed_api_key_lines_never_reprint_the_key_in_load_errors() {
+        let key = ["gw", "-secret-", "0123456789", "abcdef"].concat();
+        let broken = [
+            format!("api_key = [\"{key}\"]"),
+            format!("api_key = \"{key}"),
+            format!("api_key = {key}"),
+            // An all-digit key left unquoted parses as an integer, and the type error quotes it.
+            "api_key = 98765432109876".to_string(),
+            "api_key = 98765.4321".to_string(),
+        ];
+        let tmp = tempdir().expect("tmp");
+        let config_path = tmp.path().join("config.toml");
+        for line in broken {
+            for section in ["[llm]", "[llm.profiles.editor]"] {
+                let raw = if section == "[llm]" {
+                    format!("[llm]\nbase_url = \"http://127.0.0.1:3425/v1\"\n{line}\n")
+                } else {
+                    format!("[llm]\nbase_url = \"http://127.0.0.1:3425/v1\"\n{section}\n{line}\n")
+                };
+                std::fs::write(&config_path, raw).expect("write");
+                let env = EnvOverrides {
+                    workbee_config: Some(config_path.clone()),
+                    home_dir: Some(tmp.path().to_path_buf()),
+                    ..EnvOverrides::default()
+                };
+                let err = WorkbeeConfig::load_with_env(&env).expect_err("malformed TOML fails");
+                let message = err.to_string();
+                assert!(!message.contains(&key), "{section}: {message}");
+                assert!(!message.contains("98765"), "{section}: {message}");
+                assert!(message.contains("line"), "location is kept: {message}");
+            }
+        }
     }
 
     #[test]

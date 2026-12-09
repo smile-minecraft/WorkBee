@@ -11,6 +11,7 @@ pub mod error;
 pub mod fan_in;
 pub mod guard;
 pub mod llm_config;
+pub mod managed;
 pub mod mcp_config;
 pub mod platform;
 pub mod policy;
@@ -46,7 +47,7 @@ pub use guard::{
 pub use llm_config::{
     ApiKeySource, BrokerSettings, DEFAULT_LLM_MODEL, ENV_WORKBEE_LLM_API_KEY,
     ENV_WORKBEE_LLM_BASE_URL, ENV_WORKBEE_LLM_MODEL, LlmConfig, LlmEndpointOverride, LlmPricing,
-    LlmProfiles, ResolvedLlmEndpoint,
+    LlmProfiles, PlaintextApiKey, ResolvedLlmEndpoint, is_loopback_base_url,
 };
 pub use mcp_config::{
     DEFAULT_MCP_CONNECT_TIMEOUT_SECS, MAX_MCP_CONNECT_TIMEOUT_SECS, MCP_BASE_ENV, McpConfig,

@@ -6,9 +6,11 @@
 //! first one's endpoint. The endpoint is now part of `config.toml`, which every process reads the
 //! same way; the variables remain as explicit overrides and are folded in at load time.
 //!
-//! The API key itself is never stored in the configuration. `[llm]` names where to read it from:
-//! an environment variable (default `WORKBEE_LLM_API_KEY`), a `0600` file, or a command such as a
-//! keychain lookup.
+//! A key can be named rather than stored: an environment variable (default
+//! `WORKBEE_LLM_API_KEY`), a `0600` file, or a command such as a keychain lookup. `[llm] api_key`
+//! is the one exception and holds the token itself, because Magpie's agent plugin writes its local
+//! gateway key there. That value is masked wherever WorkBee renders it (`Debug`, `doctor`,
+//! `config show`, logs) and is only ever sent as a bearer token.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +24,9 @@ pub const ENV_WORKBEE_LLM_BASE_URL: &str = "WORKBEE_LLM_BASE_URL";
 /// Environment variable overriding `[llm] model`.
 pub const ENV_WORKBEE_LLM_MODEL: &str = "WORKBEE_LLM_MODEL";
 /// Default environment variable holding the API key.
+///
+/// It also overrides `[llm] api_key`: a shell that exports a key must never be ignored because a
+/// configuration file happens to hold another one.
 pub const ENV_WORKBEE_LLM_API_KEY: &str = "WORKBEE_LLM_API_KEY";
 /// Model used when `[llm] model` is absent.
 pub const DEFAULT_LLM_MODEL: &str = "workbee-local";
@@ -144,10 +149,20 @@ pub enum ApiKeySource {
     File { path: PathBuf },
     /// Run a command (no shell) and use the first line of its stdout.
     Command { argv: Vec<String> },
+    /// The named environment variable first, then the applied key stored in `config.toml`.
+    ///
+    /// `[llm] api_key` resolves to this so an exported `WORKBEE_LLM_API_KEY` is still read first
+    /// and the applied key only answers when that variable is unset or empty.
+    EnvThenStored {
+        env: String,
+        #[serde(default, skip_serializing)]
+        key: PlaintextApiKey,
+    },
 }
 
 impl ApiKeySource {
-    /// Short, secret-free description for diagnostics (`env:NAME`, `file:/p`, `command:prog`).
+    /// Short, secret-free description for diagnostics (`env:NAME`, `file:/p`, `command:prog`,
+    /// `config:<masked>`).
     pub fn describe(&self) -> String {
         match self {
             Self::Env { name } => format!("env:{name}"),
@@ -155,8 +170,113 @@ impl ApiKeySource {
             Self::Command { argv } => {
                 format!("command:{}", argv.first().map(String::as_str).unwrap_or(""))
             }
+            Self::EnvThenStored { env, key } => {
+                format!("env:{env}|config:{}", key.masked())
+            }
         }
     }
+}
+
+/// A token stored in `config.toml` in plaintext (`[llm] api_key`).
+///
+/// Magpie's agent plugin writes the key of its local gateway into `[llm]`, and the user decided
+/// that is allowed. Every rendering masks it: [`Debug`] and [`PlaintextApiKey::masked`] show the
+/// prefix and the length only, and that masked form is the one logs, `doctor` and `config show`
+/// print. Serialization keeps the real value so a configuration round-trips byte for byte; a view
+/// that is shown to a human must use [`LlmConfig::redacted`].
+#[derive(Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlaintextApiKey(String);
+
+/// Substring every masked key carries, so masking it again is a no-op.
+const MASKED_MARKER: &str = "<masked, ";
+
+/// `true` only for the exact shapes [`PlaintextApiKey::masked`] emits.
+///
+/// A real key may itself contain the marker substring; recognising such a key as already
+/// masked would print it verbatim. Both `<masked, N chars>` and `XXXX…<masked, N chars>` count,
+/// and nothing outside those shapes does.
+fn is_masked_value(value: &str) -> bool {
+    let Some((prefix, tail)) = value.split_once(MASKED_MARKER) else {
+        return false;
+    };
+    let prefix_ok =
+        prefix.is_empty() || (prefix.chars().count() == 5 && prefix.ends_with('\u{2026}'));
+    let Some(count) = tail.strip_suffix(" chars>") else {
+        return false;
+    };
+    prefix_ok && !count.is_empty() && count.chars().all(|c| c.is_ascii_digit())
+}
+
+impl PlaintextApiKey {
+    /// Wraps a key read from configuration.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The key itself, for the transport's authorization header.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `true` when the configuration holds only whitespace, which never authenticates.
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+
+    /// Prefix and length only, never enough of the key to use it.
+    ///
+    /// Keys of twelve characters or fewer get no prefix at all, so a short key is not printed in
+    /// full by a diagnostic. An already-masked value is returned unchanged, so redacting a
+    /// redacted configuration does not distort what it reports.
+    pub fn masked(&self) -> String {
+        if is_masked_value(&self.0) {
+            return self.0.clone();
+        }
+        // Surrounding whitespace is formatting, not part of the token, so it is neither shown nor
+        // counted: a paste-padded key reports the same length as the same key pasted cleanly.
+        let key = self.0.trim();
+        let len = key.chars().count();
+        if len > 12 {
+            let prefix: String = key.chars().take(4).collect();
+            format!("{prefix}…<masked, {len} chars>")
+        } else {
+            format!("<masked, {len} chars>")
+        }
+    }
+
+    /// A display-only stand-in that renders as [`Self::masked`].
+    pub fn masked_key(&self) -> Self {
+        Self(self.masked())
+    }
+}
+
+impl std::fmt::Debug for PlaintextApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PlaintextApiKey")
+            .field(&self.masked())
+            .finish()
+    }
+}
+
+/// `true` when `url` names a loopback host, so the key never leaves this machine.
+///
+/// `127.0.0.0/8` (including the Magpie gateway's `127.0.0.1`), `localhost` and `::1` count;
+/// anything else — a LAN address, a tunnel, a hosted API — does not.
+pub fn is_loopback_base_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => host_port,
+    };
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|addr| addr.is_loopback())
 }
 
 /// Price of one million tokens, used only to estimate cost in reports.
@@ -313,6 +433,8 @@ pub struct LlmEndpointOverride {
     pub api_key_env: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub api_key_command: Option<Vec<String>>,
+    /// The key itself, for this profile only; overrides `[llm] api_key` and every named source.
+    pub api_key: Option<PlaintextApiKey>,
     pub pricing: Option<LlmPricing>,
     /// Context window of the model this profile talks to, overriding `[limits].max_context_tokens`
     /// for that profile (for example `300_000` or `1_000_000`).
@@ -368,10 +490,16 @@ pub struct LlmConfig {
     pub model: String,
     /// Environment variable holding the key (default `WORKBEE_LLM_API_KEY`).
     pub api_key_env: Option<String>,
-    /// File whose first line is the key. Mutually exclusive with the other key sources.
+    /// File whose first line is the key. Mutually exclusive with the other named sources.
     pub api_key_file: Option<PathBuf>,
     /// Command (argv, no shell) whose first stdout line is the key.
     pub api_key_command: Option<Vec<String>>,
+    /// The key itself, in plaintext. Magpie's agent plugin writes its local gateway key here.
+    ///
+    /// `WORKBEE_LLM_API_KEY` still wins over it, because an exported key must never be ignored
+    /// because a file happens to hold another one. `api_key` may coexist with a named source
+    /// (`api_key_file` cannot be removed by Magpie); the key here is used and `doctor` warns.
+    pub api_key: Option<PlaintextApiKey>,
     /// Fail a request instead of sending it unauthenticated when no key is found.
     pub require_api_key: bool,
     /// Optional output-token ceiling sent with every request.
@@ -425,6 +553,7 @@ impl Default for LlmConfig {
             api_key_env: None,
             api_key_file: None,
             api_key_command: None,
+            api_key: None,
             require_api_key: false,
             max_tokens: None,
             connect_timeout_secs: 10,
@@ -519,19 +648,7 @@ impl LlmConfig {
         let model = over
             .and_then(|o| o.model.clone())
             .unwrap_or_else(|| self.model.clone());
-        let api_key = over
-            .and_then(|o| key_source(&o.api_key_env, &o.api_key_file, &o.api_key_command, home))
-            .or_else(|| {
-                key_source(
-                    &self.api_key_env,
-                    &self.api_key_file,
-                    &self.api_key_command,
-                    home,
-                )
-            })
-            .unwrap_or_else(|| ApiKeySource::Env {
-                name: ENV_WORKBEE_LLM_API_KEY.to_string(),
-            });
+        let api_key = self.resolve_api_key(over, home);
         let pricing = over.and_then(|o| o.pricing).or(self.pricing).or_else(|| {
             self.builtin_pricing
                 .then(|| builtin_pricing(&model))
@@ -561,6 +678,195 @@ impl LlmConfig {
             prompt_cache_key_mode: self.prompt_cache_key_mode,
             cache_control_mode: self.cache_control_mode,
         })
+    }
+
+    /// Selects where one profile's key comes from.
+    ///
+    /// Priority: the exported `WORKBEE_LLM_API_KEY` always wins over a stored key, then the
+    /// profile's own setting wins over `[llm]`. Inside one layer a plaintext `api_key` wins over
+    /// the named sources (`api_key_command`, `api_key_file`, `api_key_env`), because holding the
+    /// key is stronger than naming a place to look for one. An empty `api_key` is treated as
+    /// unset, so it falls through to the next layer rather than shadowing it.
+    fn resolve_api_key(
+        &self,
+        over: Option<&LlmEndpointOverride>,
+        home: Option<&Path>,
+    ) -> ApiKeySource {
+        if let Some(over) = over {
+            if let Some(key) = over.api_key.as_ref().filter(|key| !key.is_empty()) {
+                return Self::stored_key_source(key);
+            }
+            if let Some(source) = key_source(
+                &over.api_key_env,
+                &over.api_key_file,
+                &over.api_key_command,
+                home,
+            ) {
+                return source;
+            }
+        }
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.is_empty()) {
+            return Self::stored_key_source(key);
+        }
+        key_source(
+            &self.api_key_env,
+            &self.api_key_file,
+            &self.api_key_command,
+            home,
+        )
+        .unwrap_or_else(|| ApiKeySource::Env {
+            name: ENV_WORKBEE_LLM_API_KEY.to_string(),
+        })
+    }
+
+    fn stored_key_source(key: &PlaintextApiKey) -> ApiKeySource {
+        ApiKeySource::EnvThenStored {
+            env: ENV_WORKBEE_LLM_API_KEY.to_string(),
+            key: key.clone(),
+        }
+    }
+
+    /// Advisories about `[llm] api_key` that are not load-time errors.
+    ///
+    /// A stored key that coexists with a named source is legal — Magpie cannot delete a key file
+    /// the user already had — but the stored key wins, so the ignored source is reported. A key
+    /// sent to a non-loopback endpoint leaves this machine in an `Authorization` header, which the
+    /// operator should confirm rather than discover.
+    pub fn api_key_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let global_named =
+            key_source_name(&self.api_key_env, &self.api_key_file, &self.api_key_command);
+
+        // Each resolution context sees the global layer and, when present, its own profile layer.
+        // Checking both lets a warning name the field that actually lost, even when that field is
+        // in `[llm]` and the winner is in a profile.
+        self.warn_for_layer(
+            "[llm]",
+            self.base_url.as_deref(),
+            self.api_key.as_ref(),
+            global_named.clone(),
+            &self.effective_key_source("[llm]", None),
+            &mut warnings,
+        );
+        for (profile, over) in self.profiles.iter() {
+            let section = format!("[llm.profiles.{}]", profile_name(profile));
+            let effective = self.effective_key_source(&section, Some(over));
+            self.warn_for_layer(
+                "[llm]",
+                self.base_url.as_deref(),
+                self.api_key.as_ref(),
+                global_named.clone(),
+                &effective,
+                &mut warnings,
+            );
+            self.warn_for_layer(
+                &section,
+                over.base_url.as_deref().or(self.base_url.as_deref()),
+                over.api_key.as_ref(),
+                key_source_name(&over.api_key_env, &over.api_key_file, &over.api_key_command),
+                &effective,
+                &mut warnings,
+            );
+        }
+        warnings.sort();
+        warnings.dedup();
+        warnings
+    }
+
+    /// Effective key source for warnings, labelled with the section that actually supplies it.
+    ///
+    /// The order must stay identical to [`Self::resolve_api_key`]; the second item names the
+    /// section of a stored key, if that is what won. Diagnostics must never credit a global field
+    /// to a profile or the other way around.
+    fn effective_key_source(
+        &self,
+        section: &str,
+        over: Option<&LlmEndpointOverride>,
+    ) -> (String, Option<String>) {
+        if let Some(over) = over {
+            if over.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+                return (format!("{section} api_key"), Some(section.to_string()));
+            }
+            if let Some(named) =
+                key_source_name(&over.api_key_env, &over.api_key_file, &over.api_key_command)
+            {
+                return (format!("{section} {named}"), None);
+            }
+        }
+        if self.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+            return ("[llm] api_key".to_string(), Some("[llm]".to_string()));
+        }
+        if let Some(named) =
+            key_source_name(&self.api_key_env, &self.api_key_file, &self.api_key_command)
+        {
+            return (format!("[llm] {named}"), None);
+        }
+        ("the default key variable".to_string(), None)
+    }
+
+    /// Adds advisories for one layer's fields under one resolution context.
+    fn warn_for_layer(
+        &self,
+        section: &str,
+        base_url: Option<&str>,
+        plaintext: Option<&PlaintextApiKey>,
+        named: Option<String>,
+        effective: &(String, Option<String>),
+        warnings: &mut Vec<String>,
+    ) {
+        let (effective_label, stored_section) = effective;
+        if plaintext.is_some_and(|key| key.is_empty()) {
+            warnings.push(format!(
+                "{section} api_key is empty, so it is ignored and {effective_label} is used instead"
+            ));
+        }
+        if let Some(named) = named {
+            let own = format!("{section} {named}");
+            if &own != effective_label {
+                if stored_section.as_deref() == Some(section) {
+                    warnings.push(format!(
+                        "{section} api_key is set together with {named}, which is ignored because \
+                         the stored key wins; remove {own} from config.toml to silence this"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "{own} is ignored because {effective_label} is used instead; remove {own} \
+                         from config.toml to silence this"
+                    ));
+                }
+            }
+        }
+        if stored_section.as_deref() == Some(section)
+            && let Some(url) = base_url
+            && !is_loopback_base_url(url)
+        {
+            warnings.push(format!(
+                "{section} api_key is stored in config.toml and base_url {url} is not loopback, \
+                 so the key leaves this machine in every request; prefer api_key_env or \
+                 api_key_command for a remote endpoint"
+            ));
+        }
+    }
+
+    /// A copy safe to print: every `api_key` is replaced by its masked form.
+    ///
+    /// `config show`, `doctor` and the logs use this so a diagnostic never reprints a token. The
+    /// real value stays in the configuration that `workbee init` writes and that the transport
+    /// sends.
+    pub fn redacted(&self) -> Self {
+        let mut redacted = self.clone();
+        redacted.api_key = redacted.api_key.take().map(|key| key.masked_key());
+        for over in [
+            redacted.profiles.scout.as_mut(),
+            redacted.profiles.verifier.as_mut(),
+            redacted.profiles.editor.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            over.api_key = over.api_key.take().map(|key| key.masked_key());
+        }
+        redacted
     }
 
     /// Rejects ambiguous or malformed settings at load time.
@@ -778,6 +1084,21 @@ fn key_source(
     }
     env.as_ref()
         .map(|name| ApiKeySource::Env { name: name.clone() })
+}
+
+/// Names the configured key source without expanding it, for a warning about being ignored.
+fn key_source_name(
+    env: &Option<String>,
+    file: &Option<PathBuf>,
+    command: &Option<Vec<String>>,
+) -> Option<String> {
+    if command.is_some() {
+        return Some("api_key_command".to_string());
+    }
+    if file.is_some() {
+        return Some("api_key_file".to_string());
+    }
+    env.as_ref().map(|_| "api_key_env".to_string())
 }
 
 fn check_endpoint(
@@ -1182,5 +1503,371 @@ cache_control_mode = "anthropic_ephemeral"
     fn unknown_protocol_names_are_rejected_at_load_time() {
         assert!(parse("protocol = \"openai_legacy\"\n").is_err());
         assert!(parse("[profiles.editor]\nprotocol = \"grpc\"\n").is_err());
+    }
+    /// A key that is only ever assembled in the test, so no fixture holds a literal token.
+    fn stored_key() -> String {
+        ["gw", "-test-", "0123456789", "abcdef"].concat()
+    }
+
+    fn other_stored_key() -> String {
+        ["gw", "-other-", "fedcba98", "76543210"].concat()
+    }
+
+    fn masked(key: &str) -> String {
+        let prefix: String = key.chars().take(4).collect();
+        format!("{prefix}\u{2026}<masked, {} chars>", key.chars().count())
+    }
+
+    fn llm_with_key(key: &str, base_url: &str) -> LlmConfig {
+        toml::from_str(&format!(
+            "base_url = \"{base_url}\"\nmodel = \"group/workbee\"\napi_key = \"{key}\"\n"
+        ))
+        .expect("parse")
+    }
+
+    #[test]
+    fn a_stored_key_is_used_and_an_exported_key_still_wins() {
+        let key = stored_key();
+        let config = llm_with_key(&key, "http://127.0.0.1:3425/v1");
+        config
+            .validate()
+            .expect("a stored key is a valid configuration");
+        let endpoint = config
+            .resolve(PolicyProfile::Scout, None)
+            .expect("endpoint");
+        assert_eq!(
+            endpoint.api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key.clone()),
+            },
+            "the exported variable is read first, the stored key answers when it is unset"
+        );
+        assert_eq!(
+            endpoint.api_key.describe(),
+            format!("env:WORKBEE_LLM_API_KEY|config:{}", masked(&key))
+        );
+        assert!(
+            config.api_key_warnings().is_empty(),
+            "a loopback gateway is fine"
+        );
+    }
+
+    #[test]
+    fn a_stored_key_beats_a_named_source_without_failing_the_load() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n\
+             api_key_file = \"/home/bee/.config/workbee/magpie.key\"\n"
+        ))
+        .expect("parse");
+        config
+            .validate()
+            .expect("Magpie cannot delete an existing key file, so this must load");
+        let endpoint = config
+            .resolve(PolicyProfile::Scout, Some(Path::new("/home/bee")))
+            .expect("endpoint");
+        assert_eq!(
+            endpoint.api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key.clone()),
+            },
+            "the stored key wins; the named source is ignored"
+        );
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("api_key_file")
+                    && warning.contains("stored key wins")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|warning| !warning.contains(&key)),
+            "a warning must never reprint the key: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn without_a_stored_key_every_source_resolves_as_before() {
+        let env = parse("base_url = \"http://127.0.0.1:4000/v1\"\n").expect("parse");
+        assert_eq!(
+            env.resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::Env {
+                name: "WORKBEE_LLM_API_KEY".to_string()
+            }
+        );
+        let named = parse("base_url = \"http://127.0.0.1:4000/v1\"\napi_key_env = \"MAIN_KEY\"\n")
+            .expect("parse");
+        assert_eq!(
+            named
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::Env {
+                name: "MAIN_KEY".to_string()
+            }
+        );
+        assert!(named.api_key_warnings().is_empty(), "nothing to warn about");
+    }
+
+    #[test]
+    fn an_empty_stored_key_is_ignored_and_reported() {
+        let config = parse(
+            "base_url = \"http://127.0.0.1:4000/v1\"\napi_key = \"   \"\napi_key_env = \"MAIN_KEY\"\n",
+        )
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::Env {
+                name: "MAIN_KEY".to_string()
+            },
+            "whitespace never authenticates, so the named source is used"
+        );
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("empty")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_stored_key_sent_to_a_remote_endpoint_is_reported() {
+        let key = stored_key();
+        let remote = llm_with_key(&key, "https://api.example.test/v1");
+        let warnings = remote.api_key_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("not loopback")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().all(|warning| !warning.contains(&key)));
+
+        let local = llm_with_key(&key, "http://127.0.0.1:3425/v1");
+        assert!(
+            local.api_key_warnings().is_empty(),
+            "a local gateway keeps the key on this machine: {:?}",
+            local.api_key_warnings()
+        );
+    }
+
+    #[test]
+    fn profiles_may_carry_their_own_stored_key() {
+        let (main, editor_key) = (stored_key(), other_stored_key());
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{main}\"\n\
+             [profiles.editor]\napi_key = \"{editor_key}\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(editor_key.clone()),
+            }
+        );
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key
+                .describe(),
+            format!("env:WORKBEE_LLM_API_KEY|config:{}", masked(&main))
+        );
+    }
+
+    #[test]
+    fn no_rendering_of_the_configuration_carries_the_key() {
+        let (main, editor_key) = (stored_key(), other_stored_key());
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{main}\"\n\
+             [profiles.editor]\napi_key = \"{editor_key}\"\n"
+        ))
+        .expect("parse");
+        assert!(!format!("{config:?}").contains(&main), "Debug must mask it");
+        assert!(!format!("{config:?}").contains(&editor_key));
+        let redacted = format!("{:?}", config.redacted());
+        assert!(!redacted.contains(&main), "{redacted}");
+        assert!(!redacted.contains(&editor_key), "{redacted}");
+        assert!(
+            redacted.contains("<masked, "),
+            "the masked form must still say how long the key is: {redacted}"
+        );
+        for warning in config.api_key_warnings() {
+            assert!(!warning.contains(&main), "{warning}");
+        }
+        assert!(
+            !config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key
+                .describe()
+                .contains(&main)
+        );
+        // Redacting twice changes nothing, so a view that is already safe may be redacted again.
+        assert_eq!(
+            config.redacted().redacted().api_key,
+            config.redacted().api_key
+        );
+    }
+
+    #[test]
+    fn the_stored_key_is_never_serialized_by_an_endpoint() {
+        let key = stored_key();
+        let config = llm_with_key(&key, "http://127.0.0.1:3425/v1");
+        let endpoint = config
+            .resolve(PolicyProfile::Scout, None)
+            .expect("endpoint");
+        let json = serde_json::to_string(&endpoint).expect("json");
+        assert!(!json.contains(&key), "{json}");
+    }
+
+    #[test]
+    fn only_loopback_hosts_are_recognized_as_local() {
+        assert!(is_loopback_base_url("http://127.0.0.1:3425/v1"));
+        assert!(is_loopback_base_url("http://127.1.2.3/v1"));
+        assert!(is_loopback_base_url("http://localhost:4000"));
+        assert!(is_loopback_base_url("http://[::1]:4000/v1"));
+        assert!(is_loopback_base_url("https://user@LOCALHOST/v1"));
+        assert!(!is_loopback_base_url("https://api.example.test/v1"));
+        assert!(!is_loopback_base_url("http://192.168.1.10:3425/v1"));
+        assert!(!is_loopback_base_url("not a url"));
+    }
+
+    #[test]
+    fn a_profile_named_source_keeps_its_layer_when_a_global_key_exists() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n\
+             [profiles.editor]\napi_key_env = \"EDITOR_ONLY_KEY\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::Env {
+                name: "EDITOR_ONLY_KEY".to_string()
+            },
+            "the profile's own named source outranks the global stored key"
+        );
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Scout, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key),
+            },
+            "profiles without an override still use the global key"
+        );
+        assert!(
+            config.api_key_warnings().is_empty(),
+            "no warning may claim the global key is a profile field: {:?}",
+            config.api_key_warnings()
+        );
+    }
+
+    #[test]
+    fn an_empty_profile_key_falls_through_to_the_global_key() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key = \"{key}\"\n\
+             [profiles.editor]\napi_key = \"\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        assert_eq!(
+            config
+                .resolve(PolicyProfile::Editor, None)
+                .expect("endpoint")
+                .api_key,
+            ApiKeySource::EnvThenStored {
+                env: "WORKBEE_LLM_API_KEY".to_string(),
+                key: PlaintextApiKey::new(key.clone()),
+            },
+            "an empty profile key is unset and the global key is used"
+        );
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("[llm.profiles.editor] api_key")
+                    && warning.contains("empty")
+                    && warning.contains("ignored")
+                    && warning.contains("[llm] api_key")
+            }),
+            "the warning must name both sections: {warnings:?}"
+        );
+        assert!(warnings.iter().all(|warning| !warning.contains(&key)));
+    }
+
+    #[test]
+    fn an_ignored_source_is_reported_at_its_own_section() {
+        let key = stored_key();
+        let config = parse(&format!(
+            "base_url = \"http://127.0.0.1:3425/v1\"\napi_key_env = \"GLOBAL_KEY\"\n\
+             [profiles.editor]\napi_key = \"{key}\"\n"
+        ))
+        .expect("parse");
+        config.validate().expect("valid");
+        let warnings = config.api_key_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("[llm] api_key_env")
+                    && warning.contains("ignored")
+                    && warning.contains("[llm.profiles.editor] api_key")
+            }),
+            "the global field must be named as such: {warnings:?}"
+        );
+        assert!(warnings.iter().all(|warning| !warning.contains(&key)));
+    }
+
+    #[test]
+    fn a_key_containing_the_mask_marker_is_still_masked() {
+        let secret = "abc<masked, 5 chars>SECRETTAIL";
+        let key = PlaintextApiKey::new(secret);
+        let rendered = key.masked();
+        assert!(!rendered.contains("SECRETTAIL"), "{rendered}");
+        assert_ne!(rendered, secret);
+        assert_eq!(rendered, masked(secret));
+        assert_eq!(
+            key.masked_key().masked(),
+            rendered,
+            "masking stays idempotent"
+        );
+
+        let marker_tail = PlaintextApiKey::new("prefix-tail<masked, 3 chars>");
+        assert!(!marker_tail.masked().contains("prefix-tail"));
+    }
+
+    #[test]
+    fn a_masked_key_keeps_only_a_prefix_and_the_length() {
+        let long = PlaintextApiKey::new(stored_key());
+        assert_eq!(long.masked(), masked(&stored_key()));
+        let short = PlaintextApiKey::new("shortkey");
+        assert_eq!(short.masked(), "<masked, 8 chars>");
+        assert_eq!(short.masked_key().masked(), short.masked());
+        assert_eq!(
+            long.masked_key().masked(),
+            long.masked(),
+            "masking is idempotent"
+        );
+        assert!(format!("{long:?}").contains("masked"), "Debug masks");
+        assert!(!format!("{long:?}").contains("0123456789abcdef"));
     }
 }

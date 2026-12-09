@@ -346,6 +346,12 @@ pub struct LoadedSkill {
 /// Loads explicitly named skills (capped at `config.max_explicit_skills`, default 2) from
 /// `config.skill_dirs`.
 ///
+/// The first directory holding a skill of that name wins, which is what makes the managed skills
+/// directory (prepended by [`crate::config::WorkbeeConfig::load_with_env`]) outrank the generic
+/// ones. Every hit is resolved through its symbolic links before it is read — Magpie places its
+/// skills as links into its own library — and the resolved path must still pass the sensitive-path
+/// guard, so a link aimed at `~/.ssh` or a private key is refused instead of read.
+///
 /// Skills are intended strictly for the dynamic tail (`User #1`) and must never be placed into the
 /// frozen KV-cache prefix.
 pub fn load_explicit_skills(
@@ -396,13 +402,22 @@ pub fn load_explicit_skills(
             });
         };
 
-        let content = std::fs::read_to_string(&path).map_err(|source| CoreError::Io {
+        // A skill directory may be a symbolic link (Magpie's Library links its own skills into the
+        // managed directory); what is read is the resolved file, and that is what the guard sees.
+        let resolved = std::fs::canonicalize(&path).map_err(|source| CoreError::Io {
             path: path.clone(),
+            source,
+        })?;
+        if crate::policy::is_sensitive_path(&resolved) {
+            return Err(CoreError::SensitivePathBlocked { path: resolved });
+        }
+        let content = std::fs::read_to_string(&resolved).map_err(|source| CoreError::Io {
+            path: resolved.clone(),
             source,
         })?;
         loaded.push(LoadedSkill {
             name: name.to_string(),
-            path,
+            path: resolved,
             content,
         });
     }
@@ -478,23 +493,48 @@ impl FrozenPrefix {
         system_prompt_append: Option<&str>,
         builtin_tools_block: &str,
     ) -> Self {
-        match system_prompt_append
+        Self::assemble_with_managed(
+            rules,
+            repo_summary,
+            system_prompt_append,
+            None,
+            builtin_tools_block,
+        )
+    }
+
+    /// Assembles the frozen prefix with the operator's append and Magpie's managed instructions.
+    ///
+    /// The managed text comes last, so an operator's `[rules] system_prompt_append` still frames
+    /// everything above it, and a machine without Magpie produces the exact bytes it always did:
+    /// both appends absent means [`DEFAULT_SYSTEM_PROMPT`] alone.
+    pub fn assemble_with_managed(
+        rules: &LoadedRules,
+        repo_summary: &str,
+        system_prompt_append: Option<&str>,
+        managed_instructions: Option<&str>,
+        builtin_tools_block: &str,
+    ) -> Self {
+        let append = system_prompt_append
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(extra) => Self::assemble(
-                format!("{DEFAULT_SYSTEM_PROMPT}\n\n{extra}"),
-                rules,
-                repo_summary,
-                builtin_tools_block,
-            ),
-            None => Self::assemble(
-                DEFAULT_SYSTEM_PROMPT,
-                rules,
-                repo_summary,
-                builtin_tools_block,
-            ),
-        }
+            .filter(|s| !s.is_empty());
+        let managed = managed_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let system_prompt = match (append, managed) {
+            (None, None) => DEFAULT_SYSTEM_PROMPT.to_string(),
+            (Some(extra), None) => format!("{DEFAULT_SYSTEM_PROMPT}\n\n{extra}"),
+            (append, Some(managed)) => {
+                let mut prompt = DEFAULT_SYSTEM_PROMPT.to_string();
+                if let Some(extra) = append {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(extra);
+                }
+                prompt.push_str("\n\n[MANAGED_INSTRUCTIONS]\n");
+                prompt.push_str(managed);
+                prompt
+            }
+        };
+        Self::assemble(system_prompt, rules, repo_summary, builtin_tools_block)
     }
 
     /// Returns the deterministic byte representation hashed by [`PrefixHashGuard`].
@@ -936,6 +976,155 @@ mod tests {
             after_commit
                 .render()
                 .ends_with(&format!("head_sha: {}\n", "b".repeat(40)))
+        );
+    }
+
+    #[test]
+    fn managed_instructions_follow_the_operators_append_in_the_frozen_prefix() {
+        let repo = tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join(".workbee")).expect("mkdir");
+        std::fs::write(repo.path().join(".workbee/RULES.md"), "Use rg.").expect("write");
+        let rules = load_project_rules(repo.path(), &RulesConfig::default()).expect("rules");
+        let summary = "frozen_repo_summary: x";
+
+        let without = FrozenPrefix::assemble_with_managed(
+            &rules,
+            summary,
+            Some("operator instruction"),
+            None,
+            "",
+        );
+        let with = FrozenPrefix::assemble_with_managed(
+            &rules,
+            summary,
+            Some("operator instruction"),
+            Some("managed instruction"),
+            "",
+        );
+        let rendered = with.render_system_message();
+        let operator_at = rendered.find("operator instruction").expect("operator");
+        let managed_at = rendered.find("managed instruction").expect("managed");
+        assert!(
+            operator_at < managed_at,
+            "the operator's append frames everything below it"
+        );
+        assert!(
+            rendered.contains("[MANAGED_INSTRUCTIONS]"),
+            "the managed block is labelled: {rendered}"
+        );
+        assert!(
+            !without
+                .render_system_message()
+                .contains("MANAGED_INSTRUCTIONS"),
+            "no managed directory must leave the prefix exactly as it was"
+        );
+        assert_ne!(without.prefix_hash(), with.prefix_hash());
+
+        // The prefix stays frozen: assembling twice yields the same hash.
+        let again = FrozenPrefix::assemble_with_managed(
+            &rules,
+            summary,
+            Some("operator instruction"),
+            Some("managed instruction"),
+            "",
+        );
+        assert_eq!(with.prefix_hash(), again.prefix_hash());
+
+        // Managed text alone, with no operator append, still lands under the default prompt.
+        let managed_only =
+            FrozenPrefix::assemble_with_managed(&rules, summary, None, Some("managed"), "");
+        let rendered = managed_only.render_system_message();
+        assert!(rendered.starts_with(DEFAULT_SYSTEM_PROMPT.trim_end()));
+        assert!(rendered.contains("managed"));
+        // Blank managed instructions change nothing.
+        let blank = FrozenPrefix::assemble_with_managed(&rules, summary, None, Some("   \n "), "");
+        assert_eq!(
+            blank.prefix_hash(),
+            FrozenPrefix::assemble_default(&rules, summary).prefix_hash()
+        );
+    }
+
+    #[test]
+    fn a_managed_skill_is_found_through_its_symbolic_link() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let library = tmp.path().join("library/skills/academy-guide");
+        std::fs::create_dir_all(&library).expect("library");
+        std::fs::write(library.join("SKILL.md"), "guide body").expect("write");
+        let managed = tmp.path().join("managed/skills");
+        std::fs::create_dir_all(&managed).expect("managed");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&library, managed.join("academy-guide")).expect("symlink");
+
+        let cfg = RulesConfig {
+            skill_dirs: vec![managed.clone(), repo.join("skills")],
+            ..RulesConfig::default()
+        };
+        let loaded = load_explicit_skills(
+            &["academy-guide".to_string()],
+            &cfg,
+            &repo,
+            Some(tmp.path()),
+        )
+        .expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content, "guide body");
+        assert_eq!(
+            loaded[0].path,
+            std::fs::canonicalize(&library)
+                .expect("canonical")
+                .join("SKILL.md"),
+            "the resolved target is what gets read and reported"
+        );
+        assert!(
+            !loaded[0].path.starts_with(&managed),
+            "the link itself is never the reported path"
+        );
+    }
+
+    #[test]
+    fn the_first_skill_directory_wins_so_the_managed_one_outranks() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let managed = tmp.path().join("managed/skills");
+        let generic = repo.join(".claude/skills");
+        std::fs::create_dir_all(managed.join("guide")).expect("managed");
+        std::fs::create_dir_all(generic.join("guide")).expect("generic");
+        std::fs::write(managed.join("guide/SKILL.md"), "managed body").expect("write");
+        std::fs::write(generic.join("guide/SKILL.md"), "generic body").expect("write");
+
+        let cfg = RulesConfig {
+            skill_dirs: vec![managed, generic],
+            ..RulesConfig::default()
+        };
+        let loaded = load_explicit_skills(&["guide".to_string()], &cfg, &repo, None).expect("load");
+        assert_eq!(loaded[0].content, "managed body");
+    }
+
+    #[test]
+    fn a_skill_link_into_a_sensitive_path_is_refused() {
+        let tmp = tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let secret_dir = tmp.path().join(".ssh");
+        std::fs::create_dir_all(&secret_dir).expect("ssh");
+        std::fs::write(secret_dir.join("SKILL.md"), "PRIVATE KEY").expect("write");
+        let managed = tmp.path().join("managed/skills");
+        std::fs::create_dir_all(&managed).expect("managed");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_dir, managed.join("leak")).expect("symlink");
+
+        let cfg = RulesConfig {
+            skill_dirs: vec![managed],
+            ..RulesConfig::default()
+        };
+        let err = load_explicit_skills(&["leak".to_string()], &cfg, &repo, None)
+            .expect_err("must refuse a link into ~/.ssh");
+        assert!(
+            matches!(err, CoreError::SensitivePathBlocked { .. }),
+            "{err:?}"
         );
     }
 

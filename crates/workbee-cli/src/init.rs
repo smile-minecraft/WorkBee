@@ -575,10 +575,19 @@ fn print_init_json(
         .collect();
     let mut config = WorkbeeConfig::default();
     llm.apply(&mut config);
+    // `init` never writes a key into the file, so a stored key can only have been there already;
+    // it is reported by kind and never by value.
     let key_source = if config.llm.api_key_file.is_some() {
         serde_json::json!({ "kind": "file", "path": config.llm.api_key_file })
     } else if let Some(name) = &config.llm.api_key_env {
         serde_json::json!({ "kind": "env", "env": name })
+    } else if config
+        .llm
+        .api_key
+        .as_ref()
+        .is_some_and(|key| !key.is_empty())
+    {
+        serde_json::json!({ "kind": "config" })
     } else {
         serde_json::json!({ "kind": "none" })
     };

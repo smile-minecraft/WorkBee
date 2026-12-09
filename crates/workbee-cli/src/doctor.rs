@@ -237,8 +237,12 @@ pub struct LoadedHostState {
     pub layout: StorageLayout,
     /// `[llm]` section after environment overrides.
     pub llm: LlmConfig,
+    /// Directory Magpie's Library writes, when one could be resolved.
+    pub managed_dir: Option<PathBuf>,
     /// `[presets]` allowlists, checked for executables that are not installed.
     pub presets: PresetsConfig,
+    /// `[rules] rules_max_tokens`: the budget the managed instructions share.
+    pub rules_max_tokens: usize,
     /// Fingerprint of this shell's effective configuration.
     pub fingerprint: String,
     /// Runtime directory of the broker socket.
@@ -251,7 +255,9 @@ impl From<RuntimeContext> for LoadedHostState {
             config_path: context.config_path().map(Path::to_path_buf),
             layout: context.layout().clone(),
             llm: context.config().llm.clone(),
+            managed_dir: context.managed_dir().map(Path::to_path_buf),
             presets: context.config().presets.clone(),
+            rules_max_tokens: context.config().rules.rules_max_tokens,
             fingerprint: context.fingerprint(),
             runtime: context.runtime(),
         }
@@ -338,7 +344,14 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
             }
             checks.push(storage_check(&state.layout));
             checks.extend(preset_checks(probe, &state.presets));
+            checks.extend(api_key_warning_checks(&state.llm));
             checks.extend(llm_checks(probe, &state.llm));
+            checks.push(managed_check(
+                state.managed_dir.as_deref(),
+                state.config_path.as_deref(),
+                &state.llm,
+                state.rules_max_tokens,
+            ));
             checks.push(broker_check(probe, state));
         }
         Err(err) => {
@@ -360,21 +373,9 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
 /// non-default port: a configured `base_url` equal to the validated override
 /// is treated as the local Magpie gateway even when its port is not 3425.
 fn is_magpie_gateway_url_with_override(url: &str, override_url: Option<&str>) -> bool {
-    if let Some(override_url) = override_url
-        && url.trim().trim_end_matches('/') == override_url.trim().trim_end_matches('/')
-    {
-        return true;
-    }
-    let Some(rest) = url.split("://").nth(1) else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, port)) => (host.trim_matches(['[', ']']), port),
-        None => (host_port, ""),
-    };
-    port == "3425" && matches!(host, "127.0.0.1" | "localhost" | "::1")
+    // One implementation, shared with the managed-directory check, so a gateway is recognized the
+    // same way wherever WorkBee reports on it.
+    workbee_core::managed::is_local_magpie_gateway(url, override_url)
 }
 
 /// Path of the Magpie plugin selection file under a home directory.
@@ -578,6 +579,70 @@ fn key_file_check(path: &Path) -> Option<Check> {
             path.display()
         ),
     })
+}
+
+/// One warning per advisory about `[llm] api_key`, and never the key itself.
+///
+/// The messages come from [`LlmConfig::api_key_warnings`], so `doctor` and `config validate` say
+/// exactly the same thing about the same configuration.
+fn api_key_warning_checks(llm: &LlmConfig) -> Vec<Check> {
+    llm.api_key_warnings()
+        .into_iter()
+        .map(|detail| Check {
+            name: "llm",
+            level: Level::Warn,
+            detail,
+        })
+        .collect()
+}
+
+/// Reports what Magpie's Library wrote, and whether `[llm]` looks like its work.
+///
+/// Nothing here is a failure: a host without Magpie, or one where the user wrote `[llm]` by hand,
+/// is a perfectly normal host. The check exists so a user connecting Magpie can see what it
+/// actually did instead of inferring it from a prompt that changed.
+fn managed_check(
+    managed_dir: Option<&Path>,
+    config_path: Option<&Path>,
+    llm: &LlmConfig,
+    max_tokens: usize,
+) -> Check {
+    let report = match workbee_core::managed::inspect_managed_dir_at(
+        managed_dir.map(Path::to_path_buf),
+        max_tokens,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            return Check {
+                name: "managed",
+                level: Level::Warn,
+                detail: format!("managed directory could not be read: {err}"),
+            };
+        }
+    };
+    let origin = workbee_core::managed::llm_origin(
+        config_path,
+        llm,
+        crate::init::magpie_url_override().as_deref(),
+    );
+    let mut detail = report.describe();
+    if let Some(instructions) = &report.instructions
+        && let Some(warning) = instructions.truncation_warning(max_tokens)
+    {
+        detail.push_str("; ");
+        detail.push_str(&warning);
+    }
+    if origin.any() {
+        detail.push_str(&format!(
+            "; [llm] looks written by Magpie ({})",
+            origin.describe()
+        ));
+    }
+    Check {
+        name: "managed",
+        level: Level::Ok,
+        detail,
+    }
 }
 
 /// Whether a daemon is running and whether it loaded this shell's configuration.
@@ -920,7 +985,7 @@ mod tests {
     }
 
     use super::*;
-    use workbee_core::{MissingDataDirPolicy, RetentionConfig};
+    use workbee_core::{MissingDataDirPolicy, RetentionConfig, RulesConfig};
 
     #[derive(Debug)]
     struct FakeProbe {
@@ -991,6 +1056,7 @@ mod tests {
             config_path: Some(data_dir.join("config.toml")),
             layout,
             llm: configured_llm(),
+            managed_dir: Some(data_dir.join("managed")),
             presets: PresetsConfig {
                 scout: vec!["rg".to_string(), "git status".to_string()],
                 editor: Vec::new(),
@@ -998,6 +1064,7 @@ mod tests {
                 allow_shell: false,
                 env_passthrough: Vec::new(),
             },
+            rules_max_tokens: RulesConfig::default().rules_max_tokens,
             fingerprint: "blake3:shell".to_string(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         }
@@ -1369,6 +1436,148 @@ mod tests {
         ));
     }
 
+    /// A key assembled only in the test, so no fixture holds a literal token.
+    fn test_key() -> String {
+        ["gw", "-test-", "0123456789", "abcdef"].concat()
+    }
+
+    fn masked(key: &str) -> String {
+        let prefix: String = key.chars().take(4).collect();
+        format!("{prefix}\u{2026}<masked, {} chars>", key.chars().count())
+    }
+
+    #[test]
+    fn a_stored_key_is_never_printed_by_doctor() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let key = test_key();
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: "fast".to_string(),
+            api_key: Some(workbee_core::PlaintextApiKey::new(key.clone())),
+            ..LlmConfig::default()
+        };
+        let probe = EndpointProbe {
+            llm: Ok(ProbeReport {
+                protocol: LlmProtocol::OpenAiChat,
+                key_found: true,
+                models: vec!["fast".to_string()],
+                model_listed: Some(true),
+            }),
+            broker_fingerprint: None,
+        };
+        let report = diagnose(&probe, &Ok(state));
+        let text = serde_json::to_string(&report.checks).expect("serialize");
+        assert!(!text.contains(&key), "{text}");
+        assert!(text.contains("<masked, "), "{text}");
+        let llm = report
+            .checks
+            .iter()
+            .find(|check| check.name == "llm")
+            .expect("llm check");
+        assert!(
+            llm.detail
+                .contains(&format!("env:WORKBEE_LLM_API_KEY|config:{}", masked(&key))),
+            "{}",
+            llm.detail
+        );
+    }
+
+    #[test]
+    fn a_stored_key_beside_a_named_source_warns_about_the_ignored_source() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        let key_file = tmp.path().join("magpie.key");
+        std::fs::write(&key_file, "older-key\n").expect("write");
+        let key = test_key();
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:4000/v1".to_string()),
+            model: "fast".to_string(),
+            api_key: Some(workbee_core::PlaintextApiKey::new(key.clone())),
+            api_key_file: Some(key_file.clone()),
+            ..LlmConfig::default()
+        };
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let warnings: Vec<&Check> = report
+            .checks
+            .iter()
+            .filter(|check| check.name == "llm" && check.level == Level::Warn)
+            .collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|check| check.detail.contains("api_key_file")
+                    && check.detail.contains("stored key wins")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|check| !check.detail.contains(&key)),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            report.level(),
+            Level::Warn,
+            "a legal but unintended configuration is a warning, never a failure"
+        );
+    }
+
+    #[test]
+    fn the_managed_check_reports_what_magpie_wrote() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(managed.join("skills/academy-guide")).expect("mkdir");
+        std::fs::write(
+            managed.join("AGENTS.md"),
+            "<!-- magpie:begin · written by magpie from its Library -->\n\
+             Answer in the user's language.\n\
+             <!-- magpie:end -->\n",
+        )
+        .expect("write");
+        std::fs::write(managed.join("skills/academy-guide/SKILL.md"), "guide").expect("write");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[llm]\n# magpie: points at magpie's local gateway\n\
+             base_url = \"http://127.0.0.1:3425/v1\"\n",
+        )
+        .expect("write");
+
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.managed_dir = Some(managed.clone());
+        state.config_path = Some(config_path);
+        state.llm = LlmConfig {
+            base_url: Some("http://127.0.0.1:3425/v1".to_string()),
+            model: "group/fast".to_string(),
+            ..LlmConfig::default()
+        };
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let check = find(&report, "managed");
+        assert_eq!(check.level, Level::Ok, "{}", check.detail);
+        assert!(check.detail.contains("1 skill"), "{}", check.detail);
+        assert!(check.detail.contains("AGENTS.md"), "{}", check.detail);
+        assert!(
+            check.detail.contains("base_url"),
+            "the Magpie origin is named: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_host_without_magpie_reports_an_absent_managed_directory() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = state_at(tmp.path().to_path_buf());
+        state.managed_dir = Some(tmp.path().join("nothing-here"));
+        let report = diagnose(&FakeProbe::healthy(), &Ok(state));
+        let check = find(&report, "managed");
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.detail.contains("does not exist"), "{}", check.detail);
+        assert!(
+            !check.detail.contains("Magpie ("),
+            "no origin claim without evidence: {}",
+            check.detail
+        );
+    }
+
     fn find<'a>(report: &'a Report, name: &str) -> &'a Check {
         report
             .checks
@@ -1450,6 +1659,7 @@ mod tests {
             config_path: None,
             layout,
             llm: configured_llm(),
+            managed_dir: None,
             presets: PresetsConfig {
                 scout: Vec::new(),
                 editor: Vec::new(),
@@ -1457,6 +1667,7 @@ mod tests {
                 allow_shell: false,
                 env_passthrough: Vec::new(),
             },
+            rules_max_tokens: RulesConfig::default().rules_max_tokens,
             fingerprint: String::new(),
             runtime: RuntimePaths::new("/nonexistent-workbee-runtime"),
         });

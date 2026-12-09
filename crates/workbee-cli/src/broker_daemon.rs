@@ -11,6 +11,7 @@
 //! The runtime directory comes from `WORKBEE_RUNTIME_DIR`, which the client-side self-exec
 //! spawner sets before launching this process.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -146,6 +147,7 @@ async fn serve() -> Result<(), DaemonError> {
         .runner(build_runner(
             context.config(),
             &layout,
+            context.managed_dir().map(Path::to_path_buf),
             Arc::clone(&scheduler),
             Arc::clone(&cache),
             events.clone(),
@@ -212,12 +214,14 @@ async fn hold_single_instance_lock(runtime: &RuntimePaths) -> Option<SingleInsta
 fn build_runner(
     config: &WorkbeeConfig,
     layout: &StorageLayout,
+    managed_dir: Option<PathBuf>,
     scheduler: Arc<Scheduler>,
     cache: Arc<ReadCache>,
     events: tokio::sync::broadcast::Sender<EventFrame>,
 ) -> Arc<dyn DynSessionRunner> {
     if config.llm.is_enabled() {
-        let loop_config = AgentLoopConfig::new(config.clone(), layout.clone());
+        let loop_config =
+            AgentLoopConfig::new(config.clone(), layout.clone()).with_managed_dir(managed_dir);
         Arc::new(AgentLoopRunner::new(loop_config, scheduler, cache, events))
     } else {
         Arc::new(UnconfiguredAgentLoop)
