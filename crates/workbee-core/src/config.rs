@@ -26,6 +26,9 @@ pub const ENV_WORKBEE_CONFIG: &str = "WORKBEE_CONFIG";
 /// Environment variable overriding `[limits] max_context_tokens`.
 pub const ENV_WORKBEE_MAX_CONTEXT_TOKENS: &str = "WORKBEE_MAX_CONTEXT_TOKENS";
 
+/// Environment variable overriding `[acp] confirm_publish_pr`.
+pub const ENV_WORKBEE_CONFIRM_PUBLISH_PR: &str = "WORKBEE_CONFIRM_PUBLISH_PR";
+
 /// Behavior when a macOS `/Volumes/<Vol>/...` data directory is not mounted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -776,6 +779,11 @@ pub struct AcpConfig {
     /// `MaxTurnRequests`, so a client renders the finished report instead of a failed turn. The
     /// exact reason stays visible in `_meta.telemetry.stopReason`.
     pub graceful_max_steps_as_end_turn: bool,
+    /// Ask the ACP client to confirm (`session/request_permission`) before an `editor` ACP bee
+    /// pushes and opens its PR through `tools.publishPr`. Off by default; MCP `bee_spawn` bees
+    /// never confirm. Confirmation is additive only: it cannot widen the
+    /// `[permissions] allow_publish_pr` ceiling (`false` still blocks every publish).
+    pub confirm_publish_pr: bool,
 }
 
 impl Default for AcpConfig {
@@ -790,6 +798,7 @@ impl Default for AcpConfig {
             carry_prompt_chars: 2_000,
             carry_result_chars: 4_000,
             graceful_max_steps_as_end_turn: true,
+            confirm_publish_pr: false,
         }
     }
 }
@@ -808,6 +817,18 @@ pub struct EnvOverrides {
     pub llm_model: Option<String>,
     /// `WORKBEE_MAX_CONTEXT_TOKENS`, folded over `[limits] max_context_tokens`.
     pub max_context_tokens: Option<usize>,
+    /// `WORKBEE_CONFIRM_PUBLISH_PR`, folded over `[acp] confirm_publish_pr`.
+    pub confirm_publish_pr: Option<bool>,
+}
+
+/// Parses a boolean environment value: `1`/`true`/`yes`/`on` are true, `0`/`false`/`no`/`off`
+/// are false; anything else (or empty) is ignored so a typo never silently enables confirmation.
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 impl EnvOverrides {
@@ -830,6 +851,8 @@ impl EnvOverrides {
             llm_model: non_empty(ENV_WORKBEE_LLM_MODEL),
             max_context_tokens: non_empty(ENV_WORKBEE_MAX_CONTEXT_TOKENS)
                 .and_then(|raw| raw.parse::<usize>().ok()),
+            confirm_publish_pr: non_empty(ENV_WORKBEE_CONFIRM_PUBLISH_PR)
+                .and_then(|raw| parse_env_bool(&raw)),
         }
     }
 }
@@ -1007,6 +1030,10 @@ impl WorkbeeConfig {
             }
             config.limits.max_context_tokens = tokens;
             env_overrides.push(ENV_WORKBEE_MAX_CONTEXT_TOKENS);
+        }
+        if let Some(confirm) = env.confirm_publish_pr {
+            config.acp.confirm_publish_pr = confirm;
+            env_overrides.push(ENV_WORKBEE_CONFIRM_PUBLISH_PR);
         }
         let managed_dir = crate::managed::resolve_managed_dir(env);
         // Managed stdio servers join the normal MCP table before validation, so an operator's
@@ -2033,6 +2060,42 @@ max_context_tokens = 256_000
         assert_eq!(
             legacy.worktree.dep_prewarm_fallback,
             DepPrewarmFallback::Skip
+        );
+    }
+
+    #[test]
+    fn confirm_publish_pr_parses_default_false_and_toml_true() {
+        let defaulted: WorkbeeConfig = toml::from_str("").expect("empty config parses");
+        assert!(!defaulted.acp.confirm_publish_pr);
+        let enabled: WorkbeeConfig =
+            toml::from_str("[acp]\nconfirm_publish_pr = true\n").expect("[acp] parses");
+        assert!(enabled.acp.confirm_publish_pr);
+    }
+
+    #[test]
+    fn confirm_publish_pr_env_override_folds_over_toml() {
+        assert_eq!(parse_env_bool("1"), Some(true));
+        assert_eq!(parse_env_bool("true"), Some(true));
+        assert_eq!(parse_env_bool("0"), Some(false));
+        assert_eq!(parse_env_bool("maybe"), None);
+        // The fold itself lives in `load_with_env`; exercise it without touching the real
+        // filesystem by pointing at a config that does not exist (defaults) plus the env.
+        let env = EnvOverrides {
+            workbee_data_dir: None,
+            workbee_config: Some(std::path::PathBuf::from("/nonexistent/workbee.toml")),
+            workbee_managed_dir: None,
+            home_dir: Some(std::path::PathBuf::from("/fake/home")),
+            llm_base_url: None,
+            llm_model: None,
+            max_context_tokens: None,
+            confirm_publish_pr: Some(true),
+        };
+        let loaded = WorkbeeConfig::load_with_env(&env).expect("defaults plus env loads");
+        assert!(loaded.config.acp.confirm_publish_pr);
+        assert!(
+            loaded
+                .env_overrides
+                .contains(&ENV_WORKBEE_CONFIRM_PUBLISH_PR)
         );
     }
 

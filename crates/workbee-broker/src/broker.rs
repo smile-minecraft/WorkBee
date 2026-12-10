@@ -18,6 +18,8 @@ use workbee_core::{
     StopReason, StorageLayout, escape_glob_literal, is_protected_branch,
 };
 
+use crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG;
+use crate::agent::confirmations::PublishConfirmations;
 use crate::agent::session_tmp;
 use crate::cache::ReadCache;
 use crate::cost::{Admission, CostCaps, CostLedger};
@@ -227,6 +229,8 @@ pub struct Broker {
     started_at: chrono::DateTime<Utc>,
     last_activity: Mutex<Instant>,
     cost: Arc<CostLedger>,
+    /// Pending ACP publish confirmations routed back from the owning client connection.
+    publish_confirmations: Arc<PublishConfirmations>,
 }
 
 impl Broker {
@@ -585,6 +589,17 @@ impl Broker {
             }
         }
 
+        // A vanished client can no longer answer confirmation asks: fail them closed so no
+        // `tools.publishPr` ever pushes on a guess.
+        for session_id in filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_ids
+            .clone()
+            .unwrap_or_default()
+        {
+            self.publish_confirmations.drop_session(&session_id);
+        }
         // Keep the contract of the old serial loop: a request that was already read finishes
         // even when the peer hangs up; only then does the writer drain and the task end.
         drop(outbound_tx);
@@ -653,6 +668,12 @@ impl Broker {
                 .request_shutdown(params)
                 .await
                 .and_then(|result| serde_json::to_value(result).map_err(BrokerError::from)),
+            RequestBody::RespondPublishPrConfirmation(params) => {
+                self.publish_confirmations
+                    .respond(&params.confirmation_id, params.approved);
+                serde_json::to_value(serde_json::json!({ "accepted": true }))
+                    .map_err(BrokerError::from)
+            }
         };
 
         match result {
@@ -671,7 +692,21 @@ impl Broker {
         self: &Arc<Self>,
         params: SpawnSessionParams,
     ) -> Result<SpawnSessionResult, BrokerError> {
-        let task = params.task;
+        let mut task = params.task;
+        // Only the ACP face may ask the user before `tools.publishPr` pushes. Strip the mark
+        // for every other caller (and for the ACP face when it is not "1"), so an MCP
+        // `bee_spawn` bee can never trigger a popup, whatever tags it sends.
+        let confirm_marked = task
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.kind == crate::protocol::CallerKind::Acp)
+            && task
+                .tags
+                .get(CONFIRM_PUBLISH_PR_TAG)
+                .is_some_and(|v| v == "1");
+        if !confirm_marked {
+            task.tags.remove(CONFIRM_PUBLISH_PR_TAG);
+        }
         // MCP and ACP validate tags and branch names at their boundary; the broker re-checks so a
         // raw IPC client cannot admit a run with invalid tags or a protected/malformed branch.
         workbee_core::validate_tags(&task.tags)
@@ -1558,6 +1593,7 @@ fn subscribed_ids(response: &Response) -> Option<BTreeSet<String>> {
 pub struct BrokerBuilder {
     config: BrokerConfig,
     runner: Option<Arc<dyn DynSessionRunner>>,
+    publish_confirmations: Option<Arc<PublishConfirmations>>,
     probe: Option<Arc<dyn MemoryProbe>>,
     scheduler: Option<Arc<Scheduler>>,
     cache: Option<Arc<ReadCache>>,
@@ -1570,6 +1606,7 @@ impl BrokerBuilder {
         Self {
             config,
             runner: None,
+            publish_confirmations: None,
             probe: None,
             scheduler: None,
             cache: None,
@@ -1580,6 +1617,15 @@ impl BrokerBuilder {
     /// Installs the session runner (the Agent Loop seam).
     pub fn runner(mut self, runner: Arc<dyn DynSessionRunner>) -> Self {
         self.runner = Some(runner);
+        self
+    }
+
+    /// Installs the pending-publish-confirmation registry the Agent Loop runner shares.
+    ///
+    /// Required: the composition root creates one registry and injects the same `Arc` into
+    /// both the runner and this builder, so an answer routed here reaches the waiting bee.
+    pub fn publish_confirmations(mut self, confirmations: Arc<PublishConfirmations>) -> Self {
+        self.publish_confirmations = Some(confirmations);
         self
     }
 
@@ -1610,6 +1656,9 @@ impl BrokerBuilder {
     /// Finalises the broker.
     pub fn build(self) -> Result<Arc<Broker>, BrokerError> {
         let runner = self.runner.ok_or(BrokerError::RunnerUnavailable)?;
+        let publish_confirmations = self
+            .publish_confirmations
+            .ok_or(BrokerError::RunnerUnavailable)?;
         let scheduler = self.scheduler.unwrap_or_else(|| {
             let probe = self
                 .probe
@@ -1653,6 +1702,7 @@ impl BrokerBuilder {
             started_at: Utc::now(),
             last_activity: Mutex::new(Instant::now()),
             cost,
+            publish_confirmations,
         });
         Ok(broker)
     }
@@ -1824,6 +1874,16 @@ mod tests {
                 }
                 _ => {}
             }
+            if task.prompt == "report-confirm-tag" {
+                let marked = task
+                    .tags
+                    .get(crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG)
+                    .is_some_and(|v| v == "1");
+                return Ok(SessionOutcome::completed(
+                    1,
+                    if marked { "marked" } else { "unmarked" },
+                ));
+            }
             if task.prompt == "tamper-lockfile" {
                 std::fs::write(
                     task.working_dir.join("package-lock.json"),
@@ -1888,6 +1948,7 @@ mod tests {
             let config = customize(config);
             let broker = Broker::builder(config)
                 .runner(Arc::new(FakeRunner))
+                .publish_confirmations(crate::agent::confirmations::shared())
                 .memory_probe(Arc::new(FixedMemoryProbe::new(0.8)))
                 .build()
                 .expect("build broker");
@@ -2647,6 +2708,90 @@ mod tests {
             .expect_err("the main checkout must be refused");
         assert!(err.to_string().contains("external linked"), "{err}");
 
+        test.stop().await;
+    }
+
+    #[test]
+    fn builder_without_confirmation_registry_fails_to_build() {
+        let tmp = short_tempdir().expect("short /tmp test dir");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let layout = StorageLayout::resolve(
+            tmp.path().join("data"),
+            MissingDataDirPolicy::Fail,
+            RetentionConfig::default(),
+        )
+        .expect("resolve data dir");
+        let config = BrokerConfig::new(layout).with_runtime(runtime);
+        let err = Broker::builder(config)
+            .runner(Arc::new(FakeRunner))
+            .build()
+            .expect_err("a broker without a confirmation registry must not build");
+        assert!(matches!(err, BrokerError::RunnerUnavailable), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn broker_routes_confirmation_answers_to_the_shared_registry() {
+        // The composition root injects one registry into both the broker and the runner; an
+        // answer routed by the broker must reach the waiter holding the same instance.
+        let registry = crate::agent::confirmations::shared();
+        let mut receiver = registry.ask("sess-route", "conf-route");
+        assert!(registry.respond("conf-route", true));
+        let answer = tokio::time::timeout(Duration::from_secs(2), receiver.receiver())
+            .await
+            .expect("answer arrives")
+            .expect("ask not dropped");
+        assert!(answer);
+        // A fresh registry must not see the answer: sharing is by construction, not global.
+        let other = crate::agent::confirmations::shared();
+        let mut other_receiver = other.ask("sess-route", "conf-route");
+        registry.respond("conf-route", true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), other_receiver.receiver())
+                .await
+                .is_err(),
+            "an unshared registry must not receive the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_confirmation_mark_is_stripped_for_mcp_callers() {
+        let tmp = short_tempdir().expect("short /tmp test dir");
+        let test = TestBroker::start().await;
+        let mut task = spawn_task(
+            "report-confirm-tag",
+            tmp.path(),
+            Some(PolicyProfile::Editor),
+        );
+        task.tags = workbee_core::Tags::from([(
+            crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG.to_string(),
+            "1".to_string(),
+        )]);
+        task.caller = Some(crate::protocol::CallerInfo {
+            kind: crate::protocol::CallerKind::Mcp,
+            client_name: Some("test".to_string()),
+            client_version: None,
+            pid: 1,
+            parent_pid: None,
+            parent_name: None,
+            label: None,
+        });
+        let spawned = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn MCP bee");
+        let waited = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id.clone()],
+                wait: true,
+                wait_timeout_secs: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("wait session");
+        assert_eq!(waited.sessions.len(), 1);
+        assert_eq!(waited.sessions[0].summary.as_deref(), Some("unmarked"));
         test.stop().await;
     }
 

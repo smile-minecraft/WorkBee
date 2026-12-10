@@ -238,6 +238,7 @@ impl Harness {
         let runner = Arc::new(ScriptedRunner::new(data_dir.join("telemetry.jsonl")));
         let broker = Broker::builder(broker_config)
             .runner(Arc::clone(&runner) as _)
+            .publish_confirmations(workbee_broker::agent::confirmations::shared())
             .memory_probe(Arc::new(FixedMemoryProbe::new(0.75)))
             .build()
             .expect("build broker");

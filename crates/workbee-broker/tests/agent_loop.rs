@@ -465,10 +465,21 @@ impl Harness {
             LlmClientConfig::new(server.base_url(), "mock-model").with_protocol(protocol),
         );
         match keys {
-            Some(keys) => {
-                AgentLoopRunner::with_api_key_provider(config, scheduler, cache, events, keys)
-            }
-            None => AgentLoopRunner::new(config, scheduler, cache, events),
+            Some(keys) => AgentLoopRunner::with_api_key_provider(
+                config,
+                scheduler,
+                cache,
+                events,
+                keys,
+                workbee_broker::agent::confirmations::shared(),
+            ),
+            None => AgentLoopRunner::new(
+                config,
+                scheduler,
+                cache,
+                events,
+                workbee_broker::agent::confirmations::shared(),
+            ),
         }
         .into()
     }
@@ -490,7 +501,13 @@ impl Harness {
         let config = AgentLoopConfig::new(workbee, self.layout.clone())
             .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"))
             .with_managed_dir(managed_dir);
-        Arc::new(AgentLoopRunner::new(config, scheduler, cache, events))
+        Arc::new(AgentLoopRunner::new(
+            config,
+            scheduler,
+            cache,
+            events,
+            workbee_broker::agent::confirmations::shared(),
+        ))
     }
 
     /// Builds a runner over an explicit scheduler, so a test can observe or saturate one pool.
@@ -503,7 +520,13 @@ impl Harness {
         let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
         let config = AgentLoopConfig::new(self.workbee.clone(), self.layout.clone())
             .with_llm(LlmClientConfig::new(server.base_url(), "mock-model"));
-        Arc::new(AgentLoopRunner::new(config, scheduler, cache, events))
+        Arc::new(AgentLoopRunner::new(
+            config,
+            scheduler,
+            cache,
+            events,
+            workbee_broker::agent::confirmations::shared(),
+        ))
     }
 
     fn task(&self, session_id: &str, cancel: CancellationToken) -> SessionTask {
@@ -4403,6 +4426,7 @@ async fn a_session_over_its_usd_budget_wraps_up_then_is_cancelled_after_grace() 
         test_scheduler(4),
         Arc::new(ReadCache::new(8 * 1024 * 1024)),
         events,
+        workbee_broker::agent::confirmations::shared(),
     ));
 
     let mut task = harness.task("sess_budget", CancellationToken::new());

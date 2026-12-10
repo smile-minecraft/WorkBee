@@ -328,6 +328,7 @@ impl BrokerHandle {
             .with_ram_check_interval(Duration::from_secs(3600));
         let broker = Broker::builder(broker_config)
             .runner(Arc::clone(runner) as _)
+            .publish_confirmations(workbee_broker::agent::confirmations::shared())
             .memory_probe(Arc::new(FixedMemoryProbe::new(0.75)))
             .build()?;
         let task = tokio::spawn(Arc::clone(&broker).run());

@@ -10,6 +10,8 @@
 //! preset execution, [`publish_pr`] branch publishing, and [`telemetry_sink`] the run record.
 
 mod compaction;
+pub mod confirmations;
+
 mod diagnostics;
 mod host_tools;
 mod preset_runner;
@@ -160,6 +162,9 @@ pub struct AgentLoopRunner {
     >,
     /// One HTTP connection pool shared by every session of this runner.
     http: std::sync::OnceLock<reqwest::Client>,
+    /// Broker-side pending publish confirmations, shared with the broker by the composition
+    /// root. Sessions the ACP agent marked consume it; all others never ask.
+    publish_confirmations: Arc<confirmations::PublishConfirmations>,
 }
 
 impl AgentLoopRunner {
@@ -169,6 +174,7 @@ impl AgentLoopRunner {
         scheduler: Arc<Scheduler>,
         cache: Arc<ReadCache>,
         events: broadcast::Sender<EventFrame>,
+        publish_confirmations: Arc<confirmations::PublishConfirmations>,
     ) -> Self {
         Self {
             config,
@@ -178,6 +184,7 @@ impl AgentLoopRunner {
             keys: None,
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
+            publish_confirmations,
         }
     }
 
@@ -188,6 +195,7 @@ impl AgentLoopRunner {
         cache: Arc<ReadCache>,
         events: broadcast::Sender<EventFrame>,
         keys: Arc<dyn ApiKeyProvider>,
+        publish_confirmations: Arc<confirmations::PublishConfirmations>,
     ) -> Self {
         Self {
             config,
@@ -197,6 +205,19 @@ impl AgentLoopRunner {
             keys: Some(keys),
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
+            publish_confirmations,
+        }
+    }
+
+    /// Confirmation registry for one session, only when the ACP agent marked it.
+    fn publish_confirmations_for(
+        &self,
+        task: &crate::session::SessionTask,
+    ) -> Option<Arc<confirmations::PublishConfirmations>> {
+        if task.tags.get(confirmations::CONFIRM_PUBLISH_PR_TAG) == Some(&"1".to_string()) {
+            Some(Arc::clone(&self.publish_confirmations))
+        } else {
+            None
         }
     }
 
@@ -619,6 +640,9 @@ impl AgentLoopRunner {
             exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::new(
                 self.config.workbee.guardrails.noop_threshold,
             ))),
+            session_id: task.session_id.clone(),
+            publish_confirmations: self.publish_confirmations_for(task),
+            events: self.events.clone(),
         });
         let tools: Arc<[Value]> =
             serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json)?.into();

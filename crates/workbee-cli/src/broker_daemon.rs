@@ -21,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 use workbee_broker::broker::runtime_paths_from_env;
 use workbee_broker::protocol::{EventFrame, SessionOutcome};
 use workbee_broker::{
-    AgentLoopConfig, AgentLoopRunner, Broker, BrokerConfig, BrokerError, DynSessionRunner, RamGate,
-    ReadCache, RuntimePaths, Scheduler, SessionMeter, SessionRunner, SessionTask,
-    SingleInstanceLock, SysinfoProbe,
+    AgentLoopConfig, AgentLoopRunner, Broker, BrokerConfig, BrokerError, DynSessionRunner,
+    PublishConfirmations, RamGate, ReadCache, RuntimePaths, Scheduler, SessionMeter, SessionRunner,
+    SessionTask, SingleInstanceLock, SysinfoProbe,
 };
 use workbee_core::{StorageLayout, WorkbeeConfig};
 
@@ -142,6 +142,9 @@ async fn serve() -> Result<(), DaemonError> {
         )),
     ));
     let cache = Arc::new(ReadCache::new(config.cache_bytes));
+    // One registry shared by the broker and the Agent Loop runner: the broker routes the ACP
+    // client's answer here, and the runner's `tools.publishPr` waits on the same instance.
+    let publish_confirmations = workbee_broker::agent::confirmations::shared();
 
     let broker = Broker::builder(config)
         .runner(build_runner(
@@ -151,7 +154,9 @@ async fn serve() -> Result<(), DaemonError> {
             Arc::clone(&scheduler),
             Arc::clone(&cache),
             events.clone(),
+            Arc::clone(&publish_confirmations),
         ))
+        .publish_confirmations(publish_confirmations)
         .scheduler(scheduler)
         .cache(cache)
         .event_sender(events)
@@ -218,11 +223,18 @@ fn build_runner(
     scheduler: Arc<Scheduler>,
     cache: Arc<ReadCache>,
     events: tokio::sync::broadcast::Sender<EventFrame>,
+    publish_confirmations: Arc<PublishConfirmations>,
 ) -> Arc<dyn DynSessionRunner> {
     if config.llm.is_enabled() {
         let loop_config =
             AgentLoopConfig::new(config.clone(), layout.clone()).with_managed_dir(managed_dir);
-        Arc::new(AgentLoopRunner::new(loop_config, scheduler, cache, events))
+        Arc::new(AgentLoopRunner::new(
+            loop_config,
+            scheduler,
+            cache,
+            events,
+            publish_confirmations,
+        ))
     } else {
         Arc::new(UnconfiguredAgentLoop)
     }

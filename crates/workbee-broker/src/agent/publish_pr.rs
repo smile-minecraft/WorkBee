@@ -8,8 +8,12 @@ use serde_json::{Value, json};
 use workbee_codemode::{CodeModeError, HostFuture, PublishPrRequest};
 use workbee_core::{PolicyEngine, PolicyProfile};
 
+use std::time::Duration;
+
+use crate::protocol::{Event, EventFrame, PublishPrConfirmationRequest};
 use crate::worktree::head_sha;
 
+use super::confirmations::CONFIRM_TIMEOUT_SECS;
 use super::host_tools::BrokerHostTools;
 
 pub(super) fn publish_pr<'a>(
@@ -63,17 +67,82 @@ pub(super) fn publish_pr<'a>(
         let policy = Arc::clone(&host.policy);
         let base_commit = host.base_commit.clone();
 
+        // Local prechecks (scope, protected branch, sensitive paths, committed paths) run
+        // first; only a publishable change may ask the user. The confirmation wait itself is
+        // asynchronous so it holds no blocking thread and no lock other bees need.
+        let precheck = {
+            let workspace = workspace.clone();
+            let policy = Arc::clone(&policy);
+            let branch = branch.clone();
+            let base_commit = base_commit.clone();
+            tokio::task::spawn_blocking(move || {
+                precheck_publish(&workspace, &policy, &branch, base_commit.as_deref())
+            })
+            .await
+            .map_err(|err| CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: format!("publish precheck task failed: {err}"),
+            })??
+        };
+
+        let confirmed = host.publish_confirmations.is_some();
+        if let Some(confirmations) = &host.publish_confirmations {
+            let confirmation_id = workbee_core::generate_session_id();
+            let pending = confirmations.ask(&host.session_id, &confirmation_id);
+            let request = PublishPrConfirmationRequest {
+                session_id: host.session_id.clone(),
+                confirmation_id,
+                branch_name: branch.clone(),
+                changed_file_count: precheck.changed_file_count,
+                commit_message_title: commit_message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                pr_title: title.clone(),
+                timeout_secs: CONFIRM_TIMEOUT_SECS,
+            };
+            let _ = host
+                .events
+                .send(EventFrame::new(Event::PublishPrConfirmationRequested(
+                    Box::new(request),
+                )));
+            if !pending
+                .wait(Duration::from_secs(CONFIRM_TIMEOUT_SECS))
+                .await
+            {
+                return Err(CodeModeError::HostToolError {
+                    tool: "tools.publishPr".to_string(),
+                    message: "publishPr was not confirmed by the user; nothing was pushed or opened. Wrap up with a delivery report instead"
+                        .to_string(),
+                });
+            }
+        }
+
         let result = tokio::task::spawn_blocking(move || {
+            if confirmed {
+                // The user approved what the first precheck saw; the worktree may have changed
+                // during the wait, so re-run every precheck and push only the approved state.
+                let fresh = precheck_publish(&workspace, &policy, &branch, base_commit.as_deref())?;
+                if fresh != precheck {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.publishPr".to_string(),
+                        message: "the worktree changed while waiting for confirmation; nothing was pushed or opened. Call tools.publishPr again to ask for a fresh confirmation"
+                            .to_string(),
+                    });
+                }
+            }
             publish_worktree_pr(
                 &workspace,
                 &policy,
                 &branch,
-                base_commit.as_deref(),
                 &commit_message,
                 &title,
                 &body,
                 base_branch.as_deref(),
                 draft,
+                precheck,
             )
         })
         .await
@@ -297,22 +366,32 @@ fn commit_and_push_worktree(
     Ok(commit_sha)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_worktree_pr(
+/// Outcome of the local prechecks that must pass before any confirmation ask or push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishPrecheck {
+    /// Whether the worktree has uncommitted changes the publish would commit first.
+    has_changes: bool,
+    /// Changed-file count reported to the user (dirty paths, or committed paths when clean).
+    changed_file_count: usize,
+    /// `HEAD` at precheck time; a confirmed publish refuses if it moved during the wait.
+    head: Option<String>,
+    /// Raw `git status --porcelain=v1 -z` output, so any rename, swap, or new path made while
+    /// waiting for the user invalidates the approval.
+    status: Vec<u8>,
+    /// Content hashes of the dirty paths, so an in-place edit to an already-changed file
+    /// during the wait also invalidates the approval.
+    dirty_content: Vec<u8>,
+}
+
+/// Runs every local precheck (scope, protected branch, sensitive/internal paths, committed
+/// paths) without touching the remote. Confirmation, when enabled, happens after this.
+fn precheck_publish(
     workspace: &Path,
     policy: &PolicyEngine,
     branch: &str,
     base_commit: Option<&str>,
-    commit_message: &str,
-    title: &str,
-    body: &str,
-    base_branch: Option<&str>,
-    draft: bool,
-) -> Result<Value, CodeModeError> {
+) -> Result<PublishPrecheck, CodeModeError> {
     validate_branch_arg("branch", branch)?;
-    if let Some(base) = base_branch {
-        validate_branch_arg("baseBranch", base)?;
-    }
     let status_out = std::process::Command::new("git")
         .arg("-C")
         .arg(workspace)
@@ -345,11 +424,14 @@ fn publish_worktree_pr(
     }
 
     let has_changes = !changed_paths.is_empty();
-    if !has_changes {
-        let head = head_sha(workspace).map_err(|err| CodeModeError::HostToolError {
-            tool: "tools.publishPr".to_string(),
-            message: err.to_string(),
-        })?;
+    let head = head_sha(workspace).map_err(|err| CodeModeError::HostToolError {
+        tool: "tools.publishPr".to_string(),
+        message: err.to_string(),
+    })?;
+    let dirty_content = hash_dirty_paths(workspace, &changed_paths)?;
+    let changed_file_count = if has_changes {
+        changed_paths.len()
+    } else {
         if head.is_none() || head.as_deref() == base_commit {
             return Err(CodeModeError::HostToolError {
                 tool: "tools.publishPr".to_string(),
@@ -357,7 +439,62 @@ fn publish_worktree_pr(
             });
         }
         ensure_committed_paths_allowed(workspace, policy, base_commit)?;
+        committed_paths_since(workspace, base_commit)?.len()
+    };
+    Ok(PublishPrecheck {
+        has_changes,
+        changed_file_count,
+        head,
+        status: status_out.stdout,
+        dirty_content,
+    })
+}
+
+/// Hashes the dirty paths' contents with `git hash-object` (missing paths hash as deleted).
+fn hash_dirty_paths(workspace: &Path, paths: &[String]) -> Result<Vec<u8>, CodeModeError> {
+    let existing: Vec<&String> = paths
+        .iter()
+        .filter(|rel| workspace.join(rel).is_file())
+        .collect();
+    if existing.is_empty() {
+        return Ok(Vec::new());
     }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["hash-object", "--no-filters", "--"])
+        .args(existing.iter().map(|rel| rel.as_str()))
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .map_err(|err| CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!("failed to hash changed files: {err}"),
+        })?;
+    if !output.status.success() {
+        return Err(CodeModeError::HostToolError {
+            tool: "tools.publishPr".to_string(),
+            message: format!(
+                "git hash-object failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    Ok(output.stdout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_worktree_pr(
+    workspace: &Path,
+    _policy: &PolicyEngine,
+    branch: &str,
+    commit_message: &str,
+    title: &str,
+    body: &str,
+    base_branch: Option<&str>,
+    draft: bool,
+    precheck: PublishPrecheck,
+) -> Result<Value, CodeModeError> {
+    let has_changes = precheck.has_changes;
 
     let commit_sha = commit_and_push_worktree(workspace, branch, commit_message, has_changes)?;
 
@@ -518,19 +655,34 @@ mod publish_pr_tests {
         })
         .expect("policy");
 
-        let err = publish_worktree_pr(
-            ws.path(),
-            &policy,
-            "feat/test",
-            None,
-            "feat: update",
-            "feat: update",
-            "",
-            None,
-            false,
-        )
-        .expect_err("README.md outside src/** must be rejected");
+        let err = precheck_publish(ws.path(), &policy, "feat/test", None)
+            .expect_err("README.md outside src/** must be rejected");
         assert!(matches!(err, CodeModeError::Core(_)), "{err:?}");
+    }
+
+    #[test]
+    fn precheck_changes_when_a_dirty_file_is_edited_in_place() {
+        let ws = tempdir().expect("ws");
+        git(ws.path(), &["init", "-q"]);
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir");
+        std::fs::write(ws.path().join("src/a.rs"), "pub fn a() {}\n").expect("write");
+        let policy = editor_policy(ws.path(), &["src/**"]);
+
+        let approved = precheck_publish(ws.path(), &policy, "feat/test", None).expect("first");
+        let unchanged = precheck_publish(ws.path(), &policy, "feat/test", None).expect("again");
+        assert_eq!(
+            approved, unchanged,
+            "an untouched worktree keeps its approval"
+        );
+
+        // Same path, same count, same porcelain status: only the content differs.
+        std::fs::write(ws.path().join("src/a.rs"), "pub fn b() {}\n").expect("rewrite");
+        let edited = precheck_publish(ws.path(), &policy, "feat/test", None).expect("edited");
+        assert_eq!(approved.changed_file_count, edited.changed_file_count);
+        assert_ne!(
+            approved, edited,
+            "an in-place edit must invalidate the approval"
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -576,18 +728,8 @@ mod publish_pr_tests {
             "feat branch",
             "feat\0branch",
         ] {
-            let err = publish_worktree_pr(
-                ws.path(),
-                &policy,
-                branch,
-                None,
-                "feat: update",
-                "feat: update",
-                "",
-                None,
-                false,
-            )
-            .expect_err("branch must be rejected");
+            let err = precheck_publish(ws.path(), &policy, branch, None)
+                .expect_err("branch must be rejected");
             assert!(
                 matches!(err, CodeModeError::HostToolError { .. }),
                 "{branch}: {err:?}"

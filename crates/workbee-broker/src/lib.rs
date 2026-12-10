@@ -17,6 +17,7 @@ pub mod scheduler;
 pub mod session;
 pub mod worktree;
 
+pub use agent::confirmations::PublishConfirmations;
 pub use agent::{AgentLoopConfig, AgentLoopRunner};
 pub use broker::{
     Broker, BrokerBuilder, BrokerConfig, DEFAULT_CANCEL_GRACE, DEFAULT_SESSION_RETENTION,

@@ -406,6 +406,7 @@ mod tests {
         broker_cfg.runtime = runtime.clone();
         let broker = BrokerBuilder::new(broker_cfg)
             .runner(Arc::new(InstantRunner))
+            .publish_confirmations(workbee_broker::agent::confirmations::shared())
             .build()
             .expect("broker");
         let handle = tokio::spawn(async move { broker.run().await });
