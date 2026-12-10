@@ -194,6 +194,19 @@ fn resolve_runner(
                 supported_runner_names()
             ),
         })?;
+        // A name can map to several specs (gradle: wrapper, then installed). Prefer the
+        // first one that is both allowlisted and usable here; a wrapper preset only counts
+        // when the wrapper file exists. Otherwise fall through to the first spec so the
+        // policy error below names a concrete preset.
+        let spec = RUNNERS
+            .iter()
+            .filter(|candidate| candidate.name == spec.name)
+            .find(|candidate| {
+                policy.preset_allowlist().is_allowed(candidate.preset)
+                    && (!candidate.preset.starts_with("./")
+                        || workspace.join(&candidate.preset[2..]).exists())
+            })
+            .unwrap_or(spec);
         policy
             .check_run_preset(spec.preset)
             .map_err(|err| CodeModeError::HostToolError {
@@ -576,14 +589,15 @@ fn parse_eslint(stdout: &str) -> Vec<DiagnosticItem> {
 
 /// Parse Biome `check --reporter=json` stdout.
 ///
-/// The JSON reporter shape is experimental (see biome_cli reporter): a root
-/// object with a 'diagnostics' array whose entries carry 'category'
-/// (the rule code), 'severity' (lowercase error/warning/information/hint),
-/// 'description', and 'location' with 'path.file' plus an optional byte
-/// 'span' [start, end]. Unknown fields are ignored. Byte spans are not
-/// converted to line/column (that would need the source text), so line is 1
-/// and column is the span start when present; diagnostics without a file
-/// location become pathless items so build-level failures stay visible.
+/// Biome 2.x emits a root object with a 'diagnostics' array whose entries carry
+/// 'category' (the rule code), 'severity' (lowercase error/warning/info),
+/// 'message' (plain string), and 'location' with a workspace-relative 'path'
+/// string plus 1-based 'start' {line, column}. The reporter is marked
+/// experimental, so older shapes are also accepted: 'description' or rich
+/// 'message' parts, and 'location.path' as an object with 'file'. Unknown
+/// fields are ignored. Without a start position the line defaults to 1 and the
+/// column is omitted; diagnostics without a file location become pathless
+/// items so build-level failures stay visible.
 fn parse_biome(stdout: &str) -> Vec<DiagnosticItem> {
     let Ok(root) = serde_json::from_str::<Value>(stdout.trim()) else {
         return Vec::new();
@@ -596,13 +610,20 @@ fn parse_biome(stdout: &str) -> Vec<DiagnosticItem> {
         let severity = match entry.get("severity").and_then(Value::as_str) {
             Some("error") | Some("Error") | Some("fatal") | Some("Fatal") => "error",
             Some("warning") | Some("Warning") => "warning",
-            Some("information") | Some("Information") | Some("hint") | Some("Hint") => "note",
+            Some("info") | Some("Info") | Some("information") | Some("Information")
+            | Some("hint") | Some("Hint") => "note",
             _ => continue,
         };
         let message = entry
-            .get("description")
+            .get("message")
             .and_then(Value::as_str)
             .map(str::to_string)
+            .or_else(|| {
+                entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .or_else(|| entry.get("message").and_then(biome_message_text))
             .unwrap_or_default();
         let code = entry
@@ -613,18 +634,18 @@ fn parse_biome(stdout: &str) -> Vec<DiagnosticItem> {
         let location = entry.get("location");
         let path = location
             .and_then(|loc| loc.get("path"))
-            .and_then(|p| p.get("file"))
-            .and_then(Value::as_str)
+            .and_then(|p| p.as_str().or_else(|| p.get("file").and_then(Value::as_str)))
             .unwrap_or("")
             .to_string();
-        let column = location
-            .and_then(|loc| loc.get("span"))
-            .and_then(Value::as_array)
-            .and_then(|span| span.first())
-            .and_then(Value::as_u64);
+        let start = location.and_then(|loc| loc.get("start"));
+        let line = start
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let column = start.and_then(|s| s.get("column")).and_then(Value::as_u64);
         items.push(DiagnosticItem {
             path,
-            line: 1,
+            line,
             column,
             severity: severity.to_string(),
             code,
@@ -794,11 +815,33 @@ fn parse_mvn(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
     items
 }
 
+/// Remove ANSI CSI escape sequences (`ESC [ ... final-byte`).
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parse SwiftPM `swift build` output ('path:line:col: error|warning: message').
+/// The Swift driver colors diagnostics even when stdout is not a terminal, so
+/// ANSI escapes are stripped first.
 fn parse_swift(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
     let mut items = Vec::new();
-    for line in stdout.lines().chain(stderr.lines()) {
-        let Some((path_part, rest)) = split_diagnostic_location(line) else {
+    for raw_line in stdout.lines().chain(stderr.lines()) {
+        let line = strip_ansi(raw_line);
+        let Some((path_part, rest)) = split_diagnostic_location(&line) else {
             continue;
         };
         let Some((severity_word, message_part)) = rest.split_once(": ") else {
@@ -1203,7 +1246,9 @@ mod tests {
             Some("lint/correctness/noUnusedVariables")
         );
         assert_eq!(items[0].message, "This function NaN is unused.");
-        assert_eq!(items[0].column, Some(41));
+        // Legacy byte spans are not columns; without 'start' the column is omitted.
+        assert_eq!(items[0].line, 1);
+        assert_eq!(items[0].column, None);
         assert_eq!(items[1].severity, "error");
         assert_eq!(items[1].code.as_deref(), Some("format"));
         assert_eq!(items[1].message, "Formatter would have printed:");
@@ -1296,6 +1341,52 @@ mod tests {
         assert!(raw_needs_spill(&big, "", false));
     }
 
+    /// Colored lines captured from a real `swift build` (Swift 6, piped output).
+    #[test]
+    fn parse_swift_strips_ansi_colors() {
+        let out = "error: SwiftCompile normal arm64 failed with a nonzero exit code.\n/ws/Sources/App/main.swift:2:7: \x1b[1;31merror: \x1b[1;39mcannot find 'zzz' in scope\x1b[0;0m\n  \x1b[0;36m|\x1b[0;0m       `- \x1b[1;31merror: \x1b[1;39mcannot find 'zzz' in scope\x1b[0;0m\nerror: Build failed";
+        let items = parse_swift(out, "");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].path, "/ws/Sources/App/main.swift");
+        assert_eq!(items[0].line, 2);
+        assert_eq!(items[0].column, Some(7));
+        assert_eq!(items[0].severity, "error");
+        assert_eq!(items[0].message, "cannot find 'zzz' in scope");
+    }
+
+    /// Shape captured from a real `biome check --reporter=json` run (Biome 2.5.14).
+    #[test]
+    fn parse_biome_2x_reporter_output() {
+        let out = r#"{"summary":{"changed":0,"unchanged":2,"errors":2,"warnings":1},"diagnostics":[{"severity":"warning","message":"This function foo is unused.","category":"lint/correctness/noUnusedVariables","location":{"path":"src/b.js","start":{"line":3,"column":10},"end":{"line":3,"column":13}},"advices":[]},{"severity":"error","message":"Using == may be unsafe if you are relying on type coercion.","category":"lint/suspicious/noDoubleEquals","location":{"path":"src/b.js","start":{"line":5,"column":9},"end":{"line":5,"column":11}},"advices":[]},{"severity":"error","message":"Formatter would have printed the following content:","category":"format","location":{"path":"src/b.js","start":{"line":1,"column":2},"end":{"line":1,"column":2}},"advices":[]}],"command":"check"}"#;
+        let items = parse_biome(out);
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0].path, "src/b.js");
+        assert_eq!(items[0].line, 3);
+        assert_eq!(items[0].column, Some(10));
+        assert_eq!(items[0].severity, "warning");
+        assert_eq!(items[0].message, "This function foo is unused.");
+        assert_eq!(items[1].severity, "error");
+        assert_eq!(items[1].line, 5);
+        assert_eq!(
+            items[1].code.as_deref(),
+            Some("lint/suspicious/noDoubleEquals")
+        );
+
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, PresetsConfig::default());
+        let (kept, errors, warnings, filtered, _) =
+            finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|item| item.path == "src/b.js"));
+        assert_eq!((errors, warnings, filtered), (2, 1, 0));
+
+        let sensitive = r#"{"diagnostics":[{"severity":"error","message":"x","category":"parse","location":{"path":".env","start":{"line":1,"column":1}}}]}"#;
+        let (kept, _, _, filtered, _) =
+            finalize_diagnostics(parse_biome(sensitive), dir.path(), &policy, true, 100);
+        assert!(kept.is_empty());
+        assert_eq!(filtered, 1);
+    }
+
     #[test]
     fn auto_detect_new_markers_and_gradle_fallback() {
         // Each new marker resolves to its runner when that preset is allowlisted.
@@ -1350,6 +1441,27 @@ mod tests {
         let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
         assert!(resolve_runner(dir.path(), None, &policy).is_err());
         assert!(resolve_runner(dir.path(), Some("gradle"), &policy).is_err());
+
+        // Explicit 'gradle' with only the installed preset allowlisted uses it.
+        let presets = PresetsConfig {
+            editor: vec!["gradle".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+        let spec = resolve_runner(dir.path(), Some("gradle"), &policy).expect("explicit gradle");
+        assert_eq!(spec.preset, "gradle");
+
+        // Explicit 'gradle' without a wrapper file skips './gradlew' even when allowlisted.
+        let no_wrapper = tempfile::tempdir().expect("dir");
+        std::fs::write(no_wrapper.path().join("build.gradle"), "").expect("build");
+        let presets = PresetsConfig {
+            editor: vec!["./gradlew".to_string(), "gradle".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(no_wrapper.path(), PolicyProfile::Editor, presets);
+        let spec =
+            resolve_runner(no_wrapper.path(), Some("gradle"), &policy).expect("explicit gradle");
+        assert_eq!(spec.preset, "gradle");
 
         // Historical precedence is unchanged: cargo beats a JS marker.
         let dir = tempfile::tempdir().expect("dir");
