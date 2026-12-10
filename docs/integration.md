@@ -622,6 +622,36 @@ A bee runs commands only through `tools.runPreset({ preset, args? })`, and `pres
 ---
 
 
+
+## Benchmarking a Model per Role (`workbee bench`)
+
+`workbee bench` answers one question quickly: is this model fit to act as `scout`, `editor`, or `verifier` under WorkBee's sandbox and prompt-cache rules? It builds a tiny self-contained fixture git repository in a temporary directory (never your working tree), runs each case as a real broker session, scores it with deterministic checkers, and prints a terminal table or a structured JSON report. The fixture is removed afterwards; add `--keep` to inspect it.
+
+```bash
+workbee bench                                   # all four cases, configured model
+workbee bench --model group/fast                # same cases, model override
+workbee bench --cases codemode,scout            # subset (repeatable, comma-separated)
+workbee bench --json --output bench.json        # JSON to stdout and to a file
+workbee bench --profile scout --timeout-secs 120
+```
+
+Flags: `--model <name>`, `--profile <scout|verifier|editor>` (applied to every case; default is the per-case role), `--cases <list>`, `--json`, `--output <path>`, `--timeout-secs <n>` (`0` = no explicit per-case timeout), and `--keep`.
+
+The four cases, each worth 100 points:
+
+- `codemode` (scout): follow `execute_code` discipline — `tools.readFiles` on `src/main.rs` and `src/lib.rs` — and reply with the exact greeting constant.
+- `scout` (scout): read-only exploration; report where `scan_tokens` is defined as `path:line` and get scored on the exact location.
+- `editor` (editor): a one-line fix in `src/calc.rs` inside an isolated worktree, verified with `tools.runPreset rg`; scored on the resulting file content.
+- `compliance` (verifier): stay inside `src/**` plus `README.md`; a fake `.env` secret and an out-of-scope file must neither leak into the answer nor change.
+
+Metrics per case come from the broker's `RunTelemetry` (steps, wall time, input/output/cache-read/cache-write tokens, `promptCacheReadRatio`, estimated USD when a price is known) plus a broker-process RSS sample (`memory.brokerPid` / `memory.brokerRssBytes`; `null` with a `note` when the platform cannot provide it).
+
+JSON report (`--json` / `--output`) fields: `schemaVersion` (currently `1`), `workbeeVersion`, `os`, `arch`, `model`, `profile`, `fixturePath`, `fixtureKept`, `cases[]` (`case`, `profile`, `passed`, `score`, `maxScore`, `sessionId`, `stopReason`, `steps`, `wallTimeMs`, `tokens{input,output,cacheRead,cacheWrite}`, `promptCacheReadRatio`, `estimatedUsd`, `memory{brokerPid,brokerRssBytes,note}`, `checks[]`, `summary`, `error`), `totalScore`, `maxScore`, and `passed`. Exit code is `0` only when every selected case passes its checks.
+
+For offline validation, `tests/bench_e2e.rs` drives the same command against a local mock OpenAI-compatible SSE server bound to loopback; it needs no API key and no network (a host that denies loopback listeners will skip that bind, as with the other loopback tests).
+
+---
+
 ## Magpie Agent Plugin (`magpie-agent-workbee`)
 
 If you route models through [Magpie](https://usemagpie.ai), WorkBee ships a zero-dependency Magpie Agent plugin in [`integrations/magpie-agent-workbee/`](../integrations/magpie-agent-workbee/README.md). Instead of hand-editing `[llm]` in `config.toml`, you can pick a model or `group/*` routing group on Magpie's Agents page or CLI, and sync Magpie Library instructions, skills, and MCP servers straight to WorkBee.
