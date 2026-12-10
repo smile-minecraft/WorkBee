@@ -708,12 +708,23 @@ async fn completed_session_writes_v1_telemetry_and_transcript() {
     }
 
     assert!(!harness.layout.session_spill_dir("sess_completed").exists());
+    // Short session tmp (<data_dir>/t/<8-hex-hash>) is removed when the session ends.
+    let done_hex = blake3::hash("sess_completed".as_bytes()).to_hex();
+    let done_leaf: String = done_hex.chars().take(8).collect();
+    let done_tmp = harness.layout.data_dir().join("t").join(&done_leaf);
+    // Tail below data_dir must stay at t/<8-hex> (10 chars); the absolute real-data-dir
+    // length is asserted in the session_tmp unit tests.
+    assert_eq!(
+        done_tmp
+            .strip_prefix(harness.layout.data_dir())
+            .expect("under data_dir")
+            .as_os_str()
+            .len(),
+        10
+    );
     assert!(
-        !harness
-            .layout
-            .data_dir()
-            .join("session-tmp/sess_completed")
-            .exists()
+        !done_tmp.exists(),
+        "session tmp dir must be removed after completion"
     );
 
     server.stop().await;
