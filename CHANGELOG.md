@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Shorter session temp paths.** The sandbox TMPDIR moved from <data_dir>/session-tmp/<session_id> to <data_dir>/t/<short-hash>, keeping Unix-socket paths created below it under the macOS sun_path limit on long data_dir paths; temp dirs are still removed when a session ends, and stale leftovers older than 24 hours (including the legacy session-tmp/ root) are reclaimed at broker startup.
 - **`[permissions] allow_loopback` (default `false`) for opt-in loopback-only sandbox networking.** On macOS, `Editor`/`Verifier` presets may bind/connect loopback TCP (127.0.0.1 / ::1) and Unix-domain sockets under the session temp dir while external access stays denied; `Scout` always stays fully denied and `allow_network = true` still wins with full access. Linux Landlock ABI v4 cannot filter by address, so `allow_loopback` changes nothing there and `workbee doctor` says so explicitly. Note: Seatbelt's `localhost:*` filter also lets `0.0.0.0` binds succeed in this mode.
 
 ## [0.4.0] - 2026-12-09
