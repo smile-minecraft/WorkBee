@@ -10,6 +10,8 @@
 //! preset execution, [`publish_pr`] branch publishing, and [`telemetry_sink`] the run record.
 
 mod compaction;
+pub mod confirmations;
+
 mod diagnostics;
 mod host_tools;
 mod preset_runner;
@@ -159,6 +161,8 @@ pub struct AgentLoopRunner {
     >,
     /// One HTTP connection pool shared by every session of this runner.
     http: std::sync::OnceLock<reqwest::Client>,
+    /// Pending ACP publish confirmations, set by the broker per runner; `None` never asks.
+    publish_confirmations: Option<Arc<confirmations::PublishConfirmations>>,
 }
 
 impl AgentLoopRunner {
@@ -177,6 +181,7 @@ impl AgentLoopRunner {
             keys: None,
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
+            publish_confirmations: Some(confirmations::shared_publish_confirmations()),
         }
     }
 
@@ -196,6 +201,32 @@ impl AgentLoopRunner {
             keys: Some(keys),
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
+            publish_confirmations: Some(confirmations::shared_publish_confirmations()),
+        }
+    }
+
+    /// Shares the broker's pending-ACP-publish-confirmation registry with this runner.
+    ///
+    /// Only sessions the ACP agent marked for confirmation ask;
+    /// `bee_spawn`/CLI sessions never do, because the broker strips the tag for them.
+    #[allow(private_interfaces)]
+    pub fn with_publish_confirmations(
+        mut self,
+        confirmations: Arc<confirmations::PublishConfirmations>,
+    ) -> Self {
+        self.publish_confirmations = Some(confirmations);
+        self
+    }
+
+    /// Confirmation registry for one session, only when the ACP agent marked it.
+    fn publish_confirmations_for(
+        &self,
+        task: &crate::session::SessionTask,
+    ) -> Option<Arc<confirmations::PublishConfirmations>> {
+        if task.tags.get(confirmations::CONFIRM_PUBLISH_PR_TAG) == Some(&"1".to_string()) {
+            self.publish_confirmations.clone()
+        } else {
+            None
         }
     }
 
@@ -621,6 +652,9 @@ impl AgentLoopRunner {
             exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::new(
                 self.config.workbee.guardrails.noop_threshold,
             ))),
+            session_id: task.session_id.clone(),
+            publish_confirmations: self.publish_confirmations_for(task),
+            events: self.events.clone(),
         });
         let tools: Arc<[Value]> =
             serde_json::from_str::<Vec<Value>>(&prefix.tools_schema_json)?.into();

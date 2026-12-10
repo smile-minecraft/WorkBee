@@ -391,6 +391,16 @@ impl ConnectionState {
         drop(sessions);
         let mut task = turn.spawn_task(prompt);
         task.caller = Some(self.caller());
+        // Ask the user before an `editor` ACP bee pushes ([acp] confirm_publish_pr). The broker
+        // strips this mark for every other caller kind, so it can never widen the publish
+        // ceiling or make an MCP `bee_spawn` bee popup.
+        if self.defaults.confirm_publish_pr() && turn.profile == workbee_core::PolicyProfile::Editor
+        {
+            task.tags.insert(
+                workbee_broker::agent::confirmations::CONFIRM_PUBLISH_PR_TAG.to_string(),
+                "1".to_string(),
+            );
+        }
         Ok((turn, task))
     }
 

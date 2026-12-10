@@ -57,6 +57,8 @@ pub mod method {
     pub const LIST_SESSIONS: &str = "list_sessions";
     /// Stop the daemon. Refused while sessions are active unless `force` is set.
     pub const SHUTDOWN: &str = "shutdown";
+    /// Answer a [`Event::PublishPrConfirmationRequested`] confirmation ask.
+    pub const RESPOND_PUBLISH_PR_CONFIRMATION: &str = "respond_publish_pr_confirmation";
 }
 
 /// Stable protocol error codes reported to IPC peers.
@@ -148,6 +150,8 @@ pub enum RequestBody {
     ListSessions(ListSessionsParams),
     /// [`method::SHUTDOWN`]
     Shutdown(ShutdownParams),
+    /// [`method::RESPOND_PUBLISH_PR_CONFIRMATION`]
+    RespondPublishPrConfirmation(RespondPublishPrConfirmationParams),
 }
 
 impl RequestBody {
@@ -161,6 +165,7 @@ impl RequestBody {
             Self::BrokerInfo(_) => method::BROKER_INFO,
             Self::ListSessions(_) => method::LIST_SESSIONS,
             Self::Shutdown(_) => method::SHUTDOWN,
+            Self::RespondPublishPrConfirmation(_) => method::RESPOND_PUBLISH_PR_CONFIRMATION,
         }
     }
 
@@ -174,6 +179,7 @@ impl RequestBody {
             Self::BrokerInfo(params) => serde_json::to_value(params)?,
             Self::ListSessions(params) => serde_json::to_value(params)?,
             Self::Shutdown(params) => serde_json::to_value(params)?,
+            Self::RespondPublishPrConfirmation(params) => serde_json::to_value(params)?,
         };
         Ok(value)
     }
@@ -214,6 +220,11 @@ impl RequestBody {
             method::SHUTDOWN => Self::Shutdown(serde_json::from_value(params).map_err(|err| {
                 BrokerError::Protocol(format!("invalid params for {method_name}: {err}"))
             })?),
+            method::RESPOND_PUBLISH_PR_CONFIRMATION => {
+                Self::RespondPublishPrConfirmation(serde_json::from_value(params).map_err(
+                    |err| BrokerError::Protocol(format!("invalid params for {method_name}: {err}")),
+                )?)
+            }
             other => {
                 return Err(BrokerError::Protocol(format!("unknown method '{other}'")));
             }
@@ -364,6 +375,9 @@ pub enum Event {
     UsageUpdate(Box<TokenUsageUpdate>),
     /// The broker is shutting down; subscribers should reconnect or spawn a new broker.
     BrokerShutdown(BrokerShutdown),
+    /// An ACP `editor` bee finished every local precheck for `tools.publishPr` and now waits
+    /// for the owning ACP client to approve the push/PR before anything is sent.
+    PublishPrConfirmationRequested(Box<PublishPrConfirmationRequest>),
 }
 
 impl Event {
@@ -380,9 +394,47 @@ impl Event {
             Self::AgentThought(thought) => Some(&thought.session_id),
             Self::SandboxAction(action) => Some(&action.session_id),
             Self::UsageUpdate(usage) => Some(&usage.session_id),
+            Self::PublishPrConfirmationRequested(request) => Some(&request.session_id),
             Self::BrokerShutdown(_) => None,
         }
     }
+}
+
+/// Confirmation ask broadcast when an ACP `editor` bee is about to publish (see
+/// `[acp] confirm_publish_pr`).
+///
+/// The broker has already passed every local precheck (scope, protected branch, sensitive
+/// paths, commit message); the owning ACP client turns this into an ACP
+/// `session/request_permission` and answers through
+/// [`method::RESPOND_PUBLISH_PR_CONFIRMATION`]. Any failure to answer within `timeout_secs`
+/// fails closed: nothing is pushed and no PR is created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishPrConfirmationRequest {
+    /// Session the publish belongs to.
+    pub session_id: String,
+    /// Correlation id echoed back in the confirmation response.
+    pub confirmation_id: String,
+    /// Feature branch that would be pushed.
+    pub branch_name: String,
+    /// Number of changed files in the pending commit.
+    pub changed_file_count: usize,
+    /// First line of the commit message that would be created.
+    pub commit_message_title: String,
+    /// Title of the PR that would be opened.
+    pub pr_title: String,
+    /// Seconds the broker waits for the answer before failing closed.
+    pub timeout_secs: u64,
+}
+
+/// Answer to a [`PublishPrConfirmationRequest`]; `approved: false` never pushes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondPublishPrConfirmationParams {
+    /// Correlation id from the confirmation request.
+    pub confirmation_id: String,
+    /// Whether the user approved pushing and opening the PR.
+    pub approved: bool,
 }
 
 /// Per-step Agent Loop progress pushed through the broker event channel.
@@ -1861,6 +1913,35 @@ mod tests {
                 .expect("hash")
                 .starts_with("blake3:")
         );
+    }
+
+    #[test]
+    fn publish_confirmation_question_and_answer_roundtrip() {
+        let request = PublishPrConfirmationRequest {
+            session_id: "sess-1".to_string(),
+            confirmation_id: "conf-1".to_string(),
+            branch_name: "feat/thing".to_string(),
+            changed_file_count: 3,
+            commit_message_title: "feat: thing".to_string(),
+            pr_title: "feat: thing".to_string(),
+            timeout_secs: 300,
+        };
+        let frame = EventFrame::new(Event::PublishPrConfirmationRequested(Box::new(request)));
+        let wire = serde_json::to_string(&frame).expect("event serializes");
+        assert!(wire.contains("publishPrConfirmationRequested"), "{wire}");
+        assert!(wire.contains("\"changedFileCount\":3"), "{wire}");
+        let decoded: EventFrame = serde_json::from_str(&wire).expect("event parses");
+        assert_eq!(decoded.event.session_id(), Some("sess-1"));
+
+        let body = RequestBody::RespondPublishPrConfirmation(RespondPublishPrConfirmationParams {
+            confirmation_id: "conf-1".to_string(),
+            approved: true,
+        });
+        assert_eq!(body.method(), method::RESPOND_PUBLISH_PR_CONFIRMATION);
+        let value = body.params().expect("request serializes");
+        let parsed = RequestBody::from_method(method::RESPOND_PUBLISH_PR_CONFIRMATION, value)
+            .expect("request parses");
+        assert_eq!(parsed, body);
     }
 
     #[test]

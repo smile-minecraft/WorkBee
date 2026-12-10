@@ -31,6 +31,9 @@ use super::{diagnostics, preset_runner, publish_pr, truncate_chars};
 /// Broker-backed implementation of the Code Mode host callbacks.
 #[derive(Debug)]
 pub(super) struct BrokerHostTools {
+    /// Broker event broadcast, used to ask the ACP client to confirm `tools.publishPr`.
+    pub(super) events: tokio::sync::broadcast::Sender<crate::protocol::EventFrame>,
+
     pub(super) workspace: PathBuf,
     pub(super) spills_dir: PathBuf,
     pub(super) policy: Arc<PolicyEngine>,
@@ -61,6 +64,12 @@ pub(super) struct BrokerHostTools {
     pub(super) spill_guard: SessionSpillGuard,
     /// Cross-turn exploration guard shared by every host tool call of this session.
     pub(super) exploration: Arc<std::sync::Mutex<NoOpGuard>>,
+    /// Broker session id, carried so `tools.publishPr` can attribute its confirmation ask.
+    pub(super) session_id: String,
+    /// Set only for ACP sessions with `[acp] confirm_publish_pr` on: `tools.publishPr` waits
+    /// for the owning ACP client's answer before pushing. `None` (MCP/CLI/default) never asks.
+    pub(super) publish_confirmations:
+        Option<Arc<crate::agent::confirmations::PublishConfirmations>>,
 }
 
 /// Maximum symbols reported by one `tools.getOutline` call.
@@ -4086,6 +4095,9 @@ mod tests {
                 workbee_core::DEFAULT_PREVIEW_LINES,
             ),
             exploration: Arc::new(std::sync::Mutex::new(NoOpGuard::default())),
+            session_id: "test-session".to_string(),
+            publish_confirmations: None,
+            events: tokio::sync::broadcast::channel(16).0,
         }
     }
 

@@ -11,10 +11,12 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodId, AuthMethodTerminal, AuthenticateRequest,
     AuthenticateResponse, CancelNotification, ContentBlock, EmbeddedResourceResource,
     IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, RunningStateUpdate,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RunningStateUpdate,
     SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
     SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StateUpdate, SubagentUpdate, SystemPrompt, SystemPromptMode,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -22,8 +24,8 @@ use agent_client_protocol::{
 };
 
 use workbee_broker::protocol::{
-    Event, GetStatusParams, SessionState, SessionStatus, ShutdownReason, SpawnSessionParams,
-    SpawnTask, SubscribeEventsParams, WaitMode,
+    Event, GetStatusParams, PublishPrConfirmationRequest, SessionState, SessionStatus,
+    ShutdownReason, SpawnSessionParams, SpawnTask, SubscribeEventsParams, WaitMode,
 };
 use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
 use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
@@ -582,6 +584,57 @@ async fn editor_delivery_report(
     delivery::render(status, &delivery, ttl)
 }
 
+/// Asks the user (ACP `session/request_permission`) whether an `editor` bee may push and
+/// open its PR. Anything but an explicit `allow_once` selection — a rejection, a client that
+/// cannot ask, a transport error, or the broker-side timeout expiring first — answers `false`,
+/// and the broker fails closed on `false`.
+async fn request_publish_permission(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    request: &PublishPrConfirmationRequest,
+) -> bool {
+    let title = format!(
+        "Publish {} ({} changed files)\nCommit: {}\nPR: {}",
+        request.branch_name,
+        request.changed_file_count,
+        request.commit_message_title,
+        request.pr_title,
+    );
+    let sent = connection.send_request(RequestPermissionRequest::new(
+        session_id.to_string(),
+        ToolCallUpdate::new(
+            "publish-pr-confirmation",
+            ToolCallUpdateFields::new()
+                .title(title)
+                .kind(ToolKind::Execute),
+        ),
+        vec![
+            PermissionOption::new(
+                "allow_once",
+                "Allow publish",
+                PermissionOptionKind::AllowOnce,
+            ),
+            PermissionOption::new(
+                "reject_once",
+                "Reject publish",
+                PermissionOptionKind::RejectOnce,
+            ),
+        ],
+    ));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(request.timeout_secs),
+        sent.block_task(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => matches!(
+            response.outcome,
+            RequestPermissionOutcome::Selected(selected) if selected.option_id == "allow_once".into()
+        ),
+        _ => false,
+    }
+}
+
 /// Streams broker events for `broker_session` until the session settles.
 async fn stream_turn(
     state: &ConnectionState,
@@ -619,6 +672,8 @@ async fn stream_turn(
     }
 
     let mut forwarded_cancel = false;
+    let mut answered_confirmations: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     loop {
         tokio::select! {
             biased;
@@ -689,6 +744,22 @@ async fn stream_turn(
                     Event::UsageUpdate(usage) => {
                         if usage.session_id == broker_session {
                             send_update(connection, session_id, usage_update(&usage))?;
+                        }
+                    }
+                    Event::PublishPrConfirmationRequested(request) => {
+                        // A duplicate delivery must never ask twice: answer from the first ask only.
+                        if request.session_id == broker_session
+                            && answered_confirmations.insert(request.confirmation_id.clone())
+                        {
+                            let approved = request_publish_permission(
+                                connection,
+                                session_id,
+                                &request,
+                            )
+                            .await;
+                            let _ = events
+                                .respond_publish_pr_confirmation(&request.confirmation_id, approved)
+                                .await;
                         }
                     }
                     Event::BrokerShutdown(shutdown) => {

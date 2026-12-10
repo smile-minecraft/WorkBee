@@ -74,6 +74,8 @@ pub struct AcpOverrides {
     pub scope_to_cwd: Option<bool>,
     pub keep_worktree: Option<bool>,
     pub reuse_linked_worktree: Option<bool>,
+    /// Whether to ask before `tools.publishPr` pushes (`--confirm-publish-pr`).
+    pub confirm_publish_pr: Option<bool>,
     /// Context token ceiling for this launch (`--max-context-tokens`, `0` is invalid).
     pub max_context_tokens: Option<usize>,
 }
@@ -109,6 +111,9 @@ impl AcpDefaults {
             carry_prompt_chars: config.carry_prompt_chars,
             carry_result_chars: config.carry_result_chars,
             graceful_max_steps_as_end_turn: config.graceful_max_steps_as_end_turn,
+            confirm_publish_pr: overrides
+                .confirm_publish_pr
+                .unwrap_or(config.confirm_publish_pr),
         })?;
         if let Some(tokens) = overrides.max_context_tokens {
             if tokens == 0 {
@@ -154,6 +159,11 @@ impl AcpDefaults {
     /// Whether an already linked git worktree is reused instead of nesting another one.
     pub fn reuse_linked_worktree(&self) -> bool {
         self.launch.reuse_linked_worktree
+    }
+
+    /// Whether `editor` bees ask the user before `tools.publishPr` pushes.
+    pub fn confirm_publish_pr(&self) -> bool {
+        self.launch.confirm_publish_pr
     }
 
     /// Profiles a client may select, in increasing privilege order.

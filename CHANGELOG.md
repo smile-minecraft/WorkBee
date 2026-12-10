@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Optional publish confirmation for standalone ACP use (`[acp] confirm_publish_pr`, default off).** With `confirm_publish_pr = true` in `config.toml` (or `--confirm-publish-pr` / `WORKBEE_CONFIRM_PUBLISH_PR=1`), an ACP `editor` bee's `tools.publishPr` waits for the user to approve an ACP `session/request_permission` (target branch, changed-file count, commit title, PR title) after every local precheck passes and before pushing. Rejection, a 300-second timeout, an unsupported client, or a disconnect fails closed (nothing is pushed) and the bee finishes with a delivery report instead. MCP `bee_spawn` bees never prompt, and an approval never widens a session whose `allowPublishPr` resolved to `false`.
 - **`[permissions] allow_loopback` (default `false`) for opt-in loopback-only sandbox networking.** On macOS, `Editor`/`Verifier` presets may bind/connect loopback TCP (127.0.0.1 / ::1) and Unix-domain sockets under the session temp dir while external access stays denied; `Scout` always stays fully denied and `allow_network = true` still wins with full access. Linux Landlock ABI v4 cannot filter by address, so `allow_loopback` changes nothing there and `workbee doctor` says so explicitly. Note: Seatbelt's `localhost:*` filter also lets `0.0.0.0` binds succeed in this mode.
 
 ## [0.4.0] - 2026-12-09

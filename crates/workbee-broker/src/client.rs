@@ -356,6 +356,23 @@ impl BrokerClient {
         self.request(RequestBody::GetStatus(params)).await
     }
 
+    /// Answers one outstanding publish confirmation ask (`false` never pushes).
+    pub async fn respond_publish_pr_confirmation(
+        &self,
+        confirmation_id: &str,
+        approved: bool,
+    ) -> Result<(), BrokerError> {
+        let _: serde_json::Value = self
+            .request(RequestBody::RespondPublishPrConfirmation(
+                crate::protocol::RespondPublishPrConfirmationParams {
+                    confirmation_id: confirmation_id.to_string(),
+                    approved,
+                },
+            ))
+            .await?;
+        Ok(())
+    }
+
     /// Cancels sessions and optionally removes their worktrees.
     pub async fn cancel_session(
         &self,

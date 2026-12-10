@@ -33,7 +33,8 @@ use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, ClientCapabilities, Content, ContentBlock,
     InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, SessionConfigKind, SessionConfigOption,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate, TextContent, ToolCallContent,
     ToolCallId, ToolCallStatus, ToolKind,
@@ -43,10 +44,14 @@ use workbee_acp::{
     AGENT_NAME, AGENT_VERSION, AcpAgent, AcpDefaults, AcpError, StdioShim, TERMINAL_AUTH_METHOD_ID,
 };
 
+use workbee_broker::agent::confirmations::{
+    CONFIRM_PUBLISH_PR_TAG, PublishConfirmations, shared_publish_confirmations,
+};
 use workbee_broker::protocol::{
     AgentProgress, BrokerSandboxAction, EffectiveLimits, Event, EventFrame, GetStatusParams,
-    SandboxActionEvent, SandboxActionKind, SandboxActionPhase, SessionOutcome, SessionState,
-    SessionStatus, ToolCallFinished, ToolCallOutcome, ToolCallStarted, WaitMode,
+    PublishPrConfirmationRequest, SandboxActionEvent, SandboxActionKind, SandboxActionPhase,
+    SessionOutcome, SessionState, SessionStatus, ToolCallFinished, ToolCallOutcome,
+    ToolCallStarted, WaitMode,
 };
 use workbee_broker::session::{SessionMeter, SessionRunner, SessionTask};
 use workbee_broker::{
@@ -74,6 +79,9 @@ const MAX_STEPS: &str = "max steps";
 
 /// Prompt that emits a scripted `execute_code` turn with sandbox-action child events.
 const SANDBOX_ACTIONS: &str = "sandbox actions";
+
+/// Prompt that asks for a publish confirmation and reports the outcome in its summary.
+const ASK_CONFIRM_REPORT: &str = "ask confirm report";
 
 /// Builds the broker frame for one scripted sandbox action.
 fn sandbox_action_frame(
@@ -164,6 +172,42 @@ struct ScriptedRunner {
 impl ScriptedRunner {
     fn attach_events(&self, events: broadcast::Sender<EventFrame>) {
         *self.events.lock().expect("events lock") = Some(events);
+    }
+
+    /// Emits the broker publish-confirmation ask exactly like `tools.publishPr` does after
+    /// its local prechecks, then waits for the client's answer.
+    async fn ask_publish_confirmation(&self, session_id: &str) -> bool {
+        let registry: Arc<PublishConfirmations> = shared_publish_confirmations();
+        let confirmation_id = format!("conf-{session_id}");
+        let mut receiver = registry.ask(session_id, &confirmation_id);
+        let sender = self.events.lock().expect("events lock").clone();
+        let frame = || {
+            EventFrame::new(Event::PublishPrConfirmationRequested(Box::new(
+                PublishPrConfirmationRequest {
+                    session_id: session_id.to_string(),
+                    confirmation_id: confirmation_id.clone(),
+                    branch_name: "feat/test".to_string(),
+                    changed_file_count: 2,
+                    commit_message_title: "feat: test".to_string(),
+                    pr_title: "feat: test".to_string(),
+                    timeout_secs: 300,
+                },
+            )))
+        };
+        // The ACP side subscribes slightly after spawn; rebroadcast until it answers (the ACP
+        // side dedupes by confirmation id, so the user still sees exactly one ask).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(sender) = &sender {
+                let _ = sender.send(frame());
+            }
+            match tokio::time::timeout(Duration::from_millis(500), &mut receiver).await {
+                Ok(Ok(approved)) => return approved,
+                Ok(Err(_)) => return false,
+                Err(_) if tokio::time::Instant::now() >= deadline => return false,
+                Err(_) => {}
+            }
+        }
     }
 
     fn emit_progress(&self, session_id: &str, step: u32, phase: &str, message: &str) {
@@ -287,6 +331,14 @@ impl SessionRunner for ScriptedRunner {
                 structured_output: None,
                 structured_output_error: None,
             });
+        }
+        if task.prompt == ASK_CONFIRM_REPORT {
+            let approved = self.ask_publish_confirmation(&task.session_id).await;
+            let outcome = if approved { "approved" } else { "rejected" };
+            return Ok(SessionOutcome::completed(
+                1,
+                format!("publish confirmation {outcome}: {}", task.prompt),
+            ));
         }
         if task.prompt == EDIT_FILES {
             // An isolated editor turn runs in its worktree; a reused linked worktree runs in place.
@@ -2642,5 +2694,133 @@ fn preset_action_events_reach_acp_with_the_real_command() {
     assert_eq!(
         call.raw_input,
         Some(json!({ "command": "cargo test -p x" }))
+    );
+}
+
+/// Ask titles the scripted client saw; reused to assert the prompt content.
+#[derive(Debug, Default)]
+struct AskedSink {
+    titles: Mutex<Vec<String>>,
+}
+
+/// Runs one editor turn whose runner asks for a publish confirmation.
+async fn confirm_turn(
+    approve: bool,
+    confirm_enabled: bool,
+) -> (PromptResponse, Vec<ObservedRun>, Vec<String>) {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    let runner = Arc::clone(&harness.runner);
+    let defaults = AcpDefaults::new(AcpConfig {
+        default_profile: PolicyProfile::Editor,
+        max_profile: PolicyProfile::Editor,
+        scope_to_cwd: true,
+        keep_worktree: true,
+        confirm_publish_pr: confirm_enabled,
+        ..Default::default()
+    })
+    .expect("defaults");
+    let agent = harness.agent_with(defaults);
+    let asked = Arc::new(AskedSink::default());
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let asked_for_handler = Arc::clone(&asked);
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |_notification: SessionNotification, _cx: ConnectionTo<Agent>| Ok(()),
+            acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            move |request: RequestPermissionRequest,
+                  responder: acp::v1::Responder<RequestPermissionResponse>,
+                  _cx| {
+                let asked = Arc::clone(&asked_for_handler);
+                async move {
+                    let approve = approve;
+                    let title = request.tool_call.fields.title.clone().unwrap_or_default();
+                    asked.titles.lock().expect("asked lock").push(title);
+                    let outcome = if approve {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                            "allow_once",
+                        ))
+                    } else {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                            "reject_once",
+                        ))
+                    };
+                    let _ = responder.respond(RequestPermissionResponse::new(outcome));
+                    Ok::<(), acp::Error>(())
+                }
+            },
+            acp::on_receive_request!(),
+        );
+    let cwd = repo.clone();
+    let response = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            cx.send_request(text_prompt(&session.session_id, ASK_CONFIRM_REPORT))
+                .block_task()
+                .await
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+    let runs = runner.observed_runs();
+    let titles = asked.titles.lock().expect("asked lock").clone();
+    harness.stop().await;
+    (response, runs, titles)
+}
+
+#[tokio::test]
+async fn publish_confirmation_approval_completes_the_turn() {
+    let (response, runs, titles) = confirm_turn(true, true).await;
+    assert!(!titles.is_empty(), "expected a permission ask, got none");
+    let ask = &titles[0];
+    assert!(ask.contains("feat/test"), "branch in ask: {ask}");
+    assert!(ask.contains("2 changed files"), "count in ask: {ask}");
+    assert!(ask.contains("feat: test"), "commit/pr title in ask: {ask}");
+    assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].tags.get(CONFIRM_PUBLISH_PR_TAG).map(String::as_str),
+        Some("1"),
+        "ACP mark reaches the runner through tags"
+    );
+}
+
+#[tokio::test]
+async fn publish_confirmation_rejection_fails_closed() {
+    let (_response, runs, titles) = confirm_turn(false, true).await;
+    assert_eq!(titles.len(), 1, "the ask still happens: {titles:?}");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].tags.get(CONFIRM_PUBLISH_PR_TAG).map(String::as_str),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn publish_confirmation_stays_off_by_default() {
+    // The scripted runner asks unconditionally (it knows nothing of the switch); what must stay
+    // off is the ACP mark that would arm the real publish path's confirmation gate.
+    let (_response, runs, _titles) = confirm_turn(true, false).await;
+    assert_eq!(runs.len(), 1);
+    assert!(
+        !runs[0].tags.contains_key(CONFIRM_PUBLISH_PR_TAG),
+        "no mark while confirm is off"
     );
 }

@@ -109,6 +109,22 @@ struct Cli {
     )]
     reuse_linked_worktree: Option<bool>,
 
+    /// ACP mode only: ask the user before an `editor` bee pushes and opens its PR.
+    ///
+    /// Sends an ACP `session/request_permission` after every local precheck passes; rejecting,
+    /// timing out (300s), or disconnecting fails closed (nothing is pushed). Overrides
+    /// `[acp] confirm_publish_pr` in config.toml; `--confirm-publish-pr=false` turns it off.
+    /// MCP `bee_spawn` bees never confirm, and confirming never widens `allow_publish_pr`.
+    #[arg(
+        long,
+        env = "WORKBEE_CONFIRM_PUBLISH_PR",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    confirm_publish_pr: Option<bool>,
+
     /// ACP mode only: context token ceiling for this launch (default `[limits].max_context_tokens`).
     ///
     /// Any positive value is accepted (for example `300000` or `1000000`); nothing shrinks it to
@@ -204,6 +220,7 @@ impl Cli {
             scope_to_cwd: self.scope_to_cwd,
             keep_worktree: self.keep_worktree,
             reuse_linked_worktree: self.reuse_linked_worktree,
+            confirm_publish_pr: self.confirm_publish_pr,
             max_context_tokens: self.max_context_tokens,
         }
     }
