@@ -610,6 +610,10 @@ pub enum OutlineLanguage {
     Python,
     Go,
     Swift,
+    Java,
+    Kotlin,
+    Cpp,
+    CSharp,
 }
 
 impl OutlineLanguage {
@@ -623,6 +627,10 @@ impl OutlineLanguage {
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
             "swift" => Some(Self::Swift),
+            "java" => Some(Self::Java),
+            "kt" | "kts" => Some(Self::Kotlin),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some(Self::Cpp),
+            "cs" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -636,6 +644,10 @@ impl OutlineLanguage {
             Self::Python => "python",
             Self::Go => "go",
             Self::Swift => "swift",
+            Self::Java => "java",
+            Self::Kotlin => "kotlin",
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
         }
     }
 }
@@ -671,6 +683,8 @@ fn is_type_container_kind(kind: &str) -> bool {
             | "extension"
             | "object"
             | "union"
+            | "record"
+            | "annotation"
     )
 }
 
@@ -734,14 +748,36 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
     enum State {
         Normal,
         LineComment,
-        BlockComment { depth: usize },
-        Str { quote: char, escapes: bool },
-        TripleStr { quote: char },
-        RawStr { hashes: usize },
+        BlockComment {
+            depth: usize,
+        },
+        Str {
+            quote: char,
+            escapes: bool,
+        },
+        TripleStr {
+            quote: char,
+        },
+        RawStr {
+            hashes: usize,
+        },
+        VerbatimStr,
+        CppRaw {
+            delim: [u8; 16],
+            len: usize,
+            progress: usize,
+        },
         Backtick,
     }
 
     let rust = language == OutlineLanguage::Rust;
+    let char_literal_langs = matches!(
+        language,
+        OutlineLanguage::Java
+            | OutlineLanguage::Kotlin
+            | OutlineLanguage::CSharp
+            | OutlineLanguage::Cpp
+    );
     let python = language == OutlineLanguage::Python;
     let nested_comments = matches!(language, OutlineLanguage::Rust | OutlineLanguage::Swift);
     let backtick_strings = matches!(
@@ -754,6 +790,13 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
             | OutlineLanguage::Go
             | OutlineLanguage::JavaScript
             | OutlineLanguage::TypeScript
+    );
+    let triple_quote_strings = matches!(
+        language,
+        OutlineLanguage::Python
+            | OutlineLanguage::Java
+            | OutlineLanguage::Kotlin
+            | OutlineLanguage::CSharp
     );
 
     let mut out = String::with_capacity(text.len());
@@ -773,8 +816,55 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
                     chars.next();
                     out.push_str("  ");
                     state = State::BlockComment { depth: 1 };
+                } else if language == OutlineLanguage::CSharp && matches!(ch, '@' | '$') {
+                    // C# verbatim (@"...", $@"...") and raw ($"""...""") string prefixes.
+                    let mut look = chars.clone();
+                    let mut prefix_len = 1usize;
+                    let mut seen_at = ch == '@';
+                    loop {
+                        match look.peek() {
+                            Some('$') => {
+                                look.next();
+                                prefix_len += 1;
+                            }
+                            Some('@') if !seen_at => {
+                                look.next();
+                                prefix_len += 1;
+                                seen_at = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if look.peek() == Some(&'"') {
+                        let mut quote_look = look.clone();
+                        quote_look.next();
+                        let second = quote_look.next();
+                        let third = quote_look.next();
+                        let triple = second == Some('"') && third == Some('"');
+                        for _ in 1..prefix_len {
+                            chars.next();
+                            out.push(' ');
+                        }
+                        chars.next();
+                        out.push(' ');
+                        if triple {
+                            chars.next();
+                            chars.next();
+                            out.push_str("  ");
+                            state = State::TripleStr { quote: '"' };
+                        } else if seen_at {
+                            state = State::VerbatimStr;
+                        } else {
+                            state = State::Str {
+                                quote: '"',
+                                escapes: true,
+                            };
+                        }
+                    } else {
+                        out.push(ch);
+                    }
                 } else if ch == '"' {
-                    if python && chars.peek() == Some(&'"') {
+                    if triple_quote_strings && chars.peek() == Some(&'"') {
                         let mut look = chars.clone();
                         look.next();
                         if look.peek() == Some(&'"') {
@@ -808,7 +898,7 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
                             quote: '\'',
                             escapes: true,
                         };
-                    } else if rust {
+                    } else if rust || char_literal_langs {
                         // `'a'` is a char literal, `'a` is a lifetime: only mask the former.
                         if rust_char_literal(&mut chars) {
                             out.push(' ');
@@ -831,6 +921,64 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
                 } else if ch == '`' && backtick_strings {
                     out.push(' ');
                     state = State::Backtick;
+                } else if language == OutlineLanguage::Cpp && matches!(ch, 'R' | 'u' | 'U' | 'L') {
+                    let mut look = chars.clone();
+                    let mut steps = 0usize;
+                    while matches!(look.peek(), Some('u' | 'U' | 'L' | '8')) {
+                        look.next();
+                        steps += 1;
+                    }
+                    let mut delim = [0u8; 16];
+                    let mut delim_len = 0usize;
+                    let mut valid = false;
+                    if look.peek() == Some(&'R') {
+                        look.next();
+                        if look.peek() == Some(&'"') {
+                            look.next();
+                            valid = true;
+                            while let Some(&next) = look.peek() {
+                                if next == '(' {
+                                    break;
+                                }
+                                if !next.is_ascii()
+                                    || next.is_whitespace()
+                                    || next == ')'
+                                    || next == '\\'
+                                    || delim_len >= 16
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                                delim[delim_len] = next as u8;
+                                delim_len += 1;
+                                look.next();
+                            }
+                            if look.peek() != Some(&'(') {
+                                valid = false;
+                            }
+                        }
+                    }
+                    if valid {
+                        for _ in 0..steps {
+                            chars.next();
+                            out.push(' ');
+                        }
+                        chars.next();
+                        out.push(' ');
+                        chars.next();
+                        out.push(' ');
+                        for _ in 0..=delim_len {
+                            chars.next();
+                            out.push(' ');
+                        }
+                        state = State::CppRaw {
+                            delim,
+                            len: delim_len,
+                            progress: 0,
+                        };
+                    } else {
+                        out.push(ch);
+                    }
                 } else if rust && matches!(ch, 'r' | 'b' | 'c') {
                     // Raw string prefix: `r"..."`, `r#"..."#`, `br#"..."#`, `cr"..."`.
                     let mut look = chars.clone();
@@ -947,6 +1095,63 @@ fn mask_source(text: &str, language: OutlineLanguage) -> String {
                     }
                 } else {
                     out.push(' ');
+                }
+            }
+            State::VerbatimStr => {
+                if ch == '\n' {
+                    out.push('\n');
+                } else if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        out.push_str("  ");
+                    } else {
+                        out.push(' ');
+                        state = State::Normal;
+                    }
+                } else {
+                    out.push(' ');
+                }
+            }
+            State::CppRaw {
+                delim,
+                len,
+                progress,
+            } => {
+                if ch == '\n' {
+                    out.push('\n');
+                    state = State::CppRaw {
+                        delim,
+                        len,
+                        progress: 0,
+                    };
+                } else {
+                    let byte = if ch.is_ascii() { ch as u8 } else { 0 };
+                    let expected = if progress == 0 {
+                        b')'
+                    } else if progress <= len {
+                        delim[progress - 1]
+                    } else {
+                        b'"'
+                    };
+                    out.push(' ');
+                    if byte == expected {
+                        let progress = progress + 1;
+                        state = if progress == len + 2 {
+                            State::Normal
+                        } else {
+                            State::CppRaw {
+                                delim,
+                                len,
+                                progress,
+                            }
+                        };
+                    } else {
+                        state = State::CppRaw {
+                            delim,
+                            len,
+                            progress: if ch == ')' { 1 } else { 0 },
+                        };
+                    }
                 }
             }
             State::Backtick => {
@@ -1114,6 +1319,7 @@ fn declaration_extent(
     index: &BraceIndex<'_>,
     masked_lines: &[&str],
     from_line: usize,
+    language: OutlineLanguage,
 ) -> DeclExtent {
     let mut parens: i32 = 0;
     let mut last_line = from_line;
@@ -1158,6 +1364,10 @@ fn declaration_extent(
             || trimmed_end.ends_with("where");
         let next = masked_lines[line_idx + 1].trim_start();
         let leading_continuation = next.starts_with('{')
+            || (matches!(language, OutlineLanguage::Cpp | OutlineLanguage::CSharp)
+                && (next.starts_with("public:")
+                    || next.starts_with("private:")
+                    || next.starts_with("protected:")))
             || next.starts_with("where")
             || next.starts_with("->")
             || next.starts_with("extends")
@@ -1240,6 +1450,13 @@ fn brace_symbols(
                 }
                 OutlineLanguage::Go => go_declaration(trimmed),
                 OutlineLanguage::Swift => swift_declaration(trimmed),
+                OutlineLanguage::Java => java_declaration(trimmed, member_container.as_ref()),
+                OutlineLanguage::Kotlin => kotlin_declaration(trimmed),
+                OutlineLanguage::Cpp => cpp_declaration(trimmed).or_else(|| {
+                    let (container, _) = member_container.as_ref()?;
+                    cpp_member_declaration(trimmed, container.clone())
+                }),
+                OutlineLanguage::CSharp => csharp_declaration(trimmed, member_container.as_ref()),
                 OutlineLanguage::Python => None,
             }
         };
@@ -1247,7 +1464,53 @@ fn brace_symbols(
         let Some(declaration) = declaration else {
             continue;
         };
-        let extent = declaration_extent(index, masked_lines, line_idx);
+        if language == OutlineLanguage::Kotlin && declaration.kind == "property" {
+            // Only file-level and member properties belong in an outline; a `val`/`var`
+            // inside a function body is a local. Properties never become containers, and
+            // their extent stays on the declaration line unless an initializer brace opens
+            // there (`val x = run {`), so a constructor parameter does not swallow the
+            // class body that follows it.
+            if depth != 0 && member_container.is_none() {
+                continue;
+            }
+            let extent = declaration_extent(index, masked_lines, line_idx, language);
+            let end_line = if extent.body_depth.is_some() && trimmed.contains('{') {
+                extent.end_line
+            } else {
+                line_idx
+            };
+            symbols.push(RawSymbol {
+                name: declaration.name,
+                kind: declaration.kind,
+                line: line_idx + 1,
+                end_line: end_line + 1,
+                body_depth: None,
+                container_hint: declaration.container,
+            });
+            continue;
+        }
+        let extent = declaration_extent(index, masked_lines, line_idx, language);
+        if matches!(
+            language,
+            OutlineLanguage::Java | OutlineLanguage::Cpp | OutlineLanguage::CSharp
+        ) && extent.body_depth.is_none()
+            && matches!(declaration.kind, "method" | "function")
+        {
+            continue;
+        }
+        if language == OutlineLanguage::CSharp && declaration.kind == "namespace" {
+            // A file-scoped namespace has no brace body; leave it unopened so the
+            // types that follow stay at file scope.
+            symbols.push(RawSymbol {
+                name: declaration.name,
+                kind: declaration.kind,
+                line: line_idx + 1,
+                end_line: extent.end_line + 1,
+                body_depth: extent.body_depth,
+                container_hint: declaration.container,
+            });
+            continue;
+        }
         symbols.push(RawSymbol {
             name: declaration.name,
             kind: declaration.kind,
@@ -1758,6 +2021,709 @@ fn python_block_end(masked_lines: &[&str], start: usize, indent: usize) -> usize
         end = line_idx;
     }
     end
+}
+
+/// Returns whether `ch` may follow a keyword in declarations such as `fun<T> foo()`.
+fn keyword_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '<' | '(' | '!' | ':' | '{' | '[' | '=' | '>')
+}
+
+/// Strips `keyword` from the start of `line` when it is a whole word.
+fn strip_any_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(ch) if keyword_boundary(ch) => Some(rest),
+        _ => None,
+    }
+}
+
+/// Drops a leading dotted name and any whitespace after it.
+fn strip_dotted_prefix(line: &str) -> &str {
+    let mut end = 0usize;
+    for (index, ch) in line.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while end > 0 && line[..end].ends_with('.') {
+        end -= 1;
+    }
+    line[end..].trim_start()
+}
+
+/// Reads a leading dotted name (such as a C# namespace) as written.
+fn take_dotted_name(input: &str) -> Option<String> {
+    let input = input.trim_start();
+    let mut end = 0usize;
+    for (index, ch) in input.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while end > 0 && input[..end].ends_with('.') {
+        end -= 1;
+    }
+    if end == 0 {
+        None
+    } else {
+        Some(input[..end].to_string())
+    }
+}
+
+/// Finds the byte index of the first opening parenthesis at angle-bracket depth zero.
+fn find_top_level_paren(text: &str) -> Option<usize> {
+    let mut angle = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = (angle - 1).max(0),
+            '(' if angle == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Skips a balanced angle-bracket group at the start of `text`, if any.
+fn skip_angle_brackets(text: &str) -> &str {
+    let text = text.trim_start();
+    if !text.starts_with('<') {
+        return text;
+    }
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return text[index + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Strips leading annotations and modifiers shared by the newer brace languages.
+fn strip_annotations_and_modifiers<'a>(
+    mut line: &'a str,
+    modifiers: &[&str],
+    annotations: bool,
+) -> &'a str {
+    loop {
+        let trimmed = line.trim_start();
+        if annotations && trimmed.starts_with('@') {
+            let rest = strip_dotted_prefix(&trimmed[1..]);
+            if let Some(paren) = rest.strip_prefix('(') {
+                let mut depth = 1i32;
+                let mut consumed = 0usize;
+                for (index, ch) in paren.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                consumed = index + ch.len_utf8();
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                line = if consumed > 0 {
+                    &paren[consumed..]
+                } else {
+                    rest
+                };
+            } else {
+                line = rest;
+            }
+            continue;
+        }
+        let mut matched = false;
+        for modifier in modifiers {
+            if let Some(rest) = strip_any_keyword(trimmed, modifier) {
+                line = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return trimmed;
+        }
+    }
+}
+
+/// Whether `prefix` contains any of `words` as a whitespace-separated token.
+fn prefix_has_word(prefix: &str, words: &[&str]) -> bool {
+    prefix
+        .split_whitespace()
+        .any(|token| words.contains(&token))
+}
+
+/// Reduces the last token of `prefix` to a plain identifier.
+fn last_token_name(prefix: &str) -> Option<String> {
+    let token = prefix.split_whitespace().last()?;
+    let token = token.rsplit('.').next().unwrap_or(token);
+    let token = token.split('<').next().unwrap_or(token);
+    let (name, rest) = take_ident(token)?;
+    if rest.is_empty() {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+const JAVA_MODIFIERS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "abstract",
+    "synchronized",
+    "native",
+    "strictfp",
+    "transient",
+    "volatile",
+    "default",
+];
+
+/// Parses one Java declaration line.
+fn java_declaration(
+    line: &str,
+    member_container: Option<&(String, &'static str)>,
+) -> Option<RawDecl> {
+    let trimmed = line.trim_start();
+    // `@interface` must be checked before the annotation stripper eats the `@`.
+    let mut ann_probe = trimmed;
+    loop {
+        let probe = ann_probe.trim_start();
+        if probe.starts_with('@') {
+            if let Some(rest) = probe.strip_prefix("@interface") {
+                let boundary = match rest.chars().next() {
+                    None => true,
+                    Some(ch) => ch.is_whitespace() || ch == '<',
+                };
+                if boundary {
+                    let (name, _) = take_ident(rest)?;
+                    return Some(RawDecl::new(name, "annotation"));
+                }
+            }
+            break;
+        }
+        let mut next = probe;
+        let mut progressed = false;
+        for modifier in JAVA_MODIFIERS {
+            if let Some(rest) = strip_any_keyword(probe, modifier) {
+                next = rest;
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        ann_probe = next;
+    }
+    let stripped = strip_annotations_and_modifiers(line, JAVA_MODIFIERS, true);
+    if stripped.is_empty() {
+        return None;
+    }
+    for (keyword, kind) in [
+        ("class", "class"),
+        ("interface", "interface"),
+        ("enum", "enum"),
+        ("record", "record"),
+    ] {
+        if let Some(rest) = strip_keyword(stripped, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    let (container, _) = member_container?;
+    let name = java_member_name(stripped, container)?;
+    Some(RawDecl {
+        name,
+        kind: "method",
+        container: Some(container.clone()),
+    })
+}
+
+/// Parses a Java method or constructor signature inside a type body.
+fn java_member_name(line: &str, container: &str) -> Option<String> {
+    let paren = find_top_level_paren(line)?;
+    let prefix = &line[..paren];
+    if prefix.contains(['=', ';', '{'])
+        || prefix_has_word(prefix, &["return", "new", "throw", "case"])
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if matches!(
+        tokens[0],
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "synchronized"
+            | "return"
+            | "throw"
+            | "case"
+            | "else"
+            | "do"
+            | "try"
+    ) {
+        return None;
+    }
+    let name = last_token_name(prefix)?;
+    // A lone prefix token is only a constructor when it names the enclosing type;
+    // anything else (an enum constant call, a bare invocation) is not a declaration.
+    if tokens.len() == 1 && tokens[0] != container {
+        return None;
+    }
+    Some(name)
+}
+
+const KOTLIN_MODIFIERS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "internal",
+    "final",
+    "open",
+    "abstract",
+    "override",
+    "suspend",
+    "inline",
+    "noinline",
+    "crossinline",
+    "external",
+    "actual",
+    "expect",
+    "sealed",
+    "data",
+    "value",
+    "annotation",
+    "inner",
+    "lateinit",
+    "const",
+    "operator",
+    "infix",
+    "tailrec",
+];
+
+/// Parses one Kotlin declaration line.
+fn kotlin_declaration(line: &str) -> Option<RawDecl> {
+    let mut stripped = strip_annotations_and_modifiers(line, KOTLIN_MODIFIERS, true);
+    let mut is_enum = false;
+    // `enum`/`sealed` can be the declaration keyword itself (`enum class`, `sealed class`);
+    // pull them back out here rather than treating them as generic modifiers.
+    if let Some(rest) = strip_keyword(stripped, "enum") {
+        is_enum = true;
+        stripped = rest.trim_start();
+    }
+    if let Some(rest) = strip_keyword(stripped, "sealed") {
+        stripped = rest.trim_start();
+    }
+    loop {
+        let trimmed = stripped.trim_start();
+        let mut matched = false;
+        for kw in ["data", "value"] {
+            if let Some(rest) = strip_keyword(trimmed, kw) {
+                stripped = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(rest) = strip_keyword(trimmed, "enum") {
+                is_enum = true;
+                stripped = rest.trim_start();
+                continue;
+            }
+            break;
+        }
+    }
+    if stripped.is_empty() {
+        return None;
+    }
+    let companion_probe = stripped.trim_start();
+    if let Some(rest) = strip_keyword(companion_probe, "companion")
+        && let Some(after_object) = strip_keyword(rest.trim_start(), "object")
+    {
+        let after_object = after_object.trim_start();
+        let named = take_ident(after_object);
+        let name = match named {
+            Some((name, _)) if after_object.starts_with(name) && !after_object.starts_with('{') => {
+                name.to_string()
+            }
+            _ => "companion".to_string(),
+        };
+        return Some(RawDecl::new(&name, "object"));
+    }
+    if let Some(rest) = strip_keyword(stripped, "fun") {
+        let rest = rest.trim_start();
+        if let Some(iface) = strip_keyword(rest, "interface") {
+            let (name, _) = take_ident(iface)?;
+            return Some(RawDecl::new(name, "interface"));
+        }
+        let rest = skip_angle_brackets(rest);
+        let paren = find_top_level_paren(rest)?;
+        let segment = rest[..paren].trim();
+        let segment = segment.rsplit('.').next().unwrap_or(segment).trim();
+        let (name, _) = take_ident(segment)?;
+        // Property accessors are written `get() = ...` without `fun`, so a `fun get(...)`
+        // or `fun set(...)` is an ordinary function.
+        return Some(RawDecl::new(name, "function"));
+    }
+    for (keyword, kind) in [
+        ("class", "class"),
+        ("interface", "interface"),
+        ("object", "object"),
+        ("typealias", "type"),
+    ] {
+        if let Some(rest) = strip_keyword(stripped, keyword) {
+            let rest = if kind == "class" {
+                skip_angle_brackets(rest)
+            } else {
+                rest
+            };
+            let (name, _) = take_ident(rest)?;
+            let resolved = if kind == "class" && is_enum {
+                "enum"
+            } else if kind == "object" {
+                "object"
+            } else {
+                kind
+            };
+            return Some(RawDecl::new(name, resolved));
+        }
+    }
+    for keyword in ["val", "var"] {
+        if let Some(rest) = strip_keyword(stripped, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, "property"));
+        }
+    }
+    None
+}
+
+const CSHARP_MODIFIERS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "internal",
+    "static",
+    "readonly",
+    "abstract",
+    "virtual",
+    "override",
+    "sealed",
+    "async",
+    "extern",
+    "partial",
+    "unsafe",
+    "new",
+    "volatile",
+    "const",
+    "required",
+];
+
+/// Parses one C# declaration line.
+fn csharp_declaration(
+    line: &str,
+    member_container: Option<&(String, &'static str)>,
+) -> Option<RawDecl> {
+    let stripped = strip_annotations_and_modifiers(line, CSHARP_MODIFIERS, true);
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_keyword(stripped, "namespace") {
+        let name = take_dotted_name(rest)?;
+        return Some(RawDecl::new(&name, "namespace"));
+    }
+    for (keyword, kind) in [
+        ("class", "class"),
+        ("struct", "struct"),
+        ("interface", "interface"),
+        ("enum", "enum"),
+    ] {
+        if let Some(rest) = strip_keyword(stripped, keyword) {
+            let (name, _) = take_ident(rest)?;
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    if let Some(rest) = strip_keyword(stripped, "record") {
+        let rest = rest.trim_start();
+        let rest = strip_keyword(rest, "class")
+            .or_else(|| strip_keyword(rest, "struct"))
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "record"));
+    }
+    let (container, _) = member_container?;
+    let name = csharp_member_name(stripped, container)?;
+    Some(RawDecl {
+        name,
+        kind: "method",
+        container: Some(container.clone()),
+    })
+}
+
+/// Parses a C# method or constructor signature inside a type body.
+fn csharp_member_name(line: &str, container: &str) -> Option<String> {
+    if let Some(op_at) = line.find(" operator ") {
+        let after = &line[op_at + " operator ".len()..];
+        if let Some(paren) = find_top_level_paren(after) {
+            let op = after[..paren].trim();
+            if !op.is_empty() {
+                return Some(format!("operator {op}"));
+            }
+        }
+    }
+    let paren = find_top_level_paren(line)?;
+    let prefix = &line[..paren];
+    if prefix.contains(['=', ';', '{'])
+        || prefix_has_word(prefix, &["return", "new", "throw", "case"])
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if matches!(
+        tokens[0],
+        "if" | "for"
+            | "foreach"
+            | "while"
+            | "switch"
+            | "catch"
+            | "using"
+            | "lock"
+            | "return"
+            | "throw"
+            | "case"
+            | "else"
+            | "fixed"
+    ) {
+        return None;
+    }
+    let name = last_token_name(prefix)?;
+    if name == "this" {
+        return None;
+    }
+    if tokens.len() == 1 && tokens[0] != container {
+        return None;
+    }
+    Some(name)
+}
+
+/// C++ type words that can never be a plain function name.
+const CPP_TYPE_WORDS: &[&str] = &[
+    "void", "bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed",
+    "auto", "wchar_t", "char8_t", "char16_t", "char32_t",
+];
+
+/// Reduces a qualified C++ name fragment to its innermost identifier.
+fn qualifier_container(qualified: &str) -> Option<String> {
+    let token = qualified.rsplit(':').next().unwrap_or(qualified);
+    let token = token.split_whitespace().last().unwrap_or(token);
+    take_ident(token).map(|(name, _)| name.to_string())
+}
+
+/// Parses a C++ call-like signature into its function name and qualifier container.
+fn cpp_parse_call(line: &str) -> Option<(String, Option<String>)> {
+    let first = take_ident(line).map(|(name, _)| name).unwrap_or("");
+    if matches!(
+        first,
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "return"
+            | "sizeof"
+            | "new"
+            | "delete"
+            | "throw"
+            | "case"
+            | "else"
+            | "do"
+            | "try"
+            | "typedef"
+            | "using"
+            | "static_assert"
+            | "concept"
+            | "requires"
+    ) {
+        return None;
+    }
+    let paren = find_top_level_paren(line)?;
+    let prefix = &line[..paren];
+    if prefix.contains(['=', ';', '{', '}']) {
+        return None;
+    }
+    if let Some(op_at) = prefix.find("operator") {
+        let before = &prefix[..op_at];
+        let after = prefix[op_at + "operator".len()..].trim();
+        let container = if before.contains("::") {
+            qualifier_container(before.trim_end_matches(':'))
+        } else {
+            None
+        };
+        let name = if after.is_empty() {
+            "operator".to_string()
+        } else {
+            format!("operator {after}")
+        };
+        return Some((name, container));
+    }
+    let token = prefix.split_whitespace().last()?;
+    let (name_part, container) = match token.rsplit_once("::") {
+        Some((qual, last)) => (last, qualifier_container(qual)),
+        None => (token, None),
+    };
+    let name_part = name_part.split('<').next().unwrap_or(name_part);
+    let name_part = name_part.trim_start_matches(['*', '&', '~']);
+    let (name, rest) = take_ident(name_part)?;
+    if !rest.is_empty()
+        || CPP_TYPE_WORDS.contains(&name)
+        || matches!(
+            name,
+            "class" | "struct" | "enum" | "union" | "namespace" | "template" | "this"
+        )
+    {
+        return None;
+    }
+    Some((name.to_string(), container))
+}
+
+/// Parses one C/C++ declaration line (types, namespaces and function signatures).
+fn cpp_declaration(line: &str) -> Option<RawDecl> {
+    let mut stripped = line.trim_start();
+    loop {
+        if let Some(rest) = strip_any_keyword(stripped, "template") {
+            stripped = skip_angle_brackets(rest);
+            continue;
+        }
+        if let Some(rest) = strip_any_keyword(stripped, "export") {
+            stripped = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = strip_any_keyword(stripped, "typedef") {
+            stripped = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    if let Some(rest) = strip_any_keyword(stripped, "inline") {
+        stripped = rest.trim_start();
+    }
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_keyword(stripped, "namespace") {
+        let rest = rest.trim_start();
+        let mut end = 0usize;
+        for (index, ch) in rest.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == ':' {
+                end = index + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while end > 0 && rest[..end].ends_with(':') {
+            end -= 1;
+        }
+        if end == 0 {
+            return None;
+        }
+        return Some(RawDecl::new(&rest[..end], "namespace"));
+    }
+    for (keyword, kind) in [("class", "class"), ("struct", "struct"), ("union", "union")] {
+        if let Some(rest) = strip_keyword(stripped, keyword) {
+            let (name, after) = take_ident(rest)?;
+            // `struct stat st = {0};` or `struct node *next(...)` use the type rather than
+            // define it: a definition continues with a body, base list, `final`, or `;`.
+            if cpp_type_is_used_not_defined(after) {
+                break;
+            }
+            return Some(RawDecl::new(name, kind));
+        }
+    }
+    if let Some(rest) = strip_keyword(stripped, "enum") {
+        let rest = rest.trim_start();
+        let rest = strip_keyword(rest, "class")
+            .or_else(|| strip_keyword(rest, "struct"))
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        let (name, _) = take_ident(rest)?;
+        return Some(RawDecl::new(name, "enum"));
+    }
+    let (name, container) = cpp_parse_call(stripped)?;
+    let kind = if container.is_some() {
+        "method"
+    } else {
+        "function"
+    };
+    Some(RawDecl {
+        name,
+        kind,
+        container,
+    })
+}
+
+/// True when the text after `struct|class|union <Name>` names a variable, a pointer or
+/// reference, or an initializer instead of continuing a type definition.
+fn cpp_type_is_used_not_defined(after: &str) -> bool {
+    let after = after.trim_start();
+    let after = strip_keyword(after, "final").map_or(after, str::trim_start);
+    match after.chars().next() {
+        None | Some('{' | ':' | ';' | '<') => false,
+        Some(ch) => ch == '*' || ch == '&' || ch == '=' || ch == '_' || ch.is_alphanumeric(),
+    }
+}
+
+/// Parses a C++ member function definition inside a type body.
+fn cpp_member_declaration(line: &str, container: String) -> Option<RawDecl> {
+    let mut stripped = line.trim_start();
+    if let Some(rest) = strip_any_keyword(stripped, "template") {
+        stripped = skip_angle_brackets(rest);
+    }
+    let (name, hint) = cpp_parse_call(stripped)?;
+    if hint.is_some() {
+        return Some(RawDecl {
+            name,
+            kind: "method",
+            container: hint,
+        });
+    }
+    let paren = find_top_level_paren(stripped)?;
+    let prefix = &stripped[..paren];
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    if tokens.len() == 1 {
+        let only = tokens[0].trim_start_matches('~');
+        if only != container {
+            return None;
+        }
+    }
+    Some(RawDecl {
+        name,
+        kind: "method",
+        container: Some(container),
+    })
 }
 
 /// Assigns containers, normalizes method kinds and drops locals.
@@ -3352,6 +4318,469 @@ final class Drawing {
                 "initializer init 24-26 in Drawing",
                 "method totalArea 28-30 in Drawing",
             ]
+        );
+    }
+
+    #[test]
+    fn java_outline_reports_types_methods_and_nested_containers() {
+        let source = r#"package demo;
+
+// class Fake { void nope() {} }
+public class Outer {
+    public static class Inner {
+        public Inner() {
+            String s = "class Fake2 { }";
+        }
+
+        public int value() {
+            char brace = '{';
+            return 1;
+        }
+    }
+
+    /* public void ghost() {} */
+    public record Point(int x, int y) {
+        public int sum() {
+            return x + y;
+        }
+    }
+
+    public enum Mode {
+        ON, OFF;
+
+        public boolean isOn() {
+            return this == ON;
+        }
+    }
+
+    public @interface Tag {
+        String value();
+    }
+
+    public interface Calc {
+        int add(int a, int b);
+    }
+
+    private final String text = """
+            brace { }
+            class Fake3 {}
+            """;
+
+    public Outer() {
+    }
+
+    public String label() {
+        String block = """
+                } not a brace {
+                """;
+        return text;
+    }
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Java),
+            vec![
+                "class Outer 4-53",
+                "class Inner 5-14 in Outer",
+                "method Inner 6-8 in Inner",
+                "method value 10-13 in Inner",
+                "record Point 17-21 in Outer",
+                "method sum 18-20 in Point",
+                "enum Mode 23-29 in Outer",
+                "method isOn 26-28 in Mode",
+                "annotation Tag 31-33 in Outer",
+                "interface Calc 35-37 in Outer",
+                "method Outer 44-45 in Outer",
+                "method label 47-52 in Outer",
+            ]
+        );
+    }
+
+    #[test]
+    fn kotlin_properties_stay_single_line_and_locals_are_skipped() {
+        // Shape taken from a real Kotlin class: constructor properties precede the class body,
+        // functions are named get/set, and function bodies declare local vals.
+        let source = r#"class Configuration(
+    private val file: File,
+    private val defaultPath: String? = null,
+) {
+    private val logger = LoggerFactory.getLogger("x")
+    private val cache = buildMap {
+        put("a", 1)
+    }
+
+    fun set(path: String, value: Any?) {
+        val sections = path.split(".")
+        var current = sections
+    }
+
+    fun get(path: String): Any? {
+        val sections = path.split(".")
+        return sections
+    }
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Kotlin),
+            vec![
+                "class Configuration 1-19",
+                "property file 2-2 in Configuration",
+                "property defaultPath 3-3 in Configuration",
+                "property logger 5-5 in Configuration",
+                "property cache 6-8 in Configuration",
+                "method set 10-13 in Configuration",
+                "method get 15-18 in Configuration",
+            ]
+        );
+    }
+
+    #[test]
+    fn c_struct_variables_are_not_type_definitions() {
+        let source = r#"typedef struct node {
+    int value;
+} node_t;
+
+struct node *make_node(int value) {
+    struct attrlist req = {0};
+    struct stat st;
+    return 0;
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Cpp),
+            vec!["struct node 1-3", "function make_node 5-9"]
+        );
+    }
+
+    #[test]
+    fn kotlin_outline_reports_types_functions_and_nested_containers() {
+        let source = r#"package demo
+
+// class Fake { fun nope() {} }
+data class Config(val name: String) {
+    val label: String = "class Fake2 { }"
+
+    fun describe(): String {
+        val raw = """
+            } class Fake3 {
+            """
+        return raw
+    }
+}
+
+object Registry {
+    val table = mapOf<String, Int>()
+}
+
+class Outer {
+    companion object {
+        fun create(): Outer = Outer()
+    }
+
+    enum class Kind {
+        A, B;
+
+        fun shout(): String {
+            return name.lowercase()
+        }
+    }
+
+    sealed class Result {
+        data class Ok(val value: Int) : Result()
+        data object Empty : Result()
+    }
+
+    value class Token(val raw: String)
+
+    fun make(): Config {
+        return Config("x")
+    }
+}
+
+typealias Handler = (Int) -> Unit
+
+fun interface Greeter {
+    fun greet(): String
+}
+
+fun topLevel(): Int {
+    /* fun ghost() {} */
+    return 1
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Kotlin),
+            vec![
+                "class Config 4-13",
+                "property label 5-5 in Config",
+                "method describe 7-12 in Config",
+                "object Registry 15-17",
+                "property table 16-16 in Registry",
+                "class Outer 19-42",
+                "object companion 20-22 in Outer",
+                "method create 21-21 in companion",
+                "enum Kind 24-30 in Outer",
+                "method shout 27-29 in Kind",
+                "class Result 32-35 in Outer",
+                "class Ok 33-33 in Result",
+                "object Empty 34-34 in Result",
+                "class Token 37-37 in Outer",
+                "method make 39-41 in Outer",
+                "type Handler 44-44",
+                "interface Greeter 46-48",
+                "method greet 47-47 in Greeter",
+                "function topLevel 50-53",
+            ]
+        );
+    }
+
+    #[test]
+    fn cpp_outline_reports_types_namespaces_and_definitions() {
+        let source = r#"#include <string>
+
+// class Fake { void ghost() {} }
+namespace demo {
+class Outer {
+public:
+    class Inner {
+    public:
+        Inner();
+        int value() {
+            char brace = '{';
+            const char* s = "class Fake2 { }";
+            return 1;
+        }
+    };
+
+    void declared();
+
+    int compute(int x) {
+        const char* raw = R"tag(b } { )tag";
+        return x;
+    }
+};
+
+struct Point {
+    int x;
+    int y;
+    int sum() const {
+        return x + y;
+    }
+};
+
+union Number {
+    int i;
+    float f;
+};
+
+enum class Mode {
+    On,
+    Off
+};
+
+void declaredOnly();
+
+int helper(int x);
+} // namespace demo
+
+int demo::Outer::valueImpl() {
+    return 2;
+}
+
+int freeFunction(int x) {
+    std::string text = R"( { } class Fake3 )";
+    /* int ghost() { return 0; } */
+    return x;
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Cpp),
+            vec![
+                "namespace demo 4-46",
+                "class Outer 5-23 in demo",
+                "class Inner 7-15 in Outer",
+                "method value 10-14 in Inner",
+                "method compute 19-22 in Outer",
+                "struct Point 25-31 in demo",
+                "method sum 28-30 in Point",
+                "union Number 33-36 in demo",
+                "enum Mode 38-41 in demo",
+                "method valueImpl 48-50 in Outer",
+                "function freeFunction 52-56",
+            ]
+        );
+    }
+
+    #[test]
+    fn csharp_outline_reports_types_methods_and_file_scoped_namespace() {
+        let source = r#"// class Fake { void Nope() {} }
+namespace Demo.App;
+
+public class Outer
+{
+    public class Inner
+    {
+        public Inner()
+        {
+            string s = "class Fake2 { }";
+        }
+
+        public int Value()
+        {
+            char brace = '{';
+            string raw = @" } class Fake3 { ";
+            return 1;
+        }
+    }
+
+    public record Point(int X, int Y)
+    {
+        public int Sum()
+        {
+            return X + Y;
+        }
+    }
+
+    public enum Mode
+    {
+        On,
+        Off
+    }
+
+    public interface Calc
+    {
+        int Add(int a, int b);
+    }
+
+    public struct Pair
+    {
+        public int X;
+        public int Sum() => X;
+    }
+
+    private string Multiline = @"
+        } not a brace {
+        ";
+
+    private string Raw = """
+        } class Fake4 {
+        """;
+
+    public Outer(string text)
+    {
+        Text = text;
+    }
+
+    public string Text { get; set; }
+
+    public string Label()
+    {
+        return Multiline;
+    }
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::CSharp),
+            vec![
+                "namespace Demo.App 2-2",
+                "class Outer 4-65",
+                "class Inner 6-19 in Outer",
+                "method Inner 8-11 in Inner",
+                "method Value 13-18 in Inner",
+                "record Point 21-27 in Outer",
+                "method Sum 23-26 in Point",
+                "enum Mode 29-33 in Outer",
+                "interface Calc 35-38 in Outer",
+                "struct Pair 40-44 in Outer",
+                "method Outer 54-57 in Outer",
+                "method Label 61-64 in Outer",
+            ]
+        );
+    }
+
+    #[test]
+    fn mask_source_ignores_java_comments_and_text_blocks() {
+        let source = r#"public class Demo {
+            // void ghost() { return; }
+            /* class Ghost { } */
+            String s = "class Ghost2 { }";
+            char c = '{';
+            String block = """
+                    } class Ghost3 {
+                    """;
+            int real() { return 1; }
+        }"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Java),
+            vec!["class Demo 1-10", "method real 9-9 in Demo"],
+        );
+    }
+
+    #[test]
+    fn mask_source_ignores_kotlin_comments_and_triple_quotes() {
+        let source = r#"class Demo {
+            // fun ghost() { }
+            /* class Ghost { } */
+            val s = "class Ghost2 { }"
+            val raw = """
+                } object Ghost3 {
+                """
+            fun real() { println('{') }
+        }"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Kotlin),
+            vec![
+                "class Demo 1-9",
+                "property s 4-4 in Demo",
+                "property raw 5-5 in Demo",
+                "method real 8-8 in Demo",
+            ],
+        );
+    }
+
+    #[test]
+    fn mask_source_ignores_cpp_comments_chars_and_raw_strings() {
+        let source = r#"namespace demo {
+        // void ghost() { }
+        /* class Ghost { } */
+        class Demo {
+            char c = '{';
+            const char* s = "class Ghost2 { }";
+            const char* raw = R"tag( } class Ghost3 { )tag";
+            int real() { return 1; }
+        };
+        }"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Cpp),
+            vec![
+                "namespace demo 1-10",
+                "class Demo 4-9 in demo",
+                "method real 8-8 in Demo",
+            ],
+        );
+    }
+
+    #[test]
+    fn mask_source_ignores_csharp_comments_verbatim_and_raw_strings() {
+        let source = r#"namespace Demo;
+        // void Ghost() { }
+        /* class Ghost { } */
+        class Demo {
+            string s = "class Ghost2 { }";
+            char c = '{';
+            string verbatim = @" } class Ghost3 { "
+            string raw = """
+                } class Ghost4 {
+                """;
+            int Real() { return 1; }
+        }"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::CSharp),
+            vec![
+                "namespace Demo 1-1",
+                "class Demo 4-12",
+                "method Real 11-11 in Demo"
+            ],
         );
     }
 

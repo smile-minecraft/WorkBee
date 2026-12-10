@@ -590,7 +590,7 @@ Trust boundary: downstream servers run as ordinary host processes or external HT
 | `tools.readFile` | all | Read UTF-8 file content within the workspace (or `additional_directories`), with an optional line range (`startLine`/`endLine`); missing in-policy paths return `{ notFound, suggestions }`. |
 | `tools.readFiles` | all | Batch-read multiple files or line ranges in one call (up to 16 concurrent reads) through the broker read cache. |
 | `tools.searchText` | all | Search with `rg --json`, a fixed-string retry, and a Rust globset fallback (2 MB per file, 20,000-file fallback cap), with `contextLines`, `filesOnly`, `caseSensitive`, and `multiline`. |
-| `tools.getOutline` | all | Extract a source file's symbol outline (`name`, `kind`, `line`, `endLine`, `container?`) for Rust, TypeScript, JavaScript, Python, Go, and Swift. |
+| `tools.getOutline` | all | Extract a source file's symbol outline (`name`, `kind`, `line`, `endLine`, `container?`) for Rust, TypeScript, JavaScript, Python, Go, Swift, Java, Kotlin, C/C++, and C#. |
 | `tools.findSymbols` | all | Find symbol definitions by name across workspace files (prefiltered with `rg`, served from the read cache, optional `path`, `glob`, `kind`). |
 | `tools.listFiles` | all | List workspace files, optionally filtered by `path`, glob pattern (for example `src/**/*.rs`), `maxResults`, or `includeIgnored` (respects `.gitignore`/`.ignore` by default). |
 | `tools.readSkill` | all | Read an explicitly requested skill document by `name` from configured `skill_dirs`. |
