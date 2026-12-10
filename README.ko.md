@@ -139,7 +139,7 @@ sequenceDiagram
 **21개 내장 호스트 도구** — 각 프로필에서 허용된 시그니처는 고정 프롬프트 프리픽스에 직접 포함됩니다(자세한 동작은 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) 참고):
 
 - **모든 프로필(`scout`, `verifier`, `editor` — 13개)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill`(행 범위, `tailLines` 끝줄 읽기, 컨텍스트 포함 리터럴/정규식 `query` 검색), `gitStatus`, `gitDiff`, `gitLog`, `gitShow`(과거 커밋 diff 또는 `rev` 시점 파일 읽기 전용 조회), `runPreset`(프로필별 `[presets]` 허용 목록).
-- **`verifier` 및 `editor`(+1)**: `diagnostics`(`PresetAllowlist`와 OS 샌드박스로 제어되는 무상태 구조화 진단: `cargo`, `tsc`, `ruff`, `mypy`, `go`).
+- **`verifier` 및 `editor`(+1)**: `diagnostics`(`PresetAllowlist`와 OS 샌드박스로 제어되는 무상태 구조화 진단: `cargo`, `tsc`, `ruff`, `mypy`, `go`, `eslint`, `biome`, `gradle`, `mvn`, `swift`).
 - **`editor` 전용(+7)**: `gitRestore`(읽기 전용 blob 조회 + 원자적 덮어쓰기로 `scopePaths` 내 단일 파일 안전 복원), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, `publishPr`(`allowPublishPr`가 `true`일 때).
 
 ## 빠른 시작

@@ -20,6 +20,7 @@ use workbee_core::{
 
 use crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG;
 use crate::agent::confirmations::PublishConfirmations;
+use crate::agent::session_tmp;
 use crate::cache::ReadCache;
 use crate::cost::{Admission, CostCaps, CostLedger};
 use crate::error::BrokerError;
@@ -334,6 +335,10 @@ impl Broker {
     /// The socket file is removed before returning, so a later `connect_or_spawn` never observes a
     /// stale endpoint.
     pub async fn run(self: Arc<Self>) -> Result<(), BrokerError> {
+        let reclaimed = session_tmp::gc_stale(self.config.layout.data_dir());
+        if reclaimed > 0 {
+            tracing::info!(removed = reclaimed, "reclaimed stale session temp dirs");
+        }
         let listener = self.bind()?;
         tracing::info!(
             socket = %self.config.runtime.socket_path().display(),

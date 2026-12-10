@@ -17,6 +17,7 @@ mod host_tools;
 mod preset_runner;
 mod publish_pr;
 mod sandbox_actions;
+pub(crate) mod session_tmp;
 mod telemetry_sink;
 
 use std::collections::{BTreeMap, HashMap};
@@ -272,17 +273,14 @@ impl AgentLoopRunner {
             .min(timeout_secs / 4)
             .min(timeout_secs.saturating_sub(1));
 
-        let temp_root = self.config.storage.data_dir().join("session-tmp");
-        std::fs::create_dir_all(&temp_root).map_err(|source| AgentError::Io {
-            path: temp_root.clone(),
-            source,
-        })?;
-        let temp_dir = temp_root.join(&task.session_id);
-        std::fs::create_dir_all(&temp_dir).map_err(|source| AgentError::Io {
-            path: temp_dir.clone(),
-            source,
-        })?;
-        let _temp_guard = DirectoryGuard(temp_dir.clone());
+        let temp_guard =
+            session_tmp::create_session_tmp(self.config.storage.data_dir(), &task.session_id)
+                .map_err(|err| match err {
+                    session_tmp::SessionTmpError::Io { path, source } => {
+                        AgentError::Io { path, source }
+                    }
+                })?;
+        let temp_dir = temp_guard.path().to_path_buf();
 
         let io_cancel = cancel.child_token();
         let signals = SessionSignals {
@@ -297,7 +295,7 @@ impl AgentLoopRunner {
             .prepare(
                 &task,
                 Arc::clone(&meter),
-                temp_dir,
+                temp_dir.clone(),
                 signals,
                 run_id.clone(),
                 deadline,
@@ -390,7 +388,7 @@ impl AgentLoopRunner {
                 decision.stop_reason,
                 decision.summary,
                 decision.stop_detail,
-                temp_root,
+                temp_dir,
             )
             .await
     }
@@ -1917,7 +1915,7 @@ impl AgentSession {
         stop_reason: StopReason,
         summary: String,
         stop_detail: Option<crate::protocol::StopDetail>,
-        temp_root: PathBuf,
+        temp_dir: PathBuf,
     ) -> Result<SessionCompletion, AgentError> {
         self.mcp_bridge.shutdown().await;
         let record = telemetry_sink::record_run(&self, started_at, stop_reason)?;
@@ -1968,10 +1966,9 @@ impl AgentSession {
             stop_detail,
         };
 
-        let session_dir = temp_root.join(&self.task.session_id);
-        if session_dir.exists() {
-            std::fs::remove_dir_all(&session_dir).map_err(|source| AgentError::Io {
-                path: session_dir,
+        if temp_dir.exists() {
+            std::fs::remove_dir_all(&temp_dir).map_err(|source| AgentError::Io {
+                path: temp_dir,
                 source,
             })?;
         }
@@ -2301,18 +2298,6 @@ fn registry_fingerprint(profile: PolicyProfile, engine: &CodeModeEngine) -> Stri
         fingerprint.push_str(&entry.ts_signature);
     }
     fingerprint
-}
-
-/// Removes a per-session temp directory when the run ends, even on cancellation.
-#[derive(Debug)]
-struct DirectoryGuard(PathBuf);
-
-impl Drop for DirectoryGuard {
-    fn drop(&mut self) {
-        if self.0.exists() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 }
 
 /// Shortens `text` to at most `max_chars` characters, marking a cut with `...`.

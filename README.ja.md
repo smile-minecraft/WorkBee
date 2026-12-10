@@ -139,7 +139,7 @@ sequenceDiagram
 **21 個の組み込みホストツール** — 各プロファイルで許可されたシグネチャは固定プロンプトプレフィックスへ直接埋め込まれます（詳細は [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) を参照）：
 
 - **全プロファイル（`scout` / `verifier` / `editor` — 13 個）**: `readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（行範囲、`tailLines` による末尾取得、コンテキスト付きリテラル/正規表現 `query` 検索）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（履歴コミットの差分または `rev` 時点のファイルを読み取り専用で取得）、`runPreset`（プロファイル別 `[presets]` 許可リスト）。
-- **`verifier` と `editor`（+1）**: `diagnostics`（`PresetAllowlist` と OS サンドボックス制約下のステートレス構造化診断：`cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **`verifier` と `editor`（+1）**: `diagnostics`（`PresetAllowlist` と OS サンドボックス制約下のステートレス構造化診断：`cargo`、`tsc`、`ruff`、`mypy`、`go`、`eslint`、`biome`、`gradle`、`mvn`、`swift`）。
 - **`editor` のみ（+7）**: `gitRestore`（読み取り専用 blob 取得＋アトミック書き戻しによる `scopePaths` 内の安全な単一ファイル復元）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`、`publishPr`（`allowPublishPr` が `true` の場合）。
 
 ## クイックスタート

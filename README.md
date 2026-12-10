@@ -139,7 +139,7 @@ sequenceDiagram
 **Built-in Host Tools (21)** — all permitted signatures are embedded directly in the frozen prompt prefix per profile (see [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) for full semantics):
 
 - **All profiles (`scout`, `verifier`, `editor` — 13)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill` (line ranges, `tailLines`, and literal/regex `query` search with context), `gitStatus`, `gitDiff`, `gitLog`, `gitShow` (read-only historical commit diff or file version at `rev`), and `runPreset` (per-profile `[presets]` allowlist).
-- **`verifier` and `editor` (+1)**: `diagnostics` (stateless structured checks for `cargo`, `tsc`, `ruff`, `mypy`, `go` gated by `PresetAllowlist` inside the OS sandbox).
+- **`verifier` and `editor` (+1)**: `diagnostics` (stateless structured checks for `cargo`, `tsc`, `ruff`, `mypy`, `go`, `eslint`, `biome`, `gradle`, `mvn`, `swift` gated by `PresetAllowlist` inside the OS sandbox).
 - **`editor` only (+7)**: `gitRestore` (safe single-file restore inside `scopePaths` via read-only blob read + atomic write), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, and `publishPr` (when `allowPublishPr` resolves `true`).
 
 ## Quick Start

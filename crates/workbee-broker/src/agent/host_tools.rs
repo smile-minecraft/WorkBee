@@ -1597,7 +1597,7 @@ impl HostTools for BrokerHostTools {
                     tool: "tools.getOutline".to_string(),
                     message: format!(
                         "unsupported file type '{}'; supported: Rust, TypeScript, JavaScript, \
-                         Python, Go, Swift",
+                         Python, Go, Swift, Java, Kotlin, C/C++, C#",
                         req.path
                     ),
                 })?;

@@ -85,6 +85,7 @@ pub(super) fn publish_pr<'a>(
             })??
         };
 
+        let confirmed = host.publish_confirmations.is_some();
         if let Some(confirmations) = &host.publish_confirmations {
             let confirmation_id = workbee_core::generate_session_id();
             let receiver = confirmations.ask(&host.session_id, &confirmation_id);
@@ -117,6 +118,18 @@ pub(super) fn publish_pr<'a>(
         }
 
         let result = tokio::task::spawn_blocking(move || {
+            if confirmed {
+                // The user approved what the first precheck saw; the worktree may have changed
+                // during the wait, so re-run every precheck and push only the approved state.
+                let fresh = precheck_publish(&workspace, &policy, &branch, base_commit.as_deref())?;
+                if fresh != precheck {
+                    return Err(CodeModeError::HostToolError {
+                        tool: "tools.publishPr".to_string(),
+                        message: "the worktree changed while waiting for confirmation; nothing was pushed or opened. Call tools.publishPr again to ask for a fresh confirmation"
+                            .to_string(),
+                    });
+                }
+            }
             publish_worktree_pr(
                 &workspace,
                 &policy,
