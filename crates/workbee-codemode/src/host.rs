@@ -337,7 +337,9 @@ pub struct PublishPrRequest {
     pub draft: Option<bool>,
 }
 /// Runner identifiers accepted by `tools.diagnostics` (stateless, no LSP daemon).
-pub const DIAGNOSTICS_RUNNERS: [&str; 5] = ["cargo", "tsc", "ruff", "mypy", "go"];
+pub const DIAGNOSTICS_RUNNERS: [&str; 10] = [
+    "cargo", "tsc", "ruff", "mypy", "go", "eslint", "biome", "gradle", "mvn", "swift",
+];
 
 /// Arguments for `tools.diagnostics` (optional fields).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3745,7 +3747,7 @@ mod tests {
             &json!({ "runner": "cargo", "path": "src/lib.rs" }),
         )
         .expect("supported runner with in-scope path");
-        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "runner": "eslint" }))
+        let err = enforce_builtin_policy(&editor, "diagnostics", &json!({ "runner": "prettier" }))
             .expect_err("unsupported runner must fail");
         assert!(err.to_string().contains("eslint"), "{err}");
         // A sensitive path is rejected through check_read.
