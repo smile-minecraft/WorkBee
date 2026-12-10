@@ -98,6 +98,9 @@ pub struct GcReport {
     pub removed_paths: Vec<PathBuf>,
 }
 
+/// Root directory holding content-addressed inline image attachments.
+pub const ATTACHMENTS_DIR_NAME: &str = "attachments";
+
 /// Resolved storage layout rooted at a validated `data_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageLayout {
@@ -197,6 +200,11 @@ impl StorageLayout {
     /// Returns `<data_dir>/worktrees/<sessionId>`.
     pub fn worktree_path(&self, session_id: &str) -> PathBuf {
         self.worktrees_dir().join(session_id)
+    }
+
+    /// Returns `<data_dir>/attachments`, the only directory image references may resolve in.
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.data_dir.join(ATTACHMENTS_DIR_NAME)
     }
 
     /// Returns `<data_dir>/spills`.

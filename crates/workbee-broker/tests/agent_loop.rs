@@ -535,6 +535,7 @@ impl Harness {
             working_dir: self.root.clone(),
             repo_root: self.root.clone(),
             prompt: "Summarize src/lib.rs".to_string(),
+            images: Vec::new(),
             model: None,
             project_id: Some("proj_test".to_string()),
             work_id: Some("W-1".to_string()),
@@ -5099,5 +5100,69 @@ async fn every_bee_request_carries_its_own_session_and_the_workbee_user_agent() 
         let expected = if index < 2 { "bee-alpha" } else { "bee-beta" };
         assert_eq!(session[0], expected);
     }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_image_reaches_the_provider_but_not_transcript_or_telemetry() {
+    const IMAGE_BASE64: &str = "U0VDUkVUX0lNQUdFX0JZVEVT";
+    const IMAGE_SHA256: &str = "01431af99a81ef85cd25c65abdc7993691c7c0aa09e3d8431c56ed8ab4877b8e";
+
+    let harness = Harness::new(TranscriptsMode::All);
+    let reference = workbee_broker::attachments::store_inline_image(
+        harness.layout.data_dir(),
+        "image/png",
+        b"SECRET_IMAGE_BYTES",
+    )
+    .expect("stage image");
+    let image = workbee_broker::attachments::read_image(
+        harness.layout.data_dir(),
+        &reference,
+        harness.workbee.acp.max_image_bytes,
+    )
+    .expect("read staged image");
+
+    let server = MockLlmServer::start(vec![MockResponse::Chunks(text_chunks(
+        "review complete",
+        usage(120, 100, 10, 8),
+    ))])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_image", CancellationToken::new());
+    task.images = vec![image];
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session runs");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"][1]["content"][1]["image_url"]["url"],
+        json!(format!("data:image/png;base64,{IMAGE_BASE64}"))
+    );
+
+    let transcript = std::fs::read_to_string(harness.layout.transcript_path("sess_image"))
+        .expect("transcript file");
+    let telemetry = std::fs::read_to_string(harness.layout.data_dir().join("telemetry.jsonl"))
+        .expect("telemetry file");
+    for (name, text) in [("transcript", &transcript), ("telemetry", &telemetry)] {
+        assert!(!text.contains(IMAGE_BASE64), "{name} leaked base64");
+        assert!(
+            !text.contains("SECRET_IMAGE_BYTES"),
+            "{name} leaked raw bytes"
+        );
+        assert!(
+            !text.contains(IMAGE_SHA256),
+            "{name} leaked the full digest"
+        );
+    }
+    assert!(
+        transcript.contains("[image: image/png, 18 bytes, sha256:01431af99a81]"),
+        "transcript must keep the safe summary: {transcript}"
+    );
     server.stop().await;
 }

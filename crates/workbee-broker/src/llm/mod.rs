@@ -26,6 +26,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
@@ -545,6 +547,37 @@ pub enum LlmError {
     EmptyResponse,
 }
 
+/// One decoded inline image attached to the first user turn.
+///
+/// Bytes are kept in memory only inside the session that will send them. Every transport encodes
+/// them at request time; no protocol module ever logs or persists the encoded value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// Accepted MIME type, e.g. `image/png`.
+    pub mime: String,
+    /// Raw decoded bytes.
+    pub bytes: Vec<u8>,
+    /// Lowercase SHA-256 hex digest, used only for safe summaries.
+    pub sha256: String,
+}
+
+impl ImagePart {
+    /// Base64 payload used by every provider's inline image block.
+    pub fn base64(&self) -> String {
+        BASE64_STANDARD.encode(&self.bytes)
+    }
+
+    /// RFC 2397 data URL used by the OpenAI-compatible transports.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.base64())
+    }
+
+    /// Returns the summary string written to transcripts, telemetry, and compacted history.
+    pub fn summary(&self) -> String {
+        workbee_core::image_summary(&self.mime, self.bytes.len(), &self.sha256)
+    }
+}
+
 /// Chat roles accepted by every supported protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
@@ -558,6 +591,10 @@ pub enum ChatMessage {
     User {
         /// Message text.
         content: String,
+        /// Inline images attached to this user turn. Skipped in serde so pure-text messages
+        /// serialize byte-for-byte as before and prompt caches stay valid.
+        #[serde(skip)]
+        images: Vec<ImagePart>,
     },
     /// Assistant message, optionally carrying tool calls.
     Assistant {
@@ -575,6 +612,26 @@ pub enum ChatMessage {
         /// Serialized tool result.
         content: String,
     },
+}
+
+impl ChatMessage {
+    /// Returns the text safe to write to transcripts and telemetry.
+    ///
+    /// Image bytes are replaced by their summary so no encoded payload can leak into a log.
+    pub fn safe_text(&self) -> String {
+        match self {
+            Self::System { content } | Self::Tool { content, .. } => content.clone(),
+            Self::User { content, images } => {
+                let mut text = content.clone();
+                for image in images {
+                    text.push('\n');
+                    text.push_str(&image.summary());
+                }
+                text
+            }
+            Self::Assistant { content, .. } => content.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// A fully assembled tool call emitted incrementally over SSE.

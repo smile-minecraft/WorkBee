@@ -911,6 +911,7 @@ fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
         profile: Some(PolicyProfile::Scout),
         scope_paths: Vec::new(),
         prompt: prompt.to_string(),
+        images: Vec::new(),
         model: None,
         skills: Vec::new(),
         acceptance: Vec::new(),

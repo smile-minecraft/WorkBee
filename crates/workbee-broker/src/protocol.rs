@@ -617,6 +617,20 @@ pub struct SpawnSessionParams {
     pub task: SpawnTask,
 }
 
+/// Content-addressed reference to one accepted inline image.
+///
+/// Only a digest and metadata cross IPC; the bytes stay in the broker's attachment directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageRef {
+    /// Lowercase SHA-256 hex digest of the decoded bytes.
+    pub sha256: String,
+    /// Accepted image MIME type.
+    pub mime: String,
+    /// Decoded byte count.
+    pub bytes: usize,
+}
+
 /// One session request. Mirrors the `bee_spawn` task object in the v1 spec.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -637,6 +651,9 @@ pub struct SpawnTask {
     pub scope_paths: Vec<String>,
     /// Task objective handed to the agent loop.
     pub prompt: String,
+    /// Inline images accepted by an ACP client, staged under the broker's data directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
     /// Optional model override resolved by the agent loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1504,6 +1521,7 @@ mod tests {
             profile: None,
             scope_paths: Vec::new(),
             prompt: "inspect".to_string(),
+            images: Vec::new(),
             model: None,
             skills: Vec::new(),
             acceptance: Vec::new(),
@@ -1949,5 +1967,33 @@ mod tests {
         let huge = "x".repeat(MAX_FRAME_BYTES + 1);
         let err = encode_frame(&huge).expect_err("oversized frame");
         assert!(matches!(err, BrokerError::Protocol(_)));
+    }
+
+    #[test]
+    fn spawn_task_carries_only_image_references() {
+        let mut task = task();
+        let wire = serde_json::to_string(&task).expect("task serializes");
+        assert!(!wire.contains("images"), "{wire}");
+
+        task.images.push(ImageRef {
+            sha256: "a".repeat(64),
+            mime: "image/png".to_string(),
+            bytes: 12,
+        });
+        let wire = serde_json::to_string(&task).expect("task serializes");
+        assert!(wire.contains("\"images\":[{\"sha256\":\""), "{wire}");
+        assert!(!wire.contains("base64"), "{wire}");
+        let decoded: SpawnTask = serde_json::from_str(&wire).expect("task parses");
+        assert_eq!(decoded.images, task.images);
+        assert!(
+            serde_json::from_str::<ImageRef>(
+                r#"{"sha256":"../etc/passwd","mime":"image/png","bytes":1}"#
+            )
+            .is_ok(),
+            "validation belongs to the broker, not serde"
+        );
+        assert!(
+            serde_json::from_str::<SpawnTask>(r#"{"cwd":"/","prompt":"x","images":[{}]}"#).is_err()
+        );
     }
 }

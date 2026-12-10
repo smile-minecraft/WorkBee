@@ -328,6 +328,16 @@ impl ConnectionState {
         session_id: &str,
         prompt: String,
     ) -> Result<(ResolvedSession, SpawnTask), AcpError> {
+        self.begin_prompt_with_images(session_id, prompt, Vec::new())
+    }
+
+    /// Same as [`Self::begin_prompt`], with inline images admitted from this ACP turn.
+    pub fn begin_prompt_with_images(
+        &self,
+        session_id: &str,
+        prompt: String,
+        images: Vec<workbee_broker::protocol::ImageRef>,
+    ) -> Result<(ResolvedSession, SpawnTask), AcpError> {
         if self.is_closed() {
             return Err(AcpError::Closed);
         }
@@ -391,6 +401,7 @@ impl ConnectionState {
         drop(sessions);
         let mut task = turn.spawn_task(prompt);
         task.caller = Some(self.caller());
+        task.images = images;
         // Ask the user before an `editor` ACP bee pushes ([acp] confirm_publish_pr). The broker
         // strips this mark for every other caller kind, so it can never widen the publish
         // ceiling or make an MCP `bee_spawn` bee popup.

@@ -427,6 +427,7 @@ pub fn run(options: RunOptions) -> ExitCode {
         profile: Some(options.profile),
         scope_paths: options.scope_paths.clone(),
         prompt,
+        images: Vec::new(),
         model: options.model.clone(),
         skills: Vec::new(),
         acceptance: Vec::new(),

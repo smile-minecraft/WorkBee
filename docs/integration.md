@@ -106,6 +106,9 @@ These settings apply **only in ACP mode** (running `workbee` with no subcommand)
 | `confirm_publish_pr` | `--confirm-publish-pr[=BOOL]` | `WORKBEE_CONFIRM_PUBLISH_PR` | `false` | Off: `tools.publishPr` pushes as soon as its local prechecks pass. On: an ACP `editor` bee waits for the user to approve an ACP `session/request_permission` (branch, changed-file count, commit title, PR title) after the prechecks and before pushing; rejection, a 300-second timeout, an unsupported client, or a disconnect fails closed (nothing is pushed) and the bee finishes with a delivery report instead. MCP `bee_spawn` bees never confirm, and confirming never widens the `[permissions] allow_publish_pr` ceiling. |
 | `carry_turns` | — | — | `3` | Earlier turns of the same ACP session replayed into follow-up prompts (`0` disables). |
 | `carry_prompt_chars` / `carry_result_chars` | — | — | `2000` / `4000` | Character caps for carried request/result snippets in follow-up turns. |
+| `images_enabled` | — | — | `true` | Advertises ACP `promptCapabilities.image` and accepts inline image blocks on `session/prompt`. Set `false` to degrade every image to a text placeholder instead. |
+| `max_images_per_turn` | — | — | `4` | Maximum accepted images in one prompt turn; extra blocks degrade to text. |
+| `max_image_bytes` | — | — | `5242880` | Maximum decoded size per inline image (5 MiB). |
 
 A bare boolean flag means `true`; `--scope-to-cwd=false`, `--keep-worktree=false`, or `--reuse-linked-worktree=false` turns a setting from `config.toml` off for one registration. Boolean environment variables accept `true`/`1`/`yes` and `false`/`0`/`no`; any other value refuses to start.
 
@@ -217,9 +220,18 @@ reuse_linked_worktree = true
 carry_turns = 3
 carry_prompt_chars = 2000
 carry_result_chars = 4000
+images_enabled = true
+max_images_per_turn = 4
+max_image_bytes = 5242880
 ```
 
 With this file, a registration needs no flags or environment variables at all. Flags are only needed to make one registration differ from `config.toml`, as in the role-based example below.
+
+### Inline Images on `session/prompt`
+
+When `images_enabled = true`, `initialize` advertises `promptCapabilities.image` and the agent accepts ACP `ContentBlock::Image` blocks whose `data` field contains raw inline base64. Accepted MIME types are fixed to `image/png`, `image/jpeg`, `image/webp`, and `image/gif`; each decoded image is limited to `max_image_bytes`, and a turn to `max_images_per_turn`. Decoded bytes are staged under `<data_dir>/attachments/<sha256>.<ext>` with `0700`/`0600` permissions and renamed into place atomically. Only `{ sha256, mime, bytes }` crosses the broker IPC boundary, and the broker re-validates the digest, MIME type, byte count, and limits before use, so the 1 MiB frame cap stays unchanged.
+
+A client-supplied `uri` is never fetched: URI-only blocks, disabled image input, unsupported MIME types, invalid base64, and limit violations all become `[image omitted: <reason>]` text with a warning, and the prompt continues. Images are attached only to the task's first user message, encoded natively for `openai_chat`, `openai_responses`, `anthropic_messages`, and `google_gemini`, and replaced by `[image: <mime>, <bytes> bytes, sha256:<12 chars>]` during compaction, carried turns, transcripts, and telemetry. Staged attachments older than 24 hours are reclaimed when the broker starts.
 
 ### Where `editor` Changes End Up
 

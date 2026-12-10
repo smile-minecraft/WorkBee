@@ -160,7 +160,7 @@ impl AgentSession {
                 "chat message list is empty".to_string(),
             ));
         };
-        let task_tail = self.messages.get(1).cloned();
+        let task_tail = self.messages.get(1).map(without_image_bytes);
 
         // Everything that borrows the message list is resolved in this block, because the
         // hand-off summary request below needs the session mutably.
@@ -195,20 +195,23 @@ impl AgentSession {
             }
 
             let split_at = groups.len().saturating_sub(keep_groups);
-            let dropped: Vec<&ChatMessage> = groups[..split_at]
+            // Compaction is the point where image bytes become history. Replace them with the
+            // same safe summary used in transcripts before hashing or rebuilding the conversation.
+            let dropped: Vec<ChatMessage> = groups[..split_at]
                 .iter()
                 .flat_map(|group| group.iter())
-                .copied()
+                .map(|message| without_image_bytes(message))
                 .collect();
             if dropped.is_empty() {
                 return Ok(());
             }
             let digest = format_blake3_hash(serde_json::to_string(&dropped)?.as_bytes());
-            let rules_summary = build_handoff_summary(&dropped, &digest, &self.task.prompt);
+            let dropped_refs: Vec<&ChatMessage> = dropped.iter().collect();
+            let rules_summary = build_handoff_summary(&dropped_refs, &digest, &self.task.prompt);
             let kept_tail: Vec<ChatMessage> = groups[split_at..]
                 .iter()
                 .flat_map(|group| group.iter())
-                .map(|message| (*message).clone())
+                .map(|message| without_image_bytes(message))
                 .collect();
             (digest, rules_summary, kept_tail)
         };
@@ -230,6 +233,7 @@ impl AgentSession {
         }
         compacted.push(ChatMessage::User {
             content: summary.clone(),
+            images: Vec::new(),
         });
         compacted.extend(kept_tail);
         self.messages = compacted;
@@ -348,6 +352,7 @@ impl AgentSession {
             system,
             ChatMessage::User {
                 content: handoff_summary_prompt(rules_summary, digest),
+                images: Vec::new(),
             },
         ];
         let activity = Arc::clone(&self.activity);
@@ -435,7 +440,10 @@ impl AgentSession {
             .messages
             .iter()
             .position(|message| {
-                matches!(message, ChatMessage::User { content } if content.starts_with(HANDOFF_MARKER))
+                matches!(
+                    message,
+                    ChatMessage::User { content, .. } if content.starts_with(HANDOFF_MARKER)
+                )
             })
             .map(|index| index + 1)
             .unwrap_or(self.messages.len());
@@ -472,6 +480,7 @@ impl AgentSession {
             self.summary_requested = Some(StopReason::ContextExhausted);
             self.messages.push(ChatMessage::User {
                 content: CONTEXT_EXHAUSTED_PROMPT.to_string(),
+                images: Vec::new(),
             });
             self.transcript.push(transcript_entry(
                 &self.task.session_id,
@@ -523,10 +532,38 @@ impl AgentSession {
     }
 }
 
+/// Replaces a user turn's image parts with their safe summaries.
+///
+/// Compacted and carried history must never resend image bytes; the summary preserves the MIME,
+/// decoded size, and digest prefix without keeping base64 in the conversation.
+fn without_image_bytes(message: &ChatMessage) -> ChatMessage {
+    match message {
+        ChatMessage::User { content, images } if !images.is_empty() => {
+            let mut text = content.clone();
+            for image in images {
+                text.push('\n');
+                text.push_str(&image.summary());
+            }
+            ChatMessage::User {
+                content: text,
+                images: Vec::new(),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 /// Estimates tokens for a single chat message.
 pub(super) fn estimate_message_tokens(message: &ChatMessage) -> usize {
     match message {
-        ChatMessage::System { content } | ChatMessage::User { content } => estimate_tokens(content),
+        ChatMessage::System { content } => estimate_tokens(content),
+        ChatMessage::User { content, images } => {
+            estimate_tokens(content)
+                + images
+                    .iter()
+                    .map(|image| estimate_tokens(&image.summary()))
+                    .sum::<usize>()
+        }
         ChatMessage::Assistant {
             content,
             tool_calls,
@@ -625,7 +662,7 @@ fn build_handoff_summary(dropped: &[&ChatMessage], digest: &str, objective: &str
                     }
                 }
             }
-            ChatMessage::User { content } if content.starts_with(HANDOFF_MARKER) => {
+            ChatMessage::User { content, .. } if content.starts_with(HANDOFF_MARKER) => {
                 prior = Some(truncate_chars(content, 1_200));
             }
             ChatMessage::System { .. } | ChatMessage::User { .. } => {}
@@ -883,7 +920,7 @@ fn find_spill_id(content: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ToolCall, ToolFunction};
+    use crate::llm::{ImagePart, ToolCall, ToolFunction};
 
     #[test]
     fn compaction_groups_preserve_tool_pairs_and_extract_structured_summary() {
@@ -954,5 +991,31 @@ mod tests {
         let stub = pruned_tool_stub(Some("execute_code"), preview);
         assert!(stub.contains("spill: spill_xyz"));
         assert!(find_spill_id(preview).as_deref() == Some("spill_xyz"));
+    }
+
+    #[test]
+    fn image_bytes_become_summaries_when_history_is_rebuilt() {
+        let image = ImagePart {
+            mime: "image/png".to_string(),
+            bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            sha256: "abcdef0123456789".repeat(4),
+        };
+        let original = ChatMessage::User {
+            content: "review".to_string(),
+            images: vec![image.clone()],
+        };
+        let compacted = without_image_bytes(&original);
+        let compacted_tokens = estimate_message_tokens(&compacted);
+        let ChatMessage::User { content, images } = compacted else {
+            panic!("user turn must stay a user turn");
+        };
+        assert!(images.is_empty());
+        assert!(content.contains("review"), "{content}");
+        assert!(
+            content.contains("[image: image/png, 8 bytes, sha256:abcdef012345]"),
+            "{content}"
+        );
+        assert!(!content.contains("89504e470d0a1a0a"));
+        assert!(estimate_message_tokens(&original) >= compacted_tokens);
     }
 }

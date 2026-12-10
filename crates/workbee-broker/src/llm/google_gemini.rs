@@ -41,8 +41,17 @@ pub(crate) fn prepare(
                 }
                 system.push_str(content);
             }
-            ChatMessage::User { content } => {
-                push_parts(&mut contents, "user", vec![json!({ "text": content })]);
+            ChatMessage::User { content, images } => {
+                let mut parts = vec![json!({ "text": content })];
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "inline_data": {
+                            "mime_type": image.mime,
+                            "data": image.base64(),
+                        },
+                    })
+                }));
+                push_parts(&mut contents, "user", parts);
             }
             ChatMessage::Assistant {
                 content,
