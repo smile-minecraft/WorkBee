@@ -181,7 +181,10 @@ fn bench_all_cases_pass_against_mock_llm() {
     write_config(&home, &data_dir, &server.base_url());
     let output_path = tmp.path().join("report.json");
     let mut cmd = workbee();
+    // Isolate the broker socket too: without its own runtime dir the bench would
+    // attach to the developer's already-running shared broker and its config.
     cmd.env("HOME", &home)
+        .env("WORKBEE_RUNTIME_DIR", tmp.path().join("run"))
         .env("WORKBEE_DATA_DIR", data_dir.to_str().expect("utf8"))
         .env_remove("WORKBEE_LLM_API_KEY")
         .env_remove("WORKBEE_LLM_BASE_URL")
@@ -217,7 +220,10 @@ fn bench_all_cases_pass_against_mock_llm() {
                 .is_some_and(|s| s.starts_with("sess_")),
             "{case}"
         );
-        assert!(case["steps"].as_u64().is_some_and(|s| s > 0), "{case}");
+        // Steps count tool executions: cases the mock answers in plain text report 0.
+        let expects_tool_steps = matches!(case["case"].as_str(), Some("codemode" | "editor"));
+        let steps = case["steps"].as_u64().expect("steps");
+        assert_eq!(steps > 0, expects_tool_steps, "{case}");
         assert!(
             case["tokens"]["input"].as_u64().is_some_and(|v| v > 0),
             "{case}"
@@ -230,12 +236,37 @@ fn bench_all_cases_pass_against_mock_llm() {
         serde_json::from_str(&std::fs::read_to_string(&output_path).expect("report file"))
             .expect("written JSON");
     assert_eq!(written["passed"], true);
+
+    // Nothing is left behind: the fixture repo and the editor case's worktree are removed.
+    let fixture = std::path::PathBuf::from(report["fixturePath"].as_str().expect("fixturePath"));
+    assert!(!fixture.exists(), "fixture left at {}", fixture.display());
+    fn find_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && let Some(found) = find_named(&path, name)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    assert_eq!(
+        find_named(&data_dir, "calc.rs"),
+        None,
+        "editor worktree left behind"
+    );
     let _ = Duration::from_secs(1);
 }
 
 #[test]
 fn bench_rejects_unknown_case() {
+    let tmp = tempfile::tempdir().expect("tmp");
     let output = workbee()
+        .env("WORKBEE_RUNTIME_DIR", tmp.path().join("run"))
         .args(["bench", "--cases", "bogus"])
         .output()
         .expect("bench");

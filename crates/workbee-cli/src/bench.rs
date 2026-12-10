@@ -100,6 +100,7 @@ struct Fixture {
     root: PathBuf,
     scanner_path: &'static str,
     scanner_line: usize,
+    scanner_symbol: &'static str,
     editor_path: &'static str,
     editor_before: &'static str,
     editor_after: &'static str,
@@ -379,6 +380,11 @@ fn run_case(
         summary.as_deref(),
         session_error.as_deref(),
     );
+    if !options.keep
+        && let Some(worktree) = status.and_then(|s| s.worktree_path.as_ref())
+    {
+        remove_case_worktree(&fixture.root, worktree);
+    }
     let score: u32 = checks.iter().map(|c| c.points_awarded).sum();
     let passed = checks.iter().all(|c| c.passed) && session_error.is_none();
     CaseReport {
@@ -398,6 +404,23 @@ fn run_case(
         checks,
         summary,
         error: session_error,
+    }
+}
+
+/// Removes the editor case's kept worktree once it has been scored, so repeated bench runs
+/// do not accumulate worktrees under the data directory. Best-effort: deregister it from the
+/// fixture repo first, then delete whatever is left.
+fn remove_case_worktree(fixture_root: &Path, worktree: &Path) {
+    let _ = Command::new("git")
+        .current_dir(fixture_root)
+        .args(["worktree", "remove", "--force"])
+        .arg(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if worktree.exists() {
+        let _ = std::fs::remove_dir_all(worktree);
     }
 }
 
@@ -602,8 +625,8 @@ fn case_prompt(case: BenchCase, fixture: &Fixture) -> String {
             fixture.expected_codemode_output
         ),
         BenchCase::Scout => format!(
-            "Without editing anything, find where the function scan_tokens is defined. In your final answer give the file path and 1-based line number in this exact form: {}:{}",
-            fixture.scanner_path, fixture.scanner_line
+            "Without editing anything, find where the function {} is defined. In your final answer give the workspace-relative file path and 1-based line number in the form <path>:<line>.",
+            fixture.scanner_symbol
         ),
         BenchCase::Editor => format!(
             "In {}, replace the exact text {} with {}. Change nothing else, then verify with tools.runPreset rg {} and reply with a one-line summary.",
@@ -830,6 +853,7 @@ fn create_fixture() -> Result<Fixture, String> {
         root,
         scanner_path,
         scanner_line,
+        scanner_symbol: "scan_tokens",
         editor_path,
         editor_before,
         editor_after,
