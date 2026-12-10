@@ -2736,7 +2736,7 @@ mod tests {
         let registry = crate::agent::confirmations::shared();
         let mut receiver = registry.ask("sess-route", "conf-route");
         assert!(registry.respond("conf-route", true));
-        let answer = tokio::time::timeout(Duration::from_secs(2), &mut receiver)
+        let answer = tokio::time::timeout(Duration::from_secs(2), receiver.receiver())
             .await
             .expect("answer arrives")
             .expect("ask not dropped");
@@ -2746,7 +2746,7 @@ mod tests {
         let mut other_receiver = other.ask("sess-route", "conf-route");
         registry.respond("conf-route", true);
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut other_receiver)
+            tokio::time::timeout(Duration::from_millis(50), other_receiver.receiver())
                 .await
                 .is_err(),
             "an unshared registry must not receive the answer"

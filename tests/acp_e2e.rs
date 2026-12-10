@@ -167,6 +167,8 @@ struct ScriptedRunner {
     events: Mutex<Option<broadcast::Sender<EventFrame>>>,
     /// Confirmation registry shared with the broker by the harness; `None` until attached.
     confirmations: Mutex<Option<Arc<PublishConfirmations>>>,
+    /// Every confirmation answer the runner received, in order.
+    confirmation_answers: Mutex<Vec<bool>>,
 }
 
 impl ScriptedRunner {
@@ -190,7 +192,7 @@ impl ScriptedRunner {
             .clone()
             .unwrap_or_else(workbee_broker::agent::confirmations::shared);
         let confirmation_id = format!("conf-{session_id}");
-        let mut receiver = registry.ask(session_id, &confirmation_id);
+        let mut pending = registry.ask(session_id, &confirmation_id);
         let sender = self.events.lock().expect("events lock").clone();
         let frame = || {
             EventFrame::new(Event::PublishPrConfirmationRequested(Box::new(
@@ -212,7 +214,7 @@ impl ScriptedRunner {
             if let Some(sender) = &sender {
                 let _ = sender.send(frame());
             }
-            match tokio::time::timeout(Duration::from_millis(500), &mut receiver).await {
+            match tokio::time::timeout(Duration::from_millis(500), pending.receiver()).await {
                 Ok(Ok(approved)) => return approved,
                 Ok(Err(_)) => return false,
                 Err(_) if tokio::time::Instant::now() >= deadline => return false,
@@ -282,6 +284,21 @@ impl ScriptedRunner {
         self.observed.lock().expect("observed lock").clone()
     }
 
+    fn confirmation_answers(&self) -> Vec<bool> {
+        self.confirmation_answers
+            .lock()
+            .expect("answers lock")
+            .clone()
+    }
+
+    fn pending_confirmations(&self) -> usize {
+        self.confirmations
+            .lock()
+            .expect("confirmations lock")
+            .as_ref()
+            .map_or(0, |registry| registry.pending_count())
+    }
+
     fn cancelled_sessions(&self) -> Vec<String> {
         self.cancelled.lock().expect("cancelled lock").clone()
     }
@@ -345,6 +362,10 @@ impl SessionRunner for ScriptedRunner {
         }
         if task.prompt == ASK_CONFIRM_REPORT {
             let approved = self.ask_publish_confirmation(&task.session_id).await;
+            self.confirmation_answers
+                .lock()
+                .expect("answers lock")
+                .push(approved);
             let outcome = if approved { "approved" } else { "rejected" };
             return Ok(SessionOutcome::completed(
                 1,
@@ -2723,7 +2744,7 @@ struct AskedSink {
 async fn confirm_turn(
     approve: bool,
     confirm_enabled: bool,
-) -> (PromptResponse, Vec<ObservedRun>, Vec<String>) {
+) -> (PromptResponse, Vec<ObservedRun>, Vec<String>, Vec<bool>) {
     let harness = Harness::start().await;
     let repo = harness.repo();
     let runner = Arc::clone(&harness.runner);
@@ -2797,13 +2818,20 @@ async fn confirm_turn(
         .expect("agent connection must end cleanly");
     let runs = runner.observed_runs();
     let titles = asked.titles.lock().expect("asked lock").clone();
+    let answers = runner.confirmation_answers();
+    assert_eq!(
+        runner.pending_confirmations(),
+        0,
+        "every ask is removed once answered"
+    );
     harness.stop().await;
-    (response, runs, titles)
+    (response, runs, titles, answers)
 }
 
 #[tokio::test]
 async fn publish_confirmation_approval_completes_the_turn() {
-    let (response, runs, titles) = confirm_turn(true, true).await;
+    let (response, runs, titles, answers) = confirm_turn(true, true).await;
+    assert_eq!(answers, vec![true], "the runner must receive the approval");
     assert!(!titles.is_empty(), "expected a permission ask, got none");
     let ask = &titles[0];
     assert!(ask.contains("feat/test"), "branch in ask: {ask}");
@@ -2820,8 +2848,13 @@ async fn publish_confirmation_approval_completes_the_turn() {
 
 #[tokio::test]
 async fn publish_confirmation_rejection_fails_closed() {
-    let (_response, runs, titles) = confirm_turn(false, true).await;
+    let (_response, runs, titles, answers) = confirm_turn(false, true).await;
     assert_eq!(titles.len(), 1, "the ask still happens: {titles:?}");
+    assert_eq!(
+        answers,
+        vec![false],
+        "a rejection must reach the runner as false"
+    );
     assert_eq!(runs.len(), 1);
     assert_eq!(
         runs[0].tags.get(CONFIRM_PUBLISH_PR_TAG).map(String::as_str),
@@ -2833,10 +2866,96 @@ async fn publish_confirmation_rejection_fails_closed() {
 async fn publish_confirmation_stays_off_by_default() {
     // The scripted runner asks unconditionally (it knows nothing of the switch); what must stay
     // off is the ACP mark that would arm the real publish path's confirmation gate.
-    let (_response, runs, _titles) = confirm_turn(true, false).await;
+    let (_response, runs, _titles, _answers) = confirm_turn(true, false).await;
     assert_eq!(runs.len(), 1);
     assert!(
         !runs[0].tags.contains_key(CONFIRM_PUBLISH_PR_TAG),
         "no mark while confirm is off"
     );
+}
+
+#[tokio::test]
+async fn publish_confirmation_fails_closed_when_the_client_disconnects() {
+    let harness = Harness::start().await;
+    let repo = harness.repo();
+    let runner = Arc::clone(&harness.runner);
+    let defaults = AcpDefaults::new(AcpConfig {
+        default_profile: PolicyProfile::Editor,
+        max_profile: PolicyProfile::Editor,
+        scope_to_cwd: true,
+        keep_worktree: true,
+        confirm_publish_pr: true,
+        ..Default::default()
+    })
+    .expect("defaults");
+    let agent = harness.agent_with(defaults);
+    let asked = Arc::new(Notify::new());
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let asked_for_handler = Arc::clone(&asked);
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |_notification: SessionNotification, _cx: ConnectionTo<Agent>| Ok(()),
+            acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            move |_request: RequestPermissionRequest,
+                  responder: acp::v1::Responder<RequestPermissionResponse>,
+                  _cx| {
+                let asked = Arc::clone(&asked_for_handler);
+                async move {
+                    // Never answer: the user walks away and the client disconnects with the
+                    // ask still open.
+                    tokio::spawn(async move {
+                        let _held = responder;
+                        std::future::pending::<()>().await;
+                    });
+                    asked.notify_one();
+                    Ok::<(), acp::Error>(())
+                }
+            },
+            acp::on_receive_request!(),
+        );
+    let cwd = repo.clone();
+    let asked_for_script = Arc::clone(&asked);
+    timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let _prompt = cx.send_request(text_prompt(&session.session_id, ASK_CONFIRM_REPORT));
+            asked_for_script.notified().await;
+            Ok(())
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    let _ = timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects");
+
+    // Well inside the scripted runner's own 15 s give-up deadline: the disconnect itself must
+    // release the ask, not a timeout.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runner.pending_confirmations() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        runner.pending_confirmations(),
+        0,
+        "a disconnect must drop the open ask"
+    );
+    assert!(
+        !runner.confirmation_answers().contains(&true),
+        "a disconnect must never approve: {:?}",
+        runner.confirmation_answers()
+    );
+    harness.stop().await;
 }
