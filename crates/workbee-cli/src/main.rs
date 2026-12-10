@@ -9,6 +9,7 @@
 //! Every client mode reaches the broker through the same self-exec spawner, so the single
 //! published binary is enough to run the whole swarm.
 
+mod bench;
 mod broker_daemon;
 mod connect;
 mod context;
@@ -439,6 +440,30 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Benchmark one model across roles in an isolated fixture repo.
+    Bench {
+        /// Model override forwarded to every case.
+        #[arg(long)]
+        model: Option<String>,
+        /// Profile override applied to every case (default: per-case role).
+        #[arg(long, value_enum)]
+        profile: Option<ProfileFlag>,
+        /// Comma-separated cases (codemode,scout,editor,compliance), repeatable.
+        #[arg(long = "cases", value_delimiter = ',')]
+        cases: Vec<String>,
+        /// Print the structured JSON report instead of the terminal table.
+        #[arg(long)]
+        json: bool,
+        /// Also write the JSON report to this path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Per-case timeout in seconds (0 = no explicit per-case timeout).
+        #[arg(long = "timeout-secs", default_value_t = 0)]
+        timeout_secs: u64,
+        /// Keep the generated fixture directory after the run.
+        #[arg(long)]
+        keep: bool,
+    },
     /// Print a shell completion script.
     Completions {
         /// Target shell.
@@ -655,6 +680,29 @@ fn main() -> ExitCode {
         }),
         Some(Commands::Doctor { json, offline }) => doctor::run(json, offline),
         Some(Commands::Gc { dry_run, json }) => gc::run(dry_run, json),
+        Some(Commands::Bench {
+            model,
+            profile,
+            cases,
+            json,
+            output,
+            timeout_secs,
+            keep,
+        }) => match bench::parse_cases(&cases) {
+            Ok(parsed) => bench::run(bench::BenchOptions {
+                model,
+                profile: profile.map(PolicyProfile::from),
+                cases: parsed,
+                json,
+                output,
+                timeout_secs,
+                keep,
+            }),
+            Err(err) => {
+                eprintln!("workbee bench: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Completions { shell }) => {
             clap_complete::generate(
                 shell,
