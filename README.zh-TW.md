@@ -139,7 +139,7 @@ sequenceDiagram
 **21 個內建宿主工具**：各設定檔允許的工具簽名會直接嵌入凍結提示前綴（完整語意請參閱 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools)）：
 
 - **全部設定檔（`scout`、`verifier`、`editor` — 13 個）**：`readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（支援行範圍、`tailLines` 尾行讀取與字面／`regex: true` 搜尋含上下文）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（唯讀檢視歷史 commit diff 或 `rev` 版本檔案），以及 `runPreset`（依角色套用 `[presets]` 白名單）。
-- **`verifier` 與 `editor`（+1）**：`diagnostics`（在 OS 沙箱內透過 `PresetAllowlist` 執行無常駐結構化診斷，支援 `cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **`verifier` 與 `editor`（+1）**：`diagnostics`（在 OS 沙箱內透過 `PresetAllowlist` 執行無常駐結構化診斷，支援 `cargo`、`tsc`、`ruff`、`mypy`、`go`、`eslint`、`biome`、`gradle`、`mvn`、`swift`）。
 - **僅限 `editor`（+7）**：`gitRestore`（以唯讀 blob 讀取＋原子寫回安全還原 `scopePaths` 內單檔）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`，以及 `publishPr`（當 `allowPublishPr` 為 `true` 時）。
 
 ## 快速開始
