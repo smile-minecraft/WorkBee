@@ -20,14 +20,13 @@ pub const CONFIRM_PUBLISH_PR_TAG: &str = "acpConfirmPublishPr";
 /// Longer than the ACP default; the request itself expires after this many seconds.
 pub(super) const CONFIRM_TIMEOUT_SECS: u64 = 300;
 
-/// Process-wide registry shared by the broker and the Agent Loop runner.
+/// Creates the registry the composition root shares between `Broker` and its runner.
 ///
-/// The broker is an opaque `Arc<dyn DynSessionRunner>` to the builder, so the two sides
-/// cannot be handed the same instance explicitly; a static keeps exactly one registry per
-/// process, which is also how the daemon (broker + runner in one process) behaves.
-pub fn shared_publish_confirmations() -> Arc<PublishConfirmations> {
-    static REGISTRY: std::sync::OnceLock<Arc<PublishConfirmations>> = std::sync::OnceLock::new();
-    Arc::clone(REGISTRY.get_or_init(PublishConfirmations::new))
+/// The broker and the Agent Loop are assembled together (daemon, in-process broker, tests),
+/// so the root creates one registry and injects the same `Arc` into both sides explicitly;
+/// nothing here is process-global state.
+pub fn shared() -> Arc<PublishConfirmations> {
+    PublishConfirmations::new()
 }
 
 /// Shared broker-side registry of in-flight confirmation asks.
@@ -37,7 +36,7 @@ pub struct PublishConfirmations {
 }
 
 impl PublishConfirmations {
-    pub(crate) fn new() -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 

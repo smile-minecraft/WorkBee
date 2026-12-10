@@ -1588,6 +1588,7 @@ fn subscribed_ids(response: &Response) -> Option<BTreeSet<String>> {
 pub struct BrokerBuilder {
     config: BrokerConfig,
     runner: Option<Arc<dyn DynSessionRunner>>,
+    publish_confirmations: Option<Arc<PublishConfirmations>>,
     probe: Option<Arc<dyn MemoryProbe>>,
     scheduler: Option<Arc<Scheduler>>,
     cache: Option<Arc<ReadCache>>,
@@ -1600,6 +1601,7 @@ impl BrokerBuilder {
         Self {
             config,
             runner: None,
+            publish_confirmations: None,
             probe: None,
             scheduler: None,
             cache: None,
@@ -1610,6 +1612,15 @@ impl BrokerBuilder {
     /// Installs the session runner (the Agent Loop seam).
     pub fn runner(mut self, runner: Arc<dyn DynSessionRunner>) -> Self {
         self.runner = Some(runner);
+        self
+    }
+
+    /// Installs the pending-publish-confirmation registry the Agent Loop runner shares.
+    ///
+    /// Required: the composition root creates one registry and injects the same `Arc` into
+    /// both the runner and this builder, so an answer routed here reaches the waiting bee.
+    pub fn publish_confirmations(mut self, confirmations: Arc<PublishConfirmations>) -> Self {
+        self.publish_confirmations = Some(confirmations);
         self
     }
 
@@ -1640,6 +1651,9 @@ impl BrokerBuilder {
     /// Finalises the broker.
     pub fn build(self) -> Result<Arc<Broker>, BrokerError> {
         let runner = self.runner.ok_or(BrokerError::RunnerUnavailable)?;
+        let publish_confirmations = self
+            .publish_confirmations
+            .ok_or(BrokerError::RunnerUnavailable)?;
         let scheduler = self.scheduler.unwrap_or_else(|| {
             let probe = self
                 .probe
@@ -1662,9 +1676,6 @@ impl BrokerBuilder {
         );
         let (status_tx, _) = watch::channel(0);
         let events = self.events.unwrap_or_else(|| broadcast::channel(256).0);
-        // The Agent Loop runner shares this exact registry (see
-        // `confirmations::shared_publish_confirmations`); custom runners simply never ask.
-        let publish_confirmations = crate::agent::confirmations::shared_publish_confirmations();
         let cost = Arc::new(CostLedger::seed_from_telemetry(
             &self.config.layout.telemetry_files(),
             CostCaps::from_limits(&self.config.limits),
@@ -1858,6 +1869,16 @@ mod tests {
                 }
                 _ => {}
             }
+            if task.prompt == "report-confirm-tag" {
+                let marked = task
+                    .tags
+                    .get(crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG)
+                    .is_some_and(|v| v == "1");
+                return Ok(SessionOutcome::completed(
+                    1,
+                    if marked { "marked" } else { "unmarked" },
+                ));
+            }
             if task.prompt == "tamper-lockfile" {
                 std::fs::write(
                     task.working_dir.join("package-lock.json"),
@@ -1922,6 +1943,7 @@ mod tests {
             let config = customize(config);
             let broker = Broker::builder(config)
                 .runner(Arc::new(FakeRunner))
+                .publish_confirmations(crate::agent::confirmations::shared())
                 .memory_probe(Arc::new(FixedMemoryProbe::new(0.8)))
                 .build()
                 .expect("build broker");
@@ -2682,6 +2704,48 @@ mod tests {
         assert!(err.to_string().contains("external linked"), "{err}");
 
         test.stop().await;
+    }
+
+    #[test]
+    fn builder_without_confirmation_registry_fails_to_build() {
+        let tmp = short_tempdir().expect("short /tmp test dir");
+        let runtime = RuntimePaths::new(tmp.path().join("runtime"));
+        let layout = StorageLayout::resolve(
+            tmp.path().join("data"),
+            MissingDataDirPolicy::Fail,
+            RetentionConfig::default(),
+        )
+        .expect("resolve data dir");
+        let config = BrokerConfig::new(layout).with_runtime(runtime);
+        let err = Broker::builder(config)
+            .runner(Arc::new(FakeRunner))
+            .build()
+            .expect_err("a broker without a confirmation registry must not build");
+        assert!(matches!(err, BrokerError::RunnerUnavailable), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn broker_routes_confirmation_answers_to_the_shared_registry() {
+        // The composition root injects one registry into both the broker and the runner; an
+        // answer routed by the broker must reach the waiter holding the same instance.
+        let registry = crate::agent::confirmations::shared();
+        let mut receiver = registry.ask("sess-route", "conf-route");
+        assert!(registry.respond("conf-route", true));
+        let answer = tokio::time::timeout(Duration::from_secs(2), &mut receiver)
+            .await
+            .expect("answer arrives")
+            .expect("ask not dropped");
+        assert!(answer);
+        // A fresh registry must not see the answer: sharing is by construction, not global.
+        let other = crate::agent::confirmations::shared();
+        let mut other_receiver = other.ask("sess-route", "conf-route");
+        registry.respond("conf-route", true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut other_receiver)
+                .await
+                .is_err(),
+            "an unshared registry must not receive the answer"
+        );
     }
 
     #[tokio::test]

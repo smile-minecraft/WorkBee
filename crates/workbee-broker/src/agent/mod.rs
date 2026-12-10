@@ -161,8 +161,9 @@ pub struct AgentLoopRunner {
     >,
     /// One HTTP connection pool shared by every session of this runner.
     http: std::sync::OnceLock<reqwest::Client>,
-    /// Pending ACP publish confirmations, set by the broker per runner; `None` never asks.
-    publish_confirmations: Option<Arc<confirmations::PublishConfirmations>>,
+    /// Broker-side pending publish confirmations, shared with the broker by the composition
+    /// root. Sessions the ACP agent marked consume it; all others never ask.
+    publish_confirmations: Arc<confirmations::PublishConfirmations>,
 }
 
 impl AgentLoopRunner {
@@ -172,6 +173,7 @@ impl AgentLoopRunner {
         scheduler: Arc<Scheduler>,
         cache: Arc<ReadCache>,
         events: broadcast::Sender<EventFrame>,
+        publish_confirmations: Arc<confirmations::PublishConfirmations>,
     ) -> Self {
         Self {
             config,
@@ -181,7 +183,7 @@ impl AgentLoopRunner {
             keys: None,
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
-            publish_confirmations: Some(confirmations::shared_publish_confirmations()),
+            publish_confirmations,
         }
     }
 
@@ -192,6 +194,7 @@ impl AgentLoopRunner {
         cache: Arc<ReadCache>,
         events: broadcast::Sender<EventFrame>,
         keys: Arc<dyn ApiKeyProvider>,
+        publish_confirmations: Arc<confirmations::PublishConfirmations>,
     ) -> Self {
         Self {
             config,
@@ -201,21 +204,8 @@ impl AgentLoopRunner {
             keys: Some(keys),
             key_cache: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
-            publish_confirmations: Some(confirmations::shared_publish_confirmations()),
+            publish_confirmations,
         }
-    }
-
-    /// Shares the broker's pending-ACP-publish-confirmation registry with this runner.
-    ///
-    /// Only sessions the ACP agent marked for confirmation ask;
-    /// `bee_spawn`/CLI sessions never do, because the broker strips the tag for them.
-    #[allow(private_interfaces)]
-    pub fn with_publish_confirmations(
-        mut self,
-        confirmations: Arc<confirmations::PublishConfirmations>,
-    ) -> Self {
-        self.publish_confirmations = Some(confirmations);
-        self
     }
 
     /// Confirmation registry for one session, only when the ACP agent marked it.
@@ -224,7 +214,7 @@ impl AgentLoopRunner {
         task: &crate::session::SessionTask,
     ) -> Option<Arc<confirmations::PublishConfirmations>> {
         if task.tags.get(confirmations::CONFIRM_PUBLISH_PR_TAG) == Some(&"1".to_string()) {
-            self.publish_confirmations.clone()
+            Some(Arc::clone(&self.publish_confirmations))
         } else {
             None
         }

@@ -44,9 +44,7 @@ use workbee_acp::{
     AGENT_NAME, AGENT_VERSION, AcpAgent, AcpDefaults, AcpError, StdioShim, TERMINAL_AUTH_METHOD_ID,
 };
 
-use workbee_broker::agent::confirmations::{
-    CONFIRM_PUBLISH_PR_TAG, PublishConfirmations, shared_publish_confirmations,
-};
+use workbee_broker::agent::confirmations::{CONFIRM_PUBLISH_PR_TAG, PublishConfirmations};
 use workbee_broker::protocol::{
     AgentProgress, BrokerSandboxAction, EffectiveLimits, Event, EventFrame, GetStatusParams,
     PublishPrConfirmationRequest, SandboxActionEvent, SandboxActionKind, SandboxActionPhase,
@@ -167,6 +165,8 @@ struct ScriptedRunner {
     started: Notify,
     /// Broker event channel, used to emit the per-step progress a real agent loop produces.
     events: Mutex<Option<broadcast::Sender<EventFrame>>>,
+    /// Confirmation registry shared with the broker by the harness; `None` until attached.
+    confirmations: Mutex<Option<Arc<PublishConfirmations>>>,
 }
 
 impl ScriptedRunner {
@@ -174,10 +174,21 @@ impl ScriptedRunner {
         *self.events.lock().expect("events lock") = Some(events);
     }
 
+    fn attach_confirmations(&self, confirmations: Arc<PublishConfirmations>) {
+        *self.confirmations.lock().expect("confirmations lock") = Some(confirmations);
+    }
+
     /// Emits the broker publish-confirmation ask exactly like `tools.publishPr` does after
     /// its local prechecks, then waits for the client's answer.
     async fn ask_publish_confirmation(&self, session_id: &str) -> bool {
-        let registry: Arc<PublishConfirmations> = shared_publish_confirmations();
+        // Uses the registry the harness injected (same instance the broker routes answers to);
+        // a runner without one falls back to a private registry that never answers.
+        let registry: Arc<PublishConfirmations> = self
+            .confirmations
+            .lock()
+            .expect("confirmations lock")
+            .clone()
+            .unwrap_or_else(workbee_broker::agent::confirmations::shared);
         let confirmation_id = format!("conf-{session_id}");
         let mut receiver = registry.ask(session_id, &confirmation_id);
         let sender = self.events.lock().expect("events lock").clone();
@@ -457,8 +468,13 @@ impl BrokerHandle {
             .with_idle_timeout(None)
             .with_worktree_gc_interval(None)
             .with_ram_check_interval(Duration::from_secs(3600));
+        // One registry instance feeds both the broker (routes the client's answer) and the
+        // scripted runner (waits for it): sharing is the composition root's job, not global.
+        let publish_confirmations = workbee_broker::agent::confirmations::shared();
+        runner.attach_confirmations(Arc::clone(&publish_confirmations));
         let broker = Broker::builder(broker_config)
             .runner(Arc::clone(runner) as _)
+            .publish_confirmations(publish_confirmations)
             .memory_probe(Arc::new(FixedMemoryProbe::new(0.75)))
             .build()?;
         // Let the scripted runner publish the per-step progress a real agent loop emits.
