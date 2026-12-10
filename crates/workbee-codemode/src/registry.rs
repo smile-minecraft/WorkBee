@@ -235,10 +235,10 @@ impl BuiltinTool {
                 "Search text patterns across workspace files, with context lines and file-only modes"
             }
             Self::GetOutline => {
-                "Outline a source file's symbols (functions, types, methods) with line ranges"
+                "Outline a source file's symbols (functions, types, methods) with line ranges; supports Rust, TypeScript, JavaScript, Python, Go, Swift, Java, Kotlin, C/C++, and C#"
             }
             Self::FindSymbols => {
-                "Find symbol definitions by name across workspace files, served from the read cache"
+                "Find symbol definitions by name across workspace files (Rust, TypeScript, JavaScript, Python, Go, Swift, Java, Kotlin, C/C++, and C#), served from the read cache"
             }
             Self::ListFiles => "List workspace files optionally filtered by path or glob",
             Self::ReadSkill => "Read an explicit named skill document on demand",
