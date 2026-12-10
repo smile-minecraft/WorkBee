@@ -1462,6 +1462,31 @@ fn brace_symbols(
         let Some(declaration) = declaration else {
             continue;
         };
+        if language == OutlineLanguage::Kotlin && declaration.kind == "property" {
+            // Only file-level and member properties belong in an outline; a `val`/`var`
+            // inside a function body is a local. Properties never become containers, and
+            // their extent stays on the declaration line unless an initializer brace opens
+            // there (`val x = run {`), so a constructor parameter does not swallow the
+            // class body that follows it.
+            if depth != 0 && member_container.is_none() {
+                continue;
+            }
+            let extent = declaration_extent(index, masked_lines, line_idx, language);
+            let end_line = if extent.body_depth.is_some() && trimmed.contains('{') {
+                extent.end_line
+            } else {
+                line_idx
+            };
+            symbols.push(RawSymbol {
+                name: declaration.name,
+                kind: declaration.kind,
+                line: line_idx + 1,
+                end_line: end_line + 1,
+                body_depth: None,
+                container_hint: declaration.container,
+            });
+            continue;
+        }
         let extent = declaration_extent(index, masked_lines, line_idx, language);
         if matches!(
             language,
@@ -2356,12 +2381,9 @@ fn kotlin_declaration(line: &str) -> Option<RawDecl> {
         let segment = rest[..paren].trim();
         let segment = segment.rsplit('.').next().unwrap_or(segment).trim();
         let (name, _) = take_ident(segment)?;
-        let kind = if name == "get" || name == "set" {
-            "property"
-        } else {
-            "function"
-        };
-        return Some(RawDecl::new(name, kind));
+        // Property accessors are written `get() = ...` without `fun`, so a `fun get(...)`
+        // or `fun set(...)` is an ordinary function.
+        return Some(RawDecl::new(name, "function"));
     }
     for (keyword, kind) in [
         ("class", "class"),
@@ -2598,6 +2620,10 @@ fn cpp_declaration(line: &str) -> Option<RawDecl> {
             stripped = rest.trim_start();
             continue;
         }
+        if let Some(rest) = strip_any_keyword(stripped, "typedef") {
+            stripped = rest.trim_start();
+            continue;
+        }
         break;
     }
     if let Some(rest) = strip_any_keyword(stripped, "inline") {
@@ -2626,7 +2652,12 @@ fn cpp_declaration(line: &str) -> Option<RawDecl> {
     }
     for (keyword, kind) in [("class", "class"), ("struct", "struct"), ("union", "union")] {
         if let Some(rest) = strip_keyword(stripped, keyword) {
-            let (name, _) = take_ident(rest)?;
+            let (name, after) = take_ident(rest)?;
+            // `struct stat st = {0};` or `struct node *next(...)` use the type rather than
+            // define it: a definition continues with a body, base list, `final`, or `;`.
+            if cpp_type_is_used_not_defined(after) {
+                break;
+            }
             return Some(RawDecl::new(name, kind));
         }
     }
@@ -2650,6 +2681,17 @@ fn cpp_declaration(line: &str) -> Option<RawDecl> {
         kind,
         container,
     })
+}
+
+/// True when the text after `struct|class|union <Name>` names a variable, a pointer or
+/// reference, or an initializer instead of continuing a type definition.
+fn cpp_type_is_used_not_defined(after: &str) -> bool {
+    let after = after.trim_start();
+    let after = strip_keyword(after, "final").map_or(after, str::trim_start);
+    match after.chars().next() {
+        None | Some('{' | ':' | ';' | '<') => false,
+        Some(ch) => ch == '*' || ch == '&' || ch == '=' || ch == '_' || ch.is_alphanumeric(),
+    }
 }
 
 /// Parses a C++ member function definition inside a type body.
@@ -4353,6 +4395,62 @@ public class Outer {
     }
 
     #[test]
+    fn kotlin_properties_stay_single_line_and_locals_are_skipped() {
+        // Shape taken from a real Kotlin class: constructor properties precede the class body,
+        // functions are named get/set, and function bodies declare local vals.
+        let source = r#"class Configuration(
+    private val file: File,
+    private val defaultPath: String? = null,
+) {
+    private val logger = LoggerFactory.getLogger("x")
+    private val cache = buildMap {
+        put("a", 1)
+    }
+
+    fun set(path: String, value: Any?) {
+        val sections = path.split(".")
+        var current = sections
+    }
+
+    fun get(path: String): Any? {
+        val sections = path.split(".")
+        return sections
+    }
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Kotlin),
+            vec![
+                "class Configuration 1-19",
+                "property file 2-2 in Configuration",
+                "property defaultPath 3-3 in Configuration",
+                "property logger 5-5 in Configuration",
+                "property cache 6-8 in Configuration",
+                "method set 10-13 in Configuration",
+                "method get 15-18 in Configuration",
+            ]
+        );
+    }
+
+    #[test]
+    fn c_struct_variables_are_not_type_definitions() {
+        let source = r#"typedef struct node {
+    int value;
+} node_t;
+
+struct node *make_node(int value) {
+    struct attrlist req = {0};
+    struct stat st;
+    return 0;
+}
+"#;
+        assert_eq!(
+            outline_lines(source, OutlineLanguage::Cpp),
+            vec!["struct node 1-3", "function make_node 5-9"]
+        );
+    }
+
+    #[test]
     fn kotlin_outline_reports_types_functions_and_nested_containers() {
         let source = r#"package demo
 
@@ -4412,7 +4510,7 @@ fun topLevel(): Int {
             outline_lines(source, OutlineLanguage::Kotlin),
             vec![
                 "class Config 4-13",
-                "property label 5-6 in Config",
+                "property label 5-5 in Config",
                 "method describe 7-12 in Config",
                 "object Registry 15-17",
                 "property table 16-16 in Registry",
@@ -4631,8 +4729,8 @@ public class Outer
             outline_lines(source, OutlineLanguage::Kotlin),
             vec![
                 "class Demo 1-9",
-                "property s 4-6 in Demo",
-                "property raw 5-6 in s",
+                "property s 4-4 in Demo",
+                "property raw 5-5 in Demo",
                 "method real 8-8 in Demo",
             ],
         );
