@@ -139,7 +139,7 @@ sequenceDiagram
 **21 个内置宿主工具**：各配置文件允许的工具签名会直接嵌入冻结提示词前缀（完整语义请参阅 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools)）：
 
 - **全部配置文件（`scout`、`verifier`、`editor` — 13 个）**：`readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（支持行范围、`tailLines` 尾行读取与字面／`regex: true` 搜索含上下文）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（只读查看历史 commit diff 或 `rev` 版本文件），以及 `runPreset`（按角色应用 `[presets]` 白名单）。
-- **`verifier` 与 `editor`（+1）**：`diagnostics`（在 OS 沙箱内通过 `PresetAllowlist` 运行无常驻结构化诊断，支持 `cargo`、`tsc`、`ruff`、`mypy`、`go`）。
+- **`verifier` 与 `editor`（+1）**：`diagnostics`（在 OS 沙箱内通过 `PresetAllowlist` 运行无常驻结构化诊断，支持 `cargo`、`tsc`、`ruff`、`mypy`、`go`、`eslint`、`biome`、`gradle`、`mvn`、`swift`）。
 - **仅限 `editor`（+7）**：`gitRestore`（以只读 blob 读取＋原子写回安全还原 `scopePaths` 内单文件）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`，以及 `publishPr`（当 `allowPublishPr` 为 `true` 时）。
 
 ## 快速开始

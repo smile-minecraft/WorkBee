@@ -276,7 +276,7 @@ impl BuiltinTool {
                 "Stage scoped worktree changes, commit, push branch, and open a GitHub pull request"
             }
             Self::Diagnostics => {
-                "Run a stateless structured diagnostics check (cargo/tsc/ruff/mypy/go) and return machine-readable diagnostics"
+                "Run a stateless structured diagnostics check (cargo/tsc/ruff/mypy/go/eslint/biome/gradle/mvn/swift) and return machine-readable diagnostics"
             }
         }
     }

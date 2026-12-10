@@ -49,12 +49,15 @@ impl DiagnosticItem {
     }
 }
 
-/// Runner table: marker file -> (runner name, underlying preset, fixed argv).
+/// Runner table: marker files -> (runner name, underlying preset, fixed argv).
+/// Table order is the auto-detection priority when no runner is named: the
+/// existing cargo/tsc/ruff/mypy/go entries keep their historical precedence,
+/// followed by eslint, biome, gradle, mvn and swift.
 #[derive(Debug)]
 struct RunnerSpec {
     name: &'static str,
     preset: &'static str,
-    marker: &'static str,
+    markers: &'static [&'static str],
     args: &'static [&'static str],
 }
 
@@ -62,37 +65,114 @@ const RUNNERS: &[RunnerSpec] = &[
     RunnerSpec {
         name: "cargo",
         preset: "cargo",
-        marker: "Cargo.toml",
+        markers: &["Cargo.toml"],
         args: &["check", "--message-format=json", "--all-targets"],
     },
     RunnerSpec {
         name: "tsc",
         preset: "tsc",
-        marker: "tsconfig.json",
+        markers: &["tsconfig.json"],
         args: &["--noEmit", "--pretty", "false"],
     },
     RunnerSpec {
         name: "ruff",
         preset: "ruff",
-        marker: "pyproject.toml",
+        markers: &["pyproject.toml"],
         args: &["check", "--output-format=json"],
     },
     RunnerSpec {
         name: "mypy",
         preset: "mypy",
-        marker: "pyproject.toml",
+        markers: &["pyproject.toml"],
         args: &["--show-column-numbers", "--no-error-summary"],
     },
     RunnerSpec {
         name: "go",
         preset: "go",
-        marker: "go.mod",
+        markers: &["go.mod"],
         args: &["vet", "./..."],
+    },
+    RunnerSpec {
+        name: "eslint",
+        preset: "eslint",
+        markers: &[
+            "eslint.config.js",
+            "eslint.config.mjs",
+            "eslint.config.cjs",
+            "eslint.config.ts",
+            "eslint.config.mts",
+            "eslint.config.cts",
+            ".eslintrc",
+            ".eslintrc.js",
+            ".eslintrc.cjs",
+            ".eslintrc.json",
+            ".eslintrc.yml",
+            ".eslintrc.yaml",
+        ],
+        args: &["--format", "json"],
+    },
+    RunnerSpec {
+        name: "biome",
+        preset: "biome",
+        markers: &["biome.json", "biome.jsonc"],
+        args: &["check", "--reporter=json"],
+    },
+    // Gradle prefers the wrapper preset; the installed-gradle spec below is
+    // the fallback. Both specs share the 'gradle' runner name and argv, and
+    // either preset must be allowlisted before anything runs. The 'classes'
+    // lifecycle task aggregates compileJava/compileKotlin (and resource
+    // processing) in one invocation and, unlike naming both compile tasks,
+    // also works in pure-Java or pure-Kotlin projects where one task is absent.
+    RunnerSpec {
+        name: "gradle",
+        preset: "./gradlew",
+        markers: &["gradlew"],
+        args: &["classes"],
+    },
+    RunnerSpec {
+        name: "gradle",
+        preset: "gradle",
+        markers: &[
+            "gradlew",
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ],
+        args: &["classes"],
+    },
+    RunnerSpec {
+        name: "mvn",
+        preset: "mvn",
+        markers: &["pom.xml"],
+        args: &["-B", "-q", "test-compile"],
+    },
+    RunnerSpec {
+        name: "swift",
+        preset: "swift",
+        markers: &["Package.swift"],
+        args: &["build"],
     },
 ];
 
 fn spec_for(name: &str) -> Option<&'static RunnerSpec> {
     RUNNERS.iter().find(|spec| spec.name == name.trim())
+}
+
+fn spec_marked(workspace: &Path, spec: &RunnerSpec) -> bool {
+    spec.markers
+        .iter()
+        .any(|marker| workspace.join(marker).exists())
+}
+
+fn supported_runner_names() -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for spec in RUNNERS {
+        if !names.contains(&spec.name) {
+            names.push(spec.name);
+        }
+    }
+    names.join(", ")
 }
 
 fn preset_args(spec: &RunnerSpec) -> Vec<String> {
@@ -110,7 +190,8 @@ fn resolve_runner(
         let spec = spec_for(name).ok_or_else(|| CodeModeError::HostToolError {
             tool: "tools.diagnostics".to_string(),
             message: format!(
-                "unsupported diagnostics runner '{name}'; supported: cargo, tsc, ruff, mypy, go"
+                "unsupported diagnostics runner '{name}'; supported: {}",
+                supported_runner_names()
             ),
         })?;
         policy
@@ -122,15 +203,14 @@ fn resolve_runner(
         return Ok(spec);
     }
     for spec in RUNNERS {
-        if workspace.join(spec.marker).exists() && policy.preset_allowlist().is_allowed(spec.preset)
-        {
+        if spec_marked(workspace, spec) && policy.preset_allowlist().is_allowed(spec.preset) {
             return Ok(spec);
         }
     }
     Err(CodeModeError::HostToolError {
         tool: "tools.diagnostics".to_string(),
         message: format!(
-            "no diagnostics runner available: no Cargo.toml/tsconfig.json/pyproject.toml/go.mod marker with an allowlisted preset (allowed presets: {})",
+            "no diagnostics runner available: no Cargo.toml/tsconfig.json/pyproject.toml/go.mod/eslint.config.*/.eslintrc*/biome.json/biome.jsonc/gradlew/build.gradle*/settings.gradle*/pom.xml/Package.swift marker with an allowlisted preset (allowed presets: {})",
             policy.preset_allowlist().describe()
         ),
     })
@@ -455,6 +535,296 @@ fn parse_go(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
     items
 }
 
+/// Parse ESLint `--format json` stdout (array of per-file results).
+fn parse_eslint(stdout: &str) -> Vec<DiagnosticItem> {
+    let Ok(Value::Array(files)) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for file in &files {
+        let Some(path) = file.get("filePath").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(messages) = file.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        for message in messages {
+            let severity = match message.get("severity").and_then(Value::as_u64) {
+                Some(2) => "error",
+                Some(1) => "warning",
+                _ => "warning",
+            };
+            items.push(DiagnosticItem {
+                path: path.to_string(),
+                line: message.get("line").and_then(Value::as_u64).unwrap_or(1),
+                column: message.get("column").and_then(Value::as_u64),
+                severity: severity.to_string(),
+                code: message
+                    .get("ruleId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                message: message
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    items
+}
+
+/// Parse Biome `check --reporter=json` stdout.
+///
+/// The JSON reporter shape is experimental (see biome_cli reporter): a root
+/// object with a 'diagnostics' array whose entries carry 'category'
+/// (the rule code), 'severity' (lowercase error/warning/information/hint),
+/// 'description', and 'location' with 'path.file' plus an optional byte
+/// 'span' [start, end]. Unknown fields are ignored. Byte spans are not
+/// converted to line/column (that would need the source text), so line is 1
+/// and column is the span start when present; diagnostics without a file
+/// location become pathless items so build-level failures stay visible.
+fn parse_biome(stdout: &str) -> Vec<DiagnosticItem> {
+    let Ok(root) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return Vec::new();
+    };
+    let Some(diagnostics) = root.get("diagnostics").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in diagnostics {
+        let severity = match entry.get("severity").and_then(Value::as_str) {
+            Some("error") | Some("Error") | Some("fatal") | Some("Fatal") => "error",
+            Some("warning") | Some("Warning") => "warning",
+            Some("information") | Some("Information") | Some("hint") | Some("Hint") => "note",
+            _ => continue,
+        };
+        let message = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| entry.get("message").and_then(biome_message_text))
+            .unwrap_or_default();
+        let code = entry
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        let location = entry.get("location");
+        let path = location
+            .and_then(|loc| loc.get("path"))
+            .and_then(|p| p.get("file"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let column = location
+            .and_then(|loc| loc.get("span"))
+            .and_then(Value::as_array)
+            .and_then(|span| span.first())
+            .and_then(Value::as_u64);
+        items.push(DiagnosticItem {
+            path,
+            line: 1,
+            column,
+            severity: severity.to_string(),
+            code,
+            message,
+        });
+    }
+    items
+}
+
+/// Extract plain text from a Biome diagnostic 'message' value, which is
+/// either a string or rich markup: an array of parts with 'content' strings.
+fn biome_message_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let parts = value.as_array()?;
+    let mut text = String::new();
+    for part in parts {
+        if let Some(chunk) = part.get("content").and_then(Value::as_str) {
+            text.push_str(chunk);
+        }
+    }
+    Some(text)
+}
+
+/// Parse one Gradle compiler line (javac or kotlinc).
+///
+/// javac:   '/path/File.java:12: error: message' (also ': warning:')
+/// kotlinc: 'e: file:///path/File.kt:12:34 message' or
+///          'e: /path/File.kt: (12, 34): message' ('w:' = warning).
+fn parse_gradle_line(line: &str) -> Option<DiagnosticItem> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("e: ")
+        .or_else(|| trimmed.strip_prefix("w: "))
+    {
+        let severity = if trimmed.starts_with('e') {
+            "error"
+        } else {
+            "warning"
+        };
+        return parse_kotlinc_location(rest).map(|(path, line_no, column, message)| {
+            DiagnosticItem {
+                path,
+                line: line_no,
+                column,
+                severity: severity.to_string(),
+                code: None,
+                message,
+            }
+        });
+    }
+    if let Some((path_part, rest)) = split_diagnostic_location(trimmed) {
+        let (severity_word, message_part) = rest.split_once(": ")?;
+        let severity = match severity_word.trim() {
+            "error" => "error",
+            "warning" => "warning",
+            _ => return None,
+        };
+        let (path_text, column, line_no) = path_part;
+        return Some(DiagnosticItem {
+            path: path_text,
+            line: line_no,
+            column,
+            severity: severity.to_string(),
+            code: None,
+            message: message_part.trim().to_string(),
+        });
+    }
+    None
+}
+
+/// Parse the location part of a kotlinc line after the 'e: '/'w: ' prefix.
+fn parse_kotlinc_location(rest: &str) -> Option<(String, u64, Option<u64>, String)> {
+    let rest = rest.trim();
+    let rest = rest.strip_prefix("file://").unwrap_or(rest);
+    // Kotlin bracket form: '/path/File.kt: (12, 34): message'.
+    if let Some(open) = rest.rfind('(')
+        && let Some(close_rel) = rest[open..].find(')')
+    {
+        let close = open + close_rel;
+        let inside = rest[open + 1..close].trim();
+        let mut parts = inside.splitn(2, ',');
+        if let (Some(line_raw), Some(col_raw)) = (parts.next(), parts.next())
+            && let (Ok(line_no), Ok(column)) = (
+                line_raw.trim().parse::<u64>(),
+                col_raw.trim().parse::<u64>(),
+            )
+        {
+            let path_text = rest[..open].trim().trim_end_matches(':').trim();
+            let message = rest[close + 1..].trim().trim_start_matches(':').trim();
+            if !path_text.is_empty() {
+                return Some((
+                    path_text.to_string(),
+                    line_no,
+                    Some(column),
+                    message.to_string(),
+                ));
+            }
+        }
+    }
+    if let Some(((path_text, column, line_no), message)) = split_diagnostic_location(rest) {
+        if path_text.is_empty() {
+            return None;
+        }
+        return Some((path_text, line_no, column, message.trim().to_string()));
+    }
+    // kotlinc prints 'file:line:col message' (space, not ': ') after the
+    // location, which split_diagnostic_location requires.
+    let (head, tail) = rest.split_once(' ')?;
+    let (path_text, column, line_no) = parse_path_line(head)?;
+    if path_text.is_empty() {
+        return None;
+    }
+    Some((path_text, line_no, column, tail.trim().to_string()))
+}
+
+/// Parse Gradle (`classes`) combined output: javac and kotlinc diagnostics.
+fn parse_gradle(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter_map(parse_gradle_line)
+        .collect()
+}
+
+/// Parse Maven `test-compile` output ('[ERROR] /path/File.java:[line,col] message').
+fn parse_mvn(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
+    let mut items = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("[ERROR]") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(open) = rest.rfind('[') else {
+            continue;
+        };
+        let Some(close_rel) = rest[open..].find(']') else {
+            continue;
+        };
+        let close = open + close_rel;
+        let inside = rest[open + 1..close].trim();
+        let mut parts = inside.splitn(2, ',');
+        let (Some(line_raw), Some(col_raw)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(line_no), Ok(column)) = (
+            line_raw.trim().parse::<u64>(),
+            col_raw.trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let path_text = rest[..open].trim().trim_end_matches(':').trim();
+        if path_text.is_empty() {
+            continue;
+        }
+        items.push(DiagnosticItem {
+            path: path_text.to_string(),
+            line: line_no,
+            column: Some(column),
+            severity: "error".to_string(),
+            code: None,
+            message: rest[close + 1..].trim().to_string(),
+        });
+    }
+    items
+}
+
+/// Parse SwiftPM `swift build` output ('path:line:col: error|warning: message').
+fn parse_swift(stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
+    let mut items = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let Some((path_part, rest)) = split_diagnostic_location(line) else {
+            continue;
+        };
+        let Some((severity_word, message_part)) = rest.split_once(": ") else {
+            continue;
+        };
+        let severity = match severity_word.trim() {
+            "error" => "error",
+            "warning" => "warning",
+            "note" => "note",
+            _ => continue,
+        };
+        let (path_text, column, line_no) = path_part;
+        if path_text.is_empty() {
+            continue;
+        }
+        items.push(DiagnosticItem {
+            path: path_text,
+            line: line_no,
+            column,
+            severity: severity.to_string(),
+            code: None,
+            message: message_part.trim().to_string(),
+        });
+    }
+    items
+}
 fn parse_runner_output(runner: &str, stdout: &str, stderr: &str) -> Vec<DiagnosticItem> {
     match runner {
         "cargo" => parse_cargo(stdout),
@@ -462,6 +832,11 @@ fn parse_runner_output(runner: &str, stdout: &str, stderr: &str) -> Vec<Diagnost
         "ruff" => parse_ruff(stdout),
         "mypy" => parse_mypy(stdout, stderr),
         "go" => parse_go(stdout, stderr),
+        "eslint" => parse_eslint(stdout),
+        "biome" => parse_biome(stdout),
+        "gradle" => parse_gradle(stdout, stderr),
+        "mvn" => parse_mvn(stdout, stderr),
+        "swift" => parse_swift(stdout, stderr),
         _ => Vec::new(),
     }
 }
@@ -530,7 +905,7 @@ fn raw_needs_spill(stdout: &str, stderr: &str, any_unparsed_error_line: bool) ->
 }
 
 fn has_unparsed_error_line(runner: &str, stdout: &str, stderr: &str) -> bool {
-    if runner == "cargo" || runner == "ruff" {
+    if runner == "cargo" || runner == "ruff" || runner == "eslint" || runner == "biome" {
         return false;
     }
     let combined = format!("{stdout}\n{stderr}");
@@ -764,6 +1139,248 @@ mod tests {
         assert!(err.to_string().contains("no diagnostics runner"), "{err}");
     }
 
+    #[test]
+    fn parse_new_runners_and_filters() {
+        let dir = tempfile::tempdir().expect("dir");
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, PresetsConfig::default());
+        let ws = dir.path().to_string_lossy().replace('\\', "/");
+
+        // ESLint JSON: severity 2 -> error, 1 -> warning, ruleId -> code.
+        let eslint_out = format!(
+            r#"[{{"filePath":"{ws}/src/app.ts","messages":[{{"ruleId":"no-unused-vars","severity":2,"line":12,"column":7,"message":"'x' is defined but never used."}},{{"ruleId":"eqeqeq","severity":1,"line":3,"column":9,"message":"Expected ===."}}],"errorCount":1,"warningCount":1}}]"#
+        );
+        let items = parse_eslint(&eslint_out);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].severity, "error");
+        assert_eq!(items[0].code.as_deref(), Some("no-unused-vars"));
+        assert_eq!(items[0].line, 12);
+        assert_eq!(items[0].column, Some(7));
+        assert_eq!(items[1].severity, "warning");
+        let (kept, errors, warnings, filtered, _) =
+            finalize_diagnostics(items.clone(), dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].path, "src/app.ts");
+        assert_eq!((errors, warnings, filtered), (1, 1, 0));
+
+        // Biome JSON reporter: unknown fields tolerated, rich message fallback.
+        let biome_value = serde_json::json!({
+            "summary": { "errors": 1 },
+            "diagnostics": [
+                {
+                    "category": "lint/correctness/noUnusedVariables",
+                    "severity": "warning",
+                    "description": "This function NaN is unused.",
+                    "message": [{ "content": "rich " }],
+                    "location": {
+                        "path": { "file": format!("{ws}/src/b.ts") },
+                        "span": [41, 46],
+                        "sourceCode": null
+                    },
+                    "tags": [],
+                    "futureField": {}
+                },
+                {
+                    "category": "format",
+                    "severity": "error",
+                    "message": [
+                        { "content": "Formatter would have " },
+                        { "content": "printed:" }
+                    ],
+                    "location": {
+                        "path": { "file": format!("{ws}/src/b.ts") },
+                        "span": null
+                    }
+                }
+            ],
+            "command": "check"
+        });
+        let biome_out = biome_value.to_string();
+        let items = parse_biome(&biome_out);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0].severity, "warning");
+        assert_eq!(
+            items[0].code.as_deref(),
+            Some("lint/correctness/noUnusedVariables")
+        );
+        assert_eq!(items[0].message, "This function NaN is unused.");
+        assert_eq!(items[0].column, Some(41));
+        assert_eq!(items[1].severity, "error");
+        assert_eq!(items[1].code.as_deref(), Some("format"));
+        assert_eq!(items[1].message, "Formatter would have printed:");
+        assert_eq!(items[1].column, None);
+        let (kept, errors, warnings, filtered, _) =
+            finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].path, "src/b.ts");
+        assert_eq!((errors, warnings, filtered), (1, 1, 0));
+
+        // Gradle: javac line, both kotlinc forms, warning prefix.
+        let gradle_out = format!(
+            "{ws}/src/Main.java:12: error: cannot find symbol\n{ws}/src/Main.java:20: warning: deprecated API used\ne: file://{ws}/src/App.kt:3:14 Unresolved reference: foo\nw: {ws}/src/Legacy.kt: (7, 2): parameter is never used\n> Task :compileJava FAILED"
+        );
+        let items = parse_gradle(&gradle_out, "");
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items[0].line, 12);
+        assert_eq!(items[0].column, None);
+        assert_eq!(items[0].severity, "error");
+        assert_eq!(items[0].message, "cannot find symbol");
+        assert_eq!(items[1].severity, "warning");
+        assert_eq!(items[2].line, 3);
+        assert_eq!(items[2].column, Some(14));
+        assert_eq!(items[2].message, "Unresolved reference: foo");
+        assert_eq!(items[3].severity, "warning");
+        assert_eq!(items[3].line, 7);
+        assert_eq!(items[3].column, Some(2));
+        assert_eq!(items[3].message, "parameter is never used");
+        let (kept, _, _, filtered, _) = finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0].path, "src/App.kt");
+        assert_eq!(filtered, 0);
+
+        // Maven: only [ERROR] location lines are parsed.
+        let mvn_out = format!(
+            "[ERROR] {ws}/src/main/java/app/Main.java:[12,34] cannot find symbol\n[INFO] BUILD FAILURE"
+        );
+        let items = parse_mvn(&mvn_out, "");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].line, 12);
+        assert_eq!(items[0].column, Some(34));
+        assert_eq!(items[0].severity, "error");
+        let (kept, errors, _, filtered, _) =
+            finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "src/main/java/app/Main.java");
+        assert_eq!((errors, filtered), (1, 0));
+
+        // Swift: path:line:col: severity: message.
+        let swift_out = format!(
+            "{ws}/Sources/App/main.swift:12:7: error: cannot find 'x' in scope\n{ws}/Sources/App/main.swift:3:9: warning: initialization of immutable value was never used"
+        );
+        let items = parse_swift(&swift_out, "");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].severity, "error");
+        assert_eq!(items[0].line, 12);
+        assert_eq!(items[0].column, Some(7));
+        assert_eq!(items[1].severity, "warning");
+        let (kept, errors, warnings, _, _) =
+            finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].path, "Sources/App/main.swift");
+        assert_eq!((errors, warnings), (1, 1));
+
+        // Sensitive and out-of-workspace paths are filtered by finalize.
+        let sensitive_out = serde_json::json!([{
+            "filePath": format!("{ws}/.env"),
+            "messages": [{
+                "ruleId": "x",
+                "severity": 2,
+                "line": 1,
+                "column": 1,
+                "message": "leak"
+            }]
+        }])
+        .to_string();
+
+        let items = parse_eslint(&sensitive_out);
+        let (kept, _, _, filtered, _) = finalize_diagnostics(items, dir.path(), &policy, true, 100);
+        assert!(kept.is_empty());
+        assert_eq!(filtered, 1);
+        let outside = parse_swift("/etc/passwd.swift:1:1: error: boom", "");
+        let (kept, _, _, filtered, _) =
+            finalize_diagnostics(outside, dir.path(), &policy, true, 100);
+        assert!(kept.is_empty());
+        assert_eq!(filtered, 1);
+
+        // Raw-output spill threshold still applies to the new runners.
+        let big = "x".repeat(RAW_SPILL_THRESHOLD_BYTES + 1);
+        assert!(raw_needs_spill(&big, "", false));
+    }
+
+    #[test]
+    fn auto_detect_new_markers_and_gradle_fallback() {
+        // Each new marker resolves to its runner when that preset is allowlisted.
+        let cases: &[(&str, &str, &str)] = &[
+            ("eslint.config.mjs", "eslint", "eslint"),
+            (".eslintrc.json", "eslint", "eslint"),
+            ("biome.jsonc", "biome", "biome"),
+            ("pom.xml", "mvn", "mvn"),
+            ("Package.swift", "swift", "swift"),
+        ];
+        for (marker, preset, runner) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            std::fs::write(dir.path().join(marker), "").expect("marker");
+            let presets = PresetsConfig {
+                editor: vec![(*preset).to_string()],
+                ..PresetsConfig::default()
+            };
+            let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+            let spec = resolve_runner(dir.path(), None, &policy)
+                .unwrap_or_else(|e| panic!("{marker} should resolve to {runner}: {e}"));
+            assert_eq!(spec.name, *runner, "{marker}");
+            assert_eq!(spec.preset, *preset, "{marker}");
+        }
+
+        // Gradle: the wrapper wins when both presets are allowed and gradlew exists.
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("gradlew"), "").expect("wrapper");
+        std::fs::write(dir.path().join("build.gradle.kts"), "").expect("build");
+        let presets = PresetsConfig {
+            editor: vec!["./gradlew".to_string(), "gradle".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+        let spec = resolve_runner(dir.path(), None, &policy).expect("gradle resolves");
+        assert_eq!(spec.name, "gradle");
+        assert_eq!(spec.preset, "./gradlew");
+        assert_eq!(spec.args, &["classes"]);
+
+        // Gradle: without the wrapper preset, an allowlisted installed
+        // 'gradle' is the fallback; without either preset it fails closed.
+        let presets = PresetsConfig {
+            editor: vec!["gradle".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+        let spec = resolve_runner(dir.path(), None, &policy).expect("gradle resolves");
+        assert_eq!(spec.preset, "gradle");
+        let presets = PresetsConfig {
+            editor: vec!["rg".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+        assert!(resolve_runner(dir.path(), None, &policy).is_err());
+        assert!(resolve_runner(dir.path(), Some("gradle"), &policy).is_err());
+
+        // Historical precedence is unchanged: cargo beats a JS marker.
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("Cargo.toml"), "").expect("cargo");
+        std::fs::write(dir.path().join("biome.json"), "{}").expect("biome");
+        let presets = PresetsConfig {
+            editor: vec!["cargo".to_string(), "biome".to_string()],
+            ..PresetsConfig::default()
+        };
+        let policy = policy_for(dir.path(), PolicyProfile::Editor, presets);
+        let spec = resolve_runner(dir.path(), None, &policy).expect("cargo wins");
+        assert_eq!(spec.name, "cargo");
+
+        // New runners fail closed when their preset is not allowlisted,
+        // both via auto-detection and via an explicit runner name.
+        for runner in ["eslint", "biome", "gradle", "mvn", "swift"] {
+            let dir = tempfile::tempdir().expect("dir");
+            let policy = policy_for(
+                dir.path(),
+                PolicyProfile::Editor,
+                PresetsConfig {
+                    editor: vec!["rg".to_string()],
+                    ..PresetsConfig::default()
+                },
+            );
+            assert!(
+                resolve_runner(dir.path(), Some(runner), &policy).is_err(),
+                "{runner} preset is not allowlisted"
+            );
+        }
+    }
     #[test]
     fn diagnostics_rejects_when_preset_not_allowlisted() {
         let dir = tempfile::tempdir().expect("dir");
