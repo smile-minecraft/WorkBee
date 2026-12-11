@@ -27,6 +27,7 @@ pub use branch::{
     BranchNameError, is_protected_branch, validate_branch_name, validate_branch_syntax,
 };
 pub use budget::{Budget, BudgetLimits, BudgetOverride, BudgetsConfig};
+pub use config::{ACP_IMAGE_MIME_TYPES, image_placeholder, image_summary, is_allowed_image_mime};
 pub use config::{
     AcpConfig, CodeModeConfig, CompactionConfig, CompactionMode, DepPrewarmFallback,
     ENV_WORKBEE_CONFIG, ENV_WORKBEE_DATA_DIR, ENV_WORKBEE_MAX_CONTEXT_TOKENS, EnvOverrides,
@@ -73,8 +74,8 @@ pub use spill::{
     SpillPreview,
 };
 pub use storage::{
-    EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout, SystemMountChecker,
-    extract_macos_volume_root, worktree_keep_marker,
+    ATTACHMENTS_DIR_NAME, EPHEMERAL_FALLBACK_DIR, GcReport, MountChecker, StorageLayout,
+    SystemMountChecker, extract_macos_volume_root, worktree_keep_marker,
 };
 pub use tags::{
     MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, MAX_TAGS, Tags, promote_tracking_ids, validate_tags,

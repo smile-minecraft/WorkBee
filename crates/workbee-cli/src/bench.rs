@@ -585,6 +585,7 @@ fn build_task(
         profile: Some(profile),
         scope_paths: case_scope_paths(case, fixture),
         prompt: case_prompt(case, fixture),
+        images: Vec::new(),
         model: options.model.clone(),
         skills: Vec::new(),
         acceptance: Vec::new(),

@@ -701,6 +701,7 @@ impl AgentLoopRunner {
             },
             ChatMessage::User {
                 content: user_message.clone(),
+                images: task.images.clone(),
             },
         ];
         // The guard fingerprints the serialized system turn plus the frozen tool schema handed to
@@ -724,7 +725,7 @@ impl AgentLoopRunner {
                 0,
                 TranscriptRole::User,
                 None,
-                user_message,
+                messages[1].safe_text(),
             ),
         ];
 
@@ -1361,6 +1362,7 @@ impl AgentSession {
         self.summary_requested = Some(reason);
         self.messages.push(ChatMessage::User {
             content: prompt.to_string(),
+            images: Vec::new(),
         });
         self.transcript.push(transcript_entry(
             &self.task.session_id,
@@ -1511,6 +1513,7 @@ impl AgentSession {
             content: "The session stopped making progress and was interrupted. Output a short \
                       summary of what was done, what is verified, and what remains."
                 .to_string(),
+            images: Vec::new(),
         });
         let token = self.cancel.child_token();
         let attempt = tokio::time::timeout(
@@ -1604,6 +1607,7 @@ impl AgentSession {
         if let Some(hint) = self.take_wrapup_hint() {
             self.messages.push(ChatMessage::User {
                 content: hint.clone(),
+                images: Vec::new(),
             });
             self.transcript.push(transcript_entry(
                 &self.task.session_id,
@@ -1874,6 +1878,7 @@ impl AgentSession {
                  again with only a JSON value that matches this schema:\n{}",
                 serde_json::to_string(&schema).unwrap_or_default()
             ),
+            images: Vec::new(),
         });
         let steps = self.meter.steps();
         let completion = match self.stream_turn(steps).await {

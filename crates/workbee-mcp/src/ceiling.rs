@@ -199,6 +199,7 @@ pub fn validate_and_clamp_spawn_task(
         profile: Some(profile),
         scope_paths: input.scope_paths,
         prompt: input.prompt,
+        images: Vec::new(),
         model: normalize_optional_string(input.model),
         skills: input.skills,
         acceptance: input.acceptance,

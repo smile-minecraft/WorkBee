@@ -32,12 +32,12 @@ use workbee_acp::protocol as acp;
 use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, ClientCapabilities, Content, ContentBlock,
-    InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate, TextContent, ToolCallContent,
-    ToolCallId, ToolCallStatus, ToolKind,
+    ImageContent, InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate,
+    TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolKind,
 };
 use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
 use workbee_acp::{
@@ -155,6 +155,7 @@ struct ObservedRun {
     working_dir: PathBuf,
     worktree_path: Option<PathBuf>,
     branch_name: Option<String>,
+    images: Vec<workbee_broker::ImagePart>,
 }
 
 /// Deterministic runner: `hold` blocks until cancelled, anything else completes.
@@ -255,6 +256,7 @@ impl ScriptedRunner {
                 working_dir: task.working_dir.clone(),
                 worktree_path: task.worktree_path.clone(),
                 branch_name: task.branch_name.clone(),
+                images: task.images.clone(),
             });
         self.started.notify_one();
     }
@@ -581,6 +583,8 @@ impl Harness {
     fn prepare() -> Self {
         let tmp = short_tempdir().expect("short /tmp dir for the UDS path");
         let runtime = RuntimePaths::new(tmp.path().join("run"));
+        let mut config = strict_config();
+        config.storage.data_dir = Some(tmp.path().join("data"));
         let layout = StorageLayout::resolve(
             tmp.path().join("data"),
             MissingDataDirPolicy::Fail,
@@ -589,7 +593,7 @@ impl Harness {
         .expect("resolve data dir");
         layout.ensure_dirs().expect("ensure data dirs");
         Self {
-            config: strict_config(),
+            config,
             layout,
             runtime,
             runner: Arc::new(ScriptedRunner::default()),
@@ -2956,6 +2960,142 @@ async fn publish_confirmation_fails_closed_when_the_client_disconnects() {
         !runner.confirmation_answers().contains(&true),
         "a disconnect must never approve: {:?}",
         runner.confirmation_answers()
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn inline_png_is_staged_and_reaches_the_scripted_runner_by_content_address() {
+    const PNG_BASE64: &str = "iVBORw0KGgp0ZXN0";
+    const PNG_SHA256: &str = "7428e98493880d020400580e2ce7e49cb21b3c55d4dd09d6c401c54e1d7d0817";
+
+    let harness = Harness::start().await;
+    let cwd = std::fs::canonicalize(harness.workspace()).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+
+    let client = Client.v1();
+    let initialize = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            let initialize = cx
+                .send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(PromptRequest::new(
+                session.session_id,
+                vec![
+                    ContentBlock::Text(TextContent::new("review this screenshot")),
+                    ContentBlock::Image(ImageContent::new(PNG_BASE64, "image/png")),
+                ],
+            ));
+            runner.wait_started().await;
+            pending.block_task().await?;
+            Ok::<_, acp::Error>(initialize)
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert!(
+        initialize.agent_capabilities.prompt_capabilities.image,
+        "inline images must be advertised when enabled"
+    );
+    let observed = harness.runner.observed_run();
+    assert_eq!(observed.images.len(), 1, "{observed:?}");
+    assert_eq!(observed.images[0].sha256, PNG_SHA256);
+    assert_eq!(observed.images[0].mime, "image/png");
+    assert_eq!(observed.images[0].bytes.len(), 12);
+    let staged = harness
+        .layout
+        .data_dir()
+        .join("attachments")
+        .join(format!("{PNG_SHA256}.png"));
+    assert!(staged.is_file(), "attachment must exist at {staged:?}");
+    assert!(
+        observed
+            .prompt
+            .contains("[image: image/png, 12 bytes, sha256:7428e9849388]"),
+        "prompt must carry a safe summary: {}",
+        observed.prompt
+    );
+    assert!(
+        !observed.prompt.contains(PNG_BASE64),
+        "base64 must never enter the task prompt"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn non_allowlisted_image_degrades_to_a_placeholder_without_images() {
+    const PNG_BASE64: &str = "iVBORw0KGgp0ZXN0";
+
+    let harness = Harness::start().await;
+    let cwd = std::fs::canonicalize(harness.workspace()).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+
+    let client = Client.v1();
+    timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let pending = cx.send_request(PromptRequest::new(
+                session.session_id,
+                vec![
+                    ContentBlock::Text(TextContent::new("review this screenshot")),
+                    ContentBlock::Image(ImageContent::new(PNG_BASE64, "image/svg+xml")),
+                ],
+            ));
+            runner.wait_started().await;
+            pending.block_task().await?;
+            Ok::<_, acp::Error>(())
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let observed = harness.runner.observed_run();
+    assert!(observed.images.is_empty(), "{observed:?}");
+    assert!(
+        observed
+            .prompt
+            .contains("[image omitted: MIME type not allowed: image/svg+xml]"),
+        "prompt must explain the degradation: {}",
+        observed.prompt
+    );
+    assert_eq!(
+        std::fs::read_dir(harness.layout.data_dir().join("attachments"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "a rejected image must not be staged"
     );
     harness.stop().await;
 }

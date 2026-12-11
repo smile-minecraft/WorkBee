@@ -5,6 +5,7 @@
 //! this crate without reaching into daemon internals.
 
 pub mod agent;
+pub mod attachments;
 pub mod broker;
 pub mod cache;
 pub mod client;
@@ -19,6 +20,7 @@ pub mod worktree;
 
 pub use agent::confirmations::PublishConfirmations;
 pub use agent::{AgentLoopConfig, AgentLoopRunner};
+pub use attachments::AttachmentError;
 pub use broker::{
     Broker, BrokerBuilder, BrokerConfig, DEFAULT_CANCEL_GRACE, DEFAULT_SESSION_RETENTION,
     DEFAULT_WORKTREE_GC_INTERVAL, ENV_WORKBEE_RUNTIME_DIR,
@@ -27,11 +29,11 @@ pub use cache::{CacheEntry, CacheKey, ReadCache, SnapshotStamp};
 pub use client::{BrokerClient, BrokerLauncher, BrokerSpawner, ProcessSpawner, local_caller};
 pub use error::BrokerError;
 pub use llm::{
-    ApiKeyFuture, ApiKeyProvider, ChatCompletion, ChatMessage, LlmClient, LlmClientConfig,
-    LlmError, LlmUsage, ProbeReport, SourceApiKeyProvider, ToolCall, ToolFunction,
+    ApiKeyFuture, ApiKeyProvider, ChatCompletion, ChatMessage, ImagePart, LlmClient,
+    LlmClientConfig, LlmError, LlmUsage, ProbeReport, SourceApiKeyProvider, ToolCall, ToolFunction,
     WORKBEE_LLM_API_KEY_ENV,
 };
-pub use protocol::{Request, Response, ServerFrame};
+pub use protocol::{ImageRef, Request, Response, ServerFrame};
 pub use runtime::{
     RuntimePaths, SINGLE_INSTANCE_LOCK_FILE_NAME, SOCKET_FILE_NAME, SingleInstanceLock,
 };

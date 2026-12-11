@@ -16,6 +16,7 @@ use crate::llm_config::{
 };
 use crate::managed_mcp::ManagedMcpReport;
 use crate::mcp_config::McpConfig;
+use crate::storage::StorageLayout;
 
 /// Environment variable overriding `storage.data_dir`.
 pub const ENV_WORKBEE_DATA_DIR: &str = "WORKBEE_DATA_DIR";
@@ -28,6 +29,30 @@ pub const ENV_WORKBEE_MAX_CONTEXT_TOKENS: &str = "WORKBEE_MAX_CONTEXT_TOKENS";
 
 /// Environment variable overriding `[acp] confirm_publish_pr`.
 pub const ENV_WORKBEE_CONFIRM_PUBLISH_PR: &str = "WORKBEE_CONFIRM_PUBLISH_PR";
+
+/// MIME types accepted for inline ACP image input.
+pub const ACP_IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Returns whether `mime` is an accepted inline image MIME type.
+///
+/// MIME comparisons are case-insensitive, but the value is otherwise used exactly as supplied
+/// after trimming so it can be mirrored into provider payloads and file extensions.
+pub fn is_allowed_image_mime(mime: &str) -> bool {
+    ACP_IMAGE_MIME_TYPES
+        .iter()
+        .any(|allowed| mime.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns the safe textual summary used wherever image bytes must not be written.
+pub fn image_summary(mime: &str, bytes: usize, sha256: &str) -> String {
+    let prefix: String = sha256.chars().take(12).collect();
+    format!("[image: {mime}, {bytes} bytes, sha256:{prefix}]")
+}
+
+/// Returns the text placeholder used when an image block is rejected.
+pub fn image_placeholder(reason: &str) -> String {
+    format!("[image omitted: {reason}]")
+}
 
 /// Behavior when a macOS `/Volumes/<Vol>/...` data directory is not mounted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -784,6 +809,12 @@ pub struct AcpConfig {
     /// never confirm. Confirmation is additive only: it cannot widen the
     /// `[permissions] allow_publish_pr` ceiling (`false` still blocks every publish).
     pub confirm_publish_pr: bool,
+    /// Advertise inline image input to ACP clients and pass accepted images to the broker.
+    pub images_enabled: bool,
+    /// Maximum number of accepted images in one ACP prompt turn.
+    pub max_images_per_turn: usize,
+    /// Maximum decoded size of one inline image, in bytes.
+    pub max_image_bytes: usize,
 }
 
 impl Default for AcpConfig {
@@ -799,6 +830,9 @@ impl Default for AcpConfig {
             carry_result_chars: 4_000,
             graceful_max_steps_as_end_turn: true,
             confirm_publish_pr: false,
+            images_enabled: true,
+            max_images_per_turn: 4,
+            max_image_bytes: 5_242_880,
         }
     }
 }
@@ -981,6 +1015,19 @@ impl WorkbeeConfig {
         }
         out.push_str(rest);
         out
+    }
+
+    /// Resolves this configuration's storage layout from the process environment.
+    ///
+    /// ACP needs the same validated `data_dir` as the broker so image attachments written by the
+    /// client face are found by the daemon. No directory is created here.
+    pub fn resolve_storage_layout(&self) -> Result<StorageLayout, CoreError> {
+        let raw_data_dir = resolve_raw_data_dir(self, &EnvOverrides::from_process_env())?;
+        StorageLayout::resolve(
+            raw_data_dir,
+            self.storage.on_missing_data_dir,
+            self.storage.retention.clone(),
+        )
     }
 
     /// Loads configuration from the current process environment.
@@ -1409,10 +1456,14 @@ mod tests {
         assert!(AcpConfig::default().scope_to_cwd);
         assert!(AcpConfig::default().keep_worktree);
         assert!(AcpConfig::default().reuse_linked_worktree);
+        assert!(AcpConfig::default().images_enabled);
+        assert_eq!(AcpConfig::default().max_images_per_turn, 4);
+        assert_eq!(AcpConfig::default().max_image_bytes, 5_242_880);
 
         let parsed: WorkbeeConfig = toml::from_str(
             "[acp]\ndefault_profile = \"scout\"\nscope_to_cwd = false\nkeep_worktree = false\n\
-             reuse_linked_worktree = false\n",
+             reuse_linked_worktree = false\nimages_enabled = false\n\
+             max_images_per_turn = 1\nmax_image_bytes = 1024\n",
         )
         .expect("parse");
         assert_eq!(
@@ -1423,10 +1474,37 @@ mod tests {
                 scope_to_cwd: false,
                 keep_worktree: false,
                 reuse_linked_worktree: false,
+                images_enabled: false,
+                max_images_per_turn: 1,
+                max_image_bytes: 1024,
                 ..Default::default()
             }
         );
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
+    }
+
+    #[test]
+    fn acp_image_limits_accept_zero_as_a_hard_off_switch() {
+        let parsed: WorkbeeConfig =
+            toml::from_str("[acp]\nmax_images_per_turn = 0\nmax_image_bytes = 0\n")
+                .expect("zero limits parse");
+        assert_eq!(parsed.acp.max_images_per_turn, 0);
+        assert_eq!(parsed.acp.max_image_bytes, 0);
+        assert!(parsed.acp.images_enabled);
+
+        assert!(is_allowed_image_mime("image/png"));
+        assert!(is_allowed_image_mime("IMAGE/JPEG"));
+        assert!(is_allowed_image_mime("image/webp"));
+        assert!(is_allowed_image_mime("image/gif"));
+        assert!(!is_allowed_image_mime("image/svg+xml"));
+        assert_eq!(
+            image_summary("image/png", 1_234, &"a".repeat(64)),
+            "[image: image/png, 1234 bytes, sha256:aaaaaaaaaaaa]"
+        );
+        assert_eq!(
+            image_placeholder("MIME type not allowed: image/svg+xml"),
+            "[image omitted: MIME type not allowed: image/svg+xml]"
+        );
     }
 
     #[test]

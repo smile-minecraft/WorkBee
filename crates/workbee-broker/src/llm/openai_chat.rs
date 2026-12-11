@@ -46,8 +46,11 @@ pub(crate) fn prepare(
             value
         })
         .collect();
-    let messages = if cached {
-        ChatMessages::CacheControlled(cache_controlled_messages(messages)?)
+    let has_images = messages
+        .iter()
+        .any(|message| matches!(message, ChatMessage::User { images, .. } if !images.is_empty()));
+    let messages = if cached || has_images {
+        ChatMessages::CacheControlled(wire_messages(messages, cached)?)
     } else {
         ChatMessages::Plain(messages)
     };
@@ -80,15 +83,20 @@ fn ephemeral_cache() -> Value {
     json!({ "type": "ephemeral" })
 }
 
-/// Serializes the conversation with the system prefix as a cache-controlled text block.
-fn cache_controlled_messages(messages: &[ChatMessage]) -> Result<Vec<Value>, LlmError> {
+/// Serializes the conversation, adding provider-native image blocks only where needed.
+///
+/// With no images and no cache-control mode, callers keep the plain struct encoding. When either
+/// feature is active, each message is converted individually so a text-only turn stays in its
+/// original shape.
+fn wire_messages(messages: &[ChatMessage], cached: bool) -> Result<Vec<Value>, LlmError> {
     messages
         .iter()
         .map(|message| {
             let mut value = serde_json::to_value(message).map_err(|err| {
                 LlmError::InvalidConfig(format!("cannot encode chat message: {err}"))
             })?;
-            if value.get("role").and_then(Value::as_str) == Some("system")
+            if cached
+                && value.get("role").and_then(Value::as_str) == Some("system")
                 && let Some(text) = value.get("content").and_then(Value::as_str)
             {
                 value["content"] = json!([{
@@ -96,6 +104,18 @@ fn cache_controlled_messages(messages: &[ChatMessage]) -> Result<Vec<Value>, Llm
                     "text": text,
                     "cache_control": ephemeral_cache(),
                 }]);
+            }
+            if let ChatMessage::User { content, images } = message
+                && !images.is_empty()
+            {
+                let mut parts = vec![json!({ "type": "text", "text": content })];
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "type": "image_url",
+                        "image_url": { "url": image.data_url() },
+                    })
+                }));
+                value["content"] = Value::Array(parts);
             }
             Ok(value)
         })

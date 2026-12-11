@@ -34,10 +34,23 @@ pub(crate) fn prepare(
                 }
                 instructions.push_str(content);
             }
-            ChatMessage::User { content } => input.push(json!({
-                "role": "user",
-                "content": content,
-            })),
+            ChatMessage::User { content, images } => {
+                if images.is_empty() {
+                    input.push(json!({
+                        "role": "user",
+                        "content": content,
+                    }));
+                } else {
+                    let mut parts = vec![json!({ "type": "input_text", "text": content })];
+                    parts.extend(images.iter().map(|image| {
+                        json!({
+                            "type": "input_image",
+                            "image_url": image.data_url(),
+                        })
+                    }));
+                    input.push(json!({ "role": "user", "content": parts }));
+                }
+            }
             ChatMessage::Assistant {
                 content,
                 tool_calls,

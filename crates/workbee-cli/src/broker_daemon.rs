@@ -332,6 +332,7 @@ mod tests {
             working_dir: std::path::PathBuf::from("/"),
             repo_root: std::path::PathBuf::from("/"),
             prompt: "noop".to_string(),
+            images: Vec::new(),
             model: None,
             project_id: None,
             work_id: None,

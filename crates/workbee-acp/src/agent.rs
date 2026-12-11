@@ -5,7 +5,11 @@
 //! `session/prompt` admits one broker session, forwards every broker event as a `session/update`
 //! notification, and answers the turn with the broker's stop reason plus condensed telemetry.
 
+use std::path::Path;
 use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodId, AuthMethodTerminal, AuthenticateRequest,
@@ -23,12 +27,16 @@ use agent_client_protocol::{
     Agent, Client, ConnectTo, Error as ProtocolError, RequestCancellation,
 };
 
+use workbee_broker::attachments::store_inline_image;
 use workbee_broker::protocol::{
-    Event, GetStatusParams, PublishPrConfirmationRequest, SessionState, SessionStatus,
+    Event, GetStatusParams, ImageRef, PublishPrConfirmationRequest, SessionState, SessionStatus,
     ShutdownReason, SpawnSessionParams, SpawnTask, SubscribeEventsParams, WaitMode,
 };
 use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
-use workbee_core::{CoreError, StopReason as BrokerStopReason, WorkbeeConfig};
+use workbee_core::{
+    AcpConfig, CoreError, StopReason as BrokerStopReason, WorkbeeConfig, image_placeholder,
+    image_summary, is_allowed_image_mime,
+};
 
 use crate::config_options::{parse_config_change, session_config_options};
 use crate::delivery::{self, Delivery};
@@ -163,7 +171,7 @@ impl AcpAgent {
                         supported[supported.len() - 1]
                     };
                     let capabilities = AgentCapabilities::new()
-                        .prompt_capabilities(PromptCapabilities::new().embedded_context(true))
+                        .prompt_capabilities(prompt_capabilities(&initialize_state.config().acp))
                         .session_capabilities(
                             SessionCapabilities::new()
                                 .system_prompt(SessionSystemPromptCapabilities::new())
@@ -404,6 +412,16 @@ async fn cancel_session(state: &ConnectionState, session_id: &str) {
     }
 }
 
+/// Advertises only the prompt content this agent actually accepts.
+///
+/// Image input is advertised only when `[acp] images_enabled` is on. The client is never told to
+/// send audio, and embedded context keeps its existing capability.
+fn prompt_capabilities(config: &AcpConfig) -> PromptCapabilities {
+    PromptCapabilities::new()
+        .embedded_context(true)
+        .image(config.images_enabled)
+}
+
 /// Admits a prompt turn on the dispatch loop, before its task is spawned.
 ///
 /// Returns the admission result so the spawned turn can report it without re-doing the work. The
@@ -414,8 +432,9 @@ fn admit_turn(
     request: &PromptRequest,
 ) -> Result<(ResolvedSession, SpawnTask), AcpError> {
     let session_id = request.session_id.0.to_string();
-    let prompt = prompt_text(&request.prompt)?;
-    state.begin_prompt(&session_id, prompt)
+    let layout = state.config().resolve_storage_layout()?;
+    let (prompt, images) = prompt_content(&request.prompt, &state.config().acp, layout.data_dir())?;
+    state.begin_prompt_with_images(&session_id, prompt, images)
 }
 
 /// Runs one prompt turn and answers the pending `session/prompt` request.
@@ -831,6 +850,7 @@ fn send_update(
 /// Extracts text, resource links, and embedded text resources directly; non-text blocks (images,
 /// audio, binary blobs) are noted with a concise placeholder and logged rather than aborting the
 /// entire prompt turn.
+#[cfg(test)]
 fn prompt_text(blocks: &[ContentBlock]) -> Result<String, AcpError> {
     let mut parts = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -846,6 +866,113 @@ fn prompt_text(blocks: &[ContentBlock]) -> Result<String, AcpError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Flattens a prompt into text plus accepted inline images.
+///
+/// Non-image blocks use the existing text extraction. Every image either becomes a safe summary
+/// paired with a content-addressed reference or a text placeholder; no base64 ever enters the
+/// prompt text, and a client-supplied URI is never opened.
+fn prompt_content(
+    blocks: &[ContentBlock],
+    config: &AcpConfig,
+    data_dir: &Path,
+) -> Result<(String, Vec<ImageRef>), AcpError> {
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut images = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Image(image) => {
+                parts.push(accept_inline_image(image, config, data_dir, &mut images))
+            }
+            other => {
+                if let Some(text) = extract_content_block(other, true) {
+                    parts.push(text);
+                }
+            }
+        }
+    }
+    let prompt = parts.join("\n");
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(AcpError::Options(
+            "prompt must contain at least one non-empty text or resource block".to_string(),
+        ));
+    }
+    Ok((trimmed.to_string(), images))
+}
+
+/// Validates, decodes, stages, and summarizes one inline ACP image block.
+fn accept_inline_image(
+    image: &agent_client_protocol::v1::schema::ImageContent,
+    config: &AcpConfig,
+    data_dir: &Path,
+    images: &mut Vec<ImageRef>,
+) -> String {
+    if !config.images_enabled {
+        tracing::warn!(mime_type = %image.mime_type, "image input disabled; omitting image");
+        return image_placeholder("image input disabled");
+    }
+    if images.len() >= config.max_images_per_turn {
+        tracing::warn!(
+            mime_type = %image.mime_type,
+            limit = config.max_images_per_turn,
+            "image count exceeded; omitting image"
+        );
+        return image_placeholder("image count limit exceeded");
+    }
+    let encoded = image.data.trim();
+    if encoded.is_empty() {
+        tracing::warn!(
+            mime_type = %image.mime_type,
+            "image has no inline data; URI references are never fetched"
+        );
+        return image_placeholder("URI-only images are not supported");
+    }
+    if image.uri.is_some() {
+        tracing::warn!(
+            mime_type = %image.mime_type,
+            "image URI ignored; only inline data is accepted"
+        );
+    }
+    let mime = image.mime_type.trim();
+    if !is_allowed_image_mime(mime) {
+        tracing::warn!(mime_type = %image.mime_type, "image MIME type not allowed");
+        return image_placeholder(&format!("MIME type not allowed: {mime}"));
+    }
+    let bytes = match BASE64_STANDARD.decode(encoded) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "image inline data is not valid base64");
+            return image_placeholder("invalid base64 image data");
+        }
+    };
+    if bytes.is_empty() {
+        tracing::warn!("image inline data decoded to zero bytes");
+        return image_placeholder("empty image data");
+    }
+    if bytes.len() > config.max_image_bytes {
+        tracing::warn!(
+            bytes = bytes.len(),
+            limit = config.max_image_bytes,
+            "image exceeds the configured size limit"
+        );
+        return image_placeholder(&format!(
+            "image exceeds the {} byte limit",
+            config.max_image_bytes
+        ));
+    }
+    match store_inline_image(data_dir, mime, &bytes) {
+        Ok(reference) => {
+            let summary = image_summary(mime, bytes.len(), &reference.sha256);
+            images.push(reference);
+            summary
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "image attachment could not be staged");
+            image_placeholder("image could not be staged")
+        }
+    }
 }
 
 fn extract_content_block(block: &ContentBlock, include_placeholders: bool) -> Option<String> {
@@ -878,13 +1005,10 @@ fn extract_content_block(block: &ContentBlock, include_placeholders: bool) -> Op
         ContentBlock::Image(image) => {
             tracing::warn!(
                 mime_type = %image.mime_type,
-                uri = ?image.uri,
-                "omitting image block in text-only worker"
+                "omitting image from system instructions; only prompt turns accept images"
             );
-            include_placeholders.then(|| match image.uri.as_deref() {
-                Some(uri) => format!("[omitted image: {uri} ({})]", image.mime_type),
-                None => format!("[omitted image ({})]", image.mime_type),
-            })
+            include_placeholders
+                .then(|| image_placeholder("images are not accepted in system instructions"))
         }
         ContentBlock::Audio(audio) => {
             tracing::warn!(
@@ -1017,7 +1141,7 @@ mod tests {
         assert!(rendered.contains("file:///src/main.rs"), "{rendered}");
         assert!(rendered.contains("fn main() {}"), "{rendered}");
         assert!(
-            rendered.contains("[omitted image (image/png)]"),
+            rendered.contains("[image omitted: images are not accepted in system instructions]"),
             "{rendered}"
         );
         assert!(
@@ -1097,5 +1221,161 @@ mod tests {
                 serde_json::to_value(reason).expect("serialize stop reason")
             );
         }
+    }
+
+    #[test]
+    fn prompt_capabilities_follow_the_images_enabled_config() {
+        let enabled = serde_json::to_value(prompt_capabilities(&AcpConfig::default()))
+            .expect("serialize capabilities");
+        assert_eq!(enabled["image"], true);
+        assert_eq!(enabled["embeddedContext"], true);
+        assert_eq!(enabled["audio"], false);
+
+        let disabled = AcpConfig {
+            images_enabled: false,
+            ..AcpConfig::default()
+        };
+        let value = serde_json::to_value(prompt_capabilities(&disabled)).expect("serialize");
+        assert_eq!(value["image"], false);
+        assert_eq!(value["embeddedContext"], true);
+    }
+
+    #[test]
+    fn prompt_content_stages_inline_images_and_never_echoes_base64() {
+        use agent_client_protocol::v1::schema::ImageContent;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bytes = b"inline image bytes";
+        let encoded = BASE64_STANDARD.encode(bytes);
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("review this")),
+            ContentBlock::Image(ImageContent::new(encoded.clone(), "image/png")),
+        ];
+        let (text, images) =
+            prompt_content(&blocks, &AcpConfig::default(), tmp.path()).expect("prompt");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].bytes, bytes.len());
+        assert_eq!(images[0].mime, "image/png");
+        assert!(text.contains("review this"));
+        assert!(text.contains("[image: image/png, 18 bytes, sha256:"));
+        assert!(!text.contains(&encoded), "base64 must not enter the prompt");
+        let path = tmp
+            .path()
+            .join("attachments")
+            .join(format!("{}.png", images[0].sha256));
+        assert!(path.is_file(), "attachment must be staged under data_dir");
+        assert_eq!(std::fs::read(&path).expect("staged bytes"), bytes);
+    }
+
+    #[test]
+    fn prompt_content_degrades_disabled_uri_only_invalid_and_oversized_images() {
+        use agent_client_protocol::v1::schema::ImageContent;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let encoded = BASE64_STANDARD.encode(b"ok");
+
+        let disabled = AcpConfig {
+            images_enabled: false,
+            ..AcpConfig::default()
+        };
+        let (text, images) = prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                &encoded,
+                "image/png",
+            ))],
+            &disabled,
+            tmp.path(),
+        )
+        .expect("disabled still produces a prompt");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: image input disabled]"),
+            "{text}"
+        );
+
+        let uri_only = ImageContent::new("", "image/png").uri("file:///Users/shared/secret.png");
+        let (text, images) = prompt_content(
+            &[
+                ContentBlock::Text(TextContent::new("look")),
+                ContentBlock::Image(uri_only),
+            ],
+            &AcpConfig::default(),
+            tmp.path(),
+        )
+        .expect("URI-only image degrades");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: URI-only images are not supported]"),
+            "{text}"
+        );
+        assert!(!text.contains("secret.png"));
+
+        let (text, images) = prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                &encoded,
+                "image/svg+xml",
+            ))],
+            &AcpConfig::default(),
+            tmp.path(),
+        )
+        .expect("unsupported MIME degrades");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: MIME type not allowed: image/svg+xml]"),
+            "{text}"
+        );
+
+        let (text, images) = prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                "not-base64!",
+                "image/png",
+            ))],
+            &AcpConfig::default(),
+            tmp.path(),
+        )
+        .expect("bad base64 degrades");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: invalid base64 image data]"),
+            "{text}"
+        );
+
+        let tiny = AcpConfig {
+            max_image_bytes: 1,
+            ..AcpConfig::default()
+        };
+        let (text, images) = prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                &encoded,
+                "image/png",
+            ))],
+            &tiny,
+            tmp.path(),
+        )
+        .expect("oversized image degrades");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: image exceeds the 1 byte limit]"),
+            "{text}"
+        );
+
+        let none = AcpConfig {
+            max_images_per_turn: 0,
+            ..AcpConfig::default()
+        };
+        let (text, images) = prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                &encoded,
+                "image/png",
+            ))],
+            &none,
+            tmp.path(),
+        )
+        .expect("zero image count degrades");
+        assert!(images.is_empty());
+        assert!(
+            text.contains("[image omitted: image count limit exceeded]"),
+            "{text}"
+        );
     }
 }

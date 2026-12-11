@@ -173,6 +173,7 @@ fn client_with_key(
 fn user(text: &str) -> Vec<ChatMessage> {
     vec![ChatMessage::User {
         content: text.to_string(),
+        images: Vec::new(),
     }]
 }
 
@@ -398,6 +399,7 @@ async fn responses_requests_carry_instructions_function_items_and_cache_hints() 
                 },
                 ChatMessage::User {
                     content: "read the file".to_string(),
+                    images: Vec::new(),
                 },
                 ChatMessage::Assistant {
                     content: Some("on it".to_string()),
@@ -520,6 +522,7 @@ async fn anthropic_requests_use_x_api_key_cache_breakpoints_and_tool_results() {
                 },
                 ChatMessage::User {
                     content: "read the file".to_string(),
+                    images: Vec::new(),
                 },
                 ChatMessage::Assistant {
                     content: Some("on it".to_string()),
@@ -538,6 +541,7 @@ async fn anthropic_requests_use_x_api_key_cache_breakpoints_and_tool_results() {
                 },
                 ChatMessage::User {
                     content: "now summarize".to_string(),
+                    images: Vec::new(),
                 },
             ],
             &tool_schema(),
@@ -640,6 +644,7 @@ async fn gemini_requests_use_api_key_system_instruction_and_function_declaration
                     },
                     ChatMessage::User {
                         content: "read the file".to_string(),
+                        images: Vec::new(),
                     },
                     ChatMessage::Assistant {
                         content: Some("on it".to_string()),
@@ -1185,6 +1190,7 @@ fn system_and_user(system: &str, user: &str) -> Vec<ChatMessage> {
         },
         ChatMessage::User {
             content: user.to_string(),
+            images: Vec::new(),
         },
     ]
 }
@@ -1275,6 +1281,7 @@ async fn anthropic_cache_control_off_omits_every_breakpoint() {
                 },
                 ChatMessage::User {
                     content: "read".to_string(),
+                    images: Vec::new(),
                 },
                 ChatMessage::Tool {
                     tool_call_id: "call_0".to_string(),
@@ -1282,6 +1289,7 @@ async fn anthropic_cache_control_off_omits_every_breakpoint() {
                 },
                 ChatMessage::User {
                     content: "summarize".to_string(),
+                    images: Vec::new(),
                 },
             ],
             &tool_schema(),
@@ -1628,4 +1636,117 @@ async fn probe_identifies_workbee_but_never_claims_a_bee_session() {
             .starts_with("workbee/")
     );
     assert_eq!(requests[0].header(MAGPIE_SESSION_HEADER), None);
+}
+
+fn with_one_image(text: &str) -> Vec<ChatMessage> {
+    let mut messages = system_and_user("frozen prefix", text);
+    if let ChatMessage::User { images, .. } = &mut messages[1] {
+        *images = vec![ImagePart {
+            mime: "image/png".to_string(),
+            bytes: b"PNG".to_vec(),
+            sha256: "a".repeat(64),
+        }];
+    }
+    messages
+}
+
+fn body_string(body: &Value) -> String {
+    serde_json::to_string(body).expect("body serializes")
+}
+
+#[test]
+fn text_only_requests_keep_their_exact_legacy_wire_bytes() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    let messages = system_and_user("frozen prefix", "do the task");
+    let tools = tool_schema();
+    let cases = [
+        (
+            super::openai_chat::prepare(&config, &messages, &tools, None).expect("chat"),
+            r#"{"messages":[{"content":"frozen prefix","role":"system"},{"content":"do the task","role":"user"}],"model":"mock","stream":true,"stream_options":{"include_usage":true},"tools":[{"description":"Run JavaScript","name":"execute_code","parameters":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]}"#,
+        ),
+        (
+            super::openai_responses::prepare(&config, &messages, &tools, None).expect("responses"),
+            r#"{"input":[{"content":"do the task","role":"user"}],"instructions":"frozen prefix","model":"mock","stream":true,"tools":[{"description":"Run JavaScript","name":"execute_code","parameters":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]}"#,
+        ),
+        (
+            super::anthropic_messages::prepare(&config, &messages, &tools, None)
+                .expect("anthropic"),
+            r#"{"max_tokens":8192,"messages":[{"content":[{"text":"do the task","type":"text"}],"role":"user"}],"model":"mock","stream":true,"system":[{"cache_control":{"type":"ephemeral"},"text":"frozen prefix","type":"text"}],"tools":[{"cache_control":{"type":"ephemeral"},"description":"Run JavaScript","input_schema":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"name":"execute_code"}]}"#,
+        ),
+        (
+            super::google_gemini::prepare(&config, &messages, &tools, None).expect("gemini"),
+            r#"{"contents":[{"parts":[{"text":"do the task"}],"role":"user"}],"systemInstruction":{"parts":[{"text":"frozen prefix"}]},"tools":[{"functionDeclarations":[{"description":"Run JavaScript","name":"execute_code","parameters":{"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"}}]}]}"#,
+        ),
+    ];
+    // Compare parsed values: key order depends on whether a workspace crate
+    // enables serde_json's `preserve_order`, but every key and value must match.
+    for (index, (prepared, expected)) in cases.iter().enumerate() {
+        let expected: Value = serde_json::from_str(expected).expect("expected body parses");
+        assert_eq!(
+            prepared.body,
+            expected,
+            "protocol {index} changed its text-only request body: {}",
+            body_string(&prepared.body)
+        );
+    }
+}
+
+#[test]
+fn inline_images_are_encoded_natively_by_every_protocol() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    let messages = with_one_image("review");
+    let tools = tool_schema();
+
+    let chat = super::openai_chat::prepare(&config, &messages, &tools, None).expect("chat");
+    assert_eq!(
+        chat.body["messages"][1]["content"][1],
+        json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,UE5H" },
+        })
+    );
+    assert_eq!(chat.body["messages"][0]["content"], "frozen prefix");
+
+    let responses =
+        super::openai_responses::prepare(&config, &messages, &tools, None).expect("responses");
+    assert_eq!(
+        responses.body["input"][0]["content"][1],
+        json!({
+            "type": "input_image",
+            "image_url": "data:image/png;base64,UE5H",
+        })
+    );
+    assert_eq!(responses.body["instructions"], "frozen prefix");
+
+    let anthropic =
+        super::anthropic_messages::prepare(&config, &messages, &tools, None).expect("anthropic");
+    assert_eq!(
+        anthropic.body["messages"][0]["content"][1],
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "UE5H",
+            },
+        })
+    );
+
+    let gemini = super::google_gemini::prepare(&config, &messages, &tools, None).expect("gemini");
+    assert_eq!(
+        gemini.body["contents"][0]["parts"][1],
+        json!({
+            "inline_data": { "mime_type": "image/png", "data": "UE5H" },
+        })
+    );
+
+    let wire = format!(
+        "{} {} {} {}",
+        body_string(&chat.body),
+        body_string(&responses.body),
+        body_string(&anthropic.body),
+        body_string(&gemini.body)
+    );
+    assert!(wire.contains("UE5H"));
+    assert!(!wire.contains("504e47"), "raw byte hex must not leak");
 }

@@ -1228,6 +1228,7 @@ pub async fn smoke_test(
             content: format!(
                 "Smoke test: call execute_code now with exactly this code: {SMOKE_CODE}"
             ),
+            images: Vec::new(),
         },
     ];
     let completion = match tokio::time::timeout(

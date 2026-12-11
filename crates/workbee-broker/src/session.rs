@@ -36,6 +36,8 @@ pub struct SessionTask {
     pub repo_root: std::path::PathBuf,
     /// Requested objective.
     pub prompt: String,
+    /// Images admitted from an ACP caller, resolved and revalidated by the broker.
+    pub images: Vec<crate::llm::ImagePart>,
     /// Optional model override.
     pub model: Option<String>,
     /// Echoed SmileWork ids.
@@ -510,6 +512,7 @@ mod tests {
             profile,
             scope_paths: Vec::new(),
             prompt: "do it".to_string(),
+            images: Vec::new(),
             model: None,
             skills: Vec::new(),
             acceptance: Vec::new(),

@@ -21,17 +21,18 @@ use workbee_core::{
 use crate::agent::confirmations::CONFIRM_PUBLISH_PR_TAG;
 use crate::agent::confirmations::PublishConfirmations;
 use crate::agent::session_tmp;
+use crate::attachments;
 use crate::cache::ReadCache;
 use crate::cost::{Admission, CostCaps, CostLedger};
 use crate::error::BrokerError;
 use crate::protocol::{
     self, BrokerInfoResult, BrokerShutdown, CacheStatus, CancelSessionParams, CancelSessionResult,
     CancellationOutcome, DailyTokens, DataDirStatus, DetailLevel, Event, EventFrame,
-    GetStatusParams, GetStatusResult, ListSessionsParams, ListSessionsResult, LlmEndpointInfo,
-    LlmInfo, ProfilePresets, QueueStatus, Request, RequestBody, Response, SessionOutcome,
-    SessionState, ShutdownParams, ShutdownReason, ShutdownResult, SpawnSessionParams,
-    SpawnSessionResult, SubscribeEventsResult, WaitMode, WorktreeStatus, error_code,
-    worktree_branch_name,
+    GetStatusParams, GetStatusResult, ImageRef, ListSessionsParams, ListSessionsResult,
+    LlmEndpointInfo, LlmInfo, ProfilePresets, QueueStatus, Request, RequestBody, Response,
+    SessionOutcome, SessionState, ShutdownParams, ShutdownReason, ShutdownResult,
+    SpawnSessionParams, SpawnSessionResult, SubscribeEventsResult, WaitMode, WorktreeStatus,
+    error_code, worktree_branch_name,
 };
 use crate::runtime::RuntimePaths;
 use crate::scheduler::{DEFAULT_RAM_CHECK_INTERVAL, MemoryProbe, RamGate, Scheduler, SysinfoProbe};
@@ -70,6 +71,8 @@ pub struct BrokerConfig {
     pub presets: PresetsConfig,
     /// Configurable permission boundaries (`[permissions]`).
     pub permissions: PermissionsConfig,
+    /// ACP-side image ceilings, re-applied by the broker at spawn time.
+    pub acp: workbee_core::AcpConfig,
     /// Whether worktrees share one build cache.
     pub share_build_caches: bool,
     /// Dependency pre-warming for new worktrees (`[worktree]`).
@@ -104,6 +107,7 @@ impl BrokerConfig {
             rules: RulesConfig::default(),
             presets: PresetsConfig::default(),
             permissions: PermissionsConfig::default(),
+            acp: workbee_core::AcpConfig::default(),
             share_build_caches: true,
             worktree: workbee_core::WorktreeConfig::default(),
             idle_timeout: Some(Duration::from_secs(300)),
@@ -124,6 +128,7 @@ impl BrokerConfig {
         self.rules = config.rules.clone();
         self.presets = config.presets.clone();
         self.permissions = config.permissions.clone();
+        self.acp = config.acp;
         self.share_build_caches = config.storage.share_build_caches;
         self.worktree = config.worktree.clone();
         self.idle_timeout = match config.broker.idle_timeout_secs {
@@ -338,6 +343,13 @@ impl Broker {
         let reclaimed = session_tmp::gc_stale(self.config.layout.data_dir());
         if reclaimed > 0 {
             tracing::info!(removed = reclaimed, "reclaimed stale session temp dirs");
+        }
+        let reclaimed_images = attachments::gc_stale(self.config.layout.data_dir());
+        if reclaimed_images > 0 {
+            tracing::info!(
+                removed = reclaimed_images,
+                "reclaimed stale image attachments"
+            );
         }
         let listener = self.bind()?;
         tracing::info!(
@@ -688,6 +700,38 @@ impl Broker {
         }
     }
 
+    /// Resolves ACP-staged images against the broker's own copy of the limits.
+    ///
+    /// Every rejection degrades to a warning and a text placeholder in the task prompt; a bad
+    /// attachment never fails the session and never reaches a provider request.
+    fn resolve_images(config: &BrokerConfig, staged: Vec<ImageRef>) -> Vec<crate::llm::ImagePart> {
+        if !config.acp.images_enabled || config.acp.max_images_per_turn == 0 {
+            return Vec::new();
+        }
+        let mut resolved = Vec::with_capacity(staged.len().min(config.acp.max_images_per_turn));
+        if staged.len() > config.acp.max_images_per_turn {
+            tracing::warn!(
+                received = staged.len(),
+                limit = config.acp.max_images_per_turn,
+                "image count exceeded at the broker; extra images omitted"
+            );
+        }
+        for reference in staged.into_iter().take(config.acp.max_images_per_turn) {
+            match attachments::read_image(
+                config.layout.data_dir(),
+                &reference,
+                config.acp.max_image_bytes,
+            ) {
+                Ok(image) => resolved.push(image),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "staged image rejected at the broker; keeping the text placeholder"
+                ),
+            }
+        }
+        resolved
+    }
+
     async fn spawn_session(
         self: &Arc<Self>,
         params: SpawnSessionParams,
@@ -707,6 +751,19 @@ impl Broker {
         if !confirm_marked {
             task.tags.remove(CONFIRM_PUBLISH_PR_TAG);
         }
+        // Images are an ACP-only input. Strip them for MCP/CLI callers before resolving so a raw
+        // IPC client cannot smuggle a reference into an orchestrated bee.
+        let staged = if task
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.kind == crate::protocol::CallerKind::Acp)
+        {
+            std::mem::take(&mut task.images)
+        } else {
+            task.images.clear();
+            Vec::new()
+        };
+        let images = Self::resolve_images(&self.config, staged);
         // MCP and ACP validate tags and branch names at their boundary; the broker re-checks so a
         // raw IPC client cannot admit a run with invalid tags or a protected/malformed branch.
         workbee_core::validate_tags(&task.tags)
@@ -911,6 +968,7 @@ impl Broker {
             working_dir,
             repo_root: task.cwd.clone(),
             prompt: task.prompt.clone(),
+            images,
             model: task.model.clone(),
             project_id: task.project_id.clone(),
             work_id: task.work_id.clone(),
@@ -1874,6 +1932,12 @@ mod tests {
                 }
                 _ => {}
             }
+            if task.prompt == "report-images" {
+                return Ok(SessionOutcome::completed(
+                    1,
+                    format!("images={}", task.images.len()),
+                ));
+            }
             if task.prompt == "report-confirm-tag" {
                 let marked = task
                     .tags
@@ -1992,6 +2056,7 @@ mod tests {
             profile,
             scope_paths: Vec::new(),
             prompt: prompt.to_string(),
+            images: Vec::new(),
             model: None,
             skills: Vec::new(),
             acceptance: Vec::new(),
@@ -2917,6 +2982,64 @@ mod tests {
         assert!(scout_status.sessions[0].tags.is_empty());
         assert_eq!(scout_status.sessions[0].project_id, None);
 
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn staged_images_are_accepted_only_from_acp_callers() {
+        let test = TestBroker::start().await;
+        let data_dir = test.broker.config().layout.data_dir().to_path_buf();
+        let reference = crate::attachments::store_inline_image(&data_dir, "image/png", b"img")
+            .expect("stage image");
+        let caller = |kind| crate::protocol::CallerInfo {
+            kind,
+            client_name: Some("test".to_string()),
+            client_version: None,
+            pid: 1,
+            parent_pid: None,
+            parent_name: None,
+            label: None,
+        };
+
+        let mut mcp = spawn_task("report-images", Path::new("/"), None);
+        mcp.caller = Some(caller(crate::protocol::CallerKind::Mcp));
+        mcp.images = vec![reference.clone()];
+        let spawned = test
+            .client
+            .spawn_session(SpawnSessionParams { task: mcp })
+            .await
+            .expect("spawn MCP bee");
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id],
+                wait: true,
+                wait_timeout_secs: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("MCP status");
+        assert_eq!(status.sessions[0].summary.as_deref(), Some("images=0"));
+
+        let mut acp = spawn_task("report-images", Path::new("/"), None);
+        acp.caller = Some(caller(crate::protocol::CallerKind::Acp));
+        acp.images = vec![reference];
+        let spawned = test
+            .client
+            .spawn_session(SpawnSessionParams { task: acp })
+            .await
+            .expect("spawn ACP bee");
+        let status = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![spawned.session_id],
+                wait: true,
+                wait_timeout_secs: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("ACP status");
+        assert_eq!(status.sessions[0].summary.as_deref(), Some("images=1"));
         test.stop().await;
     }
 

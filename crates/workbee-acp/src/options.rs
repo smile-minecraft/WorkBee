@@ -114,6 +114,9 @@ impl AcpDefaults {
             confirm_publish_pr: overrides
                 .confirm_publish_pr
                 .unwrap_or(config.confirm_publish_pr),
+            images_enabled: config.images_enabled,
+            max_images_per_turn: config.max_images_per_turn,
+            max_image_bytes: config.max_image_bytes,
         })?;
         if let Some(tokens) = overrides.max_context_tokens {
             if tokens == 0 {
@@ -251,6 +254,7 @@ impl ResolvedSession {
             profile: Some(self.profile),
             scope_paths: self.scope_paths.clone(),
             prompt,
+            images: Vec::new(),
             model: self.model.clone(),
             skills: self.skills.clone(),
             acceptance: Vec::new(),
