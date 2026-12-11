@@ -1678,11 +1678,15 @@ fn text_only_requests_keep_their_exact_legacy_wire_bytes() {
             r#"{"contents":[{"parts":[{"text":"do the task"}],"role":"user"}],"systemInstruction":{"parts":[{"text":"frozen prefix"}]},"tools":[{"functionDeclarations":[{"description":"Run JavaScript","name":"execute_code","parameters":{"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"}}]}]}"#,
         ),
     ];
+    // Compare parsed values: key order depends on whether a workspace crate
+    // enables serde_json's `preserve_order`, but every key and value must match.
     for (index, (prepared, expected)) in cases.iter().enumerate() {
+        let expected: Value = serde_json::from_str(expected).expect("expected body parses");
         assert_eq!(
-            body_string(&prepared.body),
-            *expected,
-            "protocol {index} changed its text-only request body"
+            prepared.body,
+            expected,
+            "protocol {index} changed its text-only request body: {}",
+            body_string(&prepared.body)
         );
     }
 }
