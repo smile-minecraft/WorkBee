@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
 ### Added
 
 - **Safe inline image input over ACP for vision-capable endpoints.** `[acp] images_enabled` (default `true`), `max_images_per_turn` (default `4`), and `max_image_bytes` (default 5 MiB) control image input advertised at `initialize`. Inline base64 images are MIME-checked, decoded, staged under `<data_dir>/attachments` by SHA-256, and revalidated by the broker before being encoded as native vision blocks for OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini. URIs are never fetched; rejected images degrade to text placeholders with warnings. Transcripts, telemetry, carried turns, and compaction keep only short summaries instead of base64, and stale attachments are reclaimed at broker startup.
