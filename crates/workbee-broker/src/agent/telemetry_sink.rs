@@ -14,6 +14,15 @@ use crate::worktree::completed_commit;
 
 use super::{AgentError, AgentLoopRunner, AgentSession, SessionTask, transcript_entry};
 
+fn session_completed_commit(task: &SessionTask) -> Option<String> {
+    let git_dir = task.worktree_path.as_deref().or_else(|| {
+        task.base_commit
+            .as_deref()
+            .map(|_| task.working_dir.as_path())
+    })?;
+    completed_commit(git_dir, task.base_commit.as_deref())
+}
+
 impl AgentLoopRunner {
     /// Writes a minimal, valid v1 record when a run fails before the loop can start.
     ///
@@ -53,10 +62,7 @@ impl AgentLoopRunner {
                 .map(|path| path.to_string_lossy().into_owned()),
             branch_name: task.branch_name.clone(),
             base_commit: task.base_commit.clone(),
-            completed_commit: task
-                .worktree_path
-                .as_deref()
-                .and_then(|path| completed_commit(path, task.base_commit.as_deref())),
+            completed_commit: session_completed_commit(task),
             tags: task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -139,11 +145,7 @@ pub(super) fn record_run(
             .map(|path| path.to_string_lossy().into_owned()),
         branch_name: session.task.branch_name.clone(),
         base_commit: session.task.base_commit.clone(),
-        completed_commit: session
-            .task
-            .worktree_path
-            .as_deref()
-            .and_then(|path| completed_commit(path, session.task.base_commit.as_deref())),
+        completed_commit: session_completed_commit(&session.task),
         tags: session.task.tags.clone(),
         harness: "workbee".to_string(),
         harness_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -199,4 +201,121 @@ pub(super) fn record_run(
         misses,
         duration_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+    use workbee_core::PolicyProfile;
+
+    use super::*;
+    use crate::cost::{CostCaps, CostLedger};
+    use crate::protocol::EffectiveLimits;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_task(
+        working_dir: PathBuf,
+        worktree_path: Option<PathBuf>,
+        base_commit: Option<String>,
+    ) -> SessionTask {
+        SessionTask {
+            session_id: "sess_test".to_string(),
+            working_dir: working_dir.clone(),
+            repo_root: working_dir,
+            prompt: "test".to_string(),
+            images: Vec::new(),
+            model: None,
+            project_id: None,
+            work_id: None,
+            tags: BTreeMap::new(),
+            scope_paths: vec!["**".to_string()],
+            limits: EffectiveLimits {
+                profile: PolicyProfile::Editor,
+                max_steps: 4,
+                timeout_secs: 60,
+                max_context_tokens: 1024,
+                use_worktree: false,
+                keep_worktree: false,
+                allow_publish_pr: false,
+                skills: Vec::new(),
+            },
+            acceptance: Vec::new(),
+            env: BTreeMap::new(),
+            worktree_path,
+            branch_name: Some("feat/test".to_string()),
+            base_commit,
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
+            batch_id: None,
+            output_schema: None,
+            cost: Arc::new(CostLedger::new(CostCaps::default(), None)),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn session_completed_commit_tracks_reused_external_worktree_commits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "one\n").expect("write");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+
+        let linked = tmp.path().join("linked");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/reused",
+                linked.to_str().expect("utf8"),
+                "HEAD",
+            ],
+        );
+
+        // Read-only session (no worktree_path, no base_commit) stays None.
+        let readonly_task = make_task(linked.clone(), None, None);
+        assert_eq!(session_completed_commit(&readonly_task), None);
+
+        // Reused external worktree with unchanged HEAD stays None.
+        let reused_task = make_task(linked.clone(), None, Some(base.clone()));
+        assert_eq!(session_completed_commit(&reused_task), None);
+
+        // After committing inside the reused external worktree, completed_commit reports new HEAD.
+        std::fs::write(linked.join("a.txt"), "two\n").expect("write");
+        git(&linked, &["add", "."]);
+        git(&linked, &["commit", "-m", "second"]);
+        let new_head = git(&linked, &["rev-parse", "HEAD"]);
+        assert_ne!(new_head, base);
+        assert_eq!(
+            session_completed_commit(&reused_task).as_deref(),
+            Some(new_head.as_str())
+        );
+    }
 }

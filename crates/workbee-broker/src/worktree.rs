@@ -376,7 +376,7 @@ fn prewarm_dep_trees_with(
             continue;
         }
         let dst = worktree_path.join(&rel);
-        if is_real_dir(&dst) {
+        if dst.symlink_metadata().is_ok() {
             continue;
         }
         let outcome = clone_dep_tree_with(&src, &dst, fallback, force_unavailable);

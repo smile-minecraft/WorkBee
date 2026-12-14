@@ -10,6 +10,10 @@
 - **Shorter session temp paths.** The sandbox TMPDIR moved from <data_dir>/session-tmp/<session_id> to <data_dir>/t/<short-hash>, keeping Unix-socket paths created below it under the macOS sun_path limit on long data_dir paths; temp dirs are still removed when a session ends, and stale leftovers older than 24 hours (including the legacy session-tmp/ root) are reclaimed at broker startup.
 - **`[permissions] allow_loopback` (default `false`) for opt-in loopback-only sandbox networking.** On macOS, `Editor`/`Verifier` presets may bind/connect loopback TCP (127.0.0.1 / ::1) and Unix-domain sockets under the session temp dir while external access stays denied; `Scout` always stays fully denied and `allow_network = true` still wins with full access. Linux Landlock ABI v4 cannot filter by address, so `allow_loopback` changes nothing there and `workbee doctor` says so explicitly. Note: Seatbelt's `localhost:*` filter also lets `0.0.0.0` binds succeed in this mode.
 
+### Fixed
+
+- **Pre-warm dependency trees and record `completedCommit` for reused external linked worktrees.** When an `Editor` session reuses a caller-managed linked worktree (`[permissions] reuse_linked_worktree = true`), the broker now pre-warms `node_modules` / `.venv` trees from the owning primary checkout via copy-on-write without touching pre-existing directories or symlinks and without writing a broker sidecar outside `<data_dir>/worktrees`. Telemetry also falls back to `working_dir` when `base_commit` is recorded on an in-place/reused worktree so `completedCommit` is populated after commits.
+
 ## [0.4.0] - 2026-12-09
 
 ### Breaking Changes / Upgrade Notes
