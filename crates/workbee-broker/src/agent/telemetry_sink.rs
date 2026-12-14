@@ -10,17 +10,16 @@ use workbee_core::{
     TranscriptWriter, format_blake3_hash, generate_run_id,
 };
 
-use crate::worktree::completed_commit;
+use crate::worktree::session_completed_commit;
 
 use super::{AgentError, AgentLoopRunner, AgentSession, SessionTask, transcript_entry};
 
-fn session_completed_commit(task: &SessionTask) -> Option<String> {
-    let git_dir = task.worktree_path.as_deref().or_else(|| {
-        task.base_commit
-            .as_deref()
-            .map(|_| task.working_dir.as_path())
-    })?;
-    completed_commit(git_dir, task.base_commit.as_deref())
+fn task_completed_commit(task: &SessionTask) -> Option<String> {
+    session_completed_commit(
+        task.worktree_path.as_deref(),
+        &task.working_dir,
+        task.base_commit.as_deref(),
+    )
 }
 
 impl AgentLoopRunner {
@@ -62,7 +61,7 @@ impl AgentLoopRunner {
                 .map(|path| path.to_string_lossy().into_owned()),
             branch_name: task.branch_name.clone(),
             base_commit: task.base_commit.clone(),
-            completed_commit: session_completed_commit(task),
+            completed_commit: task_completed_commit(task),
             tags: task.tags.clone(),
             harness: "workbee".to_string(),
             harness_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -145,7 +144,7 @@ pub(super) fn record_run(
             .map(|path| path.to_string_lossy().into_owned()),
         branch_name: session.task.branch_name.clone(),
         base_commit: session.task.base_commit.clone(),
-        completed_commit: session_completed_commit(&session.task),
+        completed_commit: task_completed_commit(&session.task),
         tags: session.task.tags.clone(),
         harness: "workbee".to_string(),
         harness_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -301,11 +300,11 @@ mod tests {
 
         // Read-only session (no worktree_path, no base_commit) stays None.
         let readonly_task = make_task(linked.clone(), None, None);
-        assert_eq!(session_completed_commit(&readonly_task), None);
+        assert_eq!(task_completed_commit(&readonly_task), None);
 
         // Reused external worktree with unchanged HEAD stays None.
         let reused_task = make_task(linked.clone(), None, Some(base.clone()));
-        assert_eq!(session_completed_commit(&reused_task), None);
+        assert_eq!(task_completed_commit(&reused_task), None);
 
         // After committing inside the reused external worktree, completed_commit reports new HEAD.
         std::fs::write(linked.join("a.txt"), "two\n").expect("write");
@@ -314,7 +313,7 @@ mod tests {
         let new_head = git(&linked, &["rev-parse", "HEAD"]);
         assert_ne!(new_head, base);
         assert_eq!(
-            session_completed_commit(&reused_task).as_deref(),
+            task_completed_commit(&reused_task).as_deref(),
             Some(new_head.as_str())
         );
     }
