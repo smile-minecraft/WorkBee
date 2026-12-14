@@ -814,6 +814,7 @@ impl Broker {
         // In-place git sessions run from the checkout root: scope globs are repo-root relative,
         // exactly as they are inside an isolated worktree.
         let mut in_place_root: Option<PathBuf> = None;
+        let mut external_prewarm_source: Option<(PathBuf, PathBuf)> = None;
 
         if effective.profile == PolicyProfile::Editor {
             let canonical_cwd = task.cwd.canonicalize().unwrap_or_else(|_| task.cwd.clone());
@@ -835,6 +836,7 @@ impl Broker {
                     }
                 }
                 GitCheckoutState::GitRepo {
+                    repo_root,
                     toplevel,
                     is_linked_worktree,
                     branch,
@@ -872,6 +874,9 @@ impl Broker {
 
                     if !effective.use_worktree {
                         in_place_root = Some(toplevel.clone());
+                        if is_linked_worktree && repo_root != toplevel {
+                            external_prewarm_source = Some((repo_root, toplevel.clone()));
+                        }
                     }
 
                     if scope_paths.is_empty() && self.config.permissions.default_editor_scope_to_cwd
@@ -913,6 +918,34 @@ impl Broker {
                 .map_err(|err| BrokerError::TaskJoin(err.to_string()))??,
             )
         } else {
+            if self.worktrees.prewarm_deps_enabled()
+                && let Some((repo_root, target_worktree)) = external_prewarm_source
+            {
+                let fallback = self.worktrees.dep_prewarm_fallback();
+                let target_for_log = target_worktree.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::worktree::prewarm_dep_trees(&repo_root, &target_worktree, fallback)
+                })
+                .await
+                {
+                    Ok(report) => {
+                        if let Some(notice) = report.unavailable_notice() {
+                            tracing::warn!(
+                                worktree = %target_for_log.display(),
+                                notice = %notice,
+                                "dependency pre-warming skipped for external linked worktree"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            worktree = %target_for_log.display(),
+                            error = %err,
+                            "dependency pre-warming task failed for external linked worktree"
+                        );
+                    }
+                }
+            }
             None
         };
 
@@ -3506,6 +3539,278 @@ mod tests {
         let detail = record.stop_detail.expect("stop detail");
         assert_eq!(detail.cause, "loop_breaker");
         assert_eq!(detail.failure_summary.as_deref(), Some("cargo test failed"));
+        test.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reused_external_linked_worktree_prewarms_dependency_trees_without_sidecar() {
+        let root_tmp = short_tempdir().expect("short /tmp test dir");
+        let repo = root_tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).expect("mkdir root node_modules");
+        std::fs::write(
+            repo.join("node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
+        )
+        .expect("write root pkg");
+        std::fs::create_dir_all(repo.join("apps/web/node_modules/ui"))
+            .expect("mkdir workspace node_modules");
+        std::fs::write(
+            repo.join("apps/web/node_modules/ui/index.js"),
+            "export const ok = true;\n",
+        )
+        .expect("write workspace pkg");
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").expect("write gitignore");
+        init_repo(&repo);
+
+        let linked = root_tmp.path().join("external-linked");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat/external-prewarm",
+                linked.to_str().expect("utf8 path"),
+                "HEAD",
+            ])
+            .status()
+            .expect("git worktree add");
+        assert!(status.success(), "git worktree add failed");
+        assert!(!linked.join("node_modules").exists());
+        assert!(!linked.join("apps/web/node_modules").exists());
+
+        let test = TestBroker::start_with(|mut config| {
+            config.permissions.reuse_linked_worktree = true;
+            config.worktree.dep_prewarm_fallback = workbee_core::DepPrewarmFallback::Copy;
+            config
+        })
+        .await;
+
+        let task = spawn_task("fast", &linked, Some(PolicyProfile::Editor));
+        let session = test
+            .client
+            .spawn_session(SpawnSessionParams { task })
+            .await
+            .expect("spawn editor session in external linked worktree");
+        assert!(
+            session.worktree_path.is_none(),
+            "reused external worktree must not be treated as broker-managed"
+        );
+        let settled = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![session.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+                ..Default::default()
+            })
+            .await
+            .expect("status")
+            .sessions
+            .remove(0);
+        assert_eq!(settled.state, SessionState::Finished);
+
+        assert!(
+            linked.join("node_modules/pkg/index.js").is_file(),
+            "root node_modules must be pre-warmed into reused linked worktree"
+        );
+        assert!(
+            linked.join("apps/web/node_modules/ui/index.js").is_file(),
+            "workspace node_modules must be pre-warmed into reused linked worktree"
+        );
+        assert!(
+            !crate::worktree::dep_prewarm_marker(&linked).exists(),
+            "external linked worktree must not leave a broker sidecar marker"
+        );
+
+        #[cfg(unix)]
+        {
+            let linked_symlink = root_tmp.path().join("external-linked-symlink");
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/external-prewarm-symlink",
+                    linked_symlink.to_str().expect("utf8 path"),
+                    "HEAD",
+                ])
+                .status()
+                .expect("git worktree add");
+            assert!(status.success(), "git worktree add failed");
+            std::os::unix::fs::symlink(
+                repo.join("node_modules"),
+                linked_symlink.join("node_modules"),
+            )
+            .expect("create existing symlink");
+
+            let task = spawn_task("fast", &linked_symlink, Some(PolicyProfile::Editor));
+            let session = test
+                .client
+                .spawn_session(SpawnSessionParams { task })
+                .await
+                .expect("spawn editor session with existing symlink");
+            let _ = test
+                .client
+                .get_status(GetStatusParams {
+                    session_ids: vec![session.session_id],
+                    wait: true,
+                    wait_mode: WaitMode::All,
+                    wait_timeout_secs: Some(5),
+                    ..Default::default()
+                })
+                .await
+                .expect("status");
+            let meta = std::fs::symlink_metadata(linked_symlink.join("node_modules"))
+                .expect("symlink metadata");
+            assert!(
+                meta.file_type().is_symlink(),
+                "pre-existing node_modules symlink must be preserved untouched"
+            );
+        }
+
+        // Concurrent spawns targeting the same external linked worktree must serialize prewarm
+        // without creating nested `node_modules/node_modules` or deleting each other's trees.
+        let linked_concurrent = root_tmp.path().join("external-linked-concurrent");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat/external-prewarm-concurrent",
+                linked_concurrent.to_str().expect("utf8 path"),
+                "HEAD",
+            ])
+            .status()
+            .expect("git worktree add");
+        assert!(status.success(), "git worktree add failed");
+
+        let (res_a, res_b) = tokio::join!(
+            test.client.spawn_session(SpawnSessionParams {
+                task: spawn_task("fast", &linked_concurrent, Some(PolicyProfile::Editor)),
+            }),
+            test.client.spawn_session(SpawnSessionParams {
+                task: spawn_task("fast", &linked_concurrent, Some(PolicyProfile::Editor)),
+            }),
+        );
+        let sess_a = res_a.expect("spawn concurrent session A");
+        let sess_b = res_b.expect("spawn concurrent session B");
+        let _ = test
+            .client
+            .get_status(GetStatusParams {
+                session_ids: vec![sess_a.session_id, sess_b.session_id],
+                wait: true,
+                wait_mode: WaitMode::All,
+                wait_timeout_secs: Some(5),
+                ..Default::default()
+            })
+            .await
+            .expect("concurrent status");
+        assert!(
+            linked_concurrent
+                .join("node_modules/pkg/index.js")
+                .is_file(),
+            "concurrent prewarm must leave node_modules intact"
+        );
+        assert!(
+            !linked_concurrent.join("node_modules/node_modules").exists(),
+            "concurrent prewarm must never create nested node_modules/node_modules"
+        );
+
+        // A linked worktree nested inside the primary checkout (`/repo/.worktrees/feat`) must not
+        // recursively clone its own dependency trees on subsequent sessions.
+        let nested_linked = repo.join(".worktrees/nested-feat");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat/nested-worktree",
+                nested_linked.to_str().expect("utf8 path"),
+                "HEAD",
+            ])
+            .status()
+            .expect("git worktree add nested");
+        assert!(status.success(), "git worktree add nested failed");
+        for _ in 0..2 {
+            let sess = test
+                .client
+                .spawn_session(SpawnSessionParams {
+                    task: spawn_task("fast", &nested_linked, Some(PolicyProfile::Editor)),
+                })
+                .await
+                .expect("spawn in nested worktree");
+            let _ = test
+                .client
+                .get_status(GetStatusParams {
+                    session_ids: vec![sess.session_id],
+                    wait: true,
+                    wait_mode: WaitMode::All,
+                    wait_timeout_secs: Some(5),
+                    ..Default::default()
+                })
+                .await
+                .expect("nested status");
+        }
+        assert!(nested_linked.join("node_modules/pkg/index.js").is_file());
+        assert!(
+            !nested_linked
+                .join(".worktrees/nested-feat/node_modules")
+                .exists(),
+            "nested linked worktree must never clone its own tree into a nested path"
+        );
+
+        // A commit made inside a reused external linked worktree must populate
+        // `SessionStatus.completed_commit` (used by `bee_status` and ACP `_meta.telemetry`).
+        std::fs::write(linked.join("committed.txt"), "hello\n").expect("write committed.txt");
+        let add_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&linked)
+            .args(["add", "committed.txt"])
+            .status()
+            .expect("git add")
+            .success();
+        assert!(add_ok, "git add failed");
+        let commit_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&linked)
+            .args(["commit", "-m", "worktree commit"])
+            .status()
+            .expect("git commit")
+            .success();
+        assert!(commit_ok, "git commit failed");
+        let expected_head = git_text(&linked, &["rev-parse", "HEAD"]);
+        let record_status = {
+            let mut sessions = test.broker.sessions();
+            let entry = sessions
+                .get_mut(&settled.session_id)
+                .expect("settled session");
+            entry.record.finish(SessionOutcome {
+                stop_reason: StopReason::Completed,
+                steps: 1,
+                summary: Some("done".to_string()),
+                telemetry_summary: None,
+                pr_url: None,
+                structured_output: None,
+                structured_output_error: None,
+                stop_detail: None,
+            });
+            entry.record.status()
+        };
+        assert_eq!(
+            record_status.completed_commit.as_deref(),
+            Some(expected_head.trim()),
+            "SessionStatus.completed_commit must report the new HEAD for a reused external worktree"
+        );
+
         test.stop().await;
     }
 }

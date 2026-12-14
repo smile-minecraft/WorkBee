@@ -254,6 +254,12 @@ pub fn find_dep_trees(repo_root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let sub = entry.path();
+            // Skip nested git repositories, submodules, and linked worktrees placed inside the
+            // primary checkout (for example `/repo/.worktrees/feat`) so their own dependency trees
+            // are never cloned back into another worktree as nested copies.
+            if sub.join(".git").symlink_metadata().is_ok() {
+                continue;
+            }
             for tree in DEP_PREWARM_ROOT_TREES {
                 let candidate = sub.join(tree);
                 if is_real_dir(&candidate)
@@ -316,35 +322,91 @@ fn plain_copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// Overridable clone seam for tests: `None` forces every tree through the configured fallback,
-/// as if copy-on-write cloning were unavailable on this filesystem pair.
+static PREWARM_STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREWARM_WORKTREE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn prewarm_worktree_lock(worktree_path: &Path) -> Arc<Mutex<()>> {
+    let key = worktree_path
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_path.to_path_buf());
+    let registry = PREWARM_WORKTREE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn staging_dep_path(dst: &Path) -> PathBuf {
+    let base = dst
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let seq = PREWARM_STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dst.with_file_name(format!(
+        ".{base}.workbee-prewarm-{}-{seq}",
+        std::process::id()
+    ))
+}
+
+/// Overridable clone seam for tests: `force_unavailable` forces every tree through the configured
+/// fallback, as if copy-on-write cloning were unavailable on this filesystem pair.
+///
+/// Always populates a unique sibling staging path first and atomically renames it into `dst`, so
+/// failed attempts only clean up their own staging directory and never delete a pre-existing `dst`.
 fn clone_dep_tree_with(
     src: &Path,
     dst: &Path,
     fallback: workbee_core::DepPrewarmFallback,
     force_unavailable: bool,
-) -> DepPrewarmOutcome {
+) -> Option<DepPrewarmOutcome> {
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let staging = staging_dep_path(dst);
+    let _ = std::fs::remove_dir_all(&staging);
+
     let cloned = if force_unavailable {
         CowClone::Unavailable("forced unavailable (test seam)".to_string())
     } else {
-        cow_clone_tree(src, dst)
+        cow_clone_tree(src, &staging)
     };
-    match cloned {
+    let staged_outcome = match cloned {
         CowClone::Cloned => DepPrewarmOutcome::Cloned,
         CowClone::Unavailable(reason) => {
-            let _ = std::fs::remove_dir_all(dst);
+            let _ = std::fs::remove_dir_all(&staging);
             match fallback {
-                workbee_core::DepPrewarmFallback::Skip => DepPrewarmOutcome::Skipped { reason },
-                workbee_core::DepPrewarmFallback::Copy => match plain_copy_tree(src, dst) {
+                workbee_core::DepPrewarmFallback::Skip => {
+                    return Some(DepPrewarmOutcome::Skipped { reason });
+                }
+                workbee_core::DepPrewarmFallback::Copy => match plain_copy_tree(src, &staging) {
                     Ok(()) => DepPrewarmOutcome::Copied,
                     Err(reason) => {
-                        let _ = std::fs::remove_dir_all(dst);
-                        DepPrewarmOutcome::Failed { reason }
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Some(DepPrewarmOutcome::Failed { reason });
                     }
                 },
+            }
+        }
+    };
+
+    if dst.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+
+    match std::fs::rename(&staging, dst) {
+        Ok(()) => Some(staged_outcome),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            if dst.symlink_metadata().is_ok() {
+                None
+            } else {
+                Some(DepPrewarmOutcome::Failed {
+                    reason: format!("could not move pre-warmed tree into place: {err}"),
+                })
             }
         }
     }
@@ -369,6 +431,10 @@ fn prewarm_dep_trees_with(
     fallback: workbee_core::DepPrewarmFallback,
     force_unavailable: bool,
 ) -> DepPrewarmReport {
+    let lock = prewarm_worktree_lock(worktree_path);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut report = DepPrewarmReport::default();
     for rel in find_dep_trees(repo_root) {
         let src = repo_root.join(&rel);
@@ -376,14 +442,15 @@ fn prewarm_dep_trees_with(
             continue;
         }
         let dst = worktree_path.join(&rel);
-        if is_real_dir(&dst) {
+        if dst.symlink_metadata().is_ok() {
             continue;
         }
-        let outcome = clone_dep_tree_with(&src, &dst, fallback, force_unavailable);
-        report.entries.push(DepPrewarmEntry {
-            rel_path: rel,
-            outcome,
-        });
+        if let Some(outcome) = clone_dep_tree_with(&src, &dst, fallback, force_unavailable) {
+            report.entries.push(DepPrewarmEntry {
+                rel_path: rel,
+                outcome,
+            });
+        }
     }
     report.entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     report
@@ -910,6 +977,22 @@ pub fn completed_commit(worktree_path: &Path, base_commit: Option<&str>) -> Opti
         return None;
     }
     Some(head)
+}
+
+/// Resolves the `completed_commit` for a finished session across both managed worktrees and
+/// in-place / reused external linked worktrees.
+///
+/// Managed worktrees always inspect `worktree_path`. In-place and reused external linked
+/// worktrees have `worktree_path == None` but record `base_commit`, so they inspect
+/// `working_dir` against `base_commit`. Read-only sessions (`worktree_path == None` and
+/// `base_commit == None`) always return `None`.
+pub fn session_completed_commit(
+    worktree_path: Option<&Path>,
+    working_dir: &Path,
+    base_commit: Option<&str>,
+) -> Option<String> {
+    let git_dir = worktree_path.or_else(|| base_commit.map(|_| working_dir))?;
+    completed_commit(git_dir, base_commit)
 }
 
 /// Files changed between `base_commit` and the working tree, as `git diff --numstat` reports them.

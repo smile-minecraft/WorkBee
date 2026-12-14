@@ -400,10 +400,11 @@ impl SessionRecord {
         // Worktrees are removed right after finalization, so the settled `HEAD` and the diff
         // against the base commit have to be captured here while the worktree still exists.
         let inspected_dir = self.worktree_path.as_deref().unwrap_or(&self.working_dir);
-        self.completed_commit = self
-            .worktree_path
-            .as_deref()
-            .and_then(|path| crate::worktree::completed_commit(path, self.base_commit.as_deref()));
+        self.completed_commit = crate::worktree::session_completed_commit(
+            self.worktree_path.as_deref(),
+            &self.working_dir,
+            self.base_commit.as_deref(),
+        );
         self.changed_files = self
             .base_commit
             .as_deref()
