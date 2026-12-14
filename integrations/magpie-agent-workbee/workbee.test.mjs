@@ -143,9 +143,9 @@ describe("connect", () => {
 });
 
 describe("package metadata", () => {
-  test("version, keywords and published files are ready for 0.4.0", () => {
+  test("version, keywords and published files are ready for 0.5.0", () => {
     assert.equal(pkg.name, "magpie-agent-workbee");
-    assert.equal(pkg.version, "0.4.0");
+    assert.equal(pkg.version, "0.5.0");
     assert.equal(pkg.type, "module");
     assert.equal(pkg.license, "MIT OR Apache-2.0");
     assert.equal(Object.hasOwn(pkg, "main"), false, "there is no plugin host entry point");
