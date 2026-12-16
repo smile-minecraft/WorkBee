@@ -431,8 +431,10 @@ const pr = await tools.publishPr({
   baseBranch: "main",                                     // optional
   draft: true,                                            // optional
 });
-// { commitSha, branchName, baseBranch, prUrl, created }
+// { commitSha, branchName, baseBranch, prUrl, created, draft, markedReadyForReview }
 ```
+
+- **PR state fields.** `created` is `true` when this call opened a new PR and `false` when it updated the existing open PR for the branch. On a new PR, `draft` echoes the requested `draft` flag and `markedReadyForReview` is `false`. On an existing open PR, the call returns the PR's draft state after the update: passing `draft: false` promotes an existing draft PR to ready for review (`draft: false`, `markedReadyForReview: true`); otherwise `markedReadyForReview` is `false` and `draft` keeps the existing state.
 
 - **Availability.** Only `readOnly = false` sessions inside a Git repository (a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout) whose resolved `allowPublishPr` is `true`. Resolution is narrowing-only: `[permissions] allow_publish_pr = false` or `readOnly = true` disables publishing for every session; otherwise MCP `bee_spawn` tasks default to off (`[permissions] mcp_allow_publish_pr_default`, per-task `allowPublishPr: true` opts in) while ACP sessions default to on (`[permissions] acp_allow_publish_pr_default`, narrowed by `_meta.workbee.allowPublishPr`, the `allowPublishPr` session config option, or a prompt directive, which can never widen it back). When publishing is off, `tools.publishPr` is absent from `search_tools`, a call returns a recoverable error explaining that the orchestrator will commit, push, and open the PR from the reported worktree and branch, and the bee still finishes its delivery report with `worktreePath` / `branchName` for that hand-off. The effective value is clamped again at broker admission and echoed in `effectiveLimits.allowPublishPr`.
 - **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.
