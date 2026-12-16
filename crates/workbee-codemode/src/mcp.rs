@@ -255,7 +255,7 @@ impl McpBridge {
                 continue;
             }
             let kind = classify_mcp_tool(&raw_server, &tool, &tool_kind_overrides);
-            let ts_signature = format_mcp_ts_signature(&js_server, &js_tool, &tool);
+            let ts_signature = format_mcp_ts_signature(&js_server, &js_tool, &tool.input_schema);
             let summary = tool
                 .description
                 .as_deref()
@@ -494,39 +494,41 @@ pub fn sanitize_js_ident(raw: &str) -> String {
     out
 }
 
-fn format_mcp_ts_signature(js_server: &str, js_tool: &str, tool: &Tool) -> String {
+/// Concise TypeScript-style signature for one downstream MCP tool.
+///
+/// The input schema is expanded just far enough that a model can call the tool without
+/// guessing: string `enum` values become a literal union (`"cargo" | "bun"`) and numeric
+/// `minimum` / `maximum` bounds ride along as a trailing comment
+/// (`number /* min 1, max 200 */`), since TypeScript has no range type. Properties are emitted
+/// in sorted name order and every value is copied from the schema verbatim, so the same tool
+/// always renders the same bytes and the prompt prefix fingerprint cannot drift.
+fn format_mcp_ts_signature(
+    js_server: &str,
+    js_tool: &str,
+    input_schema: &Map<String, Value>,
+) -> String {
     let mut fields = Vec::new();
-    let required: Vec<&str> = tool
-        .input_schema
+    let required: Vec<&str> = input_schema
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    if let Some(props) = tool
-        .input_schema
-        .get("properties")
-        .and_then(Value::as_object)
-    {
+    if let Some(props) = input_schema.get("properties").and_then(Value::as_object) {
         let mut sorted: BTreeMap<&str, &Value> = BTreeMap::new();
         for (k, v) in props {
             sorted.insert(k.as_str(), v);
         }
         for (prop_name, schema) in sorted {
-            let ts_ty = match schema.get("type").and_then(Value::as_str) {
-                Some("string") => "string",
-                Some("number") | Some("integer") => "number",
-                Some("boolean") => "boolean",
-                Some("array") => "any[]",
-                Some("object") => "Record<string, any>",
-                _ => "any",
-            };
             let opt = if required.contains(&prop_name) {
                 ""
             } else {
                 "?"
             };
-            fields.push(format!("{prop_name}{opt}: {ts_ty}"));
+            fields.push(format!(
+                "{prop_name}{opt}: {}",
+                format_mcp_property_type(schema)
+            ));
         }
     }
 
@@ -537,5 +539,153 @@ fn format_mcp_ts_signature(js_server: &str, js_tool: &str, tool: &Tool) -> Strin
             "mcp.{js_server}.{js_tool}(args: {{ {} }}): Promise<any>",
             fields.join(", ")
         )
+    }
+}
+
+/// TypeScript type for one `input_schema` property.
+///
+/// A string `enum` renders as a literal union of its JSON-quoted values so the model sees the
+/// accepted names instead of a bare `string`. Any other `enum` (empty, or carrying non-string
+/// values) keeps the plain base type, so the union never emits invalid TypeScript. Numeric
+/// bounds only annotate the numeric base types they belong to.
+fn format_mcp_property_type(schema: &Value) -> String {
+    let literals: Option<Vec<String>> = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .filter(|values| !values.is_empty())
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(|text| Value::String(text.to_string()).to_string())
+                })
+                .collect()
+        });
+    if let Some(literals) = literals {
+        return literals.join(" | ");
+    }
+
+    let base = match schema.get("type").and_then(Value::as_str) {
+        Some("string") => "string",
+        Some("number") | Some("integer") => "number",
+        Some("boolean") => "boolean",
+        Some("array") => "any[]",
+        Some("object") => "Record<string, any>",
+        _ => "any",
+    };
+
+    match (base, numeric_bounds_annotation(schema)) {
+        ("number", Some(bounds)) => format!("number /* {bounds} */"),
+        _ => base.to_string(),
+    }
+}
+
+/// Renders numeric `minimum` / `maximum` bounds as `min 1, max 200`, keeping only the bounds
+/// the schema actually declares. Returns `None` when neither bound is a number.
+fn numeric_bounds_annotation(schema: &Value) -> Option<String> {
+    let bound = |key: &str| match schema.get(key) {
+        Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    };
+    match (bound("minimum"), bound("maximum")) {
+        (Some(min), Some(max)) => Some(format!("min {min}, max {max}")),
+        (Some(min), None) => Some(format!("min {min}")),
+        (None, Some(max)) => Some(format!("max {max}")),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("schema is a JSON object")
+    }
+
+    #[test]
+    fn mcp_signature_expands_string_enums_into_literal_unions() {
+        let input = schema(json!({
+            "type": "object",
+            "properties": {
+                "preset": { "type": "string", "enum": ["cargo", "cargo test", "bun run"] },
+                "mode": { "type": "string", "enum": ["fast", "slow"] },
+                "mixed": { "type": "string", "enum": ["ok", 7] },
+                "empty": { "type": "string", "enum": [] },
+                "query": { "type": "string" }
+            },
+            "required": ["query"]
+        }));
+
+        let signature = format_mcp_ts_signature("demo", "run", &input);
+        assert_eq!(
+            signature,
+            "mcp.demo.run(args: { empty?: string, mixed?: string, mode?: \"fast\" | \"slow\", preset?: \"cargo\" | \"cargo test\" | \"bun run\", query: string }): Promise<any>"
+        );
+    }
+
+    #[test]
+    fn mcp_signature_annotates_numeric_minimum_and_maximum_bounds() {
+        let input = schema(json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "offset": { "type": "number", "minimum": 0 },
+                "ratio": { "type": "number", "maximum": 1.5 },
+                "unbounded": { "type": "number" },
+                "label": { "type": "string", "minimum": 1 }
+            }
+        }));
+
+        let signature = format_mcp_ts_signature("demo", "page", &input);
+        assert_eq!(
+            signature,
+            "mcp.demo.page(args: { label?: string, limit?: number /* min 1, max 200 */, offset?: number /* min 0 */, ratio?: number /* max 1.5 */, unbounded?: number }): Promise<any>"
+        );
+    }
+
+    #[test]
+    fn mcp_signature_sorts_fields_and_renders_the_same_bytes_every_call() {
+        let forward: Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"zeta":{"type":"string","enum":["b","a"]},"alpha":{"type":"number","minimum":0,"maximum":9},"middle":{"type":"boolean"}},"required":["middle"]}"#,
+        )
+        .expect("forward schema");
+        let reordered: Value = serde_json::from_str(
+            r#"{"required":["middle"],"properties":{"middle":{"type":"boolean"},"alpha":{"maximum":9,"type":"number","minimum":0},"zeta":{"enum":["b","a"],"type":"string"}},"type":"object"}"#,
+        )
+        .expect("reordered schema");
+
+        let first = format_mcp_ts_signature("demo", "stable", &schema(forward));
+        assert_eq!(
+            first,
+            "mcp.demo.stable(args: { alpha?: number /* min 0, max 9 */, middle: boolean, zeta?: \"b\" | \"a\" }): Promise<any>"
+        );
+        // Same schema with a different JSON key order: identical bytes, so the prompt prefix
+        // fingerprint cannot drift between sessions.
+        for _ in 0..3 {
+            assert_eq!(
+                format_mcp_ts_signature("demo", "stable", &schema(reordered.clone())),
+                first
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_signature_without_properties_falls_back_to_free_form_args() {
+        assert_eq!(
+            format_mcp_ts_signature("demo", "ping", &schema(json!({ "type": "object" }))),
+            "mcp.demo.ping(args?: Record<string, any>): Promise<any>"
+        );
+        assert_eq!(
+            format_mcp_ts_signature(
+                "demo",
+                "ping",
+                &schema(json!({ "type": "object", "properties": {} }))
+            ),
+            "mcp.demo.ping(args?: Record<string, any>): Promise<any>"
+        );
     }
 }
