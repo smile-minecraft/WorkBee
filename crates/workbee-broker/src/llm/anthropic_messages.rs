@@ -6,16 +6,17 @@
 //! across turns, and the response reports `cache_creation_input_tokens` /
 //! `cache_read_input_tokens` so the loop can report real cache traffic.
 //!
-//! This transport keeps the three breakpoints WorkBee benefits from: the system prefix, the last
-//! tool definition, and the turn before the newest one — the boundary that stops moving as the
-//! conversation grows. `[llm].cache_control_mode = "off"` removes all three; the default `"auto"`
-//! and `"anthropic_ephemeral"` both keep them.
+//! This transport keeps the breakpoints WorkBee benefits from: the system prefix, the last tool
+//! definition, the turn before the newest one — the boundary that stops moving as the conversation
+//! grows — and, after a compaction, the `[CONTEXT_HANDOFF]` turn that closes the rebuilt prefix.
+//! `[llm].cache_control_mode = "off"` removes all of them; the default `"auto"` and
+//! `"anthropic_ephemeral"` both keep them.
 
 use serde_json::{Value, json};
 
 use super::{
-    Assembler, ChatMessage, EventOutcome, LlmClientConfig, LlmError, LlmUsage, PreparedRequest,
-    ToolChoice, normalize_stop_reason, parse_event,
+    Assembler, BreakpointBudget, ChatMessage, EventOutcome, LlmClientConfig, LlmError, LlmUsage,
+    PreparedRequest, RequestOptions, ToolChoice, normalize_stop_reason, parse_event,
 };
 
 /// `max_tokens` sent when neither `[llm] max_tokens` nor a thinking budget is configured.
@@ -32,6 +33,7 @@ pub(crate) fn prepare(
     messages: &[ChatMessage],
     tools: &[Value],
     tool_choice: Option<ToolChoice>,
+    options: RequestOptions,
 ) -> Result<PreparedRequest, LlmError> {
     let max_tokens = match (config.max_tokens, config.thinking_budget_tokens) {
         (Some(max_tokens), Some(budget)) if max_tokens <= budget => {
@@ -47,13 +49,21 @@ pub(crate) fn prepare(
 
     let mut system = String::new();
     let mut turns: Vec<Turn> = Vec::new();
-    for message in messages {
-        match message {
+    // The compaction anchor is one message of the conversation. Turns merge consecutive
+    // same-role messages, so its position is tracked while the turns are built instead of being
+    // searched for afterwards.
+    let anchor_message = options
+        .stable_anchor
+        .filter(|index| *index < messages.len());
+    let mut anchor_block: Option<(usize, usize)> = None;
+    for (index, message) in messages.iter().enumerate() {
+        let position = match message {
             ChatMessage::System { content } => {
                 if !system.is_empty() {
                     system.push_str("\n\n");
                 }
                 system.push_str(content);
+                None
             }
             ChatMessage::User { content, images } => {
                 let mut blocks = vec![text_block(content)];
@@ -67,7 +77,7 @@ pub(crate) fn prepare(
                         },
                     })
                 }));
-                push_blocks(&mut turns, "user", blocks)
+                Some(push_blocks(&mut turns, "user", blocks))
             }
             ChatMessage::Assistant {
                 content,
@@ -90,12 +100,12 @@ pub(crate) fn prepare(
                 if blocks.is_empty() {
                     continue;
                 }
-                push_blocks(&mut turns, "assistant", blocks);
+                Some(push_blocks(&mut turns, "assistant", blocks))
             }
             ChatMessage::Tool {
                 tool_call_id,
                 content,
-            } => push_blocks(
+            } => Some(push_blocks(
                 &mut turns,
                 "user",
                 vec![json!({
@@ -103,20 +113,40 @@ pub(crate) fn prepare(
                     "tool_use_id": tool_call_id,
                     "content": content,
                 })],
-            ),
+            )),
+        };
+        if Some(index) == anchor_message {
+            anchor_block = position;
         }
     }
 
+    // The system block and the last tool definition already spent two of the four breakpoints
+    // Anthropic accepts, so the rolling turn and the compaction anchor share what is left.
+    let cache_control = config.cache_control_mode.injects_breakpoints();
+    let mut budget = BreakpointBudget::with_spent(
+        usize::from(!system.is_empty()) + usize::from(!tools.is_empty()),
+    );
     // The turn before the newest one is the last stable prefix: everything before it is identical
     // to the previous request, so it earns the third breakpoint.
-    let cache_control = config.cache_control_mode.injects_breakpoints();
-    if cache_control && turns.len() >= 2 {
+    if cache_control && turns.len() >= 2 && budget.take() {
         let index = turns.len() - 2;
         if let Some(block) = turns[index].blocks.last_mut()
             && block.get("cache_control").is_none()
         {
             block["cache_control"] = ephemeral_cache();
         }
+    }
+    // The `[CONTEXT_HANDOFF]` turn a compaction rebuilt the prefix around earns the fourth
+    // breakpoint, unless the rolling marker already sits on the same block.
+    if cache_control
+        && budget.take()
+        && let Some((turn, block)) = anchor_block
+        && let Some(entry) = turns
+            .get_mut(turn)
+            .and_then(|turn| turn.blocks.get_mut(block))
+        && entry.get("cache_control").is_none()
+    {
+        entry["cache_control"] = ephemeral_cache();
     }
 
     let mut body = serde_json::Map::new();
@@ -287,15 +317,19 @@ struct Turn {
 /// Appends blocks to the newest turn when the role matches, else opens a new turn.
 ///
 /// The Messages API expects alternating roles and merges consecutive ones, so building the merged
-/// shape here keeps the request deterministic and the cache breakpoints meaningful.
-fn push_blocks(turns: &mut Vec<Turn>, role: &'static str, blocks: Vec<Value>) {
+/// shape here keeps the request deterministic and the cache breakpoints meaningful. The returned
+/// `(turn, block)` pair points at the last block these blocks produced, so a caller can mark one
+/// exact message after the merge.
+fn push_blocks(turns: &mut Vec<Turn>, role: &'static str, blocks: Vec<Value>) -> (usize, usize) {
     if let Some(last) = turns.last_mut()
         && last.role == role
     {
         last.blocks.extend(blocks);
-        return;
+    } else {
+        turns.push(Turn { role, blocks });
     }
-    turns.push(Turn { role, blocks });
+    let turn = turns.len() - 1;
+    (turn, turns[turn].blocks.len().saturating_sub(1))
 }
 
 fn text_block(text: &str) -> Value {

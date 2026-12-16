@@ -57,7 +57,7 @@ use crate::error::BrokerError;
 use crate::llm::{
     ApiKeyProvider, AttemptIo, AttemptIoFuture, AttemptOutcome, AttemptSlot, ChatCompletion,
     ChatMessage, LlmClient, LlmClientConfig, LlmError, LlmUsage, PromptCacheKeyMode,
-    SourceApiKeyProvider, ToolCall, ToolChoice,
+    RequestOptions, SourceApiKeyProvider, ToolCall, ToolChoice,
 };
 use crate::protocol::{
     AgentProgress, AgentThought, Event, EventFrame, MAX_PREVIEW_CHARS, SessionOutcome,
@@ -1383,6 +1383,20 @@ impl AgentSession {
         );
     }
 
+    /// Prompt-cache hints for the next request.
+    ///
+    /// A compaction leaves behind the `[CONTEXT_HANDOFF]` turn that closes the prefix it rebuilt,
+    /// so the transports that place `cache_control` breakpoints can mark that boundary. Before the
+    /// first compaction there is no rebuilt prefix and the options stay empty.
+    fn request_options(&self) -> RequestOptions {
+        RequestOptions {
+            stable_anchor: self
+                .cache_breakpoint
+                .as_ref()
+                .and_then(CacheBreakpoint::anchor_message),
+        }
+    }
+
     /// Streams one turn, keeping the frozen tool schema on the summary turn.
     ///
     /// The summary turn first sends the session's real tool schema together with
@@ -1391,6 +1405,7 @@ impl AgentSession {
     /// loop fall back to a request without any `tools` field.
     async fn stream_turn(&mut self, steps: u32) -> Result<ChatCompletion, AgentError> {
         let summary = self.summary_requested.is_some();
+        let options = self.request_options();
         loop {
             let omit_tools = summary && self.summary_tools_omitted;
             // The schema is frozen per session, so borrow it instead of cloning it every turn.
@@ -1405,6 +1420,7 @@ impl AgentSession {
                     tool_choice,
                     &self.io_cancel,
                     Some(&move || activity.touch()),
+                    options,
                 )
                 .await;
             match result {
@@ -1518,10 +1534,11 @@ impl AgentSession {
             images: Vec::new(),
         });
         let token = self.cancel.child_token();
+        let options = self.request_options();
         let attempt = tokio::time::timeout(
             Duration::from_secs(STALL_WRAPUP_TIMEOUT_SECS),
             self.llm
-                .stream_chat_with(&self.messages, &[], None, &token, None),
+                .stream_chat_with(&self.messages, &[], None, &token, None, options),
         )
         .await;
         match attempt {

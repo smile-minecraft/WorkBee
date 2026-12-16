@@ -446,6 +446,7 @@ async fn chat_requests_keep_the_legacy_body_shape_and_add_opt_in_cache_fields() 
             None,
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -485,6 +486,7 @@ async fn chat_sends_prompt_cache_and_reasoning_fields_when_configured() {
             Some(ToolChoice::None),
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -551,6 +553,7 @@ async fn responses_requests_carry_instructions_function_items_and_cache_hints() 
             Some(ToolChoice::None),
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -678,6 +681,7 @@ async fn anthropic_requests_use_x_api_key_cache_breakpoints_and_tool_results() {
             Some(ToolChoice::None),
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -798,6 +802,7 @@ async fn gemini_requests_use_api_key_system_instruction_and_function_declaration
                 Some(ToolChoice::None),
                 &CancellationToken::new(),
                 None,
+                RequestOptions::default(),
             )
             .await
             .expect("completes");
@@ -1196,6 +1201,7 @@ async fn a_stored_config_key_is_sent_as_the_bearer_token() {
             None,
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -1344,6 +1350,7 @@ async fn chat_requests_keep_the_legacy_body_without_explicit_cache_control() {
             None,
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -1379,6 +1386,7 @@ async fn anthropic_ephemeral_marks_the_system_prefix_and_last_tool_on_chat_reque
             None,
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -1428,6 +1436,7 @@ async fn anthropic_cache_control_off_omits_every_breakpoint() {
             None,
             &CancellationToken::new(),
             None,
+            RequestOptions::default(),
         )
         .await
         .expect("completes");
@@ -1793,7 +1802,14 @@ fn text_only_requests_keep_their_exact_legacy_wire_bytes() {
     let tools = tool_schema();
     let cases = [
         (
-            super::openai_chat::prepare(&config, &messages, &tools, None).expect("chat"),
+            super::openai_chat::prepare(
+                &config,
+                &messages,
+                &tools,
+                None,
+                RequestOptions::default(),
+            )
+            .expect("chat"),
             r#"{"messages":[{"content":"frozen prefix","role":"system"},{"content":"do the task","role":"user"}],"model":"mock","stream":true,"stream_options":{"include_usage":true},"tools":[{"description":"Run JavaScript","name":"execute_code","parameters":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]}"#,
         ),
         (
@@ -1801,8 +1817,14 @@ fn text_only_requests_keep_their_exact_legacy_wire_bytes() {
             r#"{"input":[{"content":"do the task","role":"user"}],"instructions":"frozen prefix","model":"mock","stream":true,"tools":[{"description":"Run JavaScript","name":"execute_code","parameters":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]}"#,
         ),
         (
-            super::anthropic_messages::prepare(&config, &messages, &tools, None)
-                .expect("anthropic"),
+            super::anthropic_messages::prepare(
+                &config,
+                &messages,
+                &tools,
+                None,
+                RequestOptions::default(),
+            )
+            .expect("anthropic"),
             r#"{"max_tokens":8192,"messages":[{"content":[{"text":"do the task","type":"text"}],"role":"user"}],"model":"mock","stream":true,"system":[{"cache_control":{"type":"ephemeral"},"text":"frozen prefix","type":"text"}],"tools":[{"cache_control":{"type":"ephemeral"},"description":"Run JavaScript","input_schema":{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"},"name":"execute_code"}]}"#,
         ),
         (
@@ -1829,7 +1851,9 @@ fn inline_images_are_encoded_natively_by_every_protocol() {
     let messages = with_one_image("review");
     let tools = tool_schema();
 
-    let chat = super::openai_chat::prepare(&config, &messages, &tools, None).expect("chat");
+    let chat =
+        super::openai_chat::prepare(&config, &messages, &tools, None, RequestOptions::default())
+            .expect("chat");
     assert_eq!(
         chat.body["messages"][1]["content"][1],
         json!({
@@ -1850,8 +1874,14 @@ fn inline_images_are_encoded_natively_by_every_protocol() {
     );
     assert_eq!(responses.body["instructions"], "frozen prefix");
 
-    let anthropic =
-        super::anthropic_messages::prepare(&config, &messages, &tools, None).expect("anthropic");
+    let anthropic = super::anthropic_messages::prepare(
+        &config,
+        &messages,
+        &tools,
+        None,
+        RequestOptions::default(),
+    )
+    .expect("anthropic");
     assert_eq!(
         anthropic.body["messages"][0]["content"][1],
         json!({
@@ -1881,4 +1911,343 @@ fn inline_images_are_encoded_natively_by_every_protocol() {
     );
     assert!(wire.contains("UE5H"));
     assert!(!wire.contains("504e47"), "raw byte hex must not leak");
+}
+
+/// Every `cache_control` marker in one request body, wherever it sits.
+fn breakpoint_count(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(breakpoint_count).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(breakpoint_count).sum(),
+        _ => 0,
+    }
+}
+
+/// One assistant tool call plus its result, the shape a conversation grows by.
+fn tool_turn(index: usize) -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::Assistant {
+            content: Some(format!("step {index}")),
+            tool_calls: vec![ToolCall {
+                id: format!("call_{index}"),
+                kind: "function".to_string(),
+                function: ToolFunction {
+                    name: "readFile".to_string(),
+                    arguments: "{\"path\":\"src/lib.rs\"}".to_string(),
+                },
+            }],
+        },
+        ChatMessage::Tool {
+            tool_call_id: format!("call_{index}"),
+            content: format!("output {index}"),
+        },
+    ]
+}
+
+#[test]
+fn anthropic_ephemeral_chat_requests_roll_the_breakpoint_with_each_turn() {
+    let mut config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    config.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let tools = tool_schema();
+    let mut messages = vec![
+        ChatMessage::System {
+            content: "frozen prefix".to_string(),
+        },
+        ChatMessage::User {
+            content: "do the task".to_string(),
+            images: Vec::new(),
+        },
+    ];
+    for turn in 0..3 {
+        messages.extend(tool_turn(turn));
+        let body = super::openai_chat::prepare(
+            &config,
+            &messages,
+            &tools,
+            None,
+            RequestOptions::default(),
+        )
+        .expect("chat")
+        .body;
+        let conversation = body["messages"].as_array().expect("messages");
+        // The second-newest conversation message is the last turn the next request repeats.
+        let rolling = 2 * turn + 2;
+        assert_eq!(conversation.len(), rolling + 2, "turn {turn}");
+        assert_eq!(
+            conversation[rolling]["content"],
+            json!([{
+                "type": "text",
+                "text": format!("step {turn}"),
+                "cache_control": { "type": "ephemeral" },
+            }]),
+            "turn {turn} must mark the last stable turn"
+        );
+        for (index, message) in conversation.iter().enumerate() {
+            if index == 0 || index == rolling {
+                continue;
+            }
+            assert!(
+                message["content"].is_string(),
+                "turn {turn} message {index} must keep its plain body: {message}"
+            );
+        }
+        // The system block, the last tool definition, and the rolling turn.
+        assert_eq!(breakpoint_count(&body), 3, "turn {turn}");
+    }
+
+    // The default mode never emits a breakpoint, so its request stays byte-identical.
+    let plain = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    let body =
+        super::openai_chat::prepare(&plain, &messages, &tools, None, RequestOptions::default())
+            .expect("chat")
+            .body;
+    assert!(!body.to_string().contains("cache_control"));
+}
+
+#[test]
+fn anthropic_ephemeral_chat_walks_back_over_a_tool_only_turn() {
+    let mut config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    config.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let messages = vec![
+        ChatMessage::System {
+            content: "frozen prefix".to_string(),
+        },
+        ChatMessage::User {
+            content: "do the task".to_string(),
+            images: Vec::new(),
+        },
+        ChatMessage::Assistant {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "call_0".to_string(),
+                kind: "function".to_string(),
+                function: ToolFunction {
+                    name: "readFile".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        },
+        ChatMessage::Tool {
+            tool_call_id: "call_0".to_string(),
+            content: "output 0".to_string(),
+        },
+    ];
+    let body = super::openai_chat::prepare(
+        &config,
+        &messages,
+        &tool_schema(),
+        None,
+        RequestOptions::default(),
+    )
+    .expect("chat")
+    .body;
+
+    // The newest message is the tool result, and the assistant turn before it carries only tool
+    // calls, so the marker walks back to the user task: three breakpoints, no empty text block.
+    assert_eq!(
+        body["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(body["messages"][2]["content"], Value::Null);
+    assert_eq!(body["messages"][3]["content"], "output 0");
+    assert_eq!(breakpoint_count(&body), 3);
+}
+
+#[test]
+fn anthropic_ephemeral_chat_marks_a_multimodal_turn_without_reshaping_it() {
+    let mut config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    config.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let mut messages = with_one_image("review");
+    messages.push(ChatMessage::Assistant {
+        content: Some("looking".to_string()),
+        tool_calls: Vec::new(),
+    });
+    let body = super::openai_chat::prepare(
+        &config,
+        &messages,
+        &tool_schema(),
+        None,
+        RequestOptions::default(),
+    )
+    .expect("chat")
+    .body;
+
+    // The image turn is the last stable one: its text and image blocks stay untouched and only
+    // the last block of the turn gains the marker.
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({ "type": "text", "text": "review" })
+    );
+    assert_eq!(
+        body["messages"][1]["content"][1],
+        json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,UE5H" },
+            "cache_control": { "type": "ephemeral" },
+        })
+    );
+    assert_eq!(body["messages"][2]["content"], "looking");
+    assert_eq!(breakpoint_count(&body), 3);
+}
+
+#[test]
+fn chat_marks_the_compaction_anchor_without_duplicating_the_rolling_breakpoint() {
+    let mut config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock");
+    config.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let tools = tool_schema();
+    let mut messages = vec![
+        ChatMessage::System {
+            content: "frozen prefix".to_string(),
+        },
+        ChatMessage::User {
+            content: "do the task".to_string(),
+            images: Vec::new(),
+        },
+        ChatMessage::User {
+            content: "[CONTEXT_HANDOFF] objective: read src/lib.rs".to_string(),
+            images: Vec::new(),
+        },
+    ];
+    messages.extend(tool_turn(0));
+
+    let body = super::openai_chat::prepare(
+        &config,
+        &messages,
+        &tools,
+        None,
+        RequestOptions {
+            stable_anchor: Some(2),
+        },
+    )
+    .expect("chat")
+    .body;
+    assert_eq!(
+        body["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral",
+        "the hand-off turn closes the prefix a compaction rebuilt"
+    );
+    assert_eq!(
+        body["messages"][3]["content"][0]["cache_control"]["type"], "ephemeral",
+        "the rolling marker stays on the assistant turn"
+    );
+    assert_eq!(breakpoint_count(&body), 4);
+
+    // An anchor that already is the rolling turn adds nothing.
+    let body = super::openai_chat::prepare(
+        &config,
+        &messages,
+        &tools,
+        None,
+        RequestOptions {
+            stable_anchor: Some(3),
+        },
+    )
+    .expect("chat")
+    .body;
+    assert_eq!(breakpoint_count(&body), 3);
+}
+
+#[test]
+fn anthropic_messages_marks_the_compaction_anchor_inside_the_breakpoint_budget() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock")
+        .with_protocol(LlmProtocol::AnthropicMessages);
+    let mut messages = vec![
+        ChatMessage::System {
+            content: "frozen prefix".to_string(),
+        },
+        ChatMessage::User {
+            content: "do the task".to_string(),
+            images: Vec::new(),
+        },
+        ChatMessage::User {
+            content: "[CONTEXT_HANDOFF] objective: read src/lib.rs".to_string(),
+            images: Vec::new(),
+        },
+    ];
+    messages.extend(tool_turn(0));
+    let body = super::anthropic_messages::prepare(
+        &config,
+        &messages,
+        &tool_schema(),
+        None,
+        RequestOptions {
+            stable_anchor: Some(2),
+        },
+    )
+    .expect("anthropic")
+    .body;
+
+    // Consecutive user messages merge into one turn: [user(task, hand-off), assistant, user].
+    assert_eq!(body["messages"][0]["content"][0]["text"], "do the task");
+    assert!(
+        body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert_eq!(
+        body["messages"][0]["content"][1]["text"],
+        "[CONTEXT_HANDOFF] objective: read src/lib.rs"
+    );
+    assert_eq!(
+        body["messages"][0]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+    // The rolling marker lands on the last block of the turn before the newest one.
+    assert!(
+        body["messages"][1]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert_eq!(
+        body["messages"][1]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(breakpoint_count(&body), 4);
+}
+
+#[test]
+fn anthropic_messages_keeps_one_breakpoint_when_the_anchor_is_the_rolling_turn() {
+    let config = LlmClientConfig::new("http://127.0.0.1:1/v1", "mock")
+        .with_protocol(LlmProtocol::AnthropicMessages);
+    let mut messages = vec![
+        ChatMessage::System {
+            content: "frozen prefix".to_string(),
+        },
+        ChatMessage::User {
+            content: "do the task".to_string(),
+            images: Vec::new(),
+        },
+    ];
+    messages.extend(tool_turn(0));
+
+    // The assistant turn is both the rolling turn and the anchor.
+    let body = super::anthropic_messages::prepare(
+        &config,
+        &messages,
+        &tool_schema(),
+        None,
+        RequestOptions {
+            stable_anchor: Some(2),
+        },
+    )
+    .expect("anthropic")
+    .body;
+    assert_eq!(breakpoint_count(&body), 3);
+
+    // Breakpoints switched off: the anchor cannot resurrect one.
+    let mut off = config.clone();
+    off.cache_control_mode = CacheControlMode::Off;
+    let body = super::anthropic_messages::prepare(
+        &off,
+        &messages,
+        &tool_schema(),
+        None,
+        RequestOptions {
+            stable_anchor: Some(2),
+        },
+    )
+    .expect("anthropic")
+    .body;
+    assert_eq!(breakpoint_count(&body), 0);
 }

@@ -275,14 +275,17 @@ impl LlmClientConfig {
         tools: &[Value],
         tool_choice: Option<ToolChoice>,
         api_key: Option<&str>,
+        options: RequestOptions,
     ) -> Result<PreparedRequest, LlmError> {
         let mut prepared = match self.protocol {
-            LlmProtocol::OpenAiChat => openai_chat::prepare(self, messages, tools, tool_choice)?,
+            LlmProtocol::OpenAiChat => {
+                openai_chat::prepare(self, messages, tools, tool_choice, options)?
+            }
             LlmProtocol::OpenAiResponses => {
                 openai_responses::prepare(self, messages, tools, tool_choice)?
             }
             LlmProtocol::AnthropicMessages => {
-                anthropic_messages::prepare(self, messages, tools, tool_choice)?
+                anthropic_messages::prepare(self, messages, tools, tool_choice, options)?
             }
             LlmProtocol::GoogleGemini => {
                 google_gemini::prepare(self, messages, tools, tool_choice)?
@@ -714,6 +717,53 @@ pub enum ToolChoice {
     None,
 }
 
+/// Optional hints a caller attaches to one request.
+///
+/// These never touch the frozen prompt prefix: they only tell the transports which message
+/// closes a prefix that is already stable, so a transport that places `cache_control`
+/// breakpoints can mark it without exceeding the provider's limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Index into `messages` of the message that closes a stable prefix rebuilt by a
+    /// compaction (the `[CONTEXT_HANDOFF]` turn). `None` for every request that has no
+    /// rebuilt prefix to protect.
+    pub stable_anchor: Option<usize>,
+}
+
+/// Most `cache_control` breakpoints Anthropic accepts in one request.
+pub(crate) const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+/// Placement budget for `cache_control` breakpoints.
+///
+/// Each transport spends the budget on its frozen prefix first (the system block and the last
+/// tool definition) and then places the rolling and anchor breakpoints while it lasts, so one
+/// request can never exceed [`MAX_CACHE_BREAKPOINTS`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BreakpointBudget {
+    /// Breakpoints still available.
+    left: usize,
+}
+
+impl BreakpointBudget {
+    /// A budget whose `spent` breakpoints were already used by the frozen prefix.
+    pub(crate) fn with_spent(spent: usize) -> Self {
+        Self {
+            left: MAX_CACHE_BREAKPOINTS.saturating_sub(spent),
+        }
+    }
+
+    /// Takes one breakpoint, returning `false` once the limit is reached.
+    pub(crate) fn take(&mut self) -> bool {
+        match self.left.checked_sub(1) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Callback invoked whenever a byte of the response body arrived, so a caller can keep a
 /// liveness watchdog fed without owning the HTTP stream.
 pub type ActivityCallback<'a> = dyn Fn() + Send + Sync + 'a;
@@ -1088,8 +1138,15 @@ impl LlmClient {
         tools: &[Value],
         cancel: &CancellationToken,
     ) -> Result<ChatCompletion, LlmError> {
-        self.stream_chat_with(messages, tools, None, cancel, None)
-            .await
+        self.stream_chat_with(
+            messages,
+            tools,
+            None,
+            cancel,
+            None,
+            RequestOptions::default(),
+        )
+        .await
     }
 
     /// Streams one completion with an explicit tool-selection hint and liveness callback.
@@ -1106,6 +1163,7 @@ impl LlmClient {
         tool_choice: Option<ToolChoice>,
         cancel: &CancellationToken,
         on_activity: Option<&ActivityCallback<'_>>,
+        options: RequestOptions,
     ) -> Result<ChatCompletion, LlmError> {
         if cancel.is_cancelled() {
             return Err(LlmError::Cancelled);
@@ -1118,9 +1176,9 @@ impl LlmClient {
             api_key.as_deref(),
             &self.config.model,
         );
-        let prepared = self
-            .config
-            .prepare(messages, tools, tool_choice, api_key.as_deref())?;
+        let prepared =
+            self.config
+                .prepare(messages, tools, tool_choice, api_key.as_deref(), options)?;
         let mut headers = Vec::with_capacity(prepared.headers.len() + 1);
         for (name, value) in &prepared.headers {
             headers.push((
