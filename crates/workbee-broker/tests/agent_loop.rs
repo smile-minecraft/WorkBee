@@ -1190,12 +1190,24 @@ async fn two_sessions_across_a_commit_share_the_frozen_prefix_and_move_head_into
         })
         .collect();
     assert!(
-        tails[0].ends_with(&format!("head_sha: {first_head}\n")),
+        tails[0].contains(&format!("[REPO_HEAD]\nhead_sha: {first_head}\n")),
         "{}",
         tails[0]
     );
     assert!(
-        tails[1].ends_with(&format!("head_sha: {second_head}\n")),
+        tails[1].contains(&format!("[REPO_HEAD]\nhead_sha: {second_head}\n")),
+        "{}",
+        tails[1]
+    );
+    // The session's own identifiers follow the commit, so the shared part of the tail survives
+    // the commit boundary.
+    assert!(
+        tails[0].ends_with("session_id: sess_commit_before\n"),
+        "{}",
+        tails[0]
+    );
+    assert!(
+        tails[1].ends_with("session_id: sess_commit_after\n"),
         "{}",
         tails[1]
     );
@@ -1779,6 +1791,136 @@ async fn task_prompt_and_search_tools_list_only_the_profile_presets() {
         "{outputs}"
     );
     assert!(!outputs.contains("verifier-only-preset"), "{outputs}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_profile_on_one_repo_shares_block_1b_the_prefix_hash_and_the_cache_key() {
+    let mut harness = Harness::new(TranscriptsMode::Off);
+    harness.workbee.presets.scout = vec!["rg".to_string()];
+    harness.workbee.presets.verifier = vec!["cargo check".to_string()];
+    harness.workbee.presets.editor = vec!["cargo test".to_string(), "env".to_string()];
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(text_chunks("editor publishes", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("editor stays local", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("scout reads", usage(10, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("verifier checks", usage(10, 0, 0, 1))),
+    ])
+    .await;
+
+    // Four bees of one swarm: two editor sessions that differ only in the publish permission and
+    // in their presets, plus a scout and a verifier.
+    let sessions = [
+        ("sess_editor_publish", PolicyProfile::Editor, true),
+        ("sess_editor_local", PolicyProfile::Editor, false),
+        ("sess_scout_shared", PolicyProfile::Scout, false),
+        ("sess_verifier_shared", PolicyProfile::Verifier, false),
+    ];
+    for (session_id, profile, publish) in sessions {
+        let (reason, _, record) = run_once(
+            &harness,
+            &server,
+            session_id,
+            CancellationToken::new(),
+            |task| {
+                task.limits.profile = profile;
+                task.limits.allow_publish_pr = publish;
+            },
+        )
+        .await;
+        assert_eq!(reason, StopReason::Completed, "{session_id}");
+        assert_eq!(record.cache.prefix_drift_count, 0, "{session_id}");
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), sessions.len());
+
+    // Block 1b lists every built-in for every profile, so the whole frozen system turn is shared.
+    let systems: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request["messages"][0]["content"]
+                .as_str()
+                .expect("system prompt")
+                .to_string()
+        })
+        .collect();
+    assert!(
+        systems.windows(2).all(|pair| pair[0] == pair[1]),
+        "every bee on the repo must send the same frozen prefix: {systems:#?}"
+    );
+    assert!(systems[0].contains("[BUILTIN_TOOLS]"), "{}", systems[0]);
+    for tool in [
+        "tools.publishPr(",
+        "tools.editFile(",
+        "tools.runPreset(",
+        "tools.diagnostics(",
+    ] {
+        assert!(
+            systems[0].contains(&format!("- {tool}")),
+            "Block 1b must list {tool}: {}",
+            systems[0]
+        );
+    }
+    // The runPreset signature no longer narrows per profile or per preset configuration.
+    let run_preset = systems[0]
+        .lines()
+        .find(|line| line.starts_with("- tools.runPreset("))
+        .unwrap_or_else(|| panic!("runPreset is in Block 1b: {}", systems[0]));
+    assert!(run_preset.contains("preset: string"), "{run_preset}");
+    assert!(!systems[0].contains("\"cargo test\""), "{}", systems[0]);
+
+    // The fixed 2-tool schema is shared as well, so the provider cache key derived from the
+    // prefix is one key for the whole swarm.
+    let tools: Vec<String> = requests
+        .iter()
+        .map(|request| request["tools"].to_string())
+        .collect();
+    assert!(tools.windows(2).all(|pair| pair[0] == pair[1]));
+    let keys: Vec<&str> = requests
+        .iter()
+        .map(|request| {
+            request["prompt_cache_key"]
+                .as_str()
+                .expect("derived prompt_cache_key")
+        })
+        .collect();
+    assert!(
+        keys.windows(2).all(|pair| pair[0] == pair[1]),
+        "one prompt cache entry for the swarm: {keys:?}"
+    );
+    assert!(keys[0].starts_with("workbee-"), "{}", keys[0]);
+
+    let records = harness.telemetry_records();
+    assert_eq!(records.len(), sessions.len());
+    let hashes: Vec<&str> = records
+        .iter()
+        .map(|record| record.prompt_prefix_hash.as_str())
+        .collect();
+    assert!(
+        hashes.windows(2).all(|pair| pair[0] == pair[1]),
+        "the frozen prefix hash must not move with the profile: {hashes:?}"
+    );
+
+    // The per-session tails still differ, and each still names only its own role's presets.
+    let tails: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request["messages"][1]["content"]
+                .as_str()
+                .expect("task prompt")
+                .to_string()
+        })
+        .collect();
+    assert!(tails.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(tails[2].contains("allowed_presets: \"rg\""), "{}", tails[2]);
+    assert!(!tails[2].contains("cargo test"), "{}", tails[2]);
+    assert!(
+        tails[3].contains("allowed_presets: \"cargo check\""),
+        "{}",
+        tails[3]
+    );
 
     server.stop().await;
 }

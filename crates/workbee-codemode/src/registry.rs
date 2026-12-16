@@ -154,8 +154,13 @@ impl BuiltinTool {
         }
     }
 
-    /// Concise TypeScript signature returned by `search_tools` and embedded in the frozen
-    /// prefix, naming the key fields of the result instead of `Promise<any>`.
+    /// Concise TypeScript signature returned by `search_tools` and frozen into Block 1b of the
+    /// prompt prefix, naming the key fields of the result instead of `Promise<any>`.
+    ///
+    /// Every arm is profile-independent: Block 1b is shared by every bee working on the
+    /// repository, so it cannot encode one profile's allowlist. `tools.runPreset` therefore
+    /// declares `preset: string`; `ToolRegistry::build` swaps in the policy-scoped union for
+    /// `search_tools`, and the host rejects any preset outside the active allowlist.
     pub fn ts_signature(self) -> &'static str {
         match self {
             Self::ReadFile => {
@@ -213,7 +218,7 @@ impl BuiltinTool {
                 "tools.moveFile(args: { from: string, to: string }): Promise<{ from, to, moved }>"
             }
             Self::RunPreset => {
-                "tools.runPreset(args: { preset: never, args?: string[] }): Promise<{ preset, exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated, spilled?, hint? }>"
+                "tools.runPreset(args: { preset: string, args?: string[] }): Promise<{ preset, exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated, spilled?, hint? }>"
             }
             Self::PublishPr => {
                 "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created }>"
@@ -395,6 +400,9 @@ pub enum SymbolStatus {
 
 /// `tools.runPreset` signature whose `preset` type is the union of the presets `policy` allows,
 /// so `search_tools` tells the model exactly which names exist (`never` when none do).
+///
+/// Only the `search_tools` index carries this profile-scoped union; Block 1b of the frozen
+/// prefix uses the profile-independent [`BuiltinTool::ts_signature`] instead.
 fn run_preset_signature(policy: &PolicyEngine) -> String {
     let literals: Vec<String> = policy
         .preset_allowlist()
@@ -491,19 +499,21 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Renders the signatures of every permitted built-in tool, one per line, in
-    /// [`BuiltinTool::ALL`] order.
+    /// Renders Block 1b of the frozen prompt prefix: the signature of every one of the 21
+    /// built-in tools, one per line, in [`BuiltinTool::ALL`] order.
     ///
-    /// This is the Block 1b content embedded in the frozen prompt prefix, so the model starts
-    /// every session already knowing the built-ins: `search_tools` is then only needed for MCP
-    /// tools. The list is derived from the actually permitted entries, so narrowing the policy
-    /// (for example disabling `publishPr`) narrows the prompt too, and the same profile always
-    /// renders the same bytes.
-    pub fn builtin_signatures(&self) -> String {
-        self.allowed_builtins()
+    /// The block is deliberately independent of the active policy. Block 1b is shared by every
+    /// bee working on a repository, so a per-profile or per-preset rendering would split the
+    /// provider prompt cache into one entry per role and configuration — and the presets are
+    /// already named in the dynamic tail the model reads on every turn. The model therefore
+    /// starts every session knowing the built-ins (`search_tools` is then only needed for MCP
+    /// tools), while the permissions stay where they are enforced: [`ToolRegistry::check_symbol`],
+    /// pre-flight validation, and the host `PolicyEngine` each reject a tool or preset the active
+    /// policy does not allow.
+    pub fn frozen_builtin_signatures() -> String {
+        BuiltinTool::ALL
             .into_iter()
-            .filter_map(|tool| self.entries.get(tool.qualified_name()))
-            .map(|entry| format!("- {}", entry.ts_signature))
+            .map(|tool| format!("- {}", tool.ts_signature()))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -703,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_pr_is_hidden_from_search_and_the_frozen_prefix_when_not_allowed() {
+    fn publish_pr_stays_denied_and_unsearchable_when_not_allowed() {
         use workbee_core::{PolicyConfig, PresetsConfig};
 
         let denied = PolicyEngine::new(PolicyConfig {
@@ -732,10 +742,12 @@ mod tests {
             search(&registry, "publishPr").tools.is_empty(),
             "search_tools must not surface publishPr when allowPublishPr is false"
         );
-        let block = registry.builtin_signatures();
+        // Block 1b is shared by every bee on the repository, so it lists the tool while the
+        // policy keeps refusing to run it; the dynamic tail tells the model what it may use.
+        let block = ToolRegistry::frozen_builtin_signatures();
         assert!(
-            !block.contains("- tools.publishPr("),
-            "the frozen prefix must not list publishPr: {block}"
+            block.contains("- tools.publishPr("),
+            "Block 1b must stay profile-independent: {block}"
         );
         // Other editor tools stay exposed.
         assert_eq!(
@@ -764,13 +776,13 @@ mod tests {
                 search(&registry, "gitRestore").tools.is_empty(),
                 "search_tools must not surface gitRestore under {profile:?}"
             );
-            assert!(
-                !registry
-                    .builtin_signatures()
-                    .contains("- tools.gitRestore("),
-                "the frozen prefix must not list gitRestore under {profile:?}"
-            );
         }
+        // Block 1b lists every built-in for every profile; the policy checked above is what keeps
+        // the tool out of reach, and that boundary is unchanged.
+        assert!(
+            ToolRegistry::frozen_builtin_signatures().contains("- tools.gitRestore("),
+            "Block 1b must stay profile-independent"
+        );
 
         let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
         assert_eq!(
@@ -976,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_signatures_are_profile_scoped_deterministic_and_frozen_into_the_prefix() {
+    fn frozen_builtin_signatures_are_profile_independent_and_frozen_into_the_prefix() {
         use workbee_core::{FrozenPrefix, LoadedRules, RulesSource, format_blake3_hash};
 
         let rules = LoadedRules {
@@ -988,54 +1000,51 @@ mod tests {
             truncated: false,
             warnings: Vec::new(),
         };
-        let block_for =
-            |profile| ToolRegistry::build(&policy(profile), Vec::new()).builtin_signatures();
-        let scout = block_for(PolicyProfile::Scout);
-        let editor = block_for(PolicyProfile::Editor);
+        let block = ToolRegistry::frozen_builtin_signatures();
 
-        // The same profile always renders the same bytes.
-        assert_eq!(scout, block_for(PolicyProfile::Scout));
+        // The same bytes every time a session starts.
+        assert_eq!(block, ToolRegistry::frozen_builtin_signatures());
 
-        for denied in [
-            "editFile",
-            "applyPatch",
-            "writeFile",
-            "deleteFile",
-            "moveFile",
-            "gitRestore",
-            "publishPr",
-        ] {
+        // Every built-in is listed exactly once, in registry order, for every profile: Block 1b
+        // cannot narrow with the policy or scout, verifier and editor would hash differently.
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), BuiltinTool::ALL.len(), "{block}");
+        for (line, tool) in lines.iter().zip(BuiltinTool::ALL) {
             assert!(
-                !scout.contains(&format!("- tools.{denied}(")),
-                "scout must not list {denied}: {scout}"
-            );
-            assert!(
-                editor.contains(&format!("- tools.{denied}(")),
-                "editor must list {denied}: {editor}"
+                line.starts_with(&format!("- {}", tool.qualified_name())),
+                "{} must render its own signature: {line}",
+                tool.qualified_name()
             );
         }
-        assert!(scout.contains("- tools.readFile("));
 
         // Key result fields are named instead of `Promise<any>`.
         assert!(
-            scout.contains("Promise<{ path, startLine, endLine, totalLines, content }"),
-            "{scout}"
+            block.contains("Promise<{ path, startLine, endLine, totalLines, content }"),
+            "{block}"
         );
-        assert!(!scout.contains("Promise<any>"), "{scout}");
-        // runPreset's preset union follows the profile allowlist.
-        assert!(scout.contains("\"rg\""), "{scout}");
-        assert!(!scout.contains("cargo test"), "{scout}");
-        assert!(
-            editor.contains("\"cargo test\""),
-            "the editor preset union must list the configured presets: {editor}"
-        );
+        assert!(!block.contains("Promise<any>"), "{block}");
+
+        // runPreset is typed against the string type, not against one profile's preset union:
+        // which presets a session may actually run is the dynamic tail's job to name and the
+        // policy engine's job to enforce.
+        let run_preset = lines
+            .iter()
+            .find(|line| line.starts_with("- tools.runPreset("))
+            .unwrap_or_else(|| panic!("runPreset is part of Block 1b: {block}"));
+        assert!(run_preset.contains("preset: string"), "{run_preset}");
+        assert!(!run_preset.contains("preset: never"), "{run_preset}");
+        assert!(!block.contains("\"rg\""), "{block}");
+        assert!(!block.contains("\"cargo test\""), "{block}");
 
         let prefix = |block: &str| FrozenPrefix::assemble("system", &rules, "repo", block);
-        let first = prefix(&scout);
-        let second = prefix(&scout);
-        assert_eq!(first.prefix_hash(), second.prefix_hash());
-        assert_ne!(first.prefix_hash(), prefix(&editor).prefix_hash());
-        assert!(first.render_system_message().contains("[BUILTIN_TOOLS]"));
+        let frozen = prefix(&block);
+        assert_eq!(frozen.prefix_hash(), prefix(&block).prefix_hash());
+        assert_ne!(
+            frozen.prefix_hash(),
+            prefix("- tools.readFile(): Promise<unknown>").prefix_hash(),
+            "Block 1b is hashed into the frozen prefix"
+        );
+        assert!(frozen.render_system_message().contains("[BUILTIN_TOOLS]"));
     }
 
     #[test]
@@ -1086,7 +1095,12 @@ mod tests {
             "scout must not call diagnostics"
         );
         assert!(search(&scout, "diagnostics").tools.is_empty());
-        assert!(!scout.builtin_signatures().contains("- tools.diagnostics("));
+        // Block 1b is shared by every bee on the repository, so it lists diagnostics for scout
+        // too; `check_symbol` and `search_tools` above are what keep it out of reach.
+        assert!(
+            ToolRegistry::frozen_builtin_signatures().contains("- tools.diagnostics("),
+            "Block 1b must stay profile-independent"
+        );
 
         let verifier = ToolRegistry::build(&policy(PolicyProfile::Verifier), Vec::new());
         assert_eq!(
@@ -1103,8 +1117,8 @@ mod tests {
             search(&editor, "diagnostics")
                 .tools
                 .iter()
-                .any(|hit| hit.name == "tools.diagnostics")
+                .any(|hit| hit.name == "tools.diagnostics"),
+            "editor may run diagnostics presets"
         );
-        assert!(editor.builtin_signatures().contains("- tools.diagnostics("));
     }
 }
