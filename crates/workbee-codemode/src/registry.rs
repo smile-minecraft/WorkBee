@@ -170,10 +170,12 @@ impl BuiltinTool {
                 "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<{ reads: ({ path, startLine, endLine, totalLines, content } | { notFound, suggestions })[], total }>"
             }
             Self::SearchText => {
-                // An empty `hits: []` ("searched, nothing matched") and `{ notFound, suggestions }`
-                // ("that path does not exist", no `hits` key at all) must both be visible in the
-                // declared shape, or a model reads `hits` off a missing-path answer and retries it.
-                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<{ hits: { path, line, text, contextBefore?, contextAfter? }[], total, truncated? } | { hits: [], total: 0 } | { files: string[], total, truncated? } | { notFound, suggestions }>"
+                // A missing path answers with the empty result fields *and* `notFound` +
+                // `suggestions` (`files: []` when `filesOnly`), so one arm names both together and
+                // a model can map over `hits` without tripping over a missing key. A search that ran
+                // and matched nothing stays `{ hits: [], total: 0 }` with no `notFound`, and
+                // successful results keep their populated arrays, so the three stay distinct.
+                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<{ hits: { path, line, text, contextBefore?, contextAfter? }[], total, truncated? } | { hits: [], total: 0 } | { files: string[], total, truncated? } | { hits: [], total: 0, truncated: false, notFound, suggestions, files?: [] }>"
             }
             Self::GetOutline => {
                 "tools.getOutline(args: { path: string }): Promise<{ path, language, symbols: { name, kind, line, endLine, container? }[], total, truncated? }>"
@@ -997,9 +999,11 @@ mod tests {
         }
     }
 
-    /// An empty `hits: []` means "nothing matched" while `{ notFound, suggestions }` means
-    /// "that path does not exist" and carries no `hits` key at all. A model that cannot tell the
-    /// two shapes apart retries the same bad path or reads `hits` off a missing answer.
+    /// A search that ran and matched nothing answers `{ hits: [], total: 0 }`, while a missing
+    /// path answers with those same empty fields *plus* `notFound`, `suggestions` and
+    /// `truncated: false` (`files: []` when `filesOnly`). A model that cannot tell the shapes
+    /// apart retries the same bad path or reads `hits` off an answer that lacks it, so the
+    /// signature has to declare both as separate arms.
     #[test]
     fn search_text_signature_distinguishes_empty_hits_from_a_missing_path() {
         let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
@@ -1009,12 +1013,44 @@ mod tests {
             .find(|hit| hit.name == "tools.searchText")
             .expect("searchText is listed");
         let signature = hit.signature;
-        assert!(signature.contains("hits: []"), "{signature}");
+
+        let result = signature
+            .split_once("Promise<")
+            .expect("signature declares its result")
+            .1
+            .strip_suffix('>')
+            .expect("signature closes its result union");
+        let arms: Vec<&str> = result.split(" | ").collect();
+
+        // "Searched, nothing matched": empty hits and no notFound/suggestions.
+        let empty = arms
+            .iter()
+            .find(|arm| **arm == "{ hits: [], total: 0 }")
+            .unwrap_or_else(|| panic!("empty-hits arm must stay declared: {arms:?}"));
+        assert!(!empty.contains("notFound"), "{empty}");
+
+        // "That path does not exist": the empty fields coexist with notFound and suggestions.
+        let missing = arms
+            .iter()
+            .find(|arm| arm.contains("notFound"))
+            .unwrap_or_else(|| panic!("missing-path arm must be declared: {arms:?}"));
+        assert!(missing.contains("hits: []"), "{missing}");
+        assert!(missing.contains("total: 0"), "{missing}");
+        assert!(missing.contains("truncated: false"), "{missing}");
+        assert!(missing.contains("suggestions"), "{missing}");
+        assert!(missing.contains("files?: []"), "{missing}");
+
+        // Successful results keep their populated shapes.
         assert!(
-            signature.contains("{ notFound, suggestions }"),
-            "{signature}"
+            arms.iter()
+                .any(|arm| arm
+                    .contains("hits: { path, line, text, contextBefore?, contextAfter? }[]")),
+            "{arms:?}"
         );
-        assert!(signature.contains("files: string[]"), "{signature}");
+        assert!(
+            arms.iter().any(|arm| arm.contains("files: string[]")),
+            "{arms:?}"
+        );
         assert!(signature.contains("truncated?"), "{signature}");
     }
 
