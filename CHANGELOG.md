@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+### Upgrade Notes
+
+- **One worker with a `readOnly` switch replaces the three per-profile modes.** `[presets]` now takes a single merged `allow` list; read-only workers may run verification presets (such as `cargo test` or `cargo clippy`) inside the OS sandbox, while mutating presets are rejected with `MutatingPresetDenied`. ACP gains `default_read_only` / `require_read_only` (CLI `--default-read-only`, `--require-read-only`, `--read-only`) and a `readOnly` session config option. Legacy per-profile preset lists and the `profile` key and flags still parse as deprecated aliases, so existing configs keep working.
+- **Tighter compaction defaults.** `[compaction] keep_recent_turns` drops from 3 to 2 and `tail_budget_ratio` from 0.30 to 0.12, and the new `max_tail_tokens` (default 16384, `0` disables) caps the verbatim tail. Set the old values explicitly to keep the previous behaviour.
+
+### Added
+
+- **Resumable ACP sessions (`session/load`).** Session state (request, settings, carried history) is persisted atomically under `<data_dir>/acp-sessions/<id>.json`, `loadSession` is advertised, and a reloaded record is re-validated against the current configuration; a cwd mismatch, an unknown id, or a corrupt or newer-schema record fails closed. Session ids are now ULID-based.
+- **Hand-off digests for interrupted ACP turns.** Every turn that does not complete records a bounded digest (stop reason, steps, branch, worktree, changed files, broker summary, last progress text) so a steered follow-up turn picks up where it left off. The new `[acp] carry_last_prompt_chars` (default 16000) keeps the newest carried request readable in full.
+- **One-shot budget warning.** A bee receives a single convergence reminder when the remaining wall clock drops below min(15%, 180 s) or the remaining steps fall inside the last 10% (at least three). Hard limits are unchanged, and the reminder travels as a trailing user message so the frozen prompt prefix stays cached.
+- **Rolling prompt-cache breakpoints on `openai_chat`.** With `cache_control_mode = "anthropic_ephemeral"`, the newest stable conversation turn carries a `cache_control` marker, and the `[CONTEXT_HANDOFF]` turn of a compaction gets its own anchor; requests stay within Anthropic's four-breakpoint limit. `auto` and `off` output is byte-identical to before.
+- **`[compaction] min_prune_reclaim_tokens` (default 4096).** Layer 1 pruning is planned as a batch and only applied when it frees enough tokens to pay for the cache prefix it invalidates; `0` restores per-turn pruning.
+- **Sharper Code Mode signatures.** MCP tool input schemas render string enums as literal unions and annotate numeric bounds; `tools.searchText` declares its missing-path and empty-result shapes; `tools.publishPr` names `draft` and `markedReadyForReview` in its return type.
+
+### Changed
+
+- **Prompt-cache sharing across a swarm.** The frozen Block 1b is now independent of the worker mode, so every bee on one repository shares the same prefix hash and derived `prompt_cache_key`; the dynamic first user message is ordered from most to least shared across sessions.
+- **Compaction hand-off summaries keep the frozen tool schema** (sent with `tool_choice: "none"`, retried once without tools if a provider rejects that with a 4xx), so the compaction turn no longer misses the cache.
+
+### Fixed
+
+- **Anthropic usage accounting.** `input` now counts the whole prompt (uncached + cache reads + cache writes) for Anthropic Messages and for Anthropic-style counters on Chat Completions gateways, fixing cache ratios above 1.0, under-billed input and late compaction.
+- **Compaction tail overruns.** Oversized tool output inside the kept tail is replaced by a recoverable stub until the tail fits its budget, so a compaction on a ~128K window no longer rebuilds a 70K–85K conversation.
+- **`tools.publishPr` promotes draft PRs.** An existing draft PR is marked ready for review when a ready PR is requested, and the result reports the draft state and whether it was promoted.
+- **Truncated preset output is labelled inline.** A spilled `runPreset` stream ends with a marker naming the preview and total line counts and the spill id, so the preview is not mistaken for the whole log.
+- **Paged reads are not flagged as repeats.** Read exploration is tracked by the line ranges actually returned, so consecutive pages of a file or spill count as new information.
+- **`tools.mcp.<server>.<tool>` mistakes point at the real `mcp.<server>.<tool>` namespace** instead of looping the model.
+- **Swift builds inside the macOS sandbox.** SwiftPM, Clang module and XDG caches are redirected into the writable build cache, and a shared `cargo-home` is seeded so `cargo test --offline` works in a fresh worktree.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added
