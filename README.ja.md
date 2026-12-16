@@ -14,7 +14,7 @@
   </p>
   <p>
     <a href="#アーキテクチャ">アーキテクチャ</a> ·
-    <a href="#プロファイルと安全境界">プロファイル</a> ·
+    <a href="#ワーカーモードと安全境界">ワーカーモード</a> ·
     <a href="#クイックスタート">クイックスタート</a> ·
     <a href="#workbee-の接続設定">ACP と MCP</a> ·
     <a href="#設定">設定</a> ·
@@ -27,10 +27,10 @@ WorkBee は **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Pi**
 ## 主な特徴
 
 - **単一バイナリで 2 つのプロトコルに対応**: 1 つの `workbee` バイナリだけで、stdio 経由の ACP v1 エージェント（`workbee`）、Orchestrator MCP サーバー（`workbee mcp`）、および共有ローカル Unix Domain Socket ブローカー（`workbee --broker`）を必要時に自己再実行で提供します。
-- **フェイルクローズな OS サンドボックス**: macOS Seatbelt（`.sb`）および Linux Landlock/`rlimit` による隔離、`process_group(0)` によるプロセスツリー一括クリーンアップ、正規化パスと `scopePaths` 境界チェック、3 つのプロファイル（`scout`、`editor`、`verifier`）を備えています。
-- **組み込み Code Mode サンドボックス**: モデルに公開するツールを `search_tools` と `execute_code` の 2 つだけに固定し、`rquickjs`（QuickJS-NG）上でプリフライト検証、64 MiB / 60 秒 / 64 ホスト呼び出し上限、出力スピル、さらにプロファイルで絞り込まれる **21 個**の組み込みホストツールを提供します。
-- **editor 成果の自律公開**: `editor` ワーカーは分離・再利用・インプレースのワークスペースで動作し、`tools.writeFile`・`tools.editFile`・`tools.applyPatch`・`tools.gitRestore`・`tools.moveFile`・`tools.deleteFile` によるファイル操作と安全な単一ファイル復元、`tools.readSpill` による行範囲・末尾・文字列/正規表現検索、`tools.diagnostics` によるステートレスな構造化診断、そして `tools.publishPr` によるコミット・機能ブランチのプッシュ・PR 作成を実行できます。書き込み範囲、保護ブランチ、機密パス、コミットメッセージの検査で制限されます。
-- **KV キャッシュ統制**: ワーカー間でプロンプトプレフィックスをバイト単位で一致させ（`.workbee/RULES.md` は 1,500 トークン上限）、`blake3` Prefix Hash Guard でドリフトを検知、Loop Breaker で反復エラーを遮断し、読み取り専用結果をブローカー RAM にキャッシュします。
+- **フェイルクローズな OS サンドボックス**: macOS Seatbelt（`.sb`）および Linux Landlock/`rlimit` による隔離、`process_group(0)` によるプロセスツリーの後始末、正規化した `scopePaths` 境界チェックを備え、1 つの汎用ワーカーを `readOnly` スイッチで切り替えます（`readOnly: true` は OS サンドボックスがリポジトリを読み取り専用でマウントし、`session_tmp_dir` のみ書き込み可能、worktree を作成せず、書き込み系ツールを拒否します。`readOnly: false` は読み取り → 編集 → 自己検証 → 公開の一連のループです）。
+- **組み込み Code Mode サンドボックス**: モデルに公開するツールを `search_tools` と `execute_code` の 2 つだけに固定し、`rquickjs`（QuickJS-NG）で実行、プリフライト検査、64 MiB メモリ / 60 秒タイムアウト / 最大 64 回のホスト呼び出し上限、出力スピル、そして全モードで共有される **21 個**の組み込みホストツール（読み取り専用ワーカー **14 個**、読み書きワーカー **21 個**、`allowPublishPr` が無効なら **20 個**）を備えます。
+- **読み書きワーカーの自律的な公開**: 読み書きワーカー（`readOnly: false`）は隔離・リンク再利用・インプレースのいずれかのワークスペースで動作し、ファイルの作成・編集・パッチ適用・復元・移動・削除（`tools.writeFile`、`tools.editFile`、`tools.applyPatch`、`tools.gitRestore`、`tools.moveFile`、`tools.deleteFile`）、スピル出力の検査（`tools.readSpill` の範囲・末尾・リテラル／正規表現検索）、`tools.diagnostics` による常駐なしの構造化診断、そして `tools.publishPr` によるコミット、フィーチャーブランチのプッシュ、プルリクエストの作成までを、スコープ・保護ブランチ・機密パス・コミットメッセージの検査付きで行えます。読み取り専用ワーカー（`readOnly: true`）には書き込み側が一切ありません。OS サンドボックスがリポジトリを読み取り専用でマウントし、`session_tmp_dir` のみ書き込み可能、worktree を作らず、`publishPr` を拒否します。
+- **Prompt Cache のコンテキスト統治**: 全モードが同じ固定プレフィックスを共有します —— Block 1b はすべての組み込みツールシグネチャを固定レンダリングし（`runPreset` は `preset: string`）、読み取り専用と読み書きのワーカーが同じ `prefix_hash` と `prompt_cache_key` を共有します（`[llm] prompt_cache_key_mode = "auto"`）。動的な末尾の `User #1` は安定度の高い順に並び（`allowed_presets`、`read_only`、名前順に並べた `[EXPLICIT_SKILLS]` が先頭、`[REPO_HEAD]`、`worktree`、`work_id`、`session_id` が末尾）、ローリング `cache_control` ブレークポイント（合計 4 個以下、重複は自動排除）と Compaction の `[CONTEXT_HANDOFF]` アンカーが長いセッションのヒットを保ちます。Compaction の要約リクエストは固定 tools schema を保持し（`tool_choice: "none"`、4xx なら 1 回だけプレーンテキストへフォールバック）、`[compaction].min_prune_reclaim_tokens`（既定 `4096`）単位でまとめて剪定します。Anthropic の `LlmUsage.input` は総入力トークンに正規化され、`prompt_cache_read_ratio` は `[0, 1]` に収まります。さらに `.workbee/RULES.md`（1,500 トークン上限）を含むバイト一致のプレフィックスをスワーム全体で共有し、`blake3` Prefix Hash Guard でキャッシュの逸脱を検知し、Loop Breaker で反復エラーを止め、読み取り専用のヒットはブローカーの RAM から返します。
 - **ホスト保護と有界ストレージ**: I/O（`max_io_concurrency = 32`）と重いローカル実行（`max_exec_concurrency = 8`）の同時実行プールを分離し、RAM 圧迫時（`min_free_ram_ratio = 0.20`）に実行許可を抑制、macOS の `/Volumes/` マウント検証と `workbee gc` による保持上限管理を行います。
 
 ## アーキテクチャ
@@ -61,7 +61,7 @@ flowchart TB
     end
 
     subgraph Runtime["ワーカーと外部サービス"]
-        Bees["ワーカー群 (scout · verifier · editor)"]
+        Bees["ワーカー群 (読み取り専用 · 読み書き)"]
         LLM["LLM エンドポイント (Magpie / Ollama / OpenAI / Anthropic / Gemini)"]
         Storage["有界データ領域 (telemetry.jsonl · transcripts · spills · worktrees)"]
     end
@@ -102,45 +102,47 @@ flowchart LR
     JS -- "ステップ結果" --> Model
 ```
 
-### 3. 並列スワームと自律 Editor の Worktree／PR ライフサイクル
+### 3. 並列スワームと自律ワーカーのライフサイクル
 
-メインエージェントが `bee_spawn`（または ACP セッション）で重複しない `scopePaths` を並列投入し、`editor` ワーカーが分離 Git worktree 内で編集とサンドボックス検証を実施した後、`bee_status(batchId)` で要約とペアごとの `git merge-tree` 競合ドライランを取得してレビュー・マージします。
+メインエージェントが `bee_spawn`（または ACP セッション）で重複しない `scopePaths` を並列投入し、読み書きワーカー（`readOnly: false`）が分離 Git worktree 内で編集とサンドボックス検証を実施した後、`bee_status(batchId)` で要約とペアごとの `git merge-tree` 競合ドライランを取得してレビュー・マージします。
 
 ```mermaid
 sequenceDiagram
     participant Orchestrator as メインエージェント
     participant Broker as WorkBee Broker
-    participant Scout as Scout / Verifier ワーカー
-    participant Editor as Editor ワーカー
+    participant ReadOnly as 読み取り専用ワーカー
+    participant Worker as 読み書きワーカー
     participant GitHub as リモート Git / PR
 
     Orchestrator->>Broker: bee_spawn (並列バッチ + 重複しない scopePaths)
-    Broker->>Scout: I/O 許可を割り当て (読み取り専用)
-    Broker->>Editor: 分離 Git worktree + 実行許可を割り当て
-    Scout-->>Broker: 要約調査結果 / レビュー判定
-    Editor->>Editor: scopePaths 内を編集 + OS サンドボックス内で runPreset
+    Broker->>ReadOnly: I/O 許可を割り当て (読み取り専用)
+    Broker->>Worker: 分離 Git worktree + 実行許可を割り当て
+    ReadOnly-->>Broker: 要約調査結果 / レビュー判定
+    Worker->>Worker: scopePaths 内を編集 + OS サンドボックス内で runPreset
     opt allowPublishPr 有効時
-        Editor->>GitHub: tools.publishPr (範囲・保護ブランチ・機密パス検証 -> push + PR 作成)
+        Worker->>GitHub: tools.publishPr (範囲・保護ブランチ・機密パス検証 -> push + PR 作成)
     end
-    Editor-->>Broker: changedFiles, presetRuns, worktree とブランチ
+    Worker-->>Broker: changedFiles, presetRuns, worktree とブランチ
     Orchestrator->>Broker: bee_status (batchId)
     Broker-->>Orchestrator: 要約 + ペアごとの mergeConflicts ドライラン
     Orchestrator->>GitHub: 独立レビュー後に PR をマージ
 ```
 
-## プロファイルと安全境界
+## ワーカーモードと安全境界
 
-| プロファイル | ファイルアクセス | 組み込みツール | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
+1 つの汎用ワーカーが 2 つのモードを兼ねます —— 同じバイナリ、同じ 21 個の組み込みホストツール、そして統一された `[presets].allow` コマンド許可リスト。`readOnly`、`budget`（`quick` | `standard` | `deep`）、`allowPublishPr`（真偽値）、`scopePaths` は直交するパラメーターです。
+
+| モード | ファイルアクセス | 組み込みツール | コマンド実行 | Git Worktree | `tools.publishPr` | 外部ネットワーク | 主な用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | **13**（読み取り、検索、シンボル、読み取り専用 git と `gitShow`、`runPreset`） | 読み取り専用プリセットのみ | なし | 無効 | 既定で遮断 | コードベース調査、シンボル検索、影響分析 |
-| `verifier` | 読み取り専用（ワークスペースルートと機密パスポリシーで制限） | **14**（`scout` のツール + `diagnostics`） | 設定済み検証プリセット | なし | 無効 | 既定で遮断 | 多角的な差分レビュー、テスト・lint 実行 |
-| `editor` | 読み書き（書き込みは厳密に `scopePaths` 内） | **21**（`verifier` のツール + 範囲限定書き込み、`gitRestore`、`publishPr`；`allowPublishPr` 無効時は **20**） | 設定済みビルド／テストプリセット | 分離・再利用 linked・インプレース | 任意（`[permissions]` と `allowPublishPr` で制御） | サンドボックス内は既定で遮断、`publishPr` のみ broker 経由 | 並列機能実装、リファクタリング、バグ修正 |
+| `readOnly: true`（ACP では `--default-read-only` / `--require-read-only` でフェイルクローズ） | 読み取り専用（OS サンドボックスがリポジトリを読み取り専用でマウントし、書き込めるのは `session_tmp_dir` のみ） | **14**（読み取り、検索、シンボル、読み取り専用 git と `gitShow`、`runPreset`、`diagnostics`） | `[presets].allow` のうち書き込みを要さないコマンド | 作成しない | 無効 | 既定でブロック | コードベースの把握、シンボル検索、影響分析、多角的な diff レビュー |
+| `readOnly: false`（MCP の既定） | 読み書き（書き込みは `scopePaths` 内に厳密に限定） | **21**（読み取り専用ツール + 範囲限定の書き込み、`gitRestore`、`publishPr`。`allowPublishPr` が無効なら **20**） | `[presets].allow` のビルド／テストプリセット | 隔離・リンク済み再利用・インプレース | 任意（`[permissions]` と `allowPublishPr` が制御） | サンドボックス内では既定でブロック。`publishPr` のみブローカーが代理 | 並列の機能実装、リファクタリング、バグ修正 |
 
-**21 個の組み込みホストツール** — 各プロファイルで許可されたシグネチャは固定プロンプトプレフィックスへ直接埋め込まれます（詳細は [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) を参照）：
+**21 個の組み込みホストツール**: すべてのツールシグネチャは全モードが共有する固定プロンプトプレフィックスに埋め込まれるため、許可リストやモードを切り替えてもキャッシュプレフィックスは動きません（詳細は [Code Mode Host Tools](docs/integration.md#code-mode-host-tools)）：
 
-- **全プロファイル（`scout` / `verifier` / `editor` — 13 個）**: `readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（行範囲、`tailLines` による末尾取得、コンテキスト付きリテラル/正規表現 `query` 検索）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（履歴コミットの差分または `rev` 時点のファイルを読み取り専用で取得）、`runPreset`（プロファイル別 `[presets]` 許可リスト）。
-- **`verifier` と `editor`（+1）**: `diagnostics`（`PresetAllowlist` と OS サンドボックス制約下のステートレス構造化診断：`cargo`、`tsc`、`ruff`、`mypy`、`go`、`eslint`、`biome`、`gradle`、`mvn`、`swift`）。
-- **`editor` のみ（+7）**: `gitRestore`（読み取り専用 blob 取得＋アトミック書き戻しによる `scopePaths` 内の安全な単一ファイル復元）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`、`publishPr`（`allowPublishPr` が `true` の場合）。
+- **すべてのワーカー（`readOnly: true` と `false` — 14 個）**: `readFile`、`readFiles`、`searchText`、`getOutline`、`findSymbols`、`listFiles`、`readSkill`、`readSpill`（行範囲、`tailLines`、リテラル／正規表現の `query` 検索と前後コンテキスト）、`gitStatus`、`gitDiff`、`gitLog`、`gitShow`（読み取り専用の履歴コミット diff、または `rev` 時点のファイル内容）、`runPreset`（統一された `[presets].allow` 許可リスト）、`diagnostics`（`cargo`、`tsc`、`ruff`、`mypy`、`go`、`eslint`、`biome`、`gradle`、`mvn`、`swift` の常駐なし構造化チェック。OS サンドボックス内で `PresetAllowlist` により制限されます）。
+- **読み書きワーカーのみ（`readOnly: false`、+7）**: `gitRestore`（`scopePaths` 内で安全に 1 ファイルを復元：読み取り専用 blob 読み出し + アトミック書き込み）、`applyPatch`、`editFile`、`writeFile`、`deleteFile`、`moveFile`、そして `allowPublishPr` が `true` と解決された場合の `publishPr`。
+
+**旧ロール名も引き続き使えますが、いずれも非推奨警告を出力します**: `scout` と `verifier` は `readOnly: true`、`editor` は `readOnly: false` に対応します。対象は MCP の `bee_spawn.profile`、ACP の `profile` 設定オプションと `--default-profile` / `--max-profile` フラグ、`[acp] default_profile` / `max_profile`、`[limits].scout_max_steps`、`[llm.profiles.*]`、および旧来の `[presets].scout` / `editor` / `verifier` リストです。
 
 ## クイックスタート
 
@@ -152,7 +154,7 @@ sequenceDiagram
 Install and configure WorkBee on this machine by following https://raw.githubusercontent.com/smile-minecraft/WorkBee/main/docs/agent-install.md:
 1. Detect my OS (macOS, Linux, or Windows via WSL2; block WSL1 and tell me to upgrade) and install `workbee` (Homebrew on macOS, shell installer on Linux, or `install-wsl.ps1` on Windows).
 2. Check for Magpie first (`magpie status` / `127.0.0.1:3425`): if present, install `magpie-agent-workbee` (`magpie plugin add npm:magpie-agent-workbee`, or `./integrations/magpie-agent-workbee` from a local checkout) and wire WorkBee to a Magpie model or `group/*` route; otherwise run `workbee init -y --json` for Ollama/LM Studio or ask me for my endpoint and env-var/file key reference (never paste plaintext API keys or run `sudo` silently).
-3. Verify with `workbee doctor --json`, ask before editing my main-agent config via `workbee connect --write --install-skill` (or print `workbee connect --wsl` JSON on Windows), and run a quick `workbee run --profile scout --json "Summarize this repository in 3 bullets"` smoke check.
+3. Verify with `workbee doctor --json`, ask before editing my main-agent config via `workbee connect --write --install-skill` (or print `workbee connect --wsl` JSON on Windows), and run a quick `workbee run --read-only --json "Summarize this repository in 3 bullets"` smoke check.
 ````
 
 エージェント向けの詳細仕様と安全ルールは [docs/agent-install.md](docs/agent-install.md) を参照してください。
@@ -195,7 +197,7 @@ magpie workbee disconnect                           # config.toml をバイト�
 ```
 
 - **インプレース TOML 書き込みと `api_key` のマスク表示**: Magpie 0.4.0 は `~/.config/workbee/config.toml` に `llm.base_url`、`llm.protocol`（`openai_chat`）、`llm.model`、ゲートウェイの `llm.api_key` を直接書き込みます（ブリッジプロセスや `selection.json`、`state.json`、`magpie.key` は不要）。切断時は元のバイト列がそのまま復元され、WorkBee 側は `Debug`・`config show`・`doctor`・ログすべてで `api_key` をマスクします（`WORKBEE_LLM_API_KEY` 環境変数が引き続き優先されます）。`config.toml` は `0600` に保ってください。
-- **Magpie Library 同期（`~/.config/workbee/managed/`）**: Magpie は選択した項目を `managed/AGENTS.md`（マーカー行を除去し固定システムプロンプト末尾へ追加）、`managed/skills/`（シンボリックリンク経由で `[rules] skill_dirs` の先頭に配置）、`managed/mcp.json`（stdio および streamable HTTP サーバー対応）へ同期します。ハイフンなどを含むサーバー名は自動正規化され（例: `mc-asset` → `mc_asset`）、既定では **`scout` と `verifier` のみ**に公開されます。`editor` に許可するには `config.toml` へ `[mcp.policy.<name>]`（`editor_allow_all = true` や `editor_allow = ["tool_name"]` など）を追記してください。
+- **Magpie Library 同期（`~/.config/workbee/managed/`）**: Magpie は選択した項目を `managed/AGENTS.md`（マーカー行を除去し固定システムプロンプト末尾へ追加）、`managed/skills/`（シンボリックリンク経由で `[rules] skill_dirs` の先頭に配置）、`managed/mcp.json`（stdio および streamable HTTP サーバー対応）へ同期します。ハイフンなどを含むサーバー名は自動正規化され（例: `mc-asset` → `mc_asset`）、既定では **読み取り専用モード（`readOnly: true`）のみ**に公開されます。読み書きワーカー（`readOnly: false`）に許可するには `config.toml` へ `[mcp.policy.<name>]`（`editor_allow_all = true` や `editor_allow = ["tool_name"]` など。キー名は互換性のため旧来の `editor` 接頭辞のまま）を追記してください。
 - **セッションヘッダーとブローカー再起動**: WorkBee は HTTP リクエストに `User-Agent: workbee/<version>` を付け、各 bee の推論リクエスト（リトライとコンパクション要約を含む）に `X-Magpie-Session: <sessionId>` を付与します。Magpie で同期した後は、稼働中の bee が終わってから `workbee broker restart` を実行してください。
 - **0.3.x からのアップグレード**: 必ず **0.3.x のまま** `magpie workbee disconnect` を実行し（旧ブリッジに `[llm]` を復元させ `magpie.key` を削除させてから）、`workbee config validate` が通ることを確認したうえで 0.4.0 へ更新し、再度モデルを選択してください。先に更新してしまった場合の手動復旧手順は[統合ガイドの Magpie セクション](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)を参照してください。
 
@@ -214,9 +216,9 @@ workbee connect --remove               # エントリを取り消す
 
 メインエージェントから4つの orchestrator ツール(`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`)が使えるようになります。60秒で再現できるパターンが3つあります。
 
-1. **未知のプロジェクトの地図を描く** — scopePaths が重ならない `scout` bee を3匹まとめて起動(`エントリポイントを描く`、`テストを描く`、`ビルドと設定を描く`)し、全員が揃うのを待って地図を貼り合わせる。
-2. **モジュールごとに並行して修正する** — モジュールごとに `editor` bee を1匹、ファイル範囲とブランチを分けて起動し、diff をレビューして検証を再実行してからマージする。
-3. **同じ diff を多角的にレビューする** — 同じ diff に対して観点(正確性、セキュリティ、テスト)の異なる `verifier` bee を並行実行し、最後の判断は自分で総合する。
+1. **未知のプロジェクトの地図を描く** — scopePaths が重ならない読み取り専用ワーカー（`readOnly: true`）を3匹まとめて起動(`エントリポイントを描く`、`テストを描く`、`ビルドと設定を描く`)し、全員が揃うのを待って地図を貼り合わせる。
+2. **モジュールごとに並行して修正する** — モジュールごとに読み書きワーカー（`readOnly: false`）を1匹、ファイル範囲とブランチを分けて起動し、diff をレビューして検証を再実行してからマージする。
+3. **同じ diff を多角的にレビューする** — 同じ diff に対して観点(正確性、セキュリティ、テスト)の異なる読み取り専用ワーカー（`readOnly: true`）を並行実行し、最後の判断は自分で総合する。
 
 端末からは `workbee run "このリポジトリを要約して"` で bee を1匹実行できます。
 
@@ -226,12 +228,12 @@ workbee connect --remove               # エントリを取り消す
 | :--- | :--- |
 | `workbee status` | **ブローカー → 呼び出し元 → 作業項目 → bee** の対話型 TUI ツリー。各 bee をどのオーケストレーター（ACP/MCP ハンドシェイクのクライアント名、pid、それを起動したプロセス）が呼び出し、どの `workId`/`projectId` で作業しているか、プロファイル・状態・ステップ・トークン・プロンプトを表示します。`c` で選択中の bee をキャンセル、`m` で Mermaid ページを開き、`a` で終了済み bee の表示を切り替えます。`--text`、`--mermaid`、`--html [PATH] [--open]`、`--json` は端末なしで同じツリーを出力します。HTML ページは Mermaid を jsDelivr CDN から読み込むため、オフラインでは図のソースと表だけが表示されます。ブローカーは起動しません。 |
 | `workbee ps [-a] [--json]` | 同じ bee を表形式で一覧表示します。 |
-| `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 端末から bee を 1 体実行し、ステップを stderr に流して結果を表示します（`-` で stdin からタスクを読み込み）。Ctrl-C でキャンセルします。 |
+| `workbee run "<task>" [--read-only --keep-worktree --scope 'src/**' --work-id W-1]` | 端末から bee を 1 体実行し、ステップを stderr に流して結果を表示します（`-` で stdin からタスクを読み込み）。Ctrl-C でキャンセルします。 |
 | `workbee cancel <session>... [--cleanup]` | 実行中の bee をキャンセルします。 |
 | `workbee logs [-n 100] [-f]` | デーモンのログ `<data_dir>/logs/broker.log`（`[broker] log_max_mb` でローテーション）を表示します。 |
 | `workbee broker status\|start\|stop\|restart [--force]` | 共有デーモンを確認・制御します。bee の実行中は `stop` を拒否し、`--force` でキャンセルします。`restart` は `config.toml` の変更を反映します。 |
 | `workbee config show\|path\|validate` | 有効な設定、その出所、環境変数による上書き、フィンガープリントを表示します。検証では未知のキーを拒否します。 |
-| `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee が残した worktree を確認・削除します（`diff` は未コミットや新規ファイルも含み、実行中の bee の `drop` は拒否します）。 |
+| `workbee worktrees list\|diff <session>\|drop <session>` | 読み書きワーカー（`readOnly: false`）が残した worktree を確認・削除します（`diff` は未コミットや新規ファイルも含み、実行中の bee の `drop` は拒否します）。 |
 | `workbee transcripts list\|show <session> [--full]` | 保存されたセッションのトランスクリプトを読みます。 |
 | `workbee inspect <session> [--json]` | 1 セッションのトークン、キャッシュヒット、ツール遅延、スピルをステップごとに解析します。ブローカーは起動しません。 |
 | `workbee usage [--days 7] [--json]` | `telemetry.jsonl` から日別・モデル別のトークンを集計し、`[llm.pricing]` があれば概算費用も出します。 |
@@ -259,13 +261,13 @@ T3 Code は stdio 経由で ACP v1 を話します。引数なしの `workbee` �
 }
 ```
 
-エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定プロファイルを `editor`（`scope_to_cwd = true`、`keep_worktree = true`、`reuse_linked_worktree = true`）に設定して、`scopePaths`（既定は `cwd`）と OS サンドボックスで書き込みを制限しつつ、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します（完全読み取り専用にする場合は `--default-profile scout --max-profile scout` を指定してください）。汎用 ACP クライアントの起動既定値は `config.toml` の `[acp]` セクション（`default_profile`・`max_profile`・`scope_to_cwd`・`keep_worktree`・`reuse_linked_worktree`）で設定し、`--default-profile`・`--max-profile`・`--scope-to-cwd`・`--keep-worktree`・`--reuse-linked-worktree`（または環境変数 `WORKBEE_DEFAULT_PROFILE`・`WORKBEE_MAX_PROFILE`・`WORKBEE_SCOPE_TO_CWD`・`WORKBEE_KEEP_WORKTREE`・`WORKBEE_REUSE_LINKED_WORKTREE`）で登録ごとに上書きしてロール別の登録を作成したり、`session/set_config_option` で `profile` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、独立した行に置いた非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます（オーケストレーターが前置きを追加しても有効です）。`editor` の各ターン終了時には、保持された worktree・ブランチ・コミット・変更ファイルをプレーンテキストでも報告します。ワーカーは `tools.publishPr` で明示的にコミット・ブランチのプッシュ・PR 作成もできます。`_meta.workbee` は `profile`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
+エージェントは `agentInfo { name: "workbee", version }` を返し、各セッションの既定を読み書きモード（`readOnly: false`、`scope_to_cwd = true`、`keep_worktree = true`、`reuse_linked_worktree = true`）に設定して、`scopePaths`（既定は `cwd`）と OS サンドボックスで書き込みを制限しつつ、`session/update` でステップごとの進捗をストリーミングし、`session/cancel` に即座に応答します（完全読み取り専用にする場合は `--require-read-only` を指定してください）。汎用 ACP クライアントの起動既定値は `config.toml` の `[acp]` セクション（`default_read_only`・`require_read_only`・`scope_to_cwd`・`keep_worktree`・`reuse_linked_worktree`）で設定し、`--default-read-only`・`--require-read-only`・`--scope-to-cwd`・`--keep-worktree`・`--reuse-linked-worktree`（または環境変数 `WORKBEE_DEFAULT_READ_ONLY`・`WORKBEE_REQUIRE_READ_ONLY`・`WORKBEE_SCOPE_TO_CWD`・`WORKBEE_KEEP_WORKTREE`・`WORKBEE_REUSE_LINKED_WORKTREE`）で登録ごとに上書きしてロール別の登録を作成したり、`session/set_config_option` で `readOnly` と `budget`（`quick` / `standard` / `deep`）を切り替えたり、独立した行に置いた非昇格 `<!-- workbee: {...} -->` ディレクティブで追跡タグや書き込み範囲の絞り込みを渡したりできます（オーケストレーターが前置きを追加しても有効です）。読み書きワーカー（`readOnly: false`）の各ターン終了時には、保持された worktree・ブランチ・コミット・変更ファイルをプレーンテキストでも報告します。ワーカーは `tools.publishPr` で明示的にコミット・ブランチのプッシュ・PR 作成もできます。`_meta.workbee` は `readOnly`、`scopePaths`、`model`、`projectId`、`workId`、`tags`、`skills`、`useWorktree`、`keepWorktree`、`branchName`、`maxSteps`、`maxContextTokens`、`timeoutSecs` を受け付け、すべて `config.toml` の上限以下にクランプされ、制限された項目は `_meta.telemetry.clampedFields` に返されます。
 
 `workbee-scout` / `workbee-verifier` / `workbee-editor` の登録例、単一登録での動的切り替え、ディレクティブの絞り込み規則、ACP と `bee_spawn` MCP の使い分けについては、英語の[統合ガイド](docs/integration.md)を参照してください。
 
 ### Claude Code / OpenCode / Codex / Pi（Orchestrator MCP）
 
-オーケストレーターエージェントは 4 つの MCP ツール（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）でスウォームを制御します。各 `bee_spawn` タスクは `allowPublishPr` でビー自身の PR 公開権を選びます。省略時は `false` で、MCP の `editor` ビーはクリーンな worktree とブランチだけを残し、オーケストレーターが commit、push、PR 作成を行います（ビー自身に公開させたい場合のみ `true` を設定してください）。`config.toml` の `[permissions] allow_publish_pr = false` は全トランスポート共通の上限であり、ACP セッションは既定で公開可能ですが、`_meta.workbee.allowPublishPr`、セッション設定オプション、プロンプトディレクティブで無効化できます。完了したスウォームを集約するには、`bee_status` を `batchId` で照会してください。デフォルトでは各ビー1行の compact サマリー（broker が計算した `changedFiles`、`presetRuns`、停止理由、ペアごとの `mergeConflicts` ドライラン）を返し、`sessionIds` 照会は従来どおり full を維持します。タスクに任意の `outputSchema` を指定すると、ビーの最終回答は検証済み JSON（`structuredOutput`）になります。`workbee mcp` を登録します：
+オーケストレーターエージェントは 4 つの MCP ツール（`bee_spawn`、`bee_status`、`bee_cancel`、`bee_broker_info`）でスウォームを制御します。各 `bee_spawn` タスクは `allowPublishPr` でビー自身の PR 公開権を選びます。省略時は `false` で、MCP の読み書きワーカー（`readOnly: false`）はクリーンな worktree とブランチだけを残し、オーケストレーターが commit、push、PR 作成を行います（ビー自身に公開させたい場合のみ `true` を設定してください）。`config.toml` の `[permissions] allow_publish_pr = false` は全トランスポート共通の上限であり、ACP セッションは既定で公開可能ですが、`_meta.workbee.allowPublishPr`、セッション設定オプション、プロンプトディレクティブで無効化できます。完了したスウォームを集約するには、`bee_status` を `batchId` で照会してください。デフォルトでは各ビー1行の compact サマリー（broker が計算した `changedFiles`、`presetRuns`、停止理由、ペアごとの `mergeConflicts` ドライラン）を返し、`sessionIds` 照会は従来どおり full を維持します。タスクに任意の `outputSchema` を指定すると、ビーの最終回答は検証済み JSON（`structuredOutput`）になります。`workbee mcp` を登録します：
 
 ```json
 {
@@ -306,7 +308,7 @@ api_key_env = "MY_LLM_KEY"              # or api_key_file = "~/.config/workbee/l
 max_retries = 2                         # transport errors, 408/409/429 and 5xx, honouring Retry-After
 stream_idle_timeout_secs = 120
 
-[llm.profiles.editor]                   # optional per-profile routing (scout / verifier / editor)
+[llm.profiles.editor]                   # 旧ロール別ルーティング（scout / verifier / editor）。解析は継続し非推奨警告を出力
 model = "strong-coder"
 
 [llm.pricing]                           # optional, USD per million tokens, for `workbee usage`
@@ -321,15 +323,20 @@ idle_timeout_secs = 300                 # 0 keeps the daemon alive
 log_level = "info"
 log_max_mb = 5
 
+[presets]
+allow = ["rg", "git status", "git diff", "git log", "cargo test", "cargo clippy", "bun test"]  # すべてのワーカーが共有する許可リスト
+
 [acp]
 carry_turns = 3                         # earlier ACP turns replayed into a follow-up (0 = independent turns)
+default_read_only = false               # クライアントが `readOnly` も `_meta.workbee` も指定しない場合の既定モード
+require_read_only = false               # このプロセスの全セッションを `readOnly: true` に固定し、読み書き要求を拒否
 ```
 
 - **デーモン 1 つに設定 1 つ。** すべてのクライアントは 1 つのブローカーを共有し、ブローカーは起動時に読み込んだ設定を使い、そのフィンガープリントを報告します。自分の設定と異なるクライアントは警告を記録し、`workbee status`、`workbee broker status`、`workbee doctor` にも表示されます。`config.toml` を編集したら `workbee broker restart` を実行してください。
 - `WORKBEE_LLM_BASE_URL` と `WORKBEE_LLM_MODEL` は `[llm] base_url`／`model` を、`WORKBEE_DATA_DIR` は `storage.data_dir`（どちらも未設定なら `~/.workbee`）を、`WORKBEE_RUNTIME_DIR` は `broker.sock` と `broker.lock` の置き場所 `/tmp/workbee-<uid>` を上書きします。
-- `WORKBEE_DEFAULT_PROFILE`、`WORKBEE_MAX_PROFILE`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-profile`、`--max-profile`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree` と同じ）。
+- `WORKBEE_DEFAULT_READ_ONLY`、`WORKBEE_REQUIRE_READ_ONLY`、`WORKBEE_SCOPE_TO_CWD`、`WORKBEE_KEEP_WORKTREE`、`WORKBEE_REUSE_LINKED_WORKTREE` は `config.toml` の `[acp]` にある ACP 起動既定値を上書きします（`--default-read-only`、`--require-read-only`、`--scope-to-cwd`、`--keep-worktree`、`--reuse-linked-worktree` と同じ）。
 - `config.toml` の `[budgets.quick]`、`[budgets.standard]`、`[budgets.deep]` で既定の予算比率（`1/3` かつ最小 8 ステップ、`2/3`、`1x`）を上書きできます（常に `[limits]` の上限以下にクランプされます）。
-- `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio または streamable HTTP（`url`）MCP サーバーのツールを呼び出せます（プロファイルごとに絞り込み、Magpie の `managed/mcp.json` 由来のサーバーに対する `editor` 権限は `[mcp.policy.<name>]` で制御）。サーバーを宣言・許可できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
+- `config.toml` の `[mcp.servers.<name>]` を宣言すると、ワーカーは Code Mode から `mcp.<name>.<tool>()` でその stdio または streamable HTTP（`url`）MCP サーバーのツールを呼び出せます（`readOnly` モードごとに絞り込み、Magpie の `managed/mcp.json` 由来のサーバーに対する読み書きワーカーの権限は `[mcp.policy.<name>]` で制御）。サーバーを宣言・許可できるのはローカルの管理者だけです。詳しくは[下流 MCP サーバー](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)を参照してください。
 - リポジトリ直下の `.workbee/RULES.md` に簡潔なワーカー向けルールを置くと、ハッシュでバージョン管理されて共有プレフィックスへ組み込まれます（上限 1,500 トークン）。`AGENTS.md` や `skills/` ディレクトリは既定では自動読み込みされません。
 
 ## ワークスペース構成

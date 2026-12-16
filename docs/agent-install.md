@@ -19,7 +19,7 @@ Follow the steps in order. Stop and ask the user only when a required decision o
    - Never pass `workbee init --force` over an existing `~/.config/workbee/config.toml` unless the user explicitly asks to replace it.
    - Never run `workbee connect --write` (which edits `~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`) without first previewing `workbee connect` and obtaining user consent.
 4. **Never touch protected branches.**
-   - WorkBee `editor` sessions isolate changes in worktrees by default; never commit or push directly to `main` or `master`.
+   - WorkBee read-write sessions isolate changes in worktrees by default; never commit or push directly to `main` or `master`.
 
 ---
 
@@ -178,7 +178,7 @@ Then ask the user which model or route group from Magpie they want WorkBee to us
 magpie workbee <model-or-route-group>   # e.g. magpie workbee group/default
 ```
 
-In `0.4.0`, Magpie writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and `llm.api_key` directly into `~/.config/workbee/config.toml` (which WorkBee masks in `config show`, `doctor`, and logs; keep `config.toml` `0600`) and syncs Library resources to `~/.config/workbee/managed/` (`AGENTS.md`, `skills/`, and `mcp.json`, where managed MCP servers default to `scout`/`verifier` only until granted to `editor` via `[mcp.policy.<name>]`). Per-role `[llm.profiles.*]` models, if needed, are edited directly in `config.toml`. Run `workbee broker restart` after syncing when no bees are active so a running broker reloads the config.
+In `0.4.0`, Magpie writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and `llm.api_key` directly into `~/.config/workbee/config.toml` (which WorkBee masks in `config show`, `doctor`, and logs; keep `config.toml` `0600`) and syncs Library resources to `~/.config/workbee/managed/` (`AGENTS.md`, `skills/`, and `mcp.json`, where managed MCP servers default to read-only sessions only until granted to read-write sessions via `[mcp.policy.<name>]`). Per-role `[llm.profiles.*]` models (legacy; still honoured with a deprecation warning) are edited directly in `config.toml`. Run `workbee broker restart` after syncing when no bees are active so a running broker reloads the config.
 
 Disconnecting at any time (`magpie workbee disconnect`) restores `config.toml` byte-for-byte. If upgrading from `0.3.x`, always run `magpie workbee disconnect` **before** upgrading so the `0.3.x` bridge removes `~/.config/workbee/magpie.key` and restores `[llm]`.
 
@@ -207,7 +207,7 @@ workbee init -y --preset local --json
 
 `workbee init --preset local` probes Magpie (`127.0.0.1:3425`), Ollama (`127.0.0.1:11434`), and LM Studio (`127.0.0.1:1234`) in order, picks the first reachable endpoint and model, runs an `execute_code` smoke test, and prints a JSON summary (`ok`, `config_path`, `data_dir`, `llm`, `smoke_test`, `detected_endpoints`).
 
-To assign different models per profile (`scout`, `editor`, `verifier`):
+To assign different models per legacy role profile (`scout`, `editor`, `verifier` — still honoured with a deprecation warning each):
 
 ```sh
 workbee init -y --preset per-role \
@@ -296,7 +296,7 @@ workbee connect --write --install-skill
 - `--install-skill` installs the `workbee-swarm` dispatch guide skill into detected agent skill directories.
 - To undo later: `workbee connect --remove`.
 
-For **ACP v1 clients** (such as **T3 Code** or **Zed**), register `workbee` with no subcommand (`"command": "workbee", "args": []`); see [Integration Guide](integration.md) for role-based (`--default-profile` / `--max-profile`) and single-entry dynamic setups.
+For **ACP v1 clients** (such as **T3 Code** or **Zed**), register `workbee` with no subcommand (`"command": "workbee", "args": []`); see [Integration Guide](integration.md) for read-only registration (`--require-read-only`) and single-entry dynamic setups (`readOnly`, `budget`, `allowPublishPr`; the legacy `--default-profile` / `--max-profile` flags still work with a deprecation warning).
 
 ### Windows Main Agent Bridging to WSL2
 
@@ -335,10 +335,10 @@ Show the generated JSON to the user and ask before pasting/writing it into their
 
 ## Step 5 — End-to-End Smoke Test & Report
 
-Run a read-only `scout` bee against the current directory (or a small git repository) to verify broker startup, OS sandboxing, QuickJS Code Mode, and LLM tool calling end-to-end:
+Run a read-only bee (`--read-only`) against the current directory (or a small git repository) to verify broker startup, OS sandboxing, QuickJS Code Mode, and LLM tool calling end-to-end:
 
 ```sh
-workbee run --profile scout --json "Summarize this repository in 3 bullets"
+workbee run --read-only --json "Summarize this repository in 3 bullets"
 ```
 
 Confirm:
@@ -351,4 +351,4 @@ Finally, give the user a concise summary:
 - Active LLM source (Magpie plugin / direct Magpie / Ollama / LM Studio / env var name) and configured model(s)
 - `workbee doctor --json` overall level
 - Connected main agent(s) (or printed WSL bridge JSON) and whether a restart of the main agent is needed
-- Result of the `workbee run --profile scout` smoke test
+- Result of the `workbee run --read-only` smoke test
