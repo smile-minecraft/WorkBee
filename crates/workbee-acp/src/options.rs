@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use agent_client_protocol::v1::schema::Meta;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use workbee_broker::protocol::SpawnTask;
@@ -146,6 +147,7 @@ impl AcpDefaults {
                 .unwrap_or(config.reuse_linked_worktree),
             carry_turns: config.carry_turns,
             carry_prompt_chars: config.carry_prompt_chars,
+            carry_last_prompt_chars: config.carry_last_prompt_chars,
             carry_result_chars: config.carry_result_chars,
             graceful_max_steps_as_end_turn: config.graceful_max_steps_as_end_turn,
             confirm_publish_pr: overrides
@@ -238,8 +240,9 @@ impl AcpDefaults {
 /// Values a client changed through `session/set_config_option`.
 ///
 /// They win over `_meta.workbee` and the launch defaults, and are re-validated against the same
-/// ceilings on every change.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// ceilings on every change. The derived serde shape is the one persisted for `session/load`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSettings {
     /// Read-only switch selected with the `readOnly` config option (`profile` is accepted as a
     /// deprecated alias and folds into this field).
@@ -338,7 +341,11 @@ impl ResolvedSession {
 }
 
 /// Raw `_meta.workbee` options exactly as the client sent them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+///
+/// The derived serde shape is the one persisted for `session/load`, so a restored session is
+/// re-validated through the same ceilings as the `session/new` that created it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionOptions {
     /// Requested read-only switch; absent means the launch default (fail-closed read-only).
     pub read_only: Option<bool>,

@@ -33,6 +33,14 @@ pub enum AcpError {
     #[error("prompt already in progress for session {0}")]
     PromptInProgress(String),
 
+    /// A persisted session could not be restored from `data_dir`.
+    ///
+    /// Fail-closed: an unreadable, corrupt, or newer-schema record is reported instead of being
+    /// silently replaced by an empty session, which would lose the conversation the client
+    /// believes it is continuing.
+    #[error("session {0} state cannot be restored: {1}")]
+    UnreadableSession(String, String),
+
     /// The connection is closed; new prompts are refused.
     #[error("connection is closed")]
     Closed,
@@ -57,6 +65,10 @@ pub enum AcpError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
+    /// A persisted session record could not be encoded or decoded.
+    #[error("session state is not valid JSON: {0}")]
+    SessionJson(#[from] serde_json::Error),
+
     /// The local configuration could not be loaded.
     #[error(transparent)]
     Config(#[from] workbee_core::CoreError),
@@ -80,6 +92,9 @@ impl AcpError {
             Self::PromptInProgress(id) => ProtocolError::invalid_request().data(
                 serde_json::Value::from(format!("a prompt is already running for session {id}")),
             ),
+            Self::UnreadableSession(id, reason) => {
+                internal_error_naming(format!("session {id} state cannot be restored: {reason}"))
+            }
             Self::Closed => ProtocolError::invalid_request()
                 .data(serde_json::Value::from("the ACP connection is closed")),
             Self::Broker(err) => internal_error_naming(format!("broker error: {err}")),
@@ -87,6 +102,9 @@ impl AcpError {
             Self::Link(message) => internal_error_naming(message),
             Self::AuthRequired(message) => auth_required_naming(message),
             Self::Io(err) => ProtocolError::into_internal_error(err),
+            Self::SessionJson(err) => {
+                internal_error_naming(format!("session state is not valid JSON: {err}"))
+            }
             Self::Config(err) => internal_error_naming(format!("configuration error: {err}")),
         }
     }
