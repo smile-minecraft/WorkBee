@@ -921,6 +921,12 @@ pub struct AcpConfig {
     pub carry_turns: usize,
     /// Maximum characters replayed per carried turn request.
     pub carry_prompt_chars: usize,
+    /// Maximum characters replayed for the newest carried turn's request.
+    ///
+    /// A steer or a follow-up question interrupts work that was asked for in a long prompt; the
+    /// newest request stays readable in full so the next turn still knows what the task was,
+    /// while older turns keep the smaller `carry_prompt_chars` budget.
+    pub carry_last_prompt_chars: usize,
     /// Maximum characters replayed per carried turn result.
     pub carry_result_chars: usize,
     /// Report a `MaxSteps` turn that still produced a non-empty summary as `EndTurn` instead of
@@ -979,6 +985,7 @@ impl Default for AcpConfig {
             reuse_linked_worktree: true,
             carry_turns: 3,
             carry_prompt_chars: 2_000,
+            carry_last_prompt_chars: 16_000,
             carry_result_chars: 4_000,
             graceful_max_steps_as_end_turn: true,
             confirm_publish_pr: false,
@@ -1673,6 +1680,9 @@ mod tests {
         assert!(AcpConfig::default().images_enabled);
         assert_eq!(AcpConfig::default().max_images_per_turn, 4);
         assert_eq!(AcpConfig::default().max_image_bytes, 5_242_880);
+        // A steer must not truncate the long task it interrupted down to carry_prompt_chars.
+        assert_eq!(AcpConfig::default().carry_prompt_chars, 2_000);
+        assert_eq!(AcpConfig::default().carry_last_prompt_chars, 16_000);
 
         let parsed: WorkbeeConfig = toml::from_str(
             "[acp]\nrequire_read_only = true\nscope_to_cwd = false\nkeep_worktree = false\n\
@@ -1695,6 +1705,26 @@ mod tests {
         );
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\ndefault_read_only = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn a_configuration_without_carry_last_prompt_chars_still_keeps_long_prompts() {
+        // A config.toml written before the key existed keeps parsing and resolves to the
+        // generous newest-prompt budget, so an interrupted task stays readable in the next turn.
+        let legacy: WorkbeeConfig =
+            toml::from_str("[acp]\ncarry_turns = 2\ncarry_prompt_chars = 1500\n").expect("parse");
+        assert_eq!(legacy.acp.carry_turns, 2);
+        assert_eq!(legacy.acp.carry_prompt_chars, 1_500);
+        assert_eq!(
+            legacy.acp.carry_last_prompt_chars,
+            AcpConfig::default().carry_last_prompt_chars
+        );
+        assert!(legacy.acp.carry_last_prompt_chars >= 16_000);
+
+        let explicit: WorkbeeConfig =
+            toml::from_str("[acp]\ncarry_last_prompt_chars = 24000\n").expect("parse");
+        assert_eq!(explicit.acp.carry_last_prompt_chars, 24_000);
+        assert_eq!(explicit.acp.carry_prompt_chars, 2_000);
     }
 
     #[test]

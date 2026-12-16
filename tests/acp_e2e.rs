@@ -32,8 +32,8 @@ use workbee_acp::protocol as acp;
 use workbee_acp::protocol::v1::ConnectionTo;
 use workbee_acp::protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, ClientCapabilities, Content, ContentBlock,
-    ImageContent, InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    ImageContent, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate,
@@ -1348,6 +1348,237 @@ async fn editor_session_reuses_an_external_linked_worktree_in_place() {
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn a_cancelled_turn_hands_its_progress_to_the_next_prompt() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let runner = Arc::clone(&harness.runner);
+    let transcripts_dir = harness.layout.transcripts_dir();
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+
+    let cwd = canonical_cwd.clone();
+    let script_runner = Arc::clone(&runner);
+    timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let session_id = session.session_id;
+
+            let first = cx.send_request(prompt_for(&session_id, HOLD));
+            script_runner.wait_started().await;
+            let broker_session = script_runner.observed_runs()[0].session_id.clone();
+            seed_run_transcript(&transcripts_dir, &broker_session);
+            // `session/cancel` is what a steer sends before the next `session/prompt`.
+            cx.send_notification(CancelNotification::new(session_id.clone()))?;
+            first.block_task().await?;
+
+            cx.send_request(prompt_for(&session_id, "carry on from where you were"))
+                .block_task()
+                .await?;
+            Ok::<_, acp::Error>(())
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    let runs = runner.observed_runs();
+    assert_eq!(runs.len(), 2, "the cancelled turn and the follow-up");
+    let follow_up = &runs[1].prompt;
+    assert!(
+        follow_up.contains(&format!("[turn 1 request]\n{HOLD}\n")),
+        "the interrupted request is still carried: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("[incomplete turn] stop_reason=cancelled; steps 1/"),
+        "the cancelled turn hands off its stop reason and steps: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("last progress: last assistant text: I mapped the registry"),
+        "the handoff quotes the run transcript: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("last tool execute_code: cargo check --workspace finished ok"),
+        "the handoff keeps the last tool call too: {follow_up}"
+    );
+    assert!(
+        follow_up.ends_with("---\nCurrent request:\ncarry on from where you were"),
+        "the new request still closes the prompt: {follow_up}"
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_session_resumes_on_a_new_connection_through_session_load() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let canonical_cwd = std::fs::canonicalize(&workspace).expect("canonical workspace");
+
+    // First connection: the runtime a client later releases.
+    let session_id = {
+        let agent = harness.agent();
+        let (agent_end, client_end) = Channel::duplex();
+        let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+        let client = Client.v1();
+        let cwd = canonical_cwd.clone();
+        let session_id = timeout(
+            STEP,
+            client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+                let init = cx
+                    .send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert!(
+                    init.agent_capabilities.load_session,
+                    "the agent must advertise session/load: {init:?}"
+                );
+                let session = cx
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                cx.send_request(prompt_for(&session.session_id, "first task"))
+                    .block_task()
+                    .await?;
+                Ok::<_, acp::Error>(session.session_id)
+            }),
+        )
+        .await
+        .expect("ACP client script must finish")
+        .expect("ACP client connection must succeed");
+        timeout(STEP, agent_task)
+            .await
+            .expect("agent must stop after the client disconnects")
+            .expect("agent task must join")
+            .expect("agent connection must end cleanly");
+        session_id
+    };
+
+    // Second connection: a fresh ACP runtime over the same data_dir, as a client builds when
+    // it wakes the provider again for the next message of the same thread.
+    let agent = harness.agent();
+    let (agent_end, client_end) = Channel::duplex();
+    let agent_task = tokio::spawn(async move { agent.connect_to(agent_end).await });
+    let client = Client.v1();
+    let cwd = canonical_cwd.clone();
+    let unknown_error = timeout(
+        STEP,
+        client.connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+            cx.send_request(InitializeRequest::new(acp::schema::ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let unknown = cx
+                .send_request(LoadSessionRequest::new("acp-never-existed", cwd.clone()))
+                .block_task()
+                .await
+                .expect_err("an unknown session id must fail closed");
+            let loaded = cx
+                .send_request(LoadSessionRequest::new(session_id.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            assert!(
+                loaded
+                    .config_options
+                    .is_some_and(|options| !options.is_empty()),
+                "a loaded session reports its configuration options"
+            );
+            cx.send_request(prompt_for(&session_id, "second task"))
+                .block_task()
+                .await?;
+            Ok::<_, acp::Error>(unknown)
+        }),
+    )
+    .await
+    .expect("ACP client script must finish")
+    .expect("ACP client connection must succeed");
+    timeout(STEP, agent_task)
+        .await
+        .expect("agent must stop after the client disconnects")
+        .expect("agent task must join")
+        .expect("agent connection must end cleanly");
+
+    assert_eq!(
+        unknown_error.code,
+        ErrorCode::RESOURCE_NOT_FOUND,
+        "an unknown session id is not found: {unknown_error:?}"
+    );
+    let runs = harness.runner.observed_runs();
+    assert_eq!(runs.len(), 2, "one turn per connection");
+    let resumed = &runs[1].prompt;
+    assert!(
+        resumed.contains("[turn 1 request]\nfirst task\n"),
+        "the loaded session carries the turn of the released runtime: {resumed}"
+    );
+    assert!(
+        resumed.ends_with("---\nCurrent request:\nsecond task"),
+        "the new request still closes the prompt: {resumed}"
+    );
+
+    harness.stop().await;
+}
+/// Writes a finished-looking run transcript for `broker_session` into the harness data dir.
+///
+/// The scripted runner does not write transcripts, so the handoff digest's transcript path is
+/// exercised by seeding the file the real agent loop would have left behind before the cancel.
+fn seed_run_transcript(transcripts_dir: &Path, broker_session: &str) {
+    std::fs::create_dir_all(transcripts_dir).expect("transcripts dir");
+    let lines = [
+        json!({
+            "schemaVersion": 1,
+            "ts": "2026-01-01T00:00:00Z",
+            "sessionId": broker_session,
+            "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "step": 1,
+            "role": "user",
+            "content": "refactor the ACP session registry"
+        }),
+        json!({
+            "schemaVersion": 1,
+            "ts": "2026-01-01T00:00:00Z",
+            "sessionId": broker_session,
+            "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "step": 1,
+            "role": "assistant",
+            "toolName": "execute_code",
+            "content": "I mapped the registry and was about to run cargo check"
+        }),
+        json!({
+            "schemaVersion": 1,
+            "ts": "2026-01-01T00:00:00Z",
+            "sessionId": broker_session,
+            "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "step": 1,
+            "role": "tool",
+            "toolName": "execute_code",
+            "content": "cargo check --workspace\nfinished ok"
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        transcripts_dir.join(format!("{broker_session}.jsonl")),
+        format!("{body}\n"),
+    )
+    .expect("seed run transcript");
+}
 #[tokio::test]
 async fn session_cancel_stops_the_broker_session_and_the_session_stays_usable() {
     let harness = Harness::start().await;
