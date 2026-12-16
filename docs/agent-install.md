@@ -19,7 +19,7 @@ Follow the steps in order. Stop and ask the user only when a required decision o
    - Never pass `workbee init --force` over an existing `~/.config/workbee/config.toml` unless the user explicitly asks to replace it.
    - Never run `workbee connect --write` (which edits `~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`) without first previewing `workbee connect` and obtaining user consent.
 4. **Never touch protected branches.**
-   - WorkBee `editor` sessions isolate changes in worktrees by default; never commit or push directly to `main` or `master`.
+   - WorkBee `readOnly: false` sessions isolate changes in worktrees by default; never commit or push directly to `main` or `master`.
 
 ---
 
@@ -53,7 +53,7 @@ wsl.exe -l -v
 
 ## Step 1 — Install the `workbee` Binary
 
-Skip to Step 2 if `workbee --version` already succeeds and meets the required version (`>= 0.4.0` for the full 0.4.0 Magpie and MCP flow below).
+Skip to Step 2 if `workbee --version` already succeeds and meets the required version (`>= 0.5.0` for the unified worker + Prompt Cache flow below).
 
 ### macOS (`arm64` / `x86_64`)
 
@@ -120,7 +120,7 @@ For agent-driven or parameterized installs, download `install-wsl.ps1` first or 
 
 Supported parameters of `install-wsl.ps1`:
 - `-Distro <string>`: Target WSL2 distro (defaults to the default distro in `wsl -l -v`).
-- `-Version <string>`: Release tag (e.g. `v0.3.1`) or `latest` (default).
+- `-Version <string>`: Release tag (e.g. `v0.5.0`) or `latest` (default).
 - `-SkipDoctor`: Skip the trailing `workbee doctor --offline` check.
 - `-NonInteractive`: Fail fast with actionable non-zero exit messages instead of interactive terminal guidance.
 
@@ -166,7 +166,7 @@ magpie plugin add npm:magpie-agent-workbee
 magpie plugin add ./integrations/magpie-agent-workbee
 ```
 
-If no `~/.config/workbee/config.toml` exists yet, initialize the base config and data directory first so non-LLM defaults (`[limits]`, `[presets]`, `[storage]`, `data_dir`) are in place:
+If no `~/.config/workbee/config.toml` exists yet, initialize the base config and data directory first so non-LLM defaults (`[limits]`, unified `[presets].allow`, `[storage]`, `data_dir`) are in place:
 
 ```sh
 workbee init -y --json
@@ -178,7 +178,7 @@ Then ask the user which model or route group from Magpie they want WorkBee to us
 magpie workbee <model-or-route-group>   # e.g. magpie workbee group/default
 ```
 
-In `0.4.0`, Magpie writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and `llm.api_key` directly into `~/.config/workbee/config.toml` (which WorkBee masks in `config show`, `doctor`, and logs; keep `config.toml` `0600`) and syncs Library resources to `~/.config/workbee/managed/` (`AGENTS.md`, `skills/`, and `mcp.json`, where managed MCP servers default to `scout`/`verifier` only until granted to `editor` via `[mcp.policy.<name>]`). Per-role `[llm.profiles.*]` models, if needed, are edited directly in `config.toml`. Run `workbee broker restart` after syncing when no bees are active so a running broker reloads the config.
+Magpie writes `llm.base_url`, `llm.protocol` (`openai_chat`), `llm.model`, and `llm.api_key` directly into `~/.config/workbee/config.toml` (which WorkBee masks in `config show`, `doctor`, and logs; keep `config.toml` `0600`) and syncs Library resources to `~/.config/workbee/managed/` (`AGENTS.md`, `skills/`, and `mcp.json`, where managed MCP servers default to `read_only` / `verification` access only until writable `mutating` tools are granted via `[mcp.policy.<name>]`). Run `workbee broker restart` after syncing when no bees are active so a running broker reloads the config.
 
 Disconnecting at any time (`magpie workbee disconnect`) restores `config.toml` byte-for-byte. If upgrading from `0.3.x`, always run `magpie workbee disconnect` **before** upgrading so the `0.3.x` bridge removes `~/.config/workbee/magpie.key` and restores `[llm]`.
 
@@ -205,17 +205,9 @@ If Magpie is not available, check whether Ollama (`127.0.0.1:11434`) or LM Studi
 workbee init -y --preset local --json
 ```
 
-`workbee init --preset local` probes Magpie (`127.0.0.1:3425`), Ollama (`127.0.0.1:11434`), and LM Studio (`127.0.0.1:1234`) in order, picks the first reachable endpoint and model, runs an `execute_code` smoke test, and prints a JSON summary (`ok`, `config_path`, `data_dir`, `llm`, `smoke_test`, `detected_endpoints`).
+`workbee init --preset local` probes Magpie (`127.0.0.1:3425`), Ollama (`127.0.0.1:11434`), and LM Studio (`127.0.0.1:1234`) in order, picks the first reachable endpoint and model, writes the unified `[llm]` and `[presets].allow` configuration, runs an `execute_code` smoke test, and prints a JSON summary (`ok`, `config_path`, `data_dir`, `llm`, `smoke_test`, `detected_endpoints`).
 
-To assign different models per profile (`scout`, `editor`, `verifier`):
-
-```sh
-workbee init -y --preset per-role \
-  --llm-scout-model "<fast-model>" \
-  --llm-editor-model "<mid-model>" \
-  --llm-verifier-model "<strict-model>" \
-  --json
-```
+> **Note**: WorkBee now uses a single general-purpose worker model (`[llm]`) and unified `[presets].allow`. Legacy `--preset per-role` (`--llm-scout-model`, `--llm-editor-model`, `--llm-verifier-model`) and `[llm.profiles.*]` remain accepted for backwards compatibility with deprecation warnings, but new installs should configure a single `[llm]` endpoint so every worker shares one KV-cache prefix.
 
 ### Priority 3 — Existing Cloud Environment Variable or Key File
 
@@ -263,6 +255,7 @@ Check the JSON output:
 - **Sandbox check**: macOS requires Seatbelt (`sandbox-exec`); Linux requires Landlock/namespaces (WSL1 fails here).
 - **Tools check**: `git` (`>= 2.38` recommended for `merge-tree` conflict dry runs) and `rg` (`ripgrep`) must be present.
 - **Magpie check**: If `[llm].base_url` points at Magpie (`127.0.0.1:3425` / `WORKBEE_MAGPIE_URL`) and the gateway is unreachable, `doctor` emits a failing `"magpie"` check advising you to start Magpie and run `magpie status` (under `--offline`, it warns instead of failing); `"managed"` also summarizes `~/.config/workbee/managed/` and any normalized MCP server renames or warnings.
+- **Deprecation check**: If an existing `config.toml` still uses legacy `[presets].scout|verifier|editor`, `[acp].default_profile|max_profile`, `[limits].scout_max_steps`, or `[llm.profiles.*]`, `doctor` reports warnings recommending the unified `[presets].allow`, `[acp].default_read_only` / `require_read_only`, and `[llm]` keys.
 - **Config & Broker**: Run `workbee config validate`, and if a broker is already running from before `init`, restart it:
 
 ```sh
@@ -296,7 +289,7 @@ workbee connect --write --install-skill
 - `--install-skill` installs the `workbee-swarm` dispatch guide skill into detected agent skill directories.
 - To undo later: `workbee connect --remove`.
 
-For **ACP v1 clients** (such as **T3 Code** or **Zed**), register `workbee` with no subcommand (`"command": "workbee", "args": []`); see [Integration Guide](integration.md) for role-based (`--default-profile` / `--max-profile`) and single-entry dynamic setups.
+For **ACP v1 clients** (such as **T3 Code** or **Zed**), register `workbee` with no subcommand (`"command": "workbee", "args": []` for fail-closed read-only by default, or `["--default-read-only=false"]` for writable sessions by default, or `["--require-read-only"]` to lock read-only); see [Integration Guide](integration.md) for static and dynamic `readOnly` setups.
 
 ### Windows Main Agent Bridging to WSL2
 
@@ -335,10 +328,10 @@ Show the generated JSON to the user and ask before pasting/writing it into their
 
 ## Step 5 — End-to-End Smoke Test & Report
 
-Run a read-only `scout` bee against the current directory (or a small git repository) to verify broker startup, OS sandboxing, QuickJS Code Mode, and LLM tool calling end-to-end:
+Run a `readOnly` worker against the current directory (or a small git repository) to verify broker startup, OS sandboxing, QuickJS Code Mode, and LLM tool calling end-to-end:
 
 ```sh
-workbee run --profile scout --json "Summarize this repository in 3 bullets"
+workbee run --read-only --json "Summarize this repository in 3 bullets"
 ```
 
 Confirm:
@@ -348,7 +341,7 @@ Confirm:
 Finally, give the user a concise summary:
 - Installed `workbee` version and binary path (and WSL distro if on Windows)
 - `config.toml` path and `data_dir` path
-- Active LLM source (Magpie plugin / direct Magpie / Ollama / LM Studio / env var name) and configured model(s)
+- Active LLM source (Magpie plugin / direct Magpie / Ollama / LM Studio / env var name) and configured model
 - `workbee doctor --json` overall level
 - Connected main agent(s) (or printed WSL bridge JSON) and whether a restart of the main agent is needed
-- Result of the `workbee run --profile scout` smoke test
+- Result of the `workbee run --read-only` smoke test
