@@ -5677,3 +5677,164 @@ async fn inline_image_reaches_the_provider_but_not_transcript_or_telemetry() {
     );
     server.stop().await;
 }
+
+/// The wall clock earns exactly one convergence reminder, at `min(15%, 180s)` remaining, and the
+/// reminder rides in the user/tool tail without touching the frozen prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wall_clock_warns_once_before_the_deadline_and_keeps_the_prefix() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    // A wrap-up reserve would turn the closing seconds into a summary turn before the reminder
+    // could be sent, so this session keeps its whole wall clock.
+    harness.workbee.limits.timeout_wrapup_reserve_secs = 0;
+    let code = json!({ "code": "return 1;" });
+    let server = MockLlmServer::start(vec![
+        // A 5s budget warns below 0.75s, so the first turn burns 4.3s of it. The mock never
+        // replies early, so the reminder is guaranteed to be due before the closing answer.
+        MockResponse::SlowChunks(
+            tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)),
+            Duration::from_millis(4_300),
+        ),
+        MockResponse::Chunks(text_chunks("converged", usage(5, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_wall_clock_warning",
+        CancellationToken::new(),
+        |task| {
+            task.limits.timeout_secs = 5;
+            task.limits.max_steps = 30;
+        },
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and one closing answer");
+    assert!(
+        !requests[0].to_string().contains("[workbee] budget warning"),
+        "the reminder must wait until the budget is nearly spent"
+    );
+    let warned = requests[1].to_string();
+    assert_eq!(
+        warned.matches("[workbee] budget warning").count(),
+        1,
+        "the wall clock warns once"
+    );
+    assert!(warned.contains("of wall clock remain"), "{warned}");
+    assert!(warned.contains("verification you still need"), "{warned}");
+    assert!(warned.contains("publish the PR"), "{warned}");
+    assert!(warned.contains("handoff"), "{warned}");
+
+    // The reminder is a user message appended after the turn's tool result, never a prefix edit.
+    let tail = requests[1]["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("last message")
+        .clone();
+    assert_eq!(tail["role"], "user");
+    assert!(
+        tail["content"]
+            .as_str()
+            .expect("tail content")
+            .starts_with("[workbee] budget warning"),
+        "{tail}"
+    );
+    for index in 1..requests.len() {
+        assert_eq!(
+            requests[index]["messages"][0], requests[0]["messages"][0],
+            "the system turn must stay byte-identical"
+        );
+        assert_eq!(
+            requests[index]["tools"], requests[0]["tools"],
+            "the tool schema must stay byte-identical"
+        );
+    }
+    assert_eq!(
+        record.cache.prefix_drift_count, 0,
+        "the frozen prefix must not drift"
+    );
+
+    server.stop().await;
+}
+
+/// The step ceiling earns exactly one convergence reminder inside its last tenth, and the frozen
+/// prefix stays byte-identical across every turn of the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_step_budget_warns_once_inside_the_last_tenth() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // 10% of 30 steps is the three-step window; the first 27 turns stay below it.
+    const MAX_STEPS: u32 = 30;
+    const WARN_TURN: usize = 27;
+    const TOOL_TURNS: u32 = 29;
+    let mut scripts: Vec<MockResponse> = (1..=TOOL_TURNS)
+        .map(|n| {
+            let code = json!({ "code": format!("return {n};") });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)))
+        })
+        .collect();
+    scripts.push(MockResponse::Chunks(text_chunks(
+        "wrapped up in time",
+        usage(5, 0, 0, 1),
+    )));
+    let server = MockLlmServer::start(scripts).await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_step_budget_warning",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = MAX_STEPS,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, TOOL_TURNS);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), TOOL_TURNS as usize + 1);
+    for (index, request) in requests.iter().enumerate().take(WARN_TURN) {
+        assert!(
+            !request.to_string().contains("[workbee] budget warning"),
+            "request {index} is still inside the step budget"
+        );
+    }
+    let warned = requests[WARN_TURN].to_string();
+    assert_eq!(
+        warned.matches("[workbee] budget warning").count(),
+        1,
+        "the step ceiling warns once"
+    );
+    assert!(warned.contains("3 tool step(s) remain"), "{warned}");
+    assert!(warned.contains("publish the PR"), "{warned}");
+    let last = requests.last().expect("requests").to_string();
+    assert_eq!(
+        last.matches("[workbee] budget warning").count(),
+        1,
+        "the reminder is sent once, not on every later step"
+    );
+    assert!(
+        !last.contains("2 tool step(s) remain") && !last.contains("1 tool step(s) remain"),
+        "only the first crossing of the threshold is reported"
+    );
+    for index in 1..requests.len() {
+        assert_eq!(
+            requests[index]["messages"][0], requests[0]["messages"][0],
+            "the system turn must stay byte-identical"
+        );
+        assert_eq!(
+            requests[index]["tools"], requests[0]["tools"],
+            "the tool schema must stay byte-identical"
+        );
+    }
+    assert_eq!(
+        record.cache.prefix_drift_count, 0,
+        "the frozen prefix must not drift"
+    );
+    assert_eq!(record.max_steps, MAX_STEPS);
+
+    server.stop().await;
+}
