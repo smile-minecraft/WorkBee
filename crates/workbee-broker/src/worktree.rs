@@ -29,6 +29,13 @@ pub mod delivery;
 /// Subdirectory of `data_dir` holding shared build caches.
 pub const BUILD_CACHE_DIR_NAME: &str = "build-caches";
 
+/// Subdirectory of the shared build cache used as a writable `CARGO_HOME` inside the sandbox.
+pub const CARGO_HOME_DIR_NAME: &str = "cargo-home";
+
+/// Registry subtrees copied from the host cargo home when seeding the shared cargo home:
+/// `.crate` archives and the index cache, which is everything `cargo --offline` needs.
+const CARGO_REGISTRY_SUBDIRS: [&str; 2] = ["cache", "index"];
+
 /// Prefix required for every session worktree directory name.
 pub const SESSION_DIR_PREFIX: &str = "sess_";
 
@@ -219,6 +226,23 @@ fn find_lockfiles(root: &Path) -> Vec<PathBuf> {
 fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+}
+
+/// Returns the host cargo home (`CARGO_HOME`, else `$HOME/.cargo`) whose registry the shared
+/// cargo home is seeded from.
+fn host_cargo_home() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("CARGO_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".cargo"))
+}
+
+/// Returns `true` when `repo_root` looks like a Cargo project, i.e. when a shared cargo home
+/// would ever be read.
+fn is_cargo_project(repo_root: &Path) -> bool {
+    repo_root.join("Cargo.toml").is_file() || repo_root.join("Cargo.lock").is_file()
 }
 
 /// Finds dependency trees under `repo_root` worth pre-warming into a new worktree.
@@ -660,13 +684,60 @@ impl WorktreeManager {
         self.build_cache_root.join("cargo-target")
     }
 
+    /// Returns `<build cache>/cargo-home`, the cargo home shared by every worktree.
+    pub fn shared_cargo_home(&self) -> PathBuf {
+        self.build_cache_root.join(CARGO_HOME_DIR_NAME)
+    }
+
+    /// Seeds the shared cargo home with the host's downloaded crate cache (best effort).
+    ///
+    /// The sandbox keeps `~/.cargo` read-only, so a crate the host never unpacked cannot be
+    /// extracted there; a writable shared cargo home holding the host's `registry/cache` and
+    /// `registry/index` lets a freshly linked worktree resolve and unpack
+    /// `cargo test --offline` dependencies. Returns `true` when the shared home holds a registry
+    /// afterwards; the copy runs once per build cache root.
+    ///
+    /// A host cargo home with its own `config.toml`/`config` is never seeded: copying registries
+    /// without that configuration (which may redirect registries or vendors) would make the shared
+    /// home resolve differently from the host, and the sandbox can read the host cache just fine.
+    pub fn seed_shared_cargo_home(&self) -> bool {
+        match host_cargo_home() {
+            Some(host) => self.seed_shared_cargo_home_from(&host),
+            None => false,
+        }
+    }
+
+    /// [`Self::seed_shared_cargo_home`] against an explicit host cargo home.
+    pub fn seed_shared_cargo_home_from(&self, host_cargo_home: &Path) -> bool {
+        let registry = self.shared_cargo_home().join("registry");
+        if registry.is_dir() {
+            return true;
+        }
+        if host_cargo_home.join("config.toml").is_file() || host_cargo_home.join("config").is_file()
+        {
+            return false;
+        }
+        for subdir in CARGO_REGISTRY_SUBDIRS {
+            let src = host_cargo_home.join("registry").join(subdir);
+            if !is_real_dir(&src) {
+                continue;
+            }
+            let dst = registry.join(subdir);
+            if dst.symlink_metadata().is_ok() {
+                continue;
+            }
+            let _ = clone_dep_tree_with(&src, &dst, workbee_core::DepPrewarmFallback::Copy, false);
+        }
+        registry.is_dir()
+    }
+
     /// Returns the environment injected into worktrees so builds share one cache.
     pub fn build_cache_env(&self) -> BTreeMap<String, String> {
         if !self.share_build_caches {
             return BTreeMap::new();
         }
         let root = self.build_cache_root.to_string_lossy().into_owned();
-        BTreeMap::from([
+        let mut env = BTreeMap::from([
             (
                 "CARGO_TARGET_DIR".to_string(),
                 self.cargo_target_dir().to_string_lossy().into_owned(),
@@ -674,7 +745,22 @@ impl WorktreeManager {
             ("CARGO_INCREMENTAL".to_string(), "1".to_string()),
             ("SCCACHE_DIR".to_string(), format!("{root}/sccache")),
             ("GOCACHE".to_string(), format!("{root}/go-build")),
-        ])
+        ]);
+        // SwiftPM and Clang default their module and manifest caches to `~/Library/Caches`, which
+        // the macOS Seatbelt profile denies, so `swift test` fails before it builds anything. The
+        // shared build cache is writable: point them (and any XDG cache consumer) there.
+        workbee_sandbox::env::apply_writable_cache_defaults(&mut env, &self.build_cache_root);
+        // Cargo's home is only redirected once it holds a seeded registry: an empty `CARGO_HOME`
+        // would hide every already-downloaded crate from `cargo --offline`, which is worse than
+        // leaving cargo on the host cache it can still read.
+        let shared_cargo_home = self.shared_cargo_home();
+        if shared_cargo_home.join("registry").is_dir() {
+            env.insert(
+                "CARGO_HOME".to_string(),
+                shared_cargo_home.to_string_lossy().into_owned(),
+            );
+        }
+        env
     }
 
     /// Creates `<worktrees_root>/<session_id>` as a linked git worktree on a new `branch`.
@@ -740,8 +826,20 @@ impl WorktreeManager {
             Ok(())
         })?;
 
+        // Only a Cargo project reads the shared cargo home, and seeding copies the host registry
+        // once per build cache root, so it is skipped for every other repository.
+        if self.share_build_caches && is_cargo_project(&repo) {
+            self.seed_shared_cargo_home();
+        }
         let env = self.build_cache_env();
-        for key in ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"] {
+        let cache_dir_keys = ["CARGO_TARGET_DIR", "SCCACHE_DIR", "GOCACHE"]
+            .into_iter()
+            .chain(
+                workbee_sandbox::env::WRITABLE_CACHE_ENV_SUBDIRS
+                    .iter()
+                    .map(|(key, _)| *key),
+            );
+        for key in cache_dir_keys {
             if let Some(dir) = env.get(key) {
                 std::fs::create_dir_all(dir).map_err(|source| BrokerError::io(dir, source))?;
             }
@@ -1789,6 +1887,112 @@ mod tests {
         let (_, layout) = manager(tmp.path());
         let manager = WorktreeManager::new(&layout, false);
         assert!(manager.build_cache_env().is_empty());
+    }
+
+    #[test]
+    fn shared_build_cache_env_redirects_swiftpm_and_clang_caches() {
+        let tmp = tempdir().expect("tmp");
+        let (manager, layout) = manager(tmp.path());
+        let cache_root = layout.data_dir().join(BUILD_CACHE_DIR_NAME);
+        let env = manager.build_cache_env();
+        for (key, subdir) in [
+            ("CLANG_MODULE_CACHE_PATH", "clang-module-cache"),
+            ("SWIFTPM_MODULECACHE_OVERRIDE", "swiftpm-module-cache"),
+            ("XDG_CACHE_HOME", "xdg-cache"),
+        ] {
+            let expected = cache_root.join(subdir);
+            assert_eq!(
+                env.get(key).map(String::as_str),
+                Some(expected.to_string_lossy().as_ref()),
+                "{key} must be redirected into the shared build cache"
+            );
+            assert!(
+                env.get(key)
+                    .is_some_and(|value| value.starts_with(cache_root.to_string_lossy().as_ref())),
+                "{key} must stay inside the build cache root"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_cargo_home_is_redirected_only_after_seeding() {
+        let tmp = tempdir().expect("tmp");
+        let (manager, layout) = manager(tmp.path());
+        let shared = manager.shared_cargo_home();
+        assert_eq!(
+            shared,
+            layout
+                .data_dir()
+                .join(BUILD_CACHE_DIR_NAME)
+                .join(CARGO_HOME_DIR_NAME)
+        );
+        assert!(
+            !manager.build_cache_env().contains_key("CARGO_HOME"),
+            "cargo must stay on the readable host registry until the shared home is seeded"
+        );
+
+        let host = tmp.path().join("host-cargo-home");
+        let crate_file = host
+            .join("registry/cache/index.crates.io-demo")
+            .join("demo-1.0.0.crate");
+        let index_file = host
+            .join("registry/index/index.crates.io-demo/.cache/de/mo")
+            .join("demo");
+        std::fs::create_dir_all(crate_file.parent().expect("cache dir")).expect("mkdir cache");
+        std::fs::write(&crate_file, b"crate bytes").expect("write crate");
+        std::fs::create_dir_all(index_file.parent().expect("index dir")).expect("mkdir index");
+        std::fs::write(&index_file, b"index cache").expect("write index");
+
+        assert!(
+            manager.seed_shared_cargo_home_from(&host),
+            "seeding must report a populated shared registry"
+        );
+        assert_eq!(
+            std::fs::read(shared.join("registry/cache/index.crates.io-demo/demo-1.0.0.crate"))
+                .expect("shared crate"),
+            b"crate bytes".to_vec()
+        );
+        assert_eq!(
+            std::fs::read(shared.join("registry/index/index.crates.io-demo/.cache/de/mo/demo"))
+                .expect("shared index"),
+            b"index cache".to_vec()
+        );
+        assert_eq!(
+            manager
+                .build_cache_env()
+                .get("CARGO_HOME")
+                .map(String::as_str),
+            Some(shared.to_string_lossy().as_ref()),
+            "a seeded shared cargo home becomes the sandbox-writable CARGO_HOME"
+        );
+
+        // Seeding again is a no-op: it neither recopies nor overwrites the shared registry.
+        std::fs::write(
+            shared.join("registry/cache/index.crates.io-demo/demo-1.0.0.crate"),
+            b"shared state",
+        )
+        .expect("rewrite shared crate");
+        assert!(manager.seed_shared_cargo_home_from(&host));
+        assert_eq!(
+            std::fs::read(shared.join("registry/cache/index.crates.io-demo/demo-1.0.0.crate"))
+                .expect("shared crate"),
+            b"shared state".to_vec()
+        );
+    }
+
+    #[test]
+    fn shared_cargo_home_is_not_seeded_from_a_configured_cargo_home() {
+        let tmp = tempdir().expect("tmp");
+        let (manager, _layout) = manager(tmp.path());
+        let host = tmp.path().join("configured-cargo-home");
+        std::fs::create_dir_all(host.join("registry/cache/index.crates.io-demo")).expect("mkdir");
+        std::fs::write(host.join("config.toml"), b"[source.crates-io]\n").expect("write config");
+
+        assert!(!manager.seed_shared_cargo_home_from(&host));
+        assert!(
+            !manager.build_cache_env().contains_key("CARGO_HOME"),
+            "a configured host cargo home keeps cargo on the cache the sandbox can still read"
+        );
     }
 
     #[test]
