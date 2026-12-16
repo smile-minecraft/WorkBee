@@ -160,12 +160,7 @@ pub(crate) fn apply_event(payload: &str, state: &mut Assembler) -> Result<EventO
         }
     }
     if let Some(usage) = chunk.usage {
-        state.merge_usage(LlmUsage {
-            input: usage.input().unwrap_or_default(),
-            cache_read: usage.cache_read().unwrap_or_default(),
-            cache_write: usage.cache_write().unwrap_or_default(),
-            output: usage.output().unwrap_or_default(),
-        });
+        state.merge_usage(usage.normalized());
     }
     Ok(EventOutcome::Continue)
 }
@@ -338,6 +333,47 @@ impl RawUsage {
             .or(self.output_tokens)
             .or(self.completion_tokens)
             .or_else(|| self.completion_details_field(|d| d.output.or(d.output_tokens)))
+    }
+
+    /// Resolves the reported counters into the shared shape, where `input` is the total prompt
+    /// token count and therefore already contains `cache_read` and `cache_write`.
+    ///
+    /// OpenAI, and the gateways that copy its shape, report that total directly in `prompt_tokens`
+    /// and only break the cached part out under `prompt_tokens_details`, so nothing is added to
+    /// it. Anthropic - and the gateways that forward its raw usage object - instead report
+    /// `input_tokens` as the uncached remainder beside separate `cache_read_input_tokens` /
+    /// `cache_creation_input_tokens` counters, a spelling recognized here by its own field names.
+    /// A reported total that is smaller than the cache counters it ships with can only be the
+    /// uncached remainder as well, so it is normalized the same way instead of letting the cache
+    /// read exceed the prompt it was part of.
+    fn normalized(&self) -> LlmUsage {
+        let cache_read = self.cache_read().unwrap_or_default();
+        let cache_write = self.cache_write().unwrap_or_default();
+        let reported = self.input().unwrap_or_default();
+        let cached = cache_read.saturating_add(cache_write);
+        let input = if self.anthropic_counters() || reported < cached {
+            reported.saturating_add(cached)
+        } else {
+            reported
+        };
+        LlmUsage {
+            input,
+            cache_read,
+            cache_write,
+            output: self.output().unwrap_or_default(),
+        }
+    }
+
+    /// `true` when the object reports Anthropic's uncached-remainder counters and no OpenAI field
+    /// that would already carry the total prompt.
+    fn anthropic_counters(&self) -> bool {
+        let openai_total = self.prompt_tokens.is_some()
+            || self.prompt_tokens_details.is_some()
+            || self.prompt_tokens_details_camel.is_some()
+            || self.input_tokens_details.is_some();
+        let anthropic_cache =
+            self.cache_read_input_tokens.is_some() || self.cache_creation_input_tokens.is_some();
+        !openai_total && (anthropic_cache || self.input_tokens.is_some())
     }
 }
 
