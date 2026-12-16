@@ -1,13 +1,19 @@
 //! Per-connection ACP session registry and the broker links it drives.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use workbee_broker::protocol::{CancelSessionParams, SpawnTask};
+use serde::{Deserialize, Serialize};
+
+use workbee_broker::protocol::{CancelSessionParams, SessionStatus, SpawnTask};
 use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
-use workbee_core::{Budget, PolicyProfile, WorkbeeConfig};
+use workbee_core::{
+    Budget, PolicyProfile, StopReason as BrokerStopReason, TranscriptEntry, TranscriptRole,
+    WorkbeeConfig,
+};
 
 use crate::directive::{PromptDirective, narrow_scope, parse_prompt};
 use crate::error::{AcpError, auth_required_message};
@@ -72,10 +78,17 @@ struct SessionEntry {
 /// old turns come first, oldest to newest, and the new request sits at the very end. Turn N+1
 /// therefore repeats turn N's history bytes verbatim, and the provider's prefix cache only has to
 /// process the newly appended turn instead of re-reading the whole conversation.
+///
+/// The newest carried turn keeps `max_last_prompt_chars` because it is the request a cancel or a
+/// steer interrupted: a long delegated task must still be readable in full by the next turn.
+/// Older turns stay on the smaller `max_prompt_chars` budget so the prompt cannot grow without
+/// bound; a turn demoted to an older slot is re-clipped there, which is the one place the
+/// repeated bytes change.
 fn with_history(
     history: &std::collections::VecDeque<(String, String)>,
     prompt: &str,
     max_prompt_chars: usize,
+    max_last_prompt_chars: usize,
     max_result_chars: usize,
 ) -> String {
     if history.is_empty() {
@@ -88,19 +101,302 @@ fn with_history(
         }
         clipped
     };
+    let newest = history.len() - 1;
     let mut out =
         String::from("Earlier turns of this conversation, oldest first, for context only:\n");
     for (index, (request, result)) in history.iter().enumerate() {
         let turn = index + 1;
+        let prompt_budget = if index == newest {
+            max_last_prompt_chars
+        } else {
+            max_prompt_chars
+        };
         out.push_str(&format!(
             "\n[turn {turn} request]\n{}\n[turn {turn} result]\n{}\n",
-            clip(request, max_prompt_chars.max(1)),
+            clip(request, prompt_budget.max(1)),
             clip(result, max_result_chars.max(1))
         ));
     }
     out.push_str("\n---\nCurrent request:\n");
     out.push_str(prompt);
     out
+}
+
+/// Characters of transcript excerpt quoted in one handoff digest line.
+const HANDOFF_EXCERPT_CHARS: usize = 400;
+
+/// Changed-file paths listed in one handoff digest; the total count is always reported.
+const HANDOFF_CHANGED_FILE_LIMIT: usize = 12;
+
+/// Label opening the broker summary line of a handoff digest.
+const SUMMARY_LABEL: &str = "\nsummary: ";
+
+/// Label opening the last-progress line of a handoff digest.
+const PROGRESS_LABEL: &str = "\nlast progress: ";
+
+/// Collapses `text` onto one line so a digest renders as a single deterministic paragraph.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Clips `text` to at most `max` characters, marking a cut with an ellipsis inside the budget.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    if max <= 1 {
+        return "…".chars().take(max).collect();
+    }
+    let mut clipped: String = text.chars().take(max - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Canonical wire name of a stop reason (`cancelled`, `max_steps`, ...).
+fn stop_reason_label(reason: BrokerStopReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "failed".to_string())
+}
+
+/// Builds the bounded progress handoff recorded for a turn that ended without completing.
+///
+/// A cancelled, timed-out, stalled, failed, or step-limited turn used to be recorded as the bare
+/// broker summary (`"session cancelled by broker"`), so the next turn of the same ACP session had
+/// no idea what the interrupted one had already done and re-explored the workspace from scratch.
+/// The digest keeps the stop reason, the steps consumed, where the work sits (branch, worktree,
+/// changed files) and the last progress text observed. `budget` caps the whole digest in
+/// characters, so the carried history stays bounded however long the interrupted run was.
+pub fn handoff_digest(
+    status: &SessionStatus,
+    progress_tail: Option<&str>,
+    budget: usize,
+) -> String {
+    let budget = budget.max(1);
+    let reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
+    let mut out = format!(
+        "[incomplete turn] stop_reason={}; steps {}/{}",
+        stop_reason_label(reason),
+        status.steps,
+        status.max_steps,
+    );
+    if let Some(detail) = status.stop_detail.as_ref() {
+        let cause = one_line(&detail.cause);
+        let why = one_line(&detail.reason);
+        if !cause.is_empty() || !why.is_empty() {
+            out.push_str(&format!("; detail {cause}: {why}"));
+        }
+    }
+    if let Some(branch) = status.branch_name.as_deref() {
+        out.push_str(&format!("\nbranch: {branch}"));
+    }
+    if let Some(worktree) = status.worktree_path.as_ref() {
+        out.push_str(&format!("\nworktree: {}", worktree.display()));
+    }
+    if !status.changed_files.is_empty() {
+        let names: Vec<&str> = status
+            .changed_files
+            .iter()
+            .take(HANDOFF_CHANGED_FILE_LIMIT)
+            .map(|file| file.path.as_str())
+            .collect();
+        let omitted = status.changed_files.len().saturating_sub(names.len());
+        let suffix = if omitted > 0 {
+            format!(" (+{omitted} more)")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "\nchanged files ({}): {}{suffix}",
+            status.changed_files.len(),
+            names.join(", ")
+        ));
+    }
+    // The status lines are capped first so a pathological path list cannot crowd out the rest.
+    out = clip_chars(&out, budget);
+    let remaining = budget.saturating_sub(out.chars().count());
+    let summary = status
+        .summary
+        .as_deref()
+        .map(one_line)
+        .filter(|summary| !summary.is_empty());
+    let progress = progress_tail.map(one_line).filter(|text| !text.is_empty());
+    // Each side gets what it needs; when both want more than is left they split it evenly, so a
+    // long broker report (a step-limited turn's findings) and the closing progress line both
+    // survive inside the same budget.
+    let wanted_summary = summary.as_ref().map_or(0, |text| {
+        text.chars().count() + SUMMARY_LABEL.chars().count()
+    });
+    let wanted_progress = progress.as_ref().map_or(0, |text| {
+        text.chars().count() + PROGRESS_LABEL.chars().count()
+    });
+    let (summary_budget, progress_budget) = if wanted_summary + wanted_progress <= remaining {
+        (wanted_summary, wanted_progress)
+    } else if wanted_summary == 0 {
+        (0, remaining)
+    } else if wanted_progress == 0 {
+        (remaining, 0)
+    } else {
+        (remaining / 2, remaining - remaining / 2)
+    };
+    for (label, text, room) in [
+        (SUMMARY_LABEL, summary, summary_budget),
+        (PROGRESS_LABEL, progress, progress_budget),
+    ] {
+        let Some(text) = text else {
+            continue;
+        };
+        let Some(room) = room.checked_sub(label.chars().count()) else {
+            continue;
+        };
+        if room > 1 {
+            out.push_str(label);
+            out.push_str(&clip_chars(&text, room));
+        }
+    }
+    out
+}
+
+/// Summarises where an interrupted run stopped from its transcript entries.
+///
+/// The last assistant text comes first because it is the model's own account of the work; the
+/// last tool call follows so a run cancelled mid-command still says what it was doing. Returns
+/// `None` when the transcript holds nothing usable — transcripts can be disabled or pruned —
+/// which lets the caller fall back to the broker status fields alone.
+pub fn transcript_progress_tail(entries: &[TranscriptEntry]) -> Option<String> {
+    let last = |role: TranscriptRole| {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.role == role && !entry.content.trim().is_empty())
+    };
+    let mut parts = Vec::new();
+    if let Some(assistant) = last(TranscriptRole::Assistant) {
+        let text = one_line(&assistant.content);
+        parts.push(format!(
+            "last assistant text: {}",
+            clip_chars(&text, HANDOFF_EXCERPT_CHARS)
+        ));
+    }
+    if let Some(tool) = last(TranscriptRole::Tool) {
+        let name = tool.tool_name.as_deref().unwrap_or("tool");
+        let text = one_line(&tool.content);
+        parts.push(format!(
+            "last tool {name}: {}",
+            clip_chars(&text, HANDOFF_EXCERPT_CHARS)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+/// Schema version of a persisted ACP session record.
+const STORED_SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// Subdirectory of `data_dir` holding the resumable ACP sessions.
+const SESSION_STATE_DIR: &str = "acp-sessions";
+
+/// Longest session id accepted from a client; longer ids never reach the filesystem.
+const MAX_SESSION_ID_CHARS: usize = 64;
+
+/// Ceiling for one persisted session record. The carried history is bounded far below this by
+/// `[acp] carry_turns` and the carry budgets, so a bigger file is corrupt or foreign and refused
+/// rather than parsed.
+const MAX_SESSION_STATE_BYTES: u64 = 1024 * 1024;
+
+/// One carried turn of a persisted ACP session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredTurn {
+    /// Request text the turn was asked with, clipped to the carry prompt budget.
+    request: String,
+    /// Result (or handoff digest) recorded for the turn, clipped to the carry result budget.
+    result: String,
+}
+
+/// ACP session state persisted under `data_dir` so `session/load` can resume it.
+///
+/// It holds exactly what a resumed session needs — the request the session was created from, the
+/// settings changed through `session/set_config_option`, and the carried history — and nothing
+/// about the connection that wrote it, so a new connection can pick the session up unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredSession {
+    /// Schema version of this record.
+    schema_version: u32,
+    /// The ACP session id this record belongs to; a mismatch is refused on load.
+    session_id: String,
+    /// Working directory the session was created for.
+    cwd: PathBuf,
+    /// Parsed `_meta.workbee` options, re-validated against the current configuration on load.
+    options: SessionOptions,
+    /// Number of MCP servers the client offered (reported only).
+    mcp_servers: usize,
+    /// Per-session system instructions supplied through ACP.
+    system_prompt_append: Option<String>,
+    /// Validated additional read-only roots.
+    additional_directories: Vec<PathBuf>,
+    /// Values changed through `session/set_config_option`.
+    settings: SessionSettings,
+    /// Carried turns, oldest first.
+    history: Vec<StoredTurn>,
+}
+
+impl StoredSession {
+    /// Captures the resumable state of `entry` under `session_id`.
+    ///
+    /// The history is clipped with the same budgets `with_history` replays it with, so a record
+    /// can never grow past `[acp] carry_turns` turns of bounded text.
+    fn capture(session_id: &str, entry: &SessionEntry, config: &WorkbeeConfig) -> Self {
+        let prompt_budget = config
+            .acp
+            .carry_prompt_chars
+            .max(config.acp.carry_last_prompt_chars)
+            .max(1);
+        let result_budget = config.acp.carry_result_chars.max(1);
+        Self {
+            schema_version: STORED_SESSION_SCHEMA_VERSION,
+            session_id: session_id.to_string(),
+            cwd: entry.request.cwd.clone(),
+            options: entry.request.options.clone(),
+            mcp_servers: entry.request.mcp_servers,
+            system_prompt_append: entry.request.system_prompt_append.clone(),
+            additional_directories: entry.request.additional_directories.clone(),
+            settings: entry.settings,
+            history: entry
+                .history
+                .iter()
+                .map(|(request, result)| StoredTurn {
+                    request: clip_chars(request, prompt_budget),
+                    result: clip_chars(result, result_budget),
+                })
+                .collect(),
+        }
+    }
+
+    /// Rebuilds the raw session request this record was created from.
+    fn request(&self) -> SessionRequest {
+        SessionRequest {
+            cwd: self.cwd.clone(),
+            options: self.options.clone(),
+            mcp_servers: self.mcp_servers,
+            system_prompt_append: self.system_prompt_append.clone(),
+            additional_directories: self.additional_directories.clone(),
+        }
+    }
+}
+
+/// Whether `session_id` may be mapped to a file name.
+///
+/// Ids arrive from the client and reach the filesystem, so anything outside `[A-Za-z0-9_-]` is
+/// refused before a path is built: `session/load` can never address a file outside the session
+/// directory.
+fn is_addressable_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.chars().count() <= MAX_SESSION_ID_CHARS
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Shared state for one ACP connection: configuration, broker link, and session registry.
@@ -115,7 +411,6 @@ pub struct ConnectionState {
     sessions: Mutex<BTreeMap<String, SessionEntry>>,
     subagents: AtomicBool,
     closed: AtomicBool,
-    next_session: AtomicU64,
     /// `clientInfo` (name, version) from `initialize`, reported as the caller of every bee.
     client_info: Mutex<Option<(String, String)>>,
 }
@@ -139,7 +434,6 @@ impl ConnectionState {
             sessions: Mutex::new(BTreeMap::new()),
             subagents: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            next_session: AtomicU64::new(0),
             client_info: Mutex::new(None),
         }
     }
@@ -220,6 +514,9 @@ impl ConnectionState {
     }
 
     /// Records the finished turn's result so later turns can replay it (`[acp] carry_turns`).
+    ///
+    /// The record is persisted straight away, so a `session/load` on a later connection replays
+    /// this turn even though the process that ran it is gone.
     pub fn record_turn(&self, session_id: &str, result: &str) {
         let carry = self.config.acp.carry_turns;
         let mut sessions = self.sessions();
@@ -236,6 +533,7 @@ impl ConnectionState {
         while entry.history.len() > carry {
             entry.history.pop_front();
         }
+        self.persist_session(session_id, entry);
     }
 
     /// Returns whether `session/update` may carry `subagent_update` entries.
@@ -269,8 +567,10 @@ impl ConnectionState {
         if !self.llm_configured_for(resolved.profile) {
             return Err(AcpError::AuthRequired(auth_required_message()));
         }
-        let index = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
-        let session_id = format!("acp-{index}");
+        // Ids are unique across connections, not per connection: a client resumes a session on a
+        // fresh runtime by quoting the id it was given, so a reused `acp-1` would resume an
+        // unrelated conversation.
+        let session_id = format!("acp-{}", ulid::Ulid::generate());
         let mut sessions = self.sessions();
         sessions.insert(
             session_id.clone(),
@@ -285,9 +585,164 @@ impl ConnectionState {
                 pending_prompt: None,
             },
         );
+        if let Some(entry) = sessions.get(&session_id) {
+            self.persist_session(&session_id, entry);
+        }
         Ok((session_id, resolved))
     }
 
+    /// Restores a persisted session for `session/load` and returns its re-validated settings.
+    ///
+    /// The stored record is authoritative for the session's request and settings, so a client
+    /// cannot widen a session by loading it again. The working directory it names is checked
+    /// against the one the session was created for, and everything is re-validated through
+    /// [`Self::resolve`] against the *current* configuration: a session never resumes into wider
+    /// rights than this connection allows, and a missing LLM endpoint still answers
+    /// `auth_required`. An unknown id, a corrupt or newer-schema record, and a cwd mismatch all
+    /// fail closed with an explicit error instead of quietly starting an empty session.
+    pub fn load_session(&self, session_id: &str, cwd: &Path) -> Result<ResolvedSession, AcpError> {
+        if self.is_closed() {
+            return Err(AcpError::Closed);
+        }
+        if !is_addressable_session_id(session_id) {
+            return Err(AcpError::UnknownSession(session_id.to_string()));
+        }
+        if let Some(entry) = self.sessions().get(session_id) {
+            return Ok(entry.resolved.clone());
+        }
+        let record = self.read_session_state(session_id)?;
+        let requested = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let stored = std::fs::canonicalize(&record.cwd).unwrap_or_else(|_| record.cwd.clone());
+        if stored != requested {
+            return Err(AcpError::Options(format!(
+                "session {session_id} was created for cwd '{}' and cannot be loaded for '{}'",
+                stored.display(),
+                requested.display()
+            )));
+        }
+        let request = record.request();
+        let settings = record.settings;
+        let resolved = self.resolve(&request, settings)?;
+        if !self.llm_configured_for(resolved.profile) {
+            return Err(AcpError::AuthRequired(auth_required_message()));
+        }
+        let mut history: std::collections::VecDeque<(String, String)> = record
+            .history
+            .into_iter()
+            .map(|turn| (turn.request, turn.result))
+            .collect();
+        // The record was written under whatever `carry_turns` was in force then; a smaller budget
+        // now applies immediately instead of only from the next recorded turn on.
+        while history.len() > self.config.acp.carry_turns {
+            history.pop_front();
+        }
+        self.sessions().insert(
+            session_id.to_string(),
+            SessionEntry {
+                request,
+                settings,
+                resolved: resolved.clone(),
+                broker_session: None,
+                running: false,
+                cancel: None,
+                history,
+                pending_prompt: None,
+            },
+        );
+        Ok(resolved)
+    }
+
+    /// Reads and validates the persisted record of `session_id`.
+    fn read_session_state(&self, session_id: &str) -> Result<StoredSession, AcpError> {
+        let Some(path) = self.session_state_path(session_id)? else {
+            return Err(AcpError::UnknownSession(session_id.to_string()));
+        };
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AcpError::UnknownSession(session_id.to_string()));
+            }
+            Err(err) => return Err(AcpError::Io(err)),
+        };
+        if metadata.len() > MAX_SESSION_STATE_BYTES {
+            return Err(AcpError::UnreadableSession(
+                session_id.to_string(),
+                format!(
+                    "the record is {} bytes, above the {MAX_SESSION_STATE_BYTES}-byte ceiling",
+                    metadata.len()
+                ),
+            ));
+        }
+        let raw = std::fs::read(&path)?;
+        let record: StoredSession = serde_json::from_slice(&raw)
+            .map_err(|err| AcpError::UnreadableSession(session_id.to_string(), err.to_string()))?;
+        if record.schema_version != STORED_SESSION_SCHEMA_VERSION {
+            return Err(AcpError::UnreadableSession(
+                session_id.to_string(),
+                format!(
+                    "schema version {} is not supported (expected {STORED_SESSION_SCHEMA_VERSION})",
+                    record.schema_version
+                ),
+            ));
+        }
+        if record.session_id != session_id {
+            return Err(AcpError::UnreadableSession(
+                session_id.to_string(),
+                format!("the record belongs to session '{}'", record.session_id),
+            ));
+        }
+        Ok(record)
+    }
+
+    /// Persists the resumable state of `session_id`, replacing the previous record atomically.
+    ///
+    /// A persistence failure is logged and never fails the turn: resuming is an optimisation and
+    /// the live session keeps working either way.
+    fn persist_session(&self, session_id: &str, entry: &SessionEntry) {
+        if let Err(err) = self.write_session_state(session_id, entry) {
+            tracing::warn!(%session_id, error = %err, "ACP session state was not persisted");
+        }
+    }
+
+    /// Writes one session record through a temporary file renamed over the previous record, so a
+    /// crash mid-write leaves the last good record in place instead of a truncated one.
+    fn write_session_state(&self, session_id: &str, entry: &SessionEntry) -> Result<(), AcpError> {
+        let Some(path) = self.session_state_path(session_id)? else {
+            return Ok(());
+        };
+        let Some(dir) = path.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)?;
+        let record = StoredSession::capture(session_id, entry, &self.config);
+        let mut temp = path.clone().into_os_string();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&serde_json::to_vec(&record)?)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)?;
+        Ok(())
+    }
+
+    /// Returns the directory holding persisted ACP session state under `data_dir`.
+    fn session_state_dir(&self) -> Result<PathBuf, AcpError> {
+        Ok(self
+            .config
+            .resolve_storage_layout()?
+            .data_dir()
+            .join(SESSION_STATE_DIR))
+    }
+
+    /// Returns the record path of `session_id`, or `None` when the id is not addressable.
+    fn session_state_path(&self, session_id: &str) -> Result<Option<PathBuf>, AcpError> {
+        if !is_addressable_session_id(session_id) {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.session_state_dir()?.join(format!("{session_id}.json")),
+        ))
+    }
     /// Applies a `session/set_config_option` change and returns the re-resolved session.
     ///
     /// The change is validated exactly like `session/new` (profile ceiling, `--scope-to-cwd`,
@@ -324,6 +779,7 @@ impl ConnectionState {
         let resolved = self.resolve(&entry.request, settings)?;
         entry.settings = settings;
         entry.resolved = resolved.clone();
+        self.persist_session(session_id, entry);
         Ok(resolved)
     }
 
@@ -404,6 +860,7 @@ impl ConnectionState {
             &entry.history,
             &parsed.text,
             self.config.acp.carry_prompt_chars,
+            self.config.acp.carry_last_prompt_chars,
             self.config.acp.carry_result_chars,
         );
         entry.pending_prompt = Some(parsed.text);
@@ -662,6 +1119,8 @@ mod tests {
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
         config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
+        // A temp data_dir keeps the persisted session records out of the real one.
+        config.storage.data_dir = Some(tmp.path().join("data"));
         (
             ConnectionState::new(config, BrokerLauncher::new(runtime)),
             tmp,
@@ -738,6 +1197,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:4000/v1".to_string()),
             ..workbee_core::LlmEndpointOverride::default()
         });
+        scout_only.storage.data_dir = Some(tmp.path().join("data"));
         let scout_only = ConnectionState::new(scout_only, BrokerLauncher::new(runtime));
         assert!(scout_only.llm_configured());
         // The per-profile endpoint serves the read-only default session but never a read-write
@@ -1030,9 +1490,9 @@ mod tests {
     #[test]
     fn follow_ups_append_the_new_request_after_the_carried_history() {
         let mut history = std::collections::VecDeque::new();
-        assert_eq!(with_history(&history, "first", 400, 1_200), "first");
+        assert_eq!(with_history(&history, "first", 400, 400, 1_200), "first");
         history.push_back(("first".to_string(), "x".repeat(1_250)));
-        let second = with_history(&history, "second", 400, 1_200);
+        let second = with_history(&history, "second", 400, 400, 1_200);
         assert!(
             second.starts_with("Earlier turns of this conversation, oldest first"),
             "{second}"
@@ -1051,7 +1511,7 @@ mod tests {
         // the earlier turns and only the appended turn is new.
         let mut later = history.clone();
         later.push_back(("second".to_string(), "answer".to_string()));
-        let third = with_history(&later, "third", 400, 1_200);
+        let third = with_history(&later, "third", 400, 400, 1_200);
         let second_history = &second[..second.find("\n---\nCurrent request:\n").expect("boundary")];
         assert!(
             third.starts_with(second_history),
@@ -1061,12 +1521,290 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_carried_request_survives_a_steer_while_older_turns_stay_clipped() {
+        // A steer cancels a long delegated task; the turn after it must still read what the
+        // interrupted one was asked to do, while older turns keep the small carry budget.
+        let older = format!("older: {}", "b".repeat(3_000));
+        let newest = format!("task: {}", "a".repeat(12_000));
+        let mut history = std::collections::VecDeque::new();
+        history.push_back((older.clone(), "older result".to_string()));
+        history.push_back((newest.clone(), "session cancelled by broker".to_string()));
+
+        let prompt = with_history(
+            &history,
+            "steer: report where you are",
+            2_000,
+            16_000,
+            4_000,
+        );
+        assert!(
+            prompt.contains(&format!("[turn 2 request]\n{newest}\n")),
+            "the interrupted task stays readable in full: {} chars",
+            prompt.chars().count()
+        );
+        assert!(
+            prompt.contains(&format!("[turn 1 request]\n{} …\n", &older[..2_000])),
+            "older turns keep the carry_prompt_chars budget"
+        );
+        assert!(
+            prompt.ends_with("---\nCurrent request:\nsteer: report where you are"),
+            "the new request still closes the prompt"
+        );
+    }
+
+    /// A finished editor session that was cancelled mid-task, as the broker reports it.
+    fn cancelled_status() -> SessionStatus {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "state": "finished",
+            "stopReason": "cancelled",
+            "profile": "editor",
+            "steps": 6,
+            "maxSteps": 40,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "elapsedMs": 1_200,
+            "queueWaitMs": 0,
+            "worktreePath": "/tmp/worktrees/sess_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "branchName": "feat/acp-handoff",
+            "changedFiles": [
+                {"path": "crates/workbee-acp/src/state.rs", "added": 42, "removed": 3},
+                {"path": "crates/workbee-acp/src/agent.rs", "added": 17, "removed": 1}
+            ],
+            "summary": "session cancelled by broker",
+            "cancelRequested": true
+        }))
+        .expect("status fixture")
+    }
+
+    /// One transcript line, as the broker writes it under `<data_dir>/transcripts`.
+    fn transcript_entry(role: &str, tool: Option<&str>, content: &str) -> TranscriptEntry {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "ts": "2026-01-01T00:00:00Z",
+            "sessionId": "sess_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "step": 6,
+            "role": role,
+            "toolName": tool,
+            "content": content
+        }))
+        .expect("transcript entry")
+    }
+
+    #[test]
+    fn an_unfinished_turn_hands_off_steps_branch_and_changed_files() {
+        let digest = handoff_digest(&cancelled_status(), None, 4_000);
+        assert!(
+            digest.starts_with("[incomplete turn] stop_reason=cancelled; steps 6/40"),
+            "{digest}"
+        );
+        assert!(digest.contains("branch: feat/acp-handoff"), "{digest}");
+        assert!(
+            digest.contains("worktree: /tmp/worktrees/sess_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            "{digest}"
+        );
+        assert!(
+            digest.contains(
+                "changed files (2): crates/workbee-acp/src/state.rs, crates/workbee-acp/src/agent.rs"
+            ),
+            "{digest}"
+        );
+        assert_ne!(
+            digest.trim(),
+            "session cancelled by broker",
+            "the bare broker summary must not be the whole record"
+        );
+    }
+
+    #[test]
+    fn the_handoff_digest_quotes_the_transcript_progress_tail() {
+        let entries = vec![
+            transcript_entry("user", None, "refactor the ACP session registry"),
+            transcript_entry(
+                "assistant",
+                Some("execute_code"),
+                "I mapped the session registry and am about to run cargo test",
+            ),
+            transcript_entry(
+                "tool",
+                Some("execute_code"),
+                "cargo check -p workbee-acp\nfinished ok",
+            ),
+        ];
+        let tail = transcript_progress_tail(&entries).expect("progress tail");
+        assert!(
+            tail.contains("last assistant text: I mapped the session registry"),
+            "{tail}"
+        );
+        assert!(
+            tail.contains("last tool execute_code: cargo check -p workbee-acp finished ok"),
+            "{tail}"
+        );
+        let digest = handoff_digest(&cancelled_status(), Some(&tail), 4_000);
+        assert!(digest.contains(&tail), "{digest}");
+        // A transcript with no assistant or tool text carries nothing to hand off.
+        assert!(transcript_progress_tail(&[transcript_entry("user", None, "hi")]).is_none());
+    }
+
+    #[test]
+    fn the_handoff_digest_stays_inside_its_budget() {
+        let long_progress = "progress ".repeat(2_000);
+        let digest = handoff_digest(&cancelled_status(), Some(&long_progress), 600);
+        assert!(
+            digest.chars().count() <= 600,
+            "{} chars: {digest}",
+            digest.chars().count()
+        );
+        assert!(digest.starts_with("[incomplete turn]"), "{digest}");
+        assert!(digest.contains("last progress:"), "{digest}");
+    }
+
+    /// Builds a second connection over the same `data_dir`, as a restarted runtime would.
+    fn reconnect(state: &ConnectionState, tmp: &TempDir) -> ConnectionState {
+        let mut config = state.config().clone();
+        config.storage.data_dir = Some(tmp.path().join("data"));
+        ConnectionState::new(
+            config,
+            BrokerLauncher::new(RuntimePaths::new(tmp.path().join("runtime-reconnect"))),
+        )
+    }
+
+    #[test]
+    fn a_persisted_session_resumes_on_a_new_connection_with_its_history() {
+        let (state, tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+        state
+            .set_config(&session, ConfigChange::Budget(Budget::Quick))
+            .expect("budget change");
+        state
+            .begin_prompt(&session, "ship the acp handoff".to_string())
+            .expect("begin");
+        state.record_turn(&session, "recorded result");
+
+        let record = tmp
+            .path()
+            .join("data")
+            .join("acp-sessions")
+            .join(format!("{session}.json"));
+        assert!(record.is_file(), "opening a session persists {record:?}");
+
+        let resumed = reconnect(&state, &tmp);
+        let resolved = resumed
+            .load_session(&session, Path::new("/tmp"))
+            .expect("load persisted session");
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert_eq!(
+            resolved.budget,
+            Budget::Quick,
+            "settings survive the restart"
+        );
+
+        let (_, task) = resumed
+            .begin_prompt(&session, "keep going".to_string())
+            .expect("prompt after load");
+        assert!(
+            task.prompt.contains("ship the acp handoff"),
+            "the carried request survives: {}",
+            task.prompt
+        );
+        assert!(
+            task.prompt.contains("recorded result"),
+            "the carried result survives: {}",
+            task.prompt
+        );
+        assert!(
+            task.prompt.ends_with("---\nCurrent request:\nkeep going"),
+            "the new request closes the resumed prompt: {}",
+            task.prompt
+        );
+    }
+
+    #[test]
+    fn session_load_fails_closed_for_unknown_corrupt_and_mismatched_records() {
+        let (state, tmp) = state();
+        let (session, _) = state.open_session(request()).expect("open");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session("acp-nope", Path::new("/tmp")),
+                Err(AcpError::UnknownSession(_))
+            ),
+            "an unknown id is not found"
+        );
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session("../../etc/passwd", Path::new("/tmp")),
+                Err(AcpError::UnknownSession(_))
+            ),
+            "an id that would escape the session directory is refused"
+        );
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session(&session, &elsewhere),
+                Err(AcpError::Options(_))
+            ),
+            "a session only loads for the directory it was created for"
+        );
+
+        let record = tmp
+            .path()
+            .join("data")
+            .join("acp-sessions")
+            .join(format!("{session}.json"));
+        let good = std::fs::read(&record).expect("read record");
+
+        std::fs::write(&record, b"{\"schemaVersion\": 1, ").expect("truncate record");
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session(&session, Path::new("/tmp")),
+                Err(AcpError::UnreadableSession(_, _))
+            ),
+            "a corrupt record fails closed"
+        );
+
+        let mut record_json: serde_json::Value = serde_json::from_slice(&good).expect("decode");
+        record_json["schemaVersion"] = serde_json::json!(99);
+        std::fs::write(&record, serde_json::to_vec(&record_json).expect("encode"))
+            .expect("write newer record");
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session(&session, Path::new("/tmp")),
+                Err(AcpError::UnreadableSession(_, _))
+            ),
+            "a record from an unknown schema version fails closed"
+        );
+
+        record_json["schemaVersion"] = serde_json::json!(1);
+        record_json["sessionId"] = serde_json::json!("acp-someone-else");
+        std::fs::write(&record, serde_json::to_vec(&record_json).expect("encode"))
+            .expect("write foreign record");
+        assert!(
+            matches!(
+                reconnect(&state, &tmp).load_session(&session, Path::new("/tmp")),
+                Err(AcpError::UnreadableSession(_, _))
+            ),
+            "a record naming another session fails closed"
+        );
+
+        std::fs::write(&record, good).expect("restore record");
+        assert!(
+            reconnect(&state, &tmp)
+                .load_session(&session, Path::new("/tmp"))
+                .is_ok(),
+            "the intact record still loads"
+        );
+    }
+
+    #[test]
     fn non_git_editor_restriction_defers_to_prompt_so_read_only_can_be_switched() {
         let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
         config.permissions.allow_non_git_editor = false;
         config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
+        config.storage.data_dir = Some(tmp.path().join("data"));
         let state = ConnectionState::new(config, BrokerLauncher::new(runtime));
 
         let plain = tmp.path().join("plain");

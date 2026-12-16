@@ -14,9 +14,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodId, AuthMethodTerminal, AuthenticateRequest,
     AuthenticateResponse, CancelNotification, ContentBlock, EmbeddedResourceResource,
-    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RunningStateUpdate,
+    IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RunningStateUpdate,
     SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId, SessionNotification,
     SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StateUpdate, SubagentUpdate, SystemPrompt, SystemPromptMode,
@@ -34,8 +35,8 @@ use workbee_broker::protocol::{
 };
 use workbee_broker::{BrokerClient, BrokerError, BrokerLauncher};
 use workbee_core::{
-    AcpConfig, CoreError, StopReason as BrokerStopReason, WorkbeeConfig, image_placeholder,
-    image_summary, is_allowed_image_mime,
+    AcpConfig, CoreError, StopReason as BrokerStopReason, TranscriptWriter, WorkbeeConfig,
+    image_placeholder, image_summary, is_allowed_image_mime,
 };
 
 use crate::config_options::{parse_config_change, session_config_options};
@@ -47,7 +48,7 @@ use crate::mapping::{
     turn_stop_reason, usage_update,
 };
 use crate::options::{AcpDefaults, ResolvedSession, SessionOptions};
-use crate::state::{ConnectionState, SessionRequest};
+use crate::state::{ConnectionState, SessionRequest, handoff_digest, transcript_progress_tail};
 use crate::{AGENT_NAME, AGENT_VERSION};
 
 /// Auth method id advertised in `initialize` for the terminal setup flow.
@@ -145,6 +146,7 @@ impl AcpAgent {
         let initialize_state = Arc::clone(&state);
         let authenticate_state = Arc::clone(&state);
         let new_session_state = Arc::clone(&state);
+        let load_session_state = Arc::clone(&state);
         let config_state = Arc::clone(&state);
         let prompt_state = Arc::clone(&state);
         let cancel_state = Arc::clone(&state);
@@ -172,6 +174,10 @@ impl AcpAgent {
                     };
                     let capabilities = AgentCapabilities::new()
                         .prompt_capabilities(prompt_capabilities(&initialize_state.config().acp))
+                        // A client that releases its provider runtime mid-conversation resumes
+                        // the same session id instead of starting over; the state lives in
+                        // `data_dir`, so the resumed session keeps its settings and history.
+                        .load_session(true)
                         .session_capabilities(
                             SessionCapabilities::new()
                                 .system_prompt(SessionSystemPromptCapabilities::new())
@@ -207,6 +213,21 @@ impl AcpAgent {
                         Ok((session_id, resolved)) => {
                             responder.respond(NewSessionResponse::new(session_id).config_options(
                                 session_config_options(&resolved, new_session_state.defaults()),
+                            ))
+                        }
+                        Err(err) => responder.respond_with_error(err.into_protocol_error()),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: LoadSessionRequest,
+                            responder: Responder<LoadSessionResponse>,
+                            _connection: ConnectionTo<Client>| {
+                    match load_session(&load_session_state, &request) {
+                        Ok(resolved) => {
+                            responder.respond(LoadSessionResponse::new().config_options(
+                                session_config_options(&resolved, load_session_state.defaults()),
                             ))
                         }
                         Err(err) => responder.respond_with_error(err.into_protocol_error()),
@@ -322,6 +343,19 @@ fn authenticate(state: &ConnectionState, request: &AuthenticateRequest) -> Resul
     } else {
         Err(AcpError::AuthRequired(auth_required_message()))
     }
+}
+
+/// Validates a `session/load` request and restores the persisted session it names.
+///
+/// Only the session id and cwd come from the client; the request and settings come from the
+/// stored record, so loading can never widen a session. Failures stay explicit instead of
+/// starting an empty session: an unknown id, a corrupt or newer-schema record, and a cwd the
+/// session was not created for are all refused.
+fn load_session(
+    state: &ConnectionState,
+    request: &LoadSessionRequest,
+) -> Result<ResolvedSession, AcpError> {
+    state.load_session(&request.session_id.0, &request.cwd)
 }
 
 /// Validates a `session/new` request and registers the resulting ACP session.
@@ -549,7 +583,19 @@ async fn drive_running_turn(
     let reason = status.stop_reason.unwrap_or(BrokerStopReason::Failed);
     let graceful_max_steps = state.defaults().graceful_max_steps_as_end_turn();
     let turn_stop = turn_stop_reason(reason, status.summary.as_deref(), graceful_max_steps);
-    state.record_turn(session_id, status.summary.as_deref().unwrap_or(""));
+    // A turn that did not complete used to be recorded as nothing but the broker's bare summary
+    // (`"session cancelled by broker"`), so the next turn of this ACP session started blind and
+    // re-explored the workspace from scratch. Record a bounded progress handoff instead: stop
+    // reason, steps, where the work sits, and the last progress text the run transcript still has.
+    let carried = match reason {
+        BrokerStopReason::Completed => status.summary.as_deref().unwrap_or("").to_string(),
+        _ => handoff_digest(
+            &status,
+            run_transcript_tail(state, &broker_session).await.as_deref(),
+            state.config().acp.carry_result_chars,
+        ),
+    };
+    state.record_turn(session_id, &carried);
     if let Some(summary) = status.summary.as_deref()
         && !summary.trim().is_empty()
     {
@@ -845,6 +891,29 @@ fn send_update(
     Ok(())
 }
 
+/// Reads the run transcript of `broker_session` for the handoff digest of an unfinished turn.
+///
+/// Transcripts are optional: `[storage.retention] transcripts_mode` can switch them off and the
+/// GC prunes old ones. A missing or unreadable transcript therefore degrades to `None`, and the
+/// digest falls back to the broker status fields instead of failing the turn.
+async fn run_transcript_tail(state: &ConnectionState, broker_session: &str) -> Option<String> {
+    let layout = state.config().resolve_storage_layout().ok()?;
+    let path = layout.transcript_path(broker_session);
+    tokio::task::spawn_blocking(move || match TranscriptWriter::read_file(&path) {
+        Ok(entries) => transcript_progress_tail(&entries),
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                path = %path.display(),
+                "run transcript unavailable for the handoff digest"
+            );
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
 /// Flattens a prompt into the objective handed to the broker.
 ///
 /// Extracts text, resource links, and embedded text resources directly; non-text blocks (images,
@@ -1376,6 +1445,77 @@ mod tests {
         assert!(
             text.contains("[image omitted: image count limit exceeded]"),
             "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_turn_reads_the_run_transcript_for_its_handoff() {
+        use workbee_broker::RuntimePaths;
+
+        let tmp = short_tempdir().expect("short /tmp dir");
+        let mut config = WorkbeeConfig::default();
+        config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
+        config.storage.data_dir = Some(tmp.path().join("data"));
+        let state = ConnectionState::new(
+            config,
+            BrokerLauncher::new(RuntimePaths::new(tmp.path().join("runtime"))),
+        );
+        let broker_session = "sess_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+        // Transcripts can be switched off or pruned, so the handoff has to fall back instead of
+        // failing the turn.
+        assert!(
+            run_transcript_tail(&state, broker_session).await.is_none(),
+            "a missing transcript leaves the status fields to carry the handoff"
+        );
+
+        let layout = state
+            .config()
+            .resolve_storage_layout()
+            .expect("storage layout");
+        std::fs::create_dir_all(layout.transcripts_dir()).expect("transcripts dir");
+        let entries = [
+            json!({
+                "schemaVersion": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "sessionId": broker_session,
+                "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "step": 4,
+                "role": "assistant",
+                "toolName": "execute_code",
+                "content": "I edited state.rs and was about to run cargo check"
+            }),
+            json!({
+                "schemaVersion": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "sessionId": broker_session,
+                "runId": "wb_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "step": 4,
+                "role": "tool",
+                "toolName": "execute_code",
+                "content": "cargo check -p workbee-acp\nfinished ok"
+            }),
+        ];
+        let body = entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(layout.transcript_path(broker_session), format!("{body}\n"))
+            .expect("write transcript");
+
+        let tail = run_transcript_tail(&state, broker_session)
+            .await
+            .expect("the run transcript carries the last progress");
+        assert!(
+            tail.contains(
+                "last assistant text: I edited state.rs and was about to run cargo check"
+            ),
+            "{tail}"
+        );
+        assert!(
+            tail.contains("last tool execute_code: cargo check -p workbee-acp finished ok"),
+            "{tail}"
         );
     }
 }
