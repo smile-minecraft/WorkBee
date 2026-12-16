@@ -49,7 +49,7 @@ pub(super) struct CompactionCeilings {
     compact_at: u64,
     /// Most recent turns kept verbatim.
     keep_recent_turns: usize,
-    /// Token budget of the verbatim tail.
+    /// Token budget of the verbatim tail: the tighter of the ratio share and `max_tail_tokens`.
     tail_budget: u64,
     /// Reclaim below which one compaction counts as ineffective.
     min_reclaim_tokens: u64,
@@ -66,7 +66,7 @@ impl CompactionCeilings {
             prune_at: tokens_at(config.prune_trigger_ratio),
             compact_at: tokens_at(config.compact_trigger_ratio),
             keep_recent_turns: config.keep_recent_turns.max(1),
-            tail_budget: tokens_at(config.tail_budget_ratio),
+            tail_budget: config.tail_budget_tokens(ceiling),
             min_reclaim_tokens: tokens_at(config.min_reclaim_ratio),
             // Absolute rather than a share of the ceiling: what a prune costs in cache
             // invalidation does not shrink with the size of the window.
@@ -252,11 +252,29 @@ impl AgentSession {
             let digest = format_blake3_hash(serde_json::to_string(&dropped)?.as_bytes());
             let dropped_refs: Vec<&ChatMessage> = dropped.iter().collect();
             let rules_summary = build_handoff_summary(&dropped_refs, &digest, &self.task.prompt);
-            let kept_tail: Vec<ChatMessage> = groups[split_at..]
+            // The newest group is kept whole even when it alone overflows the tail budget, so one
+            // oversized tool result there would otherwise ride along on every compaction. Its
+            // output becomes the recoverable stub Layer 1 uses, oldest first, until the tail fits.
+            let mut kept_tool_names: BTreeMap<String, String> = BTreeMap::new();
+            for message in groups[split_at..]
                 .iter()
-                .flat_map(|group| group.iter())
-                .map(|message| without_image_bytes(message))
-                .collect();
+                .flat_map(|group| group.iter().copied())
+            {
+                if let ChatMessage::Assistant { tool_calls, .. } = message {
+                    for call in tool_calls {
+                        kept_tool_names.insert(call.id.clone(), call.function.name.clone());
+                    }
+                }
+            }
+            let kept_tail = fit_tail_to_budget(
+                groups[split_at..]
+                    .iter()
+                    .flat_map(|group| group.iter())
+                    .map(|message| without_image_bytes(message))
+                    .collect(),
+                &kept_tool_names,
+                ceils.tail_budget,
+            );
             (digest, rules_summary, kept_tail)
         };
 
@@ -994,6 +1012,53 @@ fn pruned_tool_stub(tool: Option<&str>, content: &str) -> String {
     stub
 }
 
+/// Replaces oversized tool output inside the verbatim tail with stubs until the tail fits.
+///
+/// The newest turn group is kept whole even when it alone overflows the tail budget, so one large
+/// tool result there would otherwise survive every compaction at full size — the cold write that
+/// makes a "compaction" reclaim far less than its trigger implies. The oldest oversized results
+/// are stubbed first so the freshest output stays verbatim, and the pass stops as soon as the
+/// estimated tail fits. Each stub keeps what Layer 1 keeps: the tool name, the `paths:` index with
+/// its line ranges, and the `spill:` id that recovers the full output.
+fn fit_tail_to_budget(
+    kept: Vec<ChatMessage>,
+    tool_names: &BTreeMap<String, String>,
+    tail_budget: u64,
+) -> Vec<ChatMessage> {
+    let mut kept = kept;
+    let mut tokens: u64 = kept
+        .iter()
+        .map(|message| estimate_message_tokens(message) as u64)
+        .sum();
+    if tokens <= tail_budget {
+        return kept;
+    }
+    for message in &mut kept {
+        if tokens <= tail_budget {
+            break;
+        }
+        let ChatMessage::Tool {
+            content,
+            tool_call_id,
+        } = message
+        else {
+            continue;
+        };
+        if content.starts_with(PRUNED_TOOL_MARKER) || estimate_tokens(content) < PRUNE_MIN_TOKENS {
+            continue;
+        }
+        let stub = pruned_tool_stub(tool_names.get(tool_call_id).map(String::as_str), content);
+        let freed = estimate_tokens(content).saturating_sub(estimate_tokens(&stub)) as u64;
+        if freed == 0 {
+            // A stub that frees nothing would only drop the facts the output still carries.
+            continue;
+        }
+        tokens = tokens.saturating_sub(freed);
+        *content = stub;
+    }
+    kept
+}
+
 /// Collects spill ids from a JSON tool result (`spillId`, `spill_id`, ...).
 fn collect_spill_ids(value: &Value, spill: &mut Option<String>, depth: usize) {
     if depth > 4 {
@@ -1105,6 +1170,93 @@ mod tests {
         let stub = pruned_tool_stub(Some("execute_code"), preview);
         assert!(stub.contains("spill: spill_xyz"));
         assert!(find_spill_id(preview).as_deref() == Some("spill_xyz"));
+    }
+
+    #[test]
+    fn an_oversized_tool_result_in_the_verbatim_tail_is_stubbed_until_the_tail_fits() {
+        let tool = |id: &str, repeated: usize| ChatMessage::Tool {
+            tool_call_id: id.to_string(),
+            content: format!(
+                r#"{{"path":"src/huge.rs","startLine":3,"endLine":900,"spillId":"spill_huge","content":"{}"}}"#,
+                "x".repeat(repeated)
+            ),
+        };
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        names.insert("older".to_string(), "execute_code".to_string());
+        names.insert("newer".to_string(), "execute_code".to_string());
+
+        // The 16K cap cannot carry both results, so the older one goes and the freshest — which
+        // fits the budget on its own (~10K tokens) — rides along verbatim.
+        let kept = vec![tool("older", 240_000), tool("newer", 40_000)];
+        let fitted = fit_tail_to_budget(kept, &names, 16_384);
+        let stubbed: Vec<&String> = fitted
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::Tool { content, .. } => {
+                    content.starts_with(PRUNED_TOOL_MARKER).then_some(content)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stubbed.len(),
+            1,
+            "one oversized result is enough to overrun"
+        );
+        assert!(
+            stubbed[0].contains("paths: src/huge.rs:3-900"),
+            "{}",
+            stubbed[0]
+        );
+        assert!(stubbed[0].contains("spill: spill_huge"), "{}", stubbed[0]);
+        let remaining: u64 = fitted
+            .iter()
+            .map(|message| estimate_message_tokens(message) as u64)
+            .sum();
+        assert!(
+            remaining <= 16_384,
+            "once the oldest result is stubbed the tail fits the budget: {remaining}"
+        );
+        let fresh = fitted
+            .iter()
+            .find(|message| {
+                matches!(
+                    message,
+                    ChatMessage::Tool { tool_call_id, .. } if tool_call_id == "newer"
+                )
+            })
+            .expect("the newest result rides along");
+        assert!(
+            matches!(fresh, ChatMessage::Tool { content, .. } if content.contains("spill_huge")),
+            "the freshest output stays verbatim"
+        );
+
+        // A single result bigger than the whole budget is stubbed too — the forced tail group
+        // must not re-inflate the rebuilt conversation.
+        let single = fit_tail_to_budget(vec![tool("older", 240_000)], &names, 16_384);
+        assert!(
+            matches!(
+                &single[0],
+                ChatMessage::Tool { content, .. } if content.starts_with(PRUNED_TOOL_MARKER)
+            ),
+            "even the last kept group is bounded by the tail budget"
+        );
+        let remaining: u64 = single
+            .iter()
+            .map(|message| estimate_message_tokens(message) as u64)
+            .sum();
+        assert!(
+            remaining <= 16_384,
+            "the stubbed tail fits the budget: {remaining}"
+        );
+
+        // A tail that already fits keeps every result verbatim, however large each one looks.
+        let small = ChatMessage::Tool {
+            tool_call_id: "older".to_string(),
+            content: "x".repeat(4_000),
+        };
+        let untouched = fit_tail_to_budget(vec![small.clone()], &names, 16_384);
+        assert_eq!(untouched[0], small);
     }
 
     #[test]

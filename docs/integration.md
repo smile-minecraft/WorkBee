@@ -169,8 +169,8 @@ Anthropic Messages (`cache_control_mode = "auto"` default, or `"anthropic_epheme
 
 `[compaction]` protects long-running sessions without destroying cache efficiency on every small step:
 
-- **Layer 1 — Batch-Deferred Pruning (`prune_trigger_ratio = 0.65`)**: Plans the full batch of stale tool outputs older than `keep_recent_turns` (`3`) first. Because rewriting an earlier tool message invalidates the KV cache from that index onward, WorkBee applies the prune batch **only** if total reclaimable tokens reach `[compaction].min_prune_reclaim_tokens` (default `4096`; set `0` to prune on every turn without deferral).
-- **Layer 2 — Hand-Off Summary (`compact_trigger_ratio = 0.78`)**: Folds older turns into a `[CONTEXT_HANDOFF]` summary turn. When `mode` uses an LLM hand-off summary (`hybrid` or `llm`), the summary request preserves the warmed frozen `system` prefix and frozen `tools` array with `tool_choice: "none"` (falling back once without `tools` and caching that choice only if a provider rejects `tool_choice: "none"` with a 4xx), avoiding a cache miss on the summary turn.
+- **Layer 1 — Batch-Deferred Pruning (`prune_trigger_ratio = 0.65`)**: Plans the full batch of stale tool outputs older than `keep_recent_turns` (`2`) first. Because rewriting an earlier tool message invalidates the KV cache from that index onward, WorkBee applies the prune batch **only** if total reclaimable tokens reach `[compaction].min_prune_reclaim_tokens` (default `4096`; set `0` to prune on every turn without deferral).
+- **Layer 2 — Hand-Off Summary (`compact_trigger_ratio = 0.78`)**: Folds older turns into a `[CONTEXT_HANDOFF]` summary turn, keeping at most `keep_recent_turns` (`2`) recent turns verbatim within a tail budget of `min(tail_budget_ratio * context ceiling, max_tail_tokens)`. Defaults are `tail_budget_ratio = 0.12` and `max_tail_tokens = 16384` (a block written before the key existed resolves to that default; `0` disables the absolute cap and leaves the ratio as the only bound). If the kept tail still overflows — including the newest turn group that is always kept whole — oversized tool results are replaced oldest-first with `[pruned tool output]` stubs that keep the tool name, `paths:` line ranges, and `spill:` id. When `mode` uses an LLM hand-off summary (`hybrid` or `llm`), the summary request preserves the warmed frozen `system` prefix and frozen `tools` array with `tool_choice: "none"` (falling back once without `tools` and caching that choice only if a provider rejects `tool_choice: "none"` with a 4xx), avoiding a cache miss on the summary turn.
 - **Layer 3 — Rebuilt Prefix Anchor**: Keeps `[CONTEXT_HANDOFF]` directly behind the frozen system turn and `User #1`, marking it as `stable_anchor` for the fourth `cache_control` breakpoint.
 
 ### 5. Anthropic `LlmUsage.input` Normalization
@@ -335,8 +335,10 @@ max_consecutive_preset_denies = 5
 mode = "hybrid"
 prune_trigger_ratio = 0.65
 compact_trigger_ratio = 0.78
-keep_recent_turns = 3
-tail_budget_ratio = 0.30
+keep_recent_turns = 2
+tail_budget_ratio = 0.12
+# Absolute ceiling of the verbatim tail in tokens, applied together with the ratio (`0` disables the cap).
+max_tail_tokens = 16384
 max_compactions = 0
 min_reclaim_ratio = 0.15
 # Minimum estimated tokens freed before Layer 1 pruning rewrites history (`0` prunes every turn).
@@ -429,8 +431,10 @@ const pr = await tools.publishPr({
   baseBranch: "main",                                     // optional
   draft: true,                                            // optional
 });
-// { commitSha, branchName, baseBranch, prUrl, created }
+// { commitSha, branchName, baseBranch, prUrl, created, draft, markedReadyForReview }
 ```
+
+- **PR state fields.** `created` is `true` when this call opened a new PR and `false` when it updated the existing open PR for the branch. On a new PR, `draft` equals the requested `draft` flag (default `false`) and `markedReadyForReview` is `false`. On an existing open PR, the call returns the PR's draft state after the update: `draft: false` (or omitting `draft`, which defaults to `false`) promotes an existing draft PR to ready for review (`draft: false`, `markedReadyForReview: true`), while `draft: true` keeps it a draft (`draft: true`, `markedReadyForReview: false`).
 
 - **Availability.** Only `readOnly = false` sessions inside a Git repository (a broker-managed worktree, a reused linked worktree, or an in-place feature-branch checkout) whose resolved `allowPublishPr` is `true`. Resolution is narrowing-only: `[permissions] allow_publish_pr = false` or `readOnly = true` disables publishing for every session; otherwise MCP `bee_spawn` tasks default to off (`[permissions] mcp_allow_publish_pr_default`, per-task `allowPublishPr: true` opts in) while ACP sessions default to on (`[permissions] acp_allow_publish_pr_default`, narrowed by `_meta.workbee.allowPublishPr`, the `allowPublishPr` session config option, or a prompt directive, which can never widen it back). When publishing is off, `tools.publishPr` is absent from `search_tools`, a call returns a recoverable error explaining that the orchestrator will commit, push, and open the PR from the reported worktree and branch, and the bee still finishes its delivery report with `worktreePath` / `branchName` for that hand-off. The effective value is clamped again at broker admission and echoed in `effectiveLimits.allowPublishPr`.
 - **What it does.** It inspects `git status`, re-checks every already committed path against `scopePaths` and the sensitive/internal-path rules, commits remaining edits with `commitMessage`, pushes the branch, then returns an existing open PR for that branch or runs `gh pr create`.

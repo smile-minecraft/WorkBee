@@ -1890,6 +1890,12 @@ async fn consecutive_ineffective_compactions_end_with_context_exhausted() {
     harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
     harness.workbee.compaction.prune_trigger_ratio = 0.01;
     harness.workbee.compaction.compact_trigger_ratio = 0.02;
+    // A wide verbatim tail and a large reclaim floor reproduce the kitchen-sink regime this guard
+    // watches: every compaction only drops the oldest turn, and nothing else is left to free.
+    harness.workbee.compaction.keep_recent_turns = 3;
+    harness.workbee.compaction.tail_budget_ratio = 0.90;
+    harness.workbee.compaction.max_tail_tokens = 0;
+    harness.workbee.compaction.min_reclaim_ratio = 0.90;
     harness.workbee.compaction.max_compactions = 0;
     let call = json!({"query": "file"});
     let bulky = "lorem ipsum dolor sit amet ".repeat(2_000);
@@ -5614,6 +5620,132 @@ async fn every_bee_request_carries_its_own_session_and_the_workbee_user_agent() 
     server.stop().await;
 }
 
+/// Estimates the tokens of one recorded request the way compaction counts them.
+fn request_token_estimate(request: &Value) -> usize {
+    let text = request["messages"].to_string();
+    text.len().div_ceil(4)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_of_a_130k_window_lands_near_30k_tokens() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
+    let call = json!({"code": "return 'lorem ipsum dolor sit amet '.repeat(20000);"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &call,
+            "",
+            usage(130_000, 0, 0, 300),
+        )),
+        MockResponse::Chunks(text_chunks("final answer", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_compact_130k", CancellationToken::new());
+    task.limits.max_steps = 8;
+    task.limits.max_context_tokens = 130_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let records = harness.telemetry_records();
+    assert_eq!(
+        records[0].guardrails.compaction_count, 1,
+        "the oversized window compacted once"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and the final answer");
+    let before = request_token_estimate(&requests[0]);
+    assert!(
+        before < 40_000,
+        "the first request is only the frozen prefix: {before}"
+    );
+    let after = request_token_estimate(&requests[1]);
+    assert!(
+        after < 40_000,
+        "a 130K compaction must land near 30K, not near 70K: {after}"
+    );
+    let compacted = requests[1]["messages"].to_string();
+    assert!(compacted.contains("[CONTEXT_HANDOFF] source=rules"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_tool_output_in_the_kept_tail_becomes_a_stub() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.prune_trigger_ratio = 0.99;
+    harness.workbee.compaction.compact_trigger_ratio = 0.05;
+    harness.workbee.compaction.keep_recent_turns = 2;
+    harness.workbee.compaction.tail_budget_ratio = 0.12;
+    harness.workbee.compaction.max_tail_tokens = 4_096;
+    let older = json!({
+        "code": "return JSON.stringify({ path: 'src/old.rs', startLine: 1, endLine: 900, spillId: 'spill_older', content: 'a'.repeat(40000) });"
+    });
+    let newest = json!({
+        "code": "return JSON.stringify({ path: 'src/huge.rs', startLine: 3, endLine: 900, spillId: 'spill_new', content: 'b'.repeat(120000) });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &older, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &newest, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            "objective: x\nnext_steps: y",
+            usage(0, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_tail_stub", CancellationToken::new());
+    task.limits.max_steps = 6;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(
+        harness.telemetry_records()[0].guardrails.compaction_count,
+        1,
+        "the oversized tail must be folded by one Layer 2 compaction"
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "two tool turns, the hand-off request, and the final answer"
+    );
+    let later = requests[3]["messages"].to_string();
+    assert!(
+        later.contains("[pruned tool output] tool=execute_code"),
+        "the oversized kept tool output must become a stub"
+    );
+    assert!(
+        later.contains("paths: src/huge.rs:3-900"),
+        "the stub keeps the file window"
+    );
+    assert!(
+        later.contains("spill: spill_new"),
+        "the stub keeps the spill id"
+    );
+    assert!(
+        !later.contains(&"b".repeat(1_000)),
+        "the oversized output must not survive the compaction"
+    );
+
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inline_image_reaches_the_provider_but_not_transcript_or_telemetry() {
     const IMAGE_BASE64: &str = "U0VDUkVUX0lNQUdFX0JZVEVT";
@@ -5675,5 +5807,166 @@ async fn inline_image_reaches_the_provider_but_not_transcript_or_telemetry() {
         transcript.contains("[image: image/png, 18 bytes, sha256:01431af99a81]"),
         "transcript must keep the safe summary: {transcript}"
     );
+    server.stop().await;
+}
+
+/// The wall clock earns exactly one convergence reminder, at `min(15%, 180s)` remaining, and the
+/// reminder rides in the user/tool tail without touching the frozen prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wall_clock_warns_once_before_the_deadline_and_keeps_the_prefix() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    // A wrap-up reserve would turn the closing seconds into a summary turn before the reminder
+    // could be sent, so this session keeps its whole wall clock.
+    harness.workbee.limits.timeout_wrapup_reserve_secs = 0;
+    let code = json!({ "code": "return 1;" });
+    let server = MockLlmServer::start(vec![
+        // A 5s budget warns below 0.75s, so the first turn burns 4.3s of it. The mock never
+        // replies early, so the reminder is guaranteed to be due before the closing answer.
+        MockResponse::SlowChunks(
+            tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)),
+            Duration::from_millis(4_300),
+        ),
+        MockResponse::Chunks(text_chunks("converged", usage(5, 0, 0, 1))),
+    ])
+    .await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_wall_clock_warning",
+        CancellationToken::new(),
+        |task| {
+            task.limits.timeout_secs = 5;
+            task.limits.max_steps = 30;
+        },
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and one closing answer");
+    assert!(
+        !requests[0].to_string().contains("[workbee] budget warning"),
+        "the reminder must wait until the budget is nearly spent"
+    );
+    let warned = requests[1].to_string();
+    assert_eq!(
+        warned.matches("[workbee] budget warning").count(),
+        1,
+        "the wall clock warns once"
+    );
+    assert!(warned.contains("of wall clock remain"), "{warned}");
+    assert!(warned.contains("verification you still need"), "{warned}");
+    assert!(warned.contains("publish the PR"), "{warned}");
+    assert!(warned.contains("handoff"), "{warned}");
+
+    // The reminder is a user message appended after the turn's tool result, never a prefix edit.
+    let tail = requests[1]["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("last message")
+        .clone();
+    assert_eq!(tail["role"], "user");
+    assert!(
+        tail["content"]
+            .as_str()
+            .expect("tail content")
+            .starts_with("[workbee] budget warning"),
+        "{tail}"
+    );
+    for index in 1..requests.len() {
+        assert_eq!(
+            requests[index]["messages"][0], requests[0]["messages"][0],
+            "the system turn must stay byte-identical"
+        );
+        assert_eq!(
+            requests[index]["tools"], requests[0]["tools"],
+            "the tool schema must stay byte-identical"
+        );
+    }
+    assert_eq!(
+        record.cache.prefix_drift_count, 0,
+        "the frozen prefix must not drift"
+    );
+
+    server.stop().await;
+}
+
+/// The step ceiling earns exactly one convergence reminder inside its last tenth, and the frozen
+/// prefix stays byte-identical across every turn of the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_step_budget_warns_once_inside_the_last_tenth() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // 10% of 30 steps is the three-step window; the first 27 turns stay below it.
+    const MAX_STEPS: u32 = 30;
+    const WARN_TURN: usize = 27;
+    const TOOL_TURNS: u32 = 29;
+    let mut scripts: Vec<MockResponse> = (1..=TOOL_TURNS)
+        .map(|n| {
+            let code = json!({ "code": format!("return {n};") });
+            MockResponse::Chunks(tool_chunks("execute_code", &code, "", usage(5, 0, 0, 1)))
+        })
+        .collect();
+    scripts.push(MockResponse::Chunks(text_chunks(
+        "wrapped up in time",
+        usage(5, 0, 0, 1),
+    )));
+    let server = MockLlmServer::start(scripts).await;
+
+    let (reason, steps, record) = run_once(
+        &harness,
+        &server,
+        "sess_step_budget_warning",
+        CancellationToken::new(),
+        |task| task.limits.max_steps = MAX_STEPS,
+    )
+    .await;
+    assert_eq!(reason, StopReason::Completed);
+    assert_eq!(steps, TOOL_TURNS);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), TOOL_TURNS as usize + 1);
+    for (index, request) in requests.iter().enumerate().take(WARN_TURN) {
+        assert!(
+            !request.to_string().contains("[workbee] budget warning"),
+            "request {index} is still inside the step budget"
+        );
+    }
+    let warned = requests[WARN_TURN].to_string();
+    assert_eq!(
+        warned.matches("[workbee] budget warning").count(),
+        1,
+        "the step ceiling warns once"
+    );
+    assert!(warned.contains("3 tool step(s) remain"), "{warned}");
+    assert!(warned.contains("publish the PR"), "{warned}");
+    let last = requests.last().expect("requests").to_string();
+    assert_eq!(
+        last.matches("[workbee] budget warning").count(),
+        1,
+        "the reminder is sent once, not on every later step"
+    );
+    assert!(
+        !last.contains("2 tool step(s) remain") && !last.contains("1 tool step(s) remain"),
+        "only the first crossing of the threshold is reported"
+    );
+    for index in 1..requests.len() {
+        assert_eq!(
+            requests[index]["messages"][0], requests[0]["messages"][0],
+            "the system turn must stay byte-identical"
+        );
+        assert_eq!(
+            requests[index]["tools"], requests[0]["tools"],
+            "the tool schema must stay byte-identical"
+        );
+    }
+    assert_eq!(
+        record.cache.prefix_drift_count, 0,
+        "the frozen prefix must not drift"
+    );
+    assert_eq!(record.max_steps, MAX_STEPS);
+
     server.stop().await;
 }
