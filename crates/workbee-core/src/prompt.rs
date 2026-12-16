@@ -620,11 +620,21 @@ impl DynamicTaskPrompt {
     /// same skills in a different order still render byte-identical blocks.
     pub fn render(&self) -> String {
         let mut buf = String::new();
+        // The mode and the preset allowlist lead the tail: they are identical for every bee of
+        // a swarm, so they extend the shared prefix, and they say the same thing the old
+        // per-profile label did in one unified vocabulary.
+        buf.push_str(&format!(
+            "mode: {}\n",
+            if self.profile.is_read_only() {
+                "read-only"
+            } else {
+                "read-write"
+            }
+        ));
         buf.push_str(&format!(
             "allowed_presets: {} (the only values tools.runPreset accepts)\n",
             crate::policy::describe_presets(self.allowed_presets.iter().map(String::as_str))
         ));
-        buf.push_str(&format!("profile: {:?}\n", self.profile));
         if !self.skills.is_empty() {
             let mut skills: Vec<&LoadedSkill> = self.skills.iter().collect();
             skills.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1015,6 +1025,7 @@ mod tests {
         let mut cursor = 0;
         // Most shared across the swarm first, per-session identifiers last.
         for needle in [
+            "mode: read-write\n",
             "allowed_presets: ",
             "[EXPLICIT_SKILLS]",
             "[SESSION_INSTRUCTIONS]",

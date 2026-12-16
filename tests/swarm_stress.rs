@@ -48,7 +48,7 @@ use workbee_broker::{
     FixedMemoryProbe, RuntimePaths,
 };
 use workbee_core::{
-    MissingDataDirPolicy, PolicyProfile, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
+    MissingDataDirPolicy, RetentionConfig, StopReason, StorageLayout, WorkbeeConfig,
 };
 
 /// Generous bound: the swarm starts 20 clients, so a single fixed step budget would be flaky.
@@ -458,7 +458,7 @@ fn swarm_config() -> WorkbeeConfig {
     config.limits.max_io_concurrency = 20;
     config.limits.max_exec_concurrency = 3;
     config.limits.default_max_steps = 6;
-    config.limits.scout_max_steps = 4;
+    config.limits.scout_max_steps = Some(4);
     config.limits.default_timeout_secs = 30;
     config.limits.max_context_tokens = 8_000;
     config
@@ -902,13 +902,14 @@ fn prompt_for(
     )
 }
 
-/// Builds a broker-level `SpawnTask` for a `scout` run.
+/// Builds a broker-level `SpawnTask` for a read-only run.
 fn spawn_task(cwd: &std::path::Path, prompt: &str) -> SpawnTask {
     SpawnTask {
         project_id: None,
         work_id: None,
         cwd: cwd.to_path_buf(),
-        profile: Some(PolicyProfile::Scout),
+        read_only: Some(true),
+        profile: None,
         scope_paths: Vec::new(),
         prompt: prompt.to_string(),
         images: Vec::new(),

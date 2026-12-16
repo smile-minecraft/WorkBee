@@ -2018,7 +2018,7 @@ async fn apply_patch_creates_new_file_and_missing_parent_dirs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn editor_run_preset_accepts_shared_build_cache_env_vars() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    harness.workbee.presets.editor.push("env".to_string());
+    harness.workbee.presets.push_allow("env");
     let cache_env = workbee_broker::WorktreeManager::new(&harness.layout, true).build_cache_env();
     let code = json!({"code": "return await tools.runPreset({ preset: 'env' });"});
     let server = MockLlmServer::start(vec![
@@ -2049,8 +2049,9 @@ async fn editor_run_preset_accepts_shared_build_cache_env_vars() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn task_prompt_and_search_tools_list_only_the_profile_presets() {
+async fn task_prompt_and_search_tools_list_the_merged_preset_allowlist() {
     let mut harness = Harness::new(TranscriptsMode::All);
+    // The deprecated per-profile lists merge into the single allowlist every worker shares.
     harness.workbee.presets.editor = vec!["env".to_string(), "cargo check".to_string()];
     harness.workbee.presets.verifier = vec!["verifier-only-preset".to_string()];
     let search = json!({"query": "runPreset"});
@@ -2076,20 +2077,15 @@ async fn task_prompt_and_search_tools_list_only_the_profile_presets() {
         .expect("task prompt")
         .to_string();
     assert!(
-        task_prompt.contains("allowed_presets: \"cargo check\", \"env\""),
-        "{task_prompt}"
-    );
-    assert!(
-        !task_prompt.contains("verifier-only-preset"),
+        task_prompt.contains("allowed_presets: \"cargo check\", \"env\", \"verifier-only-preset\""),
         "{task_prompt}"
     );
 
     let outputs = tool_outputs(&harness, "sess_preset_listing").join("\n");
     assert!(
-        outputs.contains("\\\"cargo check\\\" | \\\"env\\\""),
+        outputs.contains("\\\"cargo check\\\" | \\\"env\\\" | \\\"verifier-only-preset\\\""),
         "{outputs}"
     );
-    assert!(!outputs.contains("verifier-only-preset"), "{outputs}");
 
     server.stop().await;
 }
@@ -2202,7 +2198,7 @@ async fn every_profile_on_one_repo_shares_block_1b_the_prefix_hash_and_the_cache
         "the frozen prefix hash must not move with the profile: {hashes:?}"
     );
 
-    // The per-session tails still differ, and each still names only its own role's presets.
+    // The per-session tails still differ, and every role names the same merged allowlist.
     let tails: Vec<String> = requests
         .iter()
         .map(|request| {
@@ -2213,13 +2209,12 @@ async fn every_profile_on_one_repo_shares_block_1b_the_prefix_hash_and_the_cache
         })
         .collect();
     assert!(tails.windows(2).all(|pair| pair[0] != pair[1]));
-    assert!(tails[2].contains("allowed_presets: \"rg\""), "{}", tails[2]);
-    assert!(!tails[2].contains("cargo test"), "{}", tails[2]);
-    assert!(
-        tails[3].contains("allowed_presets: \"cargo check\""),
-        "{}",
-        tails[3]
-    );
+    for tail in &tails[2..] {
+        assert!(
+            tail.contains("allowed_presets: \"cargo check\", \"cargo test\", \"env\", \"rg\""),
+            "{tail}"
+        );
+    }
 
     server.stop().await;
 }
@@ -2277,7 +2272,7 @@ async fn builtin_signatures_reach_the_first_prompt_so_read_file_needs_no_search(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_preset_outside_the_allowlist_is_recoverable() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    harness.workbee.presets.editor.push("env".to_string());
+    harness.workbee.presets.push_allow("env");
     let bad = json!({"code": "return await tools.runPreset({ preset: '' });"});
     let good = json!({"code": "return await tools.runPreset({ preset: 'env' });"});
     let server = MockLlmServer::start(vec![
@@ -2317,7 +2312,7 @@ async fn run_preset_outside_the_allowlist_is_recoverable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_preset_denials_stop_with_policy_denied() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    harness.workbee.presets.editor.push("env".to_string());
+    harness.workbee.presets.push_allow("env");
     let server = MockLlmServer::start(
         ["", "__list__", "nope", "bad4", "bad5"]
             .into_iter()
@@ -2995,7 +2990,7 @@ async fn inner_read_cache_serves_repeated_reads_and_spills_are_cleaned_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_preset_output_spills_instead_of_flooding_the_context() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    harness.workbee.presets.editor.push("cat".to_string());
+    harness.workbee.presets.push_allow("cat");
     // A single 40 KB line against a 1 KB threshold: the raw stream must never reach the context.
     let huge = "0123456789".repeat(4_000);
     std::fs::write(harness.root.join("src/huge.txt"), &huge).expect("huge file");
@@ -3105,8 +3100,8 @@ async fn single_file_write_keeps_other_files_and_line_ranges_cached() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readonly_presets_stay_cache_warm_and_mutating_presets_retire_queries() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    // `ls` is read-only but not part of the default editor allowlist.
-    harness.workbee.presets.editor.push("ls".to_string());
+    // Seed the unified allowlist from the defaults and add `ls`, which is read-only.
+    harness.workbee.presets.push_allow("ls");
     let code = json!({
         "code": "const first = await tools.searchText({ query: 'answer' });\n\
                  await tools.runPreset({ preset: 'ls', args: ['src'] });\n\
@@ -3773,10 +3768,12 @@ async fn each_profile_sees_only_the_mcp_tools_it_may_call() {
         .mcp
         .servers
         .insert("probe".to_string(), probe_server(&["write_note"]));
-    let cases = [
-        (PolicyProfile::Scout, "probe_env"),
-        (PolicyProfile::Verifier, "run_check"),
-        (PolicyProfile::Editor, "write_note"),
+    // A read-only worker (the `scout` and `verifier` profiles resolve to the same switch) may
+    // call read-only and verification MCP tools; a read-write worker only its allowlist.
+    let cases: [(PolicyProfile, &[&str]); 3] = [
+        (PolicyProfile::Scout, &["probe_env", "run_check"]),
+        (PolicyProfile::Verifier, &["probe_env", "run_check"]),
+        (PolicyProfile::Editor, &["write_note"]),
     ];
     for (profile, visible) in cases {
         let session_id = format!("sess_mcp_{}", profile.as_str());
@@ -3800,7 +3797,7 @@ async fn each_profile_sees_only_the_mcp_tools_it_may_call() {
         for tool in ["probe_env", "run_check", "write_note"] {
             assert_eq!(
                 listing.contains(&format!("mcp.probe.{tool}")),
-                tool == visible,
+                visible.contains(&tool),
                 "{profile:?} visibility of {tool}: {listing}"
             );
         }
@@ -4982,7 +4979,7 @@ async fn a_session_over_its_usd_budget_wraps_up_then_is_cancelled_after_grace() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandbox_actions_broadcast_child_events_and_count_read_only_calls() {
     let mut harness = Harness::new(TranscriptsMode::All);
-    harness.workbee.presets.editor.push("env".to_string());
+    harness.workbee.presets.push_allow("env");
     let code = json!({
         "code": "await tools.readFile({ path: 'src/lib.rs' });\n\
                  await tools.editFile({ path: 'src/a.rs', oldText: '', newText: 'a\\n' });\n\

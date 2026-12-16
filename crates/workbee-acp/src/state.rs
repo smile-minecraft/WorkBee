@@ -34,7 +34,9 @@ pub struct SessionRequest {
 /// A config option change requested through `session/set_config_option`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigChange {
-    /// Switch the policy profile.
+    /// Switch the unified read-only switch (`readOnly` config option).
+    ReadOnly(bool),
+    /// Deprecated `profile` config option; folds into [`ConfigChange::ReadOnly`].
     Profile(PolicyProfile),
     /// Switch the execution budget preset.
     Budget(Budget),
@@ -308,7 +310,14 @@ impl ConnectionState {
         }
         let mut settings = entry.settings;
         match change {
-            ConfigChange::Profile(profile) => settings.profile = Some(profile),
+            ConfigChange::ReadOnly(read_only) => {
+                settings.read_only = Some(read_only);
+                settings.profile = None;
+            }
+            ConfigChange::Profile(profile) => {
+                settings.read_only = Some(profile.is_read_only());
+                settings.profile = Some(profile);
+            }
             ConfigChange::Budget(budget) => settings.budget = budget,
             ConfigChange::AllowPublishPr(allow) => settings.allow_publish_pr = Some(allow),
         }
@@ -731,9 +740,19 @@ mod tests {
         });
         let scout_only = ConnectionState::new(scout_only, BrokerLauncher::new(runtime));
         assert!(scout_only.llm_configured());
+        // The per-profile endpoint serves the read-only default session but never a read-write
+        // one, so an editor session still fails closed.
+        assert!(scout_only.llm_configured_for(PolicyProfile::Scout));
         assert!(!scout_only.llm_configured_for(PolicyProfile::Editor));
+        let read_write = SessionRequest {
+            options: SessionOptions {
+                read_only: Some(false),
+                ..SessionOptions::default()
+            },
+            ..request()
+        };
         assert!(matches!(
-            scout_only.open_session(request()),
+            scout_only.open_session(read_write),
             Err(AcpError::AuthRequired(_))
         ));
     }
@@ -752,10 +771,11 @@ mod tests {
     }
 
     fn editor_like_request(scope: &[&str]) -> SessionRequest {
-        // Scout with an explicit scope exercises narrowing without needing a git repository.
+        // Read-write on /tmp (not a git checkout) exercises narrowing without a repository.
         SessionRequest {
             cwd: PathBuf::from("/tmp"),
             options: SessionOptions {
+                read_only: Some(false),
                 scope_paths: scope.iter().map(|item| (*item).to_string()).collect(),
                 skills: vec!["base".to_string()],
                 ..SessionOptions::default()
@@ -956,12 +976,12 @@ mod tests {
     }
 
     #[test]
-    fn config_changes_re_resolve_and_respect_the_profile_ceiling() {
+    fn config_changes_re_resolve_and_respect_the_read_only_requirement() {
         let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let defaults = AcpDefaults::new(workbee_core::AcpConfig {
-            default_profile: PolicyProfile::Scout,
-            max_profile: PolicyProfile::Verifier,
+            default_read_only: true,
+            require_read_only: true,
             ..workbee_core::AcpConfig::default()
         })
         .expect("defaults");
@@ -969,26 +989,33 @@ mod tests {
         config.llm.base_url = Some("http://127.0.0.1:4000/v1".to_string());
         let state = ConnectionState::with_defaults(config, BrokerLauncher::new(runtime), defaults);
         let (session, resolved) = state.open_session(request()).expect("open");
+        assert!(resolved.read_only);
         assert_eq!(resolved.profile, PolicyProfile::Scout);
 
         let switched = state
-            .set_config(&session, ConfigChange::Profile(PolicyProfile::Verifier))
+            .set_config(&session, ConfigChange::ReadOnly(true))
             .expect("switch");
-        assert_eq!(switched.profile, PolicyProfile::Verifier);
+        assert!(switched.read_only);
+        // The deprecated profile option reaches the same switch.
+        let alias = state
+            .set_config(&session, ConfigChange::Profile(PolicyProfile::Verifier))
+            .expect("legacy switch");
+        assert!(alias.read_only);
+        assert_eq!(alias.profile, PolicyProfile::Scout);
 
         let err = state
+            .set_config(&session, ConfigChange::ReadOnly(false))
+            .expect_err("read-write is refused under require_read_only");
+        assert!(err.to_string().contains("read-write"), "{err}");
+        let err = state
             .set_config(&session, ConfigChange::Profile(PolicyProfile::Editor))
-            .expect_err("above the ceiling");
-        assert!(err.to_string().contains("--max-profile"));
+            .expect_err("the legacy option is refused too");
+        assert!(err.to_string().contains("read-write"), "{err}");
 
         let budget = state
             .set_config(&session, ConfigChange::Budget(Budget::Quick))
             .expect("budget");
-        assert_eq!(
-            budget.profile,
-            PolicyProfile::Verifier,
-            "a rejected change is not applied"
-        );
+        assert!(budget.read_only, "a rejected change is not applied");
         assert_eq!(budget.budget, Budget::Quick);
 
         state
@@ -1034,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn non_git_editor_restriction_defers_to_prompt_so_profile_can_be_switched() {
+    fn non_git_editor_restriction_defers_to_prompt_so_read_only_can_be_switched() {
         let tmp = short_tempdir().expect("tmp");
         let runtime = RuntimePaths::new(tmp.path().join("runtime"));
         let mut config = WorkbeeConfig::default();
@@ -1047,25 +1074,29 @@ mod tests {
         let (session, resolved) = state
             .open_session(SessionRequest {
                 cwd: plain,
-                options: SessionOptions::default(),
+                options: SessionOptions {
+                    read_only: Some(false),
+                    ..SessionOptions::default()
+                },
                 mcp_servers: 0,
                 system_prompt_append: Some("Be concise.".to_string()),
                 additional_directories: vec![tmp.path().to_path_buf()],
             })
             .expect("session/new succeeds even when non-git editor is disabled");
+        assert!(!resolved.read_only);
         assert_eq!(resolved.profile, PolicyProfile::Editor);
 
         let err = state
             .begin_prompt(&session, "edit file".to_string())
-            .expect_err("editor prompt fails when allow_non_git_editor = false");
+            .expect_err("read-write prompt fails when allow_non_git_editor = false");
         assert!(err.to_string().contains("allow_non_git_editor"), "{err}");
 
         state
-            .set_config(&session, ConfigChange::Profile(PolicyProfile::Scout))
-            .expect("switch to scout");
+            .set_config(&session, ConfigChange::ReadOnly(true))
+            .expect("switch to read-only");
         let (_, task) = state
             .begin_prompt(&session, "inspect".to_string())
-            .expect("scout prompt succeeds after switching");
+            .expect("a read-only prompt succeeds after switching");
         assert_eq!(task.system_prompt_append.as_deref(), Some("Be concise."));
         assert_eq!(task.additional_directories.len(), 1);
     }

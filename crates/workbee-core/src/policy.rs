@@ -94,37 +94,103 @@ impl PolicyProfile {
     pub const fn is_within(self, max: PolicyProfile) -> bool {
         self.privilege_rank() <= max.privilege_rank()
     }
+
+    /// Returns `true` when this profile may not modify the workspace.
+    ///
+    /// `Verifier` is a deprecated alias of the read-only mode, so it behaves exactly like
+    /// `Scout`; `Editor` is the only read-write profile.
+    pub const fn is_read_only(self) -> bool {
+        !matches!(self, PolicyProfile::Editor)
+    }
+
+    /// Maps the unified `read_only` switch onto its compatibility name.
+    ///
+    /// The wire and telemetry schema keep the historical profile names, so a read-only worker
+    /// keeps reporting `scout` and a read-write worker `editor`.
+    pub const fn from_read_only(read_only: bool) -> Self {
+        if read_only {
+            PolicyProfile::Scout
+        } else {
+            PolicyProfile::Editor
+        }
+    }
 }
 
-/// Command preset allowlist derived from [`PolicyProfile`] and [`PresetsConfig`].
+/// Git subcommands that only inspect a repository; every other git subcommand mutates it and is
+/// therefore refused to a read-only worker.
+const READONLY_GIT_SUBCOMMANDS: [&str; 7] = [
+    "status",
+    "diff",
+    "log",
+    "branch",
+    "show",
+    "rev-parse",
+    "ls-files",
+];
+
+/// Programs that always modify the filesystem when they run.
+const MUTATING_PROGRAMS: [&str; 12] = [
+    "rm", "mv", "cp", "ln", "mkdir", "rmdir", "touch", "truncate", "chmod", "chown", "dd", "tee",
+];
+
+/// Returns `true` when running `preset` can change the workspace or the repository.
+///
+/// Read-only workers are refused these presets before the OS sandbox starts, so a mutating git
+/// command never becomes a sandbox-escape attempt. The classification is by preset name: an
+/// operator who allowlists a wrapper script is responsible for keeping that wrapper read-only.
+pub fn is_mutating_preset(preset: &str) -> bool {
+    let trimmed = preset.trim();
+    let mut tokens = trimmed.split_whitespace();
+    let Some(program) = tokens.next() else {
+        return false;
+    };
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    if base == "git" {
+        let subcommand = tokens.next().unwrap_or_default().to_ascii_lowercase();
+        return !READONLY_GIT_SUBCOMMANDS.contains(&subcommand.as_str());
+    }
+    MUTATING_PROGRAMS.contains(&base.as_str())
+}
+
+/// Command preset allowlist derived from the unified `[presets].allow` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetAllowlist {
-    profile: PolicyProfile,
+    read_only: bool,
     allowed: BTreeSet<String>,
 }
 
 impl PresetAllowlist {
     /// Builds an allowlist for `profile` from `config`.
     ///
-    /// Every profile's allowlist (`scout`, `verifier`, `editor`) is configurable via `[presets]`
-    /// in `config.toml`.
+    /// Every worker shares the unified `[presets].allow` list; the profile only decides whether
+    /// mutating presets are refused at run time.
     pub fn for_profile(profile: PolicyProfile, config: &PresetsConfig) -> Self {
-        let source = match profile {
-            PolicyProfile::Scout => &config.scout,
-            PolicyProfile::Editor => &config.editor,
-            PolicyProfile::Verifier => &config.verifier,
-        };
-        let allowed = source
-            .iter()
+        Self::for_read_only(profile.is_read_only(), config)
+    }
+
+    /// Builds the allowlist for the unified `read_only` switch.
+    pub fn for_read_only(read_only: bool, config: &PresetsConfig) -> Self {
+        let allowed = config
+            .effective_allow()
+            .into_iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        Self { profile, allowed }
+        Self { read_only, allowed }
     }
 
-    /// Returns the profile this allowlist applies to.
+    /// Returns `true` when this allowlist belongs to a read-only worker.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns the compatibility profile this allowlist applies to.
     pub fn profile(&self) -> PolicyProfile {
-        self.profile
+        PolicyProfile::from_read_only(self.read_only)
     }
 
     /// Returns `true` if `preset` is allowed.
@@ -192,7 +258,25 @@ pub struct PolicyConfig {
 }
 
 impl PolicyConfig {
-    /// Creates a default `scout` policy rooted at `worktree_root`.
+    /// Creates a policy for the unified `read_only` switch rooted at `worktree_root`.
+    pub fn for_read_only(worktree_root: PathBuf, read_only: bool) -> Self {
+        Self {
+            profile: PolicyProfile::from_read_only(read_only),
+            worktree_root,
+            scope_paths: Vec::new(),
+            session_temp_dir: None,
+            allow_in_place: false,
+            network_access: NetworkAccess::Deny,
+            presets: PresetsConfig::default(),
+            mcp_allowlist: BTreeSet::new(),
+            extra_read_roots: Vec::new(),
+            extra_sensitive_patterns: Vec::new(),
+            allow_sensitive_patterns: Vec::new(),
+            allow_publish_pr: false,
+        }
+    }
+
+    /// Creates a default read-only policy rooted at `worktree_root`.
     pub fn scout(worktree_root: PathBuf) -> Self {
         Self {
             profile: PolicyProfile::Scout,
@@ -309,6 +393,8 @@ fn matches_glob_set(set: &GlobSet, path: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
     profile: PolicyProfile,
+    /// Unified permission switch: `true` for a read-only worker, `false` for a read-write one.
+    read_only: bool,
     canonical_worktree_root: PathBuf,
     canonical_extra_read_roots: Vec<PathBuf>,
     canonical_session_temp_dir: Option<PathBuf>,
@@ -376,11 +462,13 @@ impl PolicyEngine {
             &config.allow_sensitive_patterns,
         )?;
 
-        let preset_allowlist = PresetAllowlist::for_profile(config.profile, &config.presets);
+        let read_only = config.profile.is_read_only();
+        let preset_allowlist = PresetAllowlist::for_read_only(read_only, &config.presets);
         let network_access = config.network_access;
 
         Ok(Self {
             profile: config.profile,
+            read_only,
             canonical_worktree_root,
             canonical_extra_read_roots,
             canonical_session_temp_dir,
@@ -388,16 +476,22 @@ impl PolicyEngine {
             has_scope_paths,
             allow_in_place: config.allow_in_place,
             network_access,
-            allow_publish_pr: config.allow_publish_pr,
+            // A read-only worker never publishes, whatever the caller asked for.
+            allow_publish_pr: config.allow_publish_pr && !read_only,
             preset_allowlist,
             mcp_allowlist: config.mcp_allowlist,
             sensitive,
         })
     }
 
-    /// Returns the active [`PolicyProfile`].
+    /// Returns the active [`PolicyProfile`] (compatibility view of [`Self::is_read_only`]).
     pub fn profile(&self) -> PolicyProfile {
         self.profile
+    }
+
+    /// Returns `true` for a read-only worker and `false` for a read-write one.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Returns the canonicalized `worktree_root`.
@@ -484,77 +578,80 @@ impl PolicyEngine {
         }
     }
 
-    /// Validates a file write according to the active [`PolicyProfile`].
+    /// Validates a file write according to the unified `read_only` switch.
     ///
-    /// - `Scout`: always denied.
-    /// - `Editor`: must be strictly inside `worktree_root`, non-sensitive, and match `scope_paths`.
-    /// - `Verifier`: must be strictly inside `session_temp_dir` and non-sensitive.
+    /// - Read-only worker: the workspace is never writable; only the session temp directory is,
+    ///   and only when one is configured.
+    /// - Read-write worker: the path must be strictly inside `worktree_root`, non-sensitive, and
+    ///   match `scope_paths`.
     pub fn check_write(&self, path: &Path) -> Result<PathBuf, CoreError> {
-        match self.profile {
-            PolicyProfile::Scout => Err(CoreError::PolicyDenied {
-                profile: "scout".to_string(),
-                reason: "write operations are forbidden in scout profile".to_string(),
-            }),
-            PolicyProfile::Editor => {
-                let resolved = resolve_and_validate_path_with_policy(
-                    &self.canonical_worktree_root,
-                    path,
-                    &self.sensitive,
-                )?;
-                if !self.has_scope_paths {
-                    return Err(CoreError::OutsideScopePaths { path: resolved });
+        if self.read_only {
+            let temp_root = self.canonical_session_temp_dir.as_deref().ok_or_else(|| {
+                CoreError::PolicyDenied {
+                    profile: self.profile.as_str().to_string(),
+                    reason: "write operations are forbidden in read-only mode".to_string(),
                 }
-                let rel = resolved
-                    .strip_prefix(&self.canonical_worktree_root)
-                    .map_err(|_| CoreError::PathOutsideRoot {
-                        root: self.canonical_worktree_root.clone(),
-                        path: resolved.clone(),
-                    })?;
-                if !self.scope_set.is_match(rel) {
-                    return Err(CoreError::OutsideScopePaths { path: resolved });
-                }
-                Ok(resolved)
-            }
-            PolicyProfile::Verifier => {
-                let temp_root = self.canonical_session_temp_dir.as_deref().ok_or_else(|| {
-                    CoreError::PolicyDenied {
-                        profile: "verifier".to_string(),
-                        reason: "no session temp directory configured for verifier writes"
-                            .to_string(),
-                    }
-                })?;
-                resolve_and_validate_path_with_policy(temp_root, path, &self.sensitive)
-            }
+            })?;
+            return resolve_and_validate_path_with_policy(temp_root, path, &self.sensitive);
         }
+        let resolved = resolve_and_validate_path_with_policy(
+            &self.canonical_worktree_root,
+            path,
+            &self.sensitive,
+        )?;
+        if !self.has_scope_paths {
+            return Err(CoreError::OutsideScopePaths { path: resolved });
+        }
+        let rel = resolved
+            .strip_prefix(&self.canonical_worktree_root)
+            .map_err(|_| CoreError::PathOutsideRoot {
+                root: self.canonical_worktree_root.clone(),
+                path: resolved.clone(),
+            })?;
+        if !self.scope_set.is_match(rel) {
+            return Err(CoreError::OutsideScopePaths { path: resolved });
+        }
+        Ok(resolved)
     }
 
     /// Validates whether `preset` may be executed via `run_preset`.
+    ///
+    /// A read-only session additionally refuses presets that mutate the workspace or repository
+    /// (for example `git add` or `git commit`) even when the operator allowlists them.
     pub fn check_run_preset(&self, preset: &str) -> Result<(), CoreError> {
-        if self.preset_allowlist.is_allowed(preset) {
-            Ok(())
-        } else {
-            Err(CoreError::PolicyDenied {
+        if !self.preset_allowlist.is_allowed(preset) {
+            return Err(CoreError::PolicyDenied {
                 profile: self.profile.as_str().to_string(),
                 reason: format!(
                     "preset '{preset}' is not in the allowlist; allowed presets: {}",
                     self.preset_allowlist.describe()
                 ),
-            })
+            });
         }
+        if self.read_only && is_mutating_preset(preset) {
+            return Err(CoreError::PolicyDenied {
+                profile: self.profile.as_str().to_string(),
+                reason: format!(
+                    "preset '{preset}' modifies the workspace and is forbidden in read-only mode"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Validates whether an upstream MCP tool may be exposed/invoked under the active profile.
+    ///
+    /// A read-only worker may call read-only and verification tools but never a mutating one; a
+    /// read-write worker may call any tool its `[mcp] allowlist` names.
     pub fn check_mcp_tool(&self, tool_name: &str, kind: McpToolKind) -> Result<(), CoreError> {
-        let allowed = match self.profile {
-            PolicyProfile::Scout => kind == McpToolKind::ReadOnly,
-            PolicyProfile::Editor => {
-                self.mcp_allowlist.contains(tool_name)
-                    || self.mcp_allowlist.contains("*")
-                    || tool_name.split_once('.').is_some_and(|(server, _)| {
-                        self.mcp_allowlist.contains(&format!("{server}.*"))
-                    })
-            }
-            PolicyProfile::Verifier => kind == McpToolKind::Verification,
+        let allowed = if self.read_only {
+            kind != McpToolKind::Mutating
+        } else {
+            self.mcp_allowlist.contains(tool_name)
+                || self.mcp_allowlist.contains("*")
+                || tool_name
+                    .split_once('.')
+                    .is_some_and(|(server, _)| self.mcp_allowlist.contains(&format!("{server}.*")))
         };
         if allowed {
             Ok(())
@@ -822,14 +919,25 @@ mod tests {
         let engine = PolicyEngine::new(PolicyConfig::scout(ws.path().to_path_buf())).expect("init");
 
         assert_eq!(engine.profile(), PolicyProfile::Scout);
+        assert!(engine.is_read_only());
         assert!(!engine.allows_network());
         assert!(engine.check_write(Path::new("src/lib.rs")).is_err());
 
         for allowed in SCOUT_PRESETS {
             assert!(engine.check_run_preset(allowed).is_ok());
         }
-        assert!(engine.check_run_preset("cargo test").is_err());
+        // One unified allowlist serves every worker, so a read-only session may run the build
+        // and test presets too.
+        assert!(engine.check_run_preset("cargo test").is_ok());
         assert!(engine.check_run_preset("rm -rf /").is_err());
+        // Presets that change the repository are refused to a read-only worker even when the
+        // allowlist names them.
+        for mutating in ["git add", "git commit", "git push"] {
+            assert!(
+                engine.check_run_preset(mutating).is_err(),
+                "{mutating} must be refused in read-only mode"
+            );
+        }
 
         let denial = engine
             .check_run_preset("")
@@ -841,27 +949,32 @@ mod tests {
 
     #[test]
     fn describe_presets_quotes_names_and_reports_an_empty_allowlist() {
-        let editor_only = PresetsConfig {
-            scout: Vec::new(),
-            editor: vec!["cargo test".to_string(), "  ".to_string()],
-            verifier: vec!["bun test".to_string()],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+        let unified = PresetsConfig {
+            allow: Some(vec!["cargo test".to_string(), "  ".to_string()]),
+            ..PresetsConfig::default()
         };
         assert_eq!(
-            PresetAllowlist::for_profile(PolicyProfile::Editor, &editor_only).describe(),
+            PresetAllowlist::for_read_only(false, &unified).describe(),
             r#""cargo test""#
         );
         let empty = PresetsConfig {
-            scout: Vec::new(),
-            editor: Vec::new(),
-            verifier: Vec::new(),
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+            allow: Some(Vec::new()),
+            ..PresetsConfig::default()
         };
         assert_eq!(
-            PresetAllowlist::for_profile(PolicyProfile::Editor, &empty).describe(),
+            PresetAllowlist::for_read_only(false, &empty).describe(),
             "none"
+        );
+        // The legacy per-profile lists merge into the unified allowlist, so a reader of an old
+        // config sees the same commands through either view.
+        let legacy = PresetsConfig {
+            editor: vec!["cargo test".to_string()],
+            verifier: vec!["bun test".to_string()],
+            ..PresetsConfig::default()
+        };
+        assert_eq!(
+            PresetAllowlist::for_read_only(true, &legacy).describe(),
+            r#""bun test", "cargo test""#
         );
     }
 
@@ -948,11 +1061,8 @@ mod tests {
             allow_in_place: false,
             network_access: NetworkAccess::Deny,
             presets: PresetsConfig {
-                scout: Vec::new(),
-                editor: vec!["cargo fmt".to_string(), "cargo check".to_string()],
-                verifier: Vec::new(),
-                allow_shell: false,
-                env_passthrough: Vec::new(),
+                allow: Some(vec!["cargo fmt".to_string(), "cargo check".to_string()]),
+                ..PresetsConfig::default()
             },
             mcp_allowlist: BTreeSet::from(["docs_lookup".to_string(), "github.*".to_string()]),
             extra_read_roots: Vec::new(),
@@ -1079,11 +1189,8 @@ mod tests {
             allow_in_place: false,
             network_access: NetworkAccess::Deny,
             presets: PresetsConfig {
-                scout: Vec::new(),
-                editor: Vec::new(),
-                verifier: vec!["cargo test".to_string()],
-                allow_shell: false,
-                env_passthrough: Vec::new(),
+                allow: Some(vec!["cargo test".to_string()]),
+                ..PresetsConfig::default()
             },
             mcp_allowlist: BTreeSet::new(),
             extra_read_roots: Vec::new(),
@@ -1145,56 +1252,65 @@ mod tests {
     }
 
     #[test]
-    fn scout_preset_allowlist_uses_configured_scout_presets() {
+    fn legacy_per_profile_allowlists_merge_into_the_unified_list() {
         let configured = PresetsConfig {
             scout: vec!["rg".to_string(), "fd".to_string()],
             editor: vec!["cargo fmt".to_string(), "cargo test".to_string()],
-            verifier: vec!["cargo clippy".to_string()],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+            verifier: vec!["cargo clippy".to_string(), "rg".to_string()],
+            ..PresetsConfig::default()
         };
-        let allowlist = PresetAllowlist::for_profile(PolicyProfile::Scout, &configured);
+        let allowlist = PresetAllowlist::for_read_only(true, &configured);
 
-        let expected: BTreeSet<String> = ["rg", "fd"].iter().map(|p| (*p).to_string()).collect();
+        let expected: BTreeSet<String> = ["rg", "fd", "cargo fmt", "cargo test", "cargo clippy"]
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
         assert_eq!(allowlist.allowed_presets(), &expected);
         assert_eq!(allowlist.profile(), PolicyProfile::Scout);
+        assert!(allowlist.is_read_only());
         assert!(allowlist.is_allowed("fd"));
-        assert!(allowlist.is_allowed("rg"));
-        assert!(!allowlist.is_allowed("cargo test"));
+        assert!(allowlist.is_allowed("cargo test"));
+        // One unified list serves both modes; only the run-time check differs.
+        let read_write = PresetAllowlist::for_read_only(false, &configured);
+        assert_eq!(read_write.allowed_presets(), &expected);
+        assert_eq!(read_write.profile(), PolicyProfile::Editor);
+        assert!(!read_write.is_read_only());
     }
 
     #[test]
-    fn editor_and_verifier_preset_allowlists_apply_configured_values() {
+    fn unified_allow_trims_blanks_and_unions_the_legacy_lists() {
         let configured = PresetsConfig {
-            scout: Vec::new(),
-            editor: vec![
+            allow: Some(vec![
                 "  cargo fmt  ".to_string(),
                 String::new(),
                 "   ".to_string(),
                 "cargo check".to_string(),
-            ],
-            verifier: vec![" cargo test ".to_string(), "\t".to_string()],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+            ]),
+            ..PresetsConfig::default()
         };
 
-        let editor = PresetAllowlist::for_profile(PolicyProfile::Editor, &configured);
-        assert_eq!(
-            editor.allowed_presets(),
-            &BTreeSet::from(["cargo check".to_string(), "cargo fmt".to_string()])
-        );
-        assert!(editor.is_allowed("cargo fmt"));
-        assert!(editor.is_allowed("cargo check"));
-        assert!(!editor.is_allowed("cargo test"));
-        assert!(!editor.is_allowed("rg"));
+        for read_only in [true, false] {
+            let allowlist = PresetAllowlist::for_read_only(read_only, &configured);
+            assert_eq!(
+                allowlist.allowed_presets(),
+                &BTreeSet::from(["cargo check".to_string(), "cargo fmt".to_string()])
+            );
+            assert!(allowlist.is_allowed("cargo fmt"));
+            assert!(allowlist.is_allowed("cargo check"));
+            assert!(!allowlist.is_allowed("cargo test"));
+            assert!(!allowlist.is_allowed(""));
+        }
 
-        let verifier = PresetAllowlist::for_profile(PolicyProfile::Verifier, &configured);
+        // Mixing the new key with a legacy one keeps both sides: nothing is silently dropped.
+        let mixed = PresetsConfig {
+            allow: Some(vec!["cargo check".to_string()]),
+            scout: vec!["rg".to_string()],
+            ..PresetsConfig::default()
+        };
+        let allowlist = PresetAllowlist::for_read_only(true, &mixed);
         assert_eq!(
-            verifier.allowed_presets(),
-            &BTreeSet::from(["cargo test".to_string()])
+            allowlist.allowed_presets(),
+            &BTreeSet::from(["cargo check".to_string(), "rg".to_string()])
         );
-        assert!(verifier.is_allowed("cargo test"));
-        assert!(!verifier.is_allowed("cargo fmt"));
-        assert!(!verifier.is_allowed(""));
     }
 }

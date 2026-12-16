@@ -643,7 +643,13 @@ pub struct SpawnTask {
     pub work_id: Option<String>,
     /// Absolute repository root the session operates on.
     pub cwd: PathBuf,
-    /// Requested policy profile; absent means fail-closed `scout`.
+    /// Unified permission switch: `true` keeps the workspace read-only (no writes, no
+    /// worktree, no publish), `false` runs the full read-write loop. Absent and unpaired with
+    /// `profile` means fail-closed read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    /// Deprecated alias of `read_only`; `scout`/`verifier` mean read-only, `editor` means
+    /// read-write. Naming both with contradictory values is an `invalid_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<PolicyProfile>,
     /// Glob allowlist restricting editor writes.
@@ -715,6 +721,37 @@ pub struct SpawnTask {
     /// the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+}
+
+impl SpawnTask {
+    /// Resolves the unified `read_only` switch, folding the deprecated `profile` alias.
+    ///
+    /// Naming both with contradictory values is rejected instead of silently picking one, so a
+    /// caller can never widen a session by sending two disagreeing fields.
+    pub fn resolved_read_only(&self) -> Result<bool, String> {
+        match (self.read_only, self.profile) {
+            (Some(read_only), Some(profile)) if read_only != profile.is_read_only() => {
+                Err(format!(
+                    "readOnly={read_only} contradicts profile=\"{}\" ({})",
+                    profile.as_str(),
+                    if profile.is_read_only() {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    }
+                ))
+            }
+            (Some(read_only), _) => Ok(read_only),
+            (None, Some(profile)) => Ok(profile.is_read_only()),
+            // Absent means fail-closed read-only, exactly like the former `scout` default.
+            (None, None) => Ok(PolicyProfile::default().is_read_only()),
+        }
+    }
+
+    /// The compatibility [`PolicyProfile`] of [`Self::resolved_read_only`].
+    pub fn resolved_profile(&self) -> Result<PolicyProfile, String> {
+        self.resolved_read_only().map(PolicyProfile::from_read_only)
+    }
 }
 
 /// Protocol face a session was requested through.
@@ -1518,6 +1555,7 @@ mod tests {
             project_id: None,
             work_id: Some("W-1".to_string()),
             cwd: PathBuf::from("/repo"),
+            read_only: None,
             profile: None,
             scope_paths: Vec::new(),
             prompt: "inspect".to_string(),

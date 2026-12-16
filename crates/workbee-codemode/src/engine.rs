@@ -269,8 +269,7 @@ mod tests {
             allow_in_place: true,
             network_access: workbee_core::NetworkAccess::Deny,
             presets: PresetsConfig {
-                editor: vec!["cargo test".to_string(), "cargo check".to_string()],
-                verifier: vec!["verifier-only".to_string()],
+                allow: Some(vec!["cargo test".to_string(), "cargo check".to_string()]),
                 ..PresetsConfig::default()
             },
             mcp_allowlist: Default::default(),
@@ -428,7 +427,7 @@ mod tests {
             message.contains("allowed presets: \"cargo check\", \"cargo test\""),
             "{message}"
         );
-        assert!(!message.contains("verifier-only"), "{message}");
+        assert!(!message.contains("cargo fmt"), "{message}");
         assert!(
             !matches!(err, CodeModeError::PolicyDenied { .. }),
             "a preset denial must not be classified as a hard policy denial: {err:?}"
@@ -480,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn search_tools_shows_the_profile_preset_allowlist() {
+    fn search_tools_shows_the_unified_preset_allowlist() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let engine = engine(
             tmp.path().to_path_buf(),
@@ -502,11 +501,7 @@ mod tests {
             "{}",
             hit.signature
         );
-        assert!(
-            !hit.signature.contains("verifier-only"),
-            "{}",
-            hit.signature
-        );
+        assert!(!hit.signature.contains("cargo fmt"), "{}", hit.signature);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

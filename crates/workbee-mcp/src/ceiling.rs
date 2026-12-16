@@ -37,7 +37,10 @@ pub fn validate_and_clamp_spawn_task(
     }
 
     let cwd = validate_cwd(&input.cwd)?;
-    let profile: PolicyProfile = input.profile.unwrap_or_default().into();
+    let read_only = input
+        .resolved_read_only()
+        .map_err(McpServerError::InvalidInput)?;
+    let profile = PolicyProfile::from_read_only(read_only);
 
     validate_skills(&input.skills, config.rules.max_explicit_skills)?;
     validate_scope_paths(&input.scope_paths)?;
@@ -102,8 +105,17 @@ pub fn validate_and_clamp_spawn_task(
     };
 
     let mut branch_name = normalize_optional_string(input.branch_name);
-    let (use_worktree, keep_worktree) = match profile {
-        PolicyProfile::Editor => {
+    let (use_worktree, keep_worktree) = if read_only {
+        if input.use_worktree == Some(true) {
+            clamped.push("useWorktree".to_string());
+        }
+        if input.keep_worktree == Some(true) {
+            clamped.push("keepWorktree".to_string());
+        }
+        (false, false)
+    } else {
+        // Read-write: decide the isolation strategy from the checkout state.
+        {
             let checkout = inspect_git_checkout(&cwd).map_err(|err| {
                 McpServerError::InvalidInput(format!(
                     "failed to inspect git status for '{}': {err}",
@@ -165,15 +177,6 @@ pub fn validate_and_clamp_spawn_task(
                 }
             }
         }
-        PolicyProfile::Scout | PolicyProfile::Verifier => {
-            if input.use_worktree == Some(true) {
-                clamped.push("useWorktree".to_string());
-            }
-            if input.keep_worktree == Some(true) {
-                clamped.push("keepWorktree".to_string());
-            }
-            (false, false)
-        }
     };
 
     // `allowPublishPr` may only narrow: resolve against the MCP transport default and the
@@ -196,6 +199,7 @@ pub fn validate_and_clamp_spawn_task(
         project_id,
         work_id,
         cwd,
+        read_only: Some(read_only),
         profile: Some(profile),
         scope_paths: input.scope_paths,
         prompt: input.prompt,

@@ -11,7 +11,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use workbee_core::{PolicyEngine, PolicyProfile};
+use workbee_core::PolicyEngine;
 
 use crate::error::CodeModeError;
 
@@ -3285,10 +3285,10 @@ pub(crate) fn enforce_builtin_policy(
                     message: format!("invalid arguments: {err}"),
                 }
             })?;
-            if policy.profile() != PolicyProfile::Editor {
+            if policy.is_read_only() {
                 return Err(CodeModeError::PolicyDenied {
                     tool: format!("tools.{tool_name}"),
-                    reason: "gitRestore is only permitted under editor profile".to_string(),
+                    reason: "gitRestore is only permitted to a read-write worker".to_string(),
                 });
             }
             policy.check_write(Path::new(&req.path)).map_err(|err| {
@@ -3376,10 +3376,12 @@ pub(crate) fn enforce_builtin_policy(
             Ok(())
         }
         "publishPr" => {
-            if policy.profile() != PolicyProfile::Editor {
+            // Publishing is hard-locked off for a read-only worker: the switch never reaches the
+            // session policy, so this is a second line of defence, not the primary one.
+            if policy.is_read_only() {
                 return Err(CodeModeError::PolicyDenied {
                     tool: format!("tools.{tool_name}"),
-                    reason: "publishPr is only permitted under editor profile".to_string(),
+                    reason: "publishPr is not permitted to a read-only worker".to_string(),
                 });
             }
             if !policy.allows_publish_pr() {
@@ -3408,16 +3410,8 @@ pub(crate) fn enforce_builtin_policy(
             Ok(())
         }
         "diagnostics" => {
-            if !matches!(
-                policy.profile(),
-                PolicyProfile::Verifier | PolicyProfile::Editor
-            ) {
-                return Err(CodeModeError::PolicyDenied {
-                    tool: format!("tools.{tool_name}"),
-                    reason: "diagnostics is only permitted under verifier and editor profile"
-                        .to_string(),
-                });
-            }
+            // Both modes may run diagnostics: the presets it runs are bounded by the same
+            // [presets].allow list as tools.runPreset and stay inside the session sandbox.
             let req: DiagnosticsRequest = serde_json::from_value(args.clone()).map_err(|err| {
                 CodeModeError::HostToolError {
                     tool: format!("tools.{tool_name}"),
@@ -3635,7 +3629,7 @@ pub(crate) async fn dispatch_builtin_tool(
 mod tests {
     use super::*;
     use serde_json::json;
-    use workbee_core::{PolicyConfig, PresetsConfig};
+    use workbee_core::{PolicyConfig, PolicyProfile, PresetsConfig};
 
     fn policy(root: &Path) -> PolicyEngine {
         PolicyEngine::new(PolicyConfig {
@@ -3689,13 +3683,13 @@ mod tests {
         )
         .expect("historical source");
 
-        // Scout and verifier are rejected at the policy layer as well as pre-flight.
+        // A read-only worker is rejected at the policy layer as well as pre-flight.
         for profile in [PolicyProfile::Scout, PolicyProfile::Verifier] {
             let other = policy_with_profile(dir.path(), profile);
             let err = enforce_builtin_policy(&other, "gitRestore", &json!({ "path": "src/a.rs" }))
-                .expect_err("gitRestore must stay editor-only");
+                .expect_err("gitRestore must stay read-write only");
             assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
-            assert!(err.to_string().contains("editor profile"), "{err}");
+            assert!(err.to_string().contains("read-write worker"), "{err}");
         }
 
         // Out-of-scope, sensitive and .git paths all fail check_write.
@@ -3755,7 +3749,8 @@ mod tests {
             .expect_err("sensitive path must fail");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
 
-        // Scout is denied even with an in-scope path (defence in depth beyond the registry).
+        // A read-only worker may run diagnostics too: the presets it runs are bounded by the
+        // same unified allowlist and stay inside the read-only sandbox.
         let scout = PolicyEngine::new(PolicyConfig {
             profile: PolicyProfile::Scout,
             worktree_root: dir.path().to_path_buf(),
@@ -3770,9 +3765,11 @@ mod tests {
             allow_sensitive_patterns: Vec::new(),
             allow_publish_pr: false,
         })
-        .expect("scout policy");
-        let err = enforce_builtin_policy(&scout, "diagnostics", &json!({ "path": "src/lib.rs" }))
-            .expect_err("scout diagnostics must fail");
+        .expect("read-only policy");
+        enforce_builtin_policy(&scout, "diagnostics", &json!({ "path": "src/lib.rs" }))
+            .expect("a read-only worker may run diagnostics");
+        let err = enforce_builtin_policy(&scout, "diagnostics", &json!({ "path": ".env" }))
+            .expect_err("sensitive path must fail for a read-only worker too");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
     }
     #[test]

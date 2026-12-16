@@ -341,11 +341,15 @@ impl McpBridge {
             return Err(CodeModeError::PolicyDenied {
                 tool: qualified,
                 reason: format!(
-                    "MCP tool '{}.{}' (kind={:?}) is not permitted under '{:?}' profile",
+                    "MCP tool '{}.{}' (kind={:?}) is not permitted in {} mode",
                     tool.raw_server,
                     tool.raw_tool,
                     tool.kind,
-                    policy.profile()
+                    if policy.is_read_only() {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    }
                 ),
             });
         }

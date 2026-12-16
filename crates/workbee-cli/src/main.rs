@@ -52,17 +52,38 @@ struct Cli {
     #[arg(long)]
     broker: bool,
 
-    /// ACP mode only: profile a session starts with when `session/new` names none.
+    /// ACP mode only: whether a session starts read-only when `session/new` names none.
     ///
-    /// Overrides `[acp] default_profile` in config.toml (default `editor`).
+    /// Overrides `[acp] default_read_only` in config.toml (default `true`, fail-closed).
+    /// `--default-read-only=false` starts read-write sessions instead.
+    #[arg(
+        long,
+        env = "WORKBEE_DEFAULT_READ_ONLY",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    default_read_only: Option<bool>,
+
+    /// ACP mode only: refuse read-write sessions from this process entirely.
+    ///
+    /// A read-write request is rejected, and the `readOnly` config option is not advertised.
+    /// Overrides `[acp] require_read_only` in config.toml.
+    #[arg(long, env = "WORKBEE_REQUIRE_READ_ONLY")]
+    require_read_only: bool,
+
+    /// ACP mode only: deprecated alias of `--default-read-only`.
+    ///
+    /// `scout` and `verifier` mean read-only, `editor` means read-write. Prefer
+    /// `--default-read-only`; this flag keeps existing registrations working.
     #[arg(long, value_enum, env = "WORKBEE_DEFAULT_PROFILE")]
     default_profile: Option<ProfileFlag>,
 
-    /// ACP mode only: highest profile any session of this process may reach.
+    /// ACP mode only: deprecated alias of `--require-read-only`.
     ///
-    /// Bounds `--default-profile`, `_meta.workbee.profile`, and `session/set_config_option`.
-    /// Pass `scout` to register a strictly read-only agent. Overrides `[acp] max_profile` in
-    /// config.toml (default `editor`).
+    /// Pass `scout` or `verifier` to register a strictly read-only agent. Prefer
+    /// `--require-read-only`; this flag keeps existing registrations working.
     #[arg(long, value_enum, env = "WORKBEE_MAX_PROFILE")]
     max_profile: Option<ProfileFlag>,
 
@@ -216,6 +237,8 @@ impl Cli {
     /// ACP launch flags; each one overrides the matching `[acp]` key of config.toml.
     fn acp_overrides(&self) -> AcpOverrides {
         AcpOverrides {
+            default_read_only: self.default_read_only,
+            require_read_only: self.require_read_only.then_some(true),
             default_profile: self.default_profile.map(Into::into),
             max_profile: self.max_profile.map(Into::into),
             scope_to_cwd: self.scope_to_cwd,
@@ -758,10 +781,15 @@ mod tests {
     }
 
     #[test]
-    fn acp_flags_default_to_editor_with_worktree_retention_and_cwd_scope() {
+    fn acp_flags_default_to_a_read_only_session_with_worktree_retention_and_cwd_scope() {
         let defaults = resolve(&["workbee"], &AcpConfig::default()).expect("defaults");
         assert_eq!(defaults, AcpDefaults::default());
-        assert_eq!(defaults.default_profile(), PolicyProfile::Editor);
+        assert!(defaults.default_read_only());
+        assert!(
+            !defaults.require_read_only(),
+            "a client may still opt into a read-write session by default"
+        );
+        assert_eq!(defaults.default_profile(), PolicyProfile::Scout);
         assert_eq!(defaults.max_profile(), PolicyProfile::Editor);
         assert!(defaults.scope_to_cwd());
         assert!(defaults.keep_worktree());
@@ -769,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn acp_flags_parse_profiles_scope_lock_and_worktree_retention() {
+    fn acp_flags_parse_deprecated_profile_aliases_scope_lock_and_worktree_retention() {
         let defaults = resolve(
             &[
                 "workbee",
@@ -784,8 +812,11 @@ mod tests {
             &AcpConfig::default(),
         )
         .expect("defaults");
-        assert_eq!(defaults.default_profile(), PolicyProfile::Verifier);
-        assert_eq!(defaults.max_profile(), PolicyProfile::Verifier);
+        // The deprecated `--default-profile`/`--max-profile` aliases fold into read-only.
+        assert!(defaults.default_read_only());
+        assert!(defaults.require_read_only());
+        assert_eq!(defaults.default_profile(), PolicyProfile::Scout);
+        assert_eq!(defaults.max_profile(), PolicyProfile::Scout);
         assert!(defaults.scope_to_cwd());
         assert!(defaults.keep_worktree());
         assert!(defaults.reuse_linked_worktree());
@@ -794,8 +825,8 @@ mod tests {
     #[test]
     fn config_file_supplies_defaults_that_flags_override() {
         let config = AcpConfig {
-            default_profile: PolicyProfile::Editor,
-            max_profile: PolicyProfile::Editor,
+            default_read_only: false,
+            require_read_only: false,
             scope_to_cwd: true,
             keep_worktree: true,
             reuse_linked_worktree: true,
@@ -810,10 +841,8 @@ mod tests {
         let overridden = resolve(
             &[
                 "workbee",
-                "--max-profile",
-                "scout",
-                "--default-profile",
-                "scout",
+                "--require-read-only",
+                "--default-read-only",
                 "--scope-to-cwd=false",
                 "--keep-worktree=false",
                 "--reuse-linked-worktree=false",
@@ -821,6 +850,8 @@ mod tests {
             &config,
         )
         .expect("defaults");
+        assert!(overridden.default_read_only());
+        assert!(overridden.require_read_only());
         assert_eq!(overridden.default_profile(), PolicyProfile::Scout);
         assert_eq!(overridden.max_profile(), PolicyProfile::Scout);
         assert!(!overridden.scope_to_cwd());
@@ -829,7 +860,19 @@ mod tests {
     }
 
     #[test]
-    fn a_default_profile_above_the_ceiling_is_rejected() {
+    fn a_read_write_default_under_require_read_only_is_rejected() {
+        let err = resolve(
+            &[
+                "workbee",
+                "--default-read-only=false",
+                "--require-read-only",
+            ],
+            &AcpConfig::default(),
+        )
+        .expect_err("must be rejected");
+        assert!(err.contains("read-only"), "{err}");
+
+        // The deprecated pair is refused the same way.
         let err = resolve(
             &[
                 "workbee",
@@ -841,15 +884,51 @@ mod tests {
             &AcpConfig::default(),
         )
         .expect_err("must be rejected");
-        assert!(err.contains("--max-profile"), "{err}");
+        assert!(err.contains("read-only"), "{err}");
 
         let config = AcpConfig {
-            default_profile: PolicyProfile::Editor,
+            default_read_only: false,
             ..AcpConfig::default()
         };
-        let err = resolve(&["workbee", "--max-profile", "verifier"], &config)
+        let err = resolve(&["workbee", "--require-read-only"], &config)
             .expect_err("a flag ceiling also bounds the config default");
+        assert!(err.contains("read-only"), "{err}");
         assert!(err.contains("[acp]"), "{err}");
+    }
+
+    #[test]
+    fn read_only_flags_and_legacy_profile_flags_select_the_same_mode() {
+        let read_only = resolve(&["workbee", "--default-read-only"], &AcpConfig::default())
+            .expect("explicit read-only");
+        assert!(read_only.default_read_only());
+
+        let read_write = resolve(
+            &["workbee", "--default-read-only=false"],
+            &AcpConfig::default(),
+        )
+        .expect("explicit read-write");
+        assert!(!read_write.default_read_only());
+        assert!(!read_write.require_read_only());
+
+        // The default is fail-closed read-only.
+        let defaulted = resolve(&["workbee"], &AcpConfig::default()).expect("defaults");
+        assert!(defaulted.default_read_only());
+        assert!(!defaulted.require_read_only());
+
+        // The deprecated alias still selects the same switch.
+        let legacy = resolve(
+            &["workbee", "--default-profile", "editor"],
+            &AcpConfig::default(),
+        )
+        .expect("legacy alias");
+        assert!(!legacy.default_read_only());
+
+        let legacy_ceiling = resolve(
+            &["workbee", "--max-profile", "scout"],
+            &AcpConfig::default(),
+        )
+        .expect("legacy ceiling");
+        assert!(legacy_ceiling.require_read_only());
     }
 
     #[test]

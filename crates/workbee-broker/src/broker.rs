@@ -2086,6 +2086,7 @@ mod tests {
             project_id: None,
             work_id: None,
             cwd: cwd.to_path_buf(),
+            read_only: None,
             profile,
             scope_paths: Vec::new(),
             prompt: prompt.to_string(),

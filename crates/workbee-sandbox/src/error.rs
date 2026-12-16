@@ -12,12 +12,16 @@ pub enum SandboxError {
     #[error(transparent)]
     Core(#[from] CoreError),
 
-    /// Requested preset is not permitted under the active profile's allowlist.
+    /// Requested preset is not permitted under the active preset allowlist.
     #[error("preset '{preset}' is denied under profile '{profile:?}'")]
     PresetDenied {
         profile: PolicyProfile,
         preset: String,
     },
+
+    /// Requested preset modifies the workspace and is refused to a read-only worker.
+    #[error("preset '{preset}' modifies the workspace and is forbidden in read-only mode")]
+    MutatingPresetDenied { preset: String },
 
     /// Preset definition is empty, malformed, or attempts to invoke a shell.
     #[error("invalid preset '{0}': shell execution and shell metacharacters are forbidden")]

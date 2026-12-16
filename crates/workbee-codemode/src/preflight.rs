@@ -755,8 +755,12 @@ fn check_registry_symbol(
                 )
             } else {
                 format!(
-                    "tool '{qualified}' is not permitted under the '{:?}' profile",
-                    registry.profile()
+                    "tool '{qualified}' is not permitted in a {} session",
+                    if registry.is_read_only() {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    }
                 )
             },
             Some(line),

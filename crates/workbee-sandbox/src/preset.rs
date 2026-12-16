@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use workbee_core::{
-    PolicyProfile, PresetAllowlist, PresetsConfig, SensitivePathPolicy,
+    PolicyProfile, PresetAllowlist, PresetsConfig, SensitivePathPolicy, is_mutating_preset,
     resolve_and_validate_path_with_policy,
 };
 
@@ -46,16 +46,18 @@ pub struct ResolvedPreset {
     pub args: Vec<String>,
 }
 
-/// Validates `preset` and `extra_args` against `profile`, `presets_config`, and `canonical_workspace`.
+/// Validates `preset` and `extra_args` against `read_only`, `presets_config`, and
+/// `canonical_workspace`.
 ///
 /// Guarantees:
-/// 1. `preset` is present in [`PresetAllowlist::for_profile`].
+/// 1. `preset` is present in the unified [`PresetAllowlist`] (`[presets].allow`).
 /// 2. `preset` contains no shell metacharacters and never invokes a shell executable.
-/// 3. `extra_args` contain no NUL bytes, no blocked code-execution flags for known tools, and no
+/// 3. A read-only worker is refused presets that modify the workspace (`git add`, `git commit`).
+/// 4. `extra_args` contain no NUL bytes, no blocked code-execution flags for known tools, and no
 ///    path-like arguments escaping `canonical_workspace` or targeting files `sensitive` blocks
 ///    (the same policy `readFile` enforces).
 pub fn validate_and_resolve_preset(
-    profile: PolicyProfile,
+    read_only: bool,
     presets_config: &PresetsConfig,
     sensitive: &SensitivePathPolicy,
     canonical_workspace: &Path,
@@ -67,10 +69,15 @@ pub fn validate_and_resolve_preset(
         return Err(SandboxError::InvalidPreset(preset.to_string()));
     }
 
-    let allowlist = PresetAllowlist::for_profile(profile, presets_config);
+    let allowlist = PresetAllowlist::for_read_only(read_only, presets_config);
     if !allowlist.is_allowed(trimmed) {
         return Err(SandboxError::PresetDenied {
-            profile,
+            profile: PolicyProfile::from_read_only(read_only),
+            preset: trimmed.to_string(),
+        });
+    }
+    if read_only && is_mutating_preset(trimmed) {
+        return Err(SandboxError::MutatingPresetDenied {
             preset: trimmed.to_string(),
         });
     }
@@ -298,19 +305,19 @@ mod tests {
     #[test]
     fn find_is_not_a_default_preset_and_its_exec_flags_are_blocked() {
         let defaults = PresetsConfig::default();
-        assert!(!defaults.scout.iter().any(|p| p == "find"));
+        assert!(!defaults.effective_allow().iter().any(|p| p == "find"));
         assert!(!workbee_core::SCOUT_PRESETS.contains(&"find"));
 
         let ws = tempdir().expect("ws");
         let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
         let cfg = PresetsConfig {
-            scout: vec!["find".to_string()],
+            allow: Some(vec!["find".to_string()]),
             ..PresetsConfig::default()
         };
         let run = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -351,14 +358,7 @@ mod tests {
         )
         .expect("policy");
         let cat = |arg: &str| {
-            validate_and_resolve_preset(
-                PolicyProfile::Scout,
-                &cfg,
-                &policy,
-                &canonical,
-                "cat",
-                &[arg.to_string()],
-            )
+            validate_and_resolve_preset(true, &cfg, &policy, &canonical, "cat", &[arg.to_string()])
         };
 
         for blocked in ["config/secret.json", "./config/secret.json"] {
@@ -377,20 +377,21 @@ mod tests {
     }
 
     #[test]
-    fn scout_rejects_non_allowlisted_and_shell_presets() {
+    fn read_only_rejects_mutating_and_shell_presets() {
         let ws = tempdir().expect("ws");
         let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
+        // One merged allowlist: the legacy per-profile lists are unioned, so a read-only worker
+        // sees the same presets as a read-write one.
         let cfg = PresetsConfig {
             scout: vec!["rg".to_string(), "git diff".to_string()],
             editor: vec!["sh -c".to_string(), "cargo test".to_string()],
-            verifier: vec!["bash".to_string()],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+            verifier: vec!["bash".to_string(), "git add".to_string()],
+            ..PresetsConfig::default()
         };
 
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -401,7 +402,7 @@ mod tests {
         );
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -410,20 +411,56 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(matches!(
+        assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
                 "cargo test",
                 &[]
+            )
+            .is_ok(),
+            "the unified allowlist admits test presets in read-only mode"
+        );
+        // A mutating git preset stays refused to a read-only worker even when allowlisted.
+        assert!(matches!(
+            validate_and_resolve_preset(
+                true,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "git add",
+                &[]
             ),
-            Err(SandboxError::PresetDenied { .. })
+            Err(SandboxError::MutatingPresetDenied { .. })
         ));
         assert!(matches!(
             validate_and_resolve_preset(
-                PolicyProfile::Editor,
+                false,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "git commit",
+                &[]
+            ),
+            Err(SandboxError::PresetDenied { .. })
+        ));
+        assert!(
+            validate_and_resolve_preset(
+                false,
+                &cfg,
+                &SensitivePathPolicy::default(),
+                &canonical,
+                "git add",
+                &[]
+            )
+            .is_ok(),
+            "a read-write worker may run allowlisted mutating presets"
+        );
+        assert!(matches!(
+            validate_and_resolve_preset(
+                false,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -434,7 +471,7 @@ mod tests {
         ));
         assert!(matches!(
             validate_and_resolve_preset(
-                PolicyProfile::Verifier,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -445,7 +482,7 @@ mod tests {
         ));
         assert!(matches!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -472,7 +509,7 @@ mod tests {
 
         // Legitimate arguments pass, including regexes with backslash escapes.
         let resolved = validate_and_resolve_preset(
-            PolicyProfile::Scout,
+            true,
             &cfg,
             &SensitivePathPolicy::default(),
             &canonical,
@@ -486,7 +523,7 @@ mod tests {
         // Traversal blocked.
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -499,7 +536,7 @@ mod tests {
         // Bare symlink at workspace root escaping outside is blocked.
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -512,7 +549,7 @@ mod tests {
         // Sensitive path blocked.
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -525,7 +562,7 @@ mod tests {
         // Dangerous flags blocked.
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
@@ -536,7 +573,7 @@ mod tests {
         );
         assert!(
             validate_and_resolve_preset(
-                PolicyProfile::Scout,
+                true,
                 &cfg,
                 &SensitivePathPolicy::default(),
                 &canonical,
