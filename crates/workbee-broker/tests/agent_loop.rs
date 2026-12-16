@@ -3663,10 +3663,10 @@ async fn session_that_cannot_prepare_still_writes_telemetry() {
 }
 
 #[test]
-fn limits_default_to_128k_context_with_a_96k_compaction_threshold() {
+fn limits_default_to_200k_context_with_a_150k_compaction_threshold() {
     let limits = LimitsConfig::default();
-    assert_eq!(limits.max_context_tokens, 128_000);
-    assert_eq!(limits.max_context_tokens * 3 / 4, 96_000);
+    assert_eq!(limits.max_context_tokens, 200_000);
+    assert_eq!(limits.max_context_tokens * 3 / 4, 150_000);
 }
 
 /// `[mcp.servers.probe]` pointing at the shell fixture that speaks MCP over stdio.

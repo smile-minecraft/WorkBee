@@ -218,7 +218,7 @@ default_max_steps = 128
 default_timeout_secs = 600
 # Ceiling for one tools.runPreset command (cargo check, cargo test, ...); also cut to the time left in the session.
 preset_timeout_secs = 300
-max_context_tokens = 128000
+max_context_tokens = 200000
 
 [rules]
 rules_file = ".workbee/RULES.md"
@@ -530,7 +530,7 @@ Each budget preset derives `max_steps`, `timeout_secs`, and `max_context_tokens`
 | :--- | :--- | :--- |
 | `default_max_steps` | `128` | all workers (`readOnly: true` and `readOnly: false`; deprecated `scout_max_steps` applies to `readOnly: true` only when explicitly set) |
 | `default_timeout_secs` | `600` | all workers |
-| `max_context_tokens` | `128000` | all workers |
+| `max_context_tokens` | `200000` | all workers |
 
 Built-in budget scaling rounds up (`div_ceil`) and never drops below `1`:
 
@@ -544,7 +544,7 @@ You can override individual fields per preset in `~/.config/workbee/config.toml`
 [limits]
 default_max_steps = 128
 default_timeout_secs = 600
-max_context_tokens = 128000
+max_context_tokens = 200000
 
 [budgets.quick]
 max_steps = 16

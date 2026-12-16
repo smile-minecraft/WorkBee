@@ -363,7 +363,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 43,
                 timeout_secs: 200,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         assert_eq!(
@@ -371,7 +371,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 86,
                 timeout_secs: 400,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         assert_eq!(
@@ -379,7 +379,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 128,
                 timeout_secs: 600,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         assert_eq!(
@@ -488,7 +488,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 86,
                 timeout_secs: 400,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
 
@@ -500,7 +500,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 128,
                 timeout_secs: 600,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         assert_eq!(
@@ -508,7 +508,7 @@ mod tests {
             BudgetLimits {
                 max_steps: 128,
                 timeout_secs: 600,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
     }
