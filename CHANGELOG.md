@@ -7,6 +7,7 @@
 ### Upgrade Notes
 
 - **One worker with a `readOnly` switch replaces the three per-profile modes.** `[presets]` now takes a single merged `allow` list; read-only workers may run verification presets (such as `cargo test` or `cargo clippy`) inside the OS sandbox, while mutating presets are rejected with `MutatingPresetDenied`. ACP gains `default_read_only` / `require_read_only` (CLI `--default-read-only`, `--require-read-only`, `--read-only`) and a `readOnly` session config option. Legacy per-profile preset lists and the `profile` key and flags still parse as deprecated aliases, so existing configs keep working.
+- **Default context window raised to 200K.** `[limits] max_context_tokens` now defaults to `200000` (was `128000`), so with the default ratios Layer 1 pruning now starts at 130K tokens and Layer 2 compaction at 156K. Set `max_context_tokens` in `[limits]` or `[llm.profiles.<profile>]` (or `WORKBEE_MAX_CONTEXT_TOKENS` / `--max-context-tokens`) to match a smaller model window.
 - **Tighter compaction defaults.** `[compaction] keep_recent_turns` drops from 3 to 2 and `tail_budget_ratio` from 0.30 to 0.12, and the new `max_tail_tokens` (default 16384, `0` disables) caps the verbatim tail. Set the old values explicitly to keep the previous behaviour.
 
 ### Added

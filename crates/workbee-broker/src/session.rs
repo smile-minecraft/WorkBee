@@ -548,7 +548,7 @@ mod tests {
         assert!(resolved.profile.is_read_only());
         assert_eq!(resolved.max_steps, 128, "the shared ceiling applies");
         assert_eq!(resolved.timeout_secs, 600);
-        assert_eq!(resolved.max_context_tokens, 128_000);
+        assert_eq!(resolved.max_context_tokens, 200_000);
         assert!(
             !resolved.use_worktree,
             "a read-only worker never gets a worktree"
@@ -563,7 +563,7 @@ mod tests {
             .expect("limits");
         assert_eq!(resolved.max_steps, 128);
         assert_eq!(resolved.timeout_secs, 600);
-        assert_eq!(resolved.max_context_tokens, 128_000);
+        assert_eq!(resolved.max_context_tokens, 200_000);
         assert!(resolved.use_worktree, "editor defaults to a worktree");
         assert!(!resolved.keep_worktree);
     }

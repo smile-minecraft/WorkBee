@@ -164,7 +164,7 @@ impl Default for LimitsConfig {
             preset_timeout_secs: 300,
             stall_timeout_secs: 1_800,
             timeout_wrapup_reserve_secs: 30,
-            max_context_tokens: 128_000,
+            max_context_tokens: 200_000,
             daily_token_budget: None,
             session_usd_budget: None,
             batch_usd_budget: None,
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(cfg.limits.preset_timeout_secs, 300);
         assert_eq!(cfg.limits.stall_timeout_secs, 1_800);
         assert_eq!(cfg.limits.timeout_wrapup_reserve_secs, 30);
-        assert_eq!(cfg.limits.max_context_tokens, 128_000);
+        assert_eq!(cfg.limits.max_context_tokens, 200_000);
 
         assert_eq!(cfg.rules.rules_file, PathBuf::from(".workbee/RULES.md"));
         assert_eq!(cfg.rules.rules_max_tokens, 1_500);
@@ -2038,7 +2038,7 @@ on_missing_data_dir = "fallback_tmp"
             "a client asking for unlimited never widens a finite ceiling"
         );
         assert_eq!(limits.clamp_timeout_secs(Some(999)), 600);
-        assert_eq!(limits.clamp_context_tokens(Some(256_000)), 128_000);
+        assert_eq!(limits.clamp_context_tokens(Some(256_000)), 200_000);
 
         let unlimited = LimitsConfig {
             default_max_steps: 0,
@@ -2307,7 +2307,7 @@ on_missing_data_dir = "fallback_tmp"
         assert_eq!(cfg.context_token_ceiling(PolicyProfile::Editor), 300_000);
         assert_eq!(
             cfg.context_token_ceiling(PolicyProfile::Scout),
-            128_000,
+            200_000,
             "profiles without an override keep the global ceiling"
         );
         assert_eq!(
@@ -2459,7 +2459,7 @@ editor = ["cargo fmt"]
             BudgetLimits {
                 max_steps: 6,
                 timeout_secs: 400,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             },
             "context tokens are not scaled by the budget unless asked"
         );
@@ -2491,7 +2491,7 @@ max_context_tokens = 256_000
             BudgetLimits {
                 max_steps: 2,
                 timeout_secs: 20,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         // Overrides never exceed the profile ceiling.
@@ -2500,7 +2500,7 @@ max_context_tokens = 256_000
             BudgetLimits {
                 max_steps: 4,
                 timeout_secs: 600,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
         assert_eq!(
@@ -2508,7 +2508,7 @@ max_context_tokens = 256_000
             BudgetLimits {
                 max_steps: 8,
                 timeout_secs: 600,
-                max_context_tokens: 128_000,
+                max_context_tokens: 200_000,
             }
         );
     }
