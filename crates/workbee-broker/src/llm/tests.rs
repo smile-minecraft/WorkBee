@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use workbee_core::llm_config::LlmPricing;
+use workbee_core::telemetry::CacheMetrics;
 
 /// One HTTP request as the scripted server received it.
 #[derive(Debug, Clone)]
@@ -263,7 +265,9 @@ fn chat_sse_lines_assemble_split_tool_calls_and_provider_usage_aliases() {
     assert_eq!(
         completion.usage,
         LlmUsage {
-            input: 100,
+            // The Anthropic-style counters report 100 uncached tokens beside 80 cache reads and
+            // 10 cache writes, so the total prompt is 190.
+            input: 190,
             cache_read: 80,
             cache_write: 10,
             output: 12,
@@ -295,6 +299,132 @@ fn chat_accepts_overlapping_usage_aliases_and_token_details() {
     assert_eq!(details.usage.cache_read, 50);
     assert_eq!(details.usage.cache_write, 25);
     assert_eq!(details.usage.output, 30);
+}
+
+/// Anthropic counts only the prompt tokens sent uncached in `input_tokens` and reports the cache
+/// traffic beside it, while every consumer of `LlmUsage.input` - the prompt-cache hit rate, the
+/// cost estimate and the context calibration - reads that field as the total prompt count.
+#[test]
+fn anthropic_usage_input_counts_the_whole_prompt() {
+    let mut state = Assembler::default();
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "usage": {
+                "input_tokens": 200,
+                "cache_read_input_tokens": 8000,
+                "cache_creation_input_tokens": 1000,
+                "output_tokens": 1
+            }
+        }
+    });
+    anthropic_messages::apply_event(&start.to_string(), &mut state).expect("message_start");
+    let delta = json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "end_turn" },
+        "usage": { "output_tokens": 40 }
+    });
+    anthropic_messages::apply_event(&delta.to_string(), &mut state).expect("message_delta");
+    let completion = state.finish();
+    assert_eq!(
+        completion.usage,
+        LlmUsage {
+            input: 9200,
+            cache_read: 8000,
+            cache_write: 1000,
+            output: 40,
+        }
+    );
+
+    // The hit rate is the cached share of the prompt the provider actually read.
+    let metrics = CacheMetrics::new(
+        completion.usage.input,
+        completion.usage.cache_read,
+        0,
+        0,
+        0,
+        0,
+    );
+    assert!(
+        (0.0..=1.0).contains(&metrics.prompt_cache_read_ratio),
+        "ratio {} escaped the 0..=1 range",
+        metrics.prompt_cache_read_ratio
+    );
+    assert!((metrics.prompt_cache_read_ratio - 8000.0 / 9200.0).abs() < 1e-9);
+
+    // Billing separates the 200 uncached tokens, the 8000 cache reads and the 1000 cache writes.
+    let pricing = LlmPricing {
+        input_per_mtok: 3.0,
+        output_per_mtok: 15.0,
+        cache_read_per_mtok: Some(0.3),
+        cache_write_per_mtok: Some(3.75),
+    };
+    let usd = pricing.estimate_usd(
+        completion.usage.input,
+        completion.usage.cache_read,
+        completion.usage.cache_write,
+        completion.usage.output,
+    );
+    let expected = (200.0 * 3.0 + 8000.0 * 0.3 + 1000.0 * 3.75 + 40.0 * 15.0) / 1_000_000.0;
+    assert!((usd - expected).abs() < 1e-12, "{usd} != {expected}");
+}
+
+#[test]
+fn chat_usage_normalizes_anthropic_counters_without_double_counting_openai_totals() {
+    // A gateway forwarding Anthropic's raw counters reports the uncached remainder in
+    // `input_tokens` next to separate cache counters.
+    let mut anthropic_style = Assembler::default();
+    openai_chat::apply_event(
+        r#"{"choices":[],"usage":{"input_tokens":200,"cache_read_input_tokens":8000,"cache_creation_input_tokens":1000,"output_tokens":40}}"#,
+        &mut anthropic_style,
+    )
+    .expect("anthropic-style usage");
+    assert_eq!(
+        anthropic_style.finish().usage,
+        LlmUsage {
+            input: 9200,
+            cache_read: 8000,
+            cache_write: 1000,
+            output: 40,
+        }
+    );
+
+    // A reported total smaller than the cache counters it ships with can only be the uncached
+    // remainder, so it is normalized the same way instead of billing the prompt as nothing.
+    let mut contradictory = Assembler::default();
+    openai_chat::apply_event(
+        r#"{"choices":[],"usage":{"prompt_tokens":1200,"cache_read_input_tokens":8000,"output_tokens":5}}"#,
+        &mut contradictory,
+    )
+    .expect("contradictory usage");
+    assert_eq!(
+        contradictory.finish().usage,
+        LlmUsage {
+            input: 9200,
+            cache_read: 8000,
+            cache_write: 0,
+            output: 5,
+        }
+    );
+
+    // OpenAI's `prompt_tokens` already contains `cached_tokens`, so the detail is never added
+    // onto the total a second time.
+    let mut openai = Assembler::default();
+    openai_chat::apply_event(
+        r#"{"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":50,"cache_creation_tokens":25}}}"#,
+        &mut openai,
+    )
+    .expect("openai usage");
+    assert_eq!(
+        openai.finish().usage,
+        LlmUsage {
+            input: 200,
+            cache_read: 50,
+            cache_write: 25,
+            output: 15,
+        }
+    );
 }
 
 #[tokio::test]
@@ -558,7 +688,9 @@ async fn anthropic_requests_use_x_api_key_cache_breakpoints_and_tool_results() {
     assert_eq!(
         completion.usage,
         LlmUsage {
-            input: 400,
+            // 400 uncached prompt tokens plus the 280 cache reads and 120 cache writes the
+            // message reported beside them.
+            input: 800,
             cache_read: 280,
             cache_write: 120,
             output: 64,

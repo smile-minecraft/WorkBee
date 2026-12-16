@@ -177,8 +177,10 @@ impl CacheMetrics {
     /// Builds the cache metrics of one finished session.
     ///
     /// The provider prompt-cache ratio divides the reported `cacheRead` tokens by the reported
-    /// input tokens; a session that never called the model reports `0.0` instead of `NaN`. The
-    /// broker LRU rate divides its per-session hit and miss counters.
+    /// input tokens, which is the total prompt; cached tokens are a subset of that prompt, so a
+    /// provider reporting more cached tokens than prompt tokens saturates at a full hit instead of
+    /// leaving the `0..=1` range. A session that never called the model reports `0.0` instead of
+    /// `NaN`. The broker LRU rate divides its per-session hit and miss counters.
     pub fn new(
         input: u64,
         cache_read: u64,
@@ -190,7 +192,7 @@ impl CacheMetrics {
         let prompt_cache_read_ratio = if input == 0 {
             0.0
         } else {
-            cache_read as f64 / input as f64
+            cache_read.min(input) as f64 / input as f64
         };
         let broker_requests = broker_read_cache_hits.saturating_add(broker_read_cache_misses);
         let broker_read_cache_hit_rate = if broker_requests == 0 {
@@ -598,6 +600,15 @@ mod tests {
         let idle = CacheMetrics::new(0, 0, 0, 0, 0, 0);
         assert_eq!(idle.hit_rate, 0.0);
         assert_eq!(idle.broker_read_cache_hit_rate, 0.0);
+    }
+
+    #[test]
+    fn prompt_cache_ratio_stays_within_one_when_the_counters_do_not_nest() {
+        // Cached tokens are a subset of the prompt, so the ratio is capped at a full hit rather
+        // than left above 1.0 by a provider reporting the cache traffic separately.
+        let metrics = CacheMetrics::new(200, 8000, 0, 0, 0, 0);
+        assert_eq!(metrics.prompt_cache_read_ratio, 1.0);
+        assert_eq!(metrics.hit_rate, 1.0);
     }
 
     #[test]

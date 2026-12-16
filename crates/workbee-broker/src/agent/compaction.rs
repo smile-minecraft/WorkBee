@@ -14,7 +14,7 @@ use workbee_core::{
     format_blake3_hash, truncate_to_tokens,
 };
 
-use crate::llm::{ChatCompletion, ChatMessage};
+use crate::llm::{ChatCompletion, ChatMessage, LlmUsage};
 
 use super::{AgentError, AgentSession, transcript_entry, truncate_chars};
 
@@ -81,6 +81,20 @@ pub(super) struct ContextCalibration {
     verified_through: usize,
     /// Provider-counted input tokens for that prompt.
     tokens: u64,
+}
+
+impl ContextCalibration {
+    /// Anchors a measurement on the provider's own count for the prompt it just answered.
+    ///
+    /// `usage.input` is the total prompt count, cache reads and cache writes included, so the
+    /// fill describes everything the request sent instead of its uncached remainder alone. A
+    /// provider that reports no prompt tokens at all leaves the previous anchor in place.
+    fn from_usage(verified_through: usize, usage: LlmUsage) -> Option<Self> {
+        (usage.input > 0).then_some(Self {
+            verified_through,
+            tokens: usage.input,
+        })
+    }
 }
 
 /// Rebuilt cacheable prefix left behind by a compaction.
@@ -497,13 +511,11 @@ impl AgentSession {
     /// Anchors the context measurement on the provider's own count for the request it just
     /// answered. Only messages appended after this point are estimated incrementally.
     pub(super) fn record_calibration(&mut self, completion: &ChatCompletion) {
-        if completion.usage.input == 0 {
-            return;
+        if let Some(calibration) =
+            ContextCalibration::from_usage(self.messages.len(), completion.usage)
+        {
+            self.calibration = Some(calibration);
         }
-        self.calibration = Some(ContextCalibration {
-            verified_through: self.messages.len(),
-            tokens: completion.usage.input,
-        });
     }
 
     /// Current context fill: the provider's last count plus an estimate of what was appended
@@ -920,7 +932,8 @@ fn find_spill_id(content: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ImagePart, ToolCall, ToolFunction};
+    use crate::llm::{Assembler, ImagePart, ToolCall, ToolFunction, anthropic_messages};
+    use serde_json::json;
 
     #[test]
     fn compaction_groups_preserve_tool_pairs_and_extract_structured_summary() {
@@ -1017,5 +1030,33 @@ mod tests {
         );
         assert!(!content.contains("89504e470d0a1a0a"));
         assert!(estimate_message_tokens(&original) >= compacted_tokens);
+    }
+
+    /// A calibration anchored on the uncached remainder measured 200 tokens for a 9200-token
+    /// prompt, so the compaction trigger stayed out of reach until the provider answered HTTP 400.
+    #[test]
+    fn calibration_anchors_on_the_total_prompt_a_provider_reports() {
+        let mut state = Assembler::default();
+        let start = json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 8000,
+                    "cache_creation_input_tokens": 1000,
+                    "output_tokens": 1
+                }
+            }
+        });
+        anthropic_messages::apply_event(&start.to_string(), &mut state).expect("message_start");
+        let completion = state.finish();
+
+        let calibration = ContextCalibration::from_usage(4, completion.usage).expect("anchor");
+        assert_eq!(calibration.tokens, 9200);
+        assert_eq!(calibration.verified_through, 4);
+
+        // A turn that reported no prompt tokens leaves the previous anchor in place.
+        assert!(ContextCalibration::from_usage(4, LlmUsage::default()).is_none());
     }
 }

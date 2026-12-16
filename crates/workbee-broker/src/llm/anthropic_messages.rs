@@ -319,12 +319,22 @@ fn block_index(event: &Value) -> usize {
 }
 
 /// Maps a Messages `usage` object onto the shared counters.
+///
+/// `input_tokens` counts only the prompt tokens that were sent uncached; the cache reads and the
+/// cache writes are reported beside it. The shared `input` counter is the total prompt, which is
+/// what the prompt-cache hit rate, the cost estimate and the context calibration all assume, so
+/// the three buckets are added together here instead of hiding the cache traffic from every
+/// consumer.
 fn usage_from(usage: &Value) -> LlmUsage {
     let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or_default();
+    let cache_read = field("cache_read_input_tokens");
+    let cache_write = field("cache_creation_input_tokens");
     LlmUsage {
-        input: field("input_tokens"),
-        cache_read: field("cache_read_input_tokens"),
-        cache_write: field("cache_creation_input_tokens"),
+        input: field("input_tokens")
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+        cache_read,
+        cache_write,
         output: field("output_tokens"),
     }
 }
