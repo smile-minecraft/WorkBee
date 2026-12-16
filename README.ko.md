@@ -14,7 +14,7 @@
   </p>
   <p>
     <a href="#아키텍처">아키텍처</a> ·
-    <a href="#프로필과-안전-경계">프로필</a> ·
+    <a href="#워커-모드와-안전-경계">워커 모드</a> ·
     <a href="#빠른-시작">빠른 시작</a> ·
     <a href="#workbee-연동하기">ACP &amp; MCP</a> ·
     <a href="#설정">설정</a> ·
@@ -27,41 +27,42 @@ WorkBee는 **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Pi**, **A
 ## 주요 기능
 
 - **단일 바이너리, 이중 프로토콜 인터페이스**: 하나의 `workbee` 실행 파일이 stdio 기반 ACP v1 에이전트(`workbee`), Orchestrator MCP 서버(`workbee mcp`), 그리고 필요 시 자기 재실행으로 구동되는 공유 로컬 Unix Domain Socket 브로커(`workbee --broker`) 역할을 모두 수행합니다.
-- **실패-닫힘 OS 샌드박스**: macOS Seatbelt(`.sb`) 및 Linux Landlock/`rlimit` 격리를 적용하고 `process_group(0)` 프로세스 트리 정리, 정규화 경로 및 `scopePaths` 경계 검사, 세 가지 내장 프로필(`scout`, `editor`, `verifier`)을 제공합니다.
-- **내장 Code Mode 샌드박스**: 모델에는 `search_tools`와 `execute_code` 두 가지 고정 도구만 노출하며, `rquickjs`(QuickJS-NG) 기반으로 사전 검증(pre-flight), 64 MiB / 60초 / 64회 호스트 호출 상한, 출력 스필, 그리고 프로필별로 필터링되는 **21개** 내장 호스트 도구를 제공합니다.
-- **editor 결과 자율 게시**: `editor` 워커는 격리·재사용·제자리 워크스페이스에서 작업하며, `tools.writeFile`, `tools.editFile`, `tools.applyPatch`, `tools.gitRestore`, `tools.moveFile`, `tools.deleteFile`로 파일을 수정·안전 복원하고 `tools.readSpill`로 행 범위·끝줄·문자열/정규식 검색을 수행하며 `tools.diagnostics`로 무상태 구조화 진단을 실행하고 `tools.publishPr`로 커밋·기능 브랜치 푸시·PR 생성을 한 번에 처리할 수 있습니다. 쓰기 범위, 보호 브랜치, 민감 경로, 커밋 메시지 검사가 적용됩니다.
-- **KV-캐시 거버넌스**: 스웜 워커 전반에서 프롬프트 프리픽스를 바이트 단위로 동일하게 유지하고(`.workbee/RULES.md` 1,500토큰 상한), `blake3` Prefix Hash Guard로 드리프트를 감지하며, Loop Breaker로 반복 오류를 차단하고 읽기 전용 호출을 브로커 RAM에 캐시합니다.
-- **호스트 보호 및 제한된 스토리지**: I/O(`max_io_concurrency = 32`)와 무거운 로컬 실행(`max_exec_concurrency = 8`) 풀을 분리하고, RAM 압박 시(`min_free_ram_ratio = 0.20`) 실행 허가를 제한하며, macOS `/Volumes/` 마운트 지점 검증과 `workbee gc` 보존 정책을 적용합니다.
+- **단일 범용 Worker + `readOnly` 스위치**: 기존의 세 가지 역할(`scout` / `verifier` / `editor`) 분리를 불리언 `readOnly` 스위치와 직교 파라미터(`budget`, `allowPublishPr`, `scopePaths`)로 제어되는 단일 범용 워커로 통합하고, 명령 허용 목록도 `[presets].allow` 하나로 일원화했습니다(기존 `profile` 설정 및 플래그와의 하위 호환성 유지).
+- **실패-닫힘 OS 샌드박스**: macOS Seatbelt(`.sb`) 및 Linux Landlock/`rlimit` 격리를 적용하고 `process_group(0)` 프로세스 트리 정리와 정규화 경로 및 `scopePaths` 경계 검사를 수행합니다(`readOnly: true`는 저장소를 읽기 전용으로 잠그고 `session_tmp_dir` 쓰기만 허용하며 worktree 생성과 `tools.publishPr`을 차단합니다).
+- **임베디드 Code Mode 샌드박스**: 모델에게는 고정된 두 개의 도구(`search_tools`, `execute_code`)만 노출하고, 내부적으로 `rquickjs`(QuickJS-NG) 기반 사전 검증, 64 MiB / 60초 / 64회 호스트 호출 상한, 출력 스필(output spill), 그리고 **21**개의 내장 호스트 도구를 제공합니다(`readOnly: true`는 **14**개, `readOnly: false` + `allowPublishPr: true`는 **21**개, `allowPublishPr: false`는 **20**개).
+- **자율 편집·검증 및 PR 발행 루프**: `readOnly: false` 워커는 격리된 worktree, 재사용된 linked worktree 또는 인플레이스 환경에서 파일 생성·수정·패치·복원·이동·삭제(`tools.writeFile`, `tools.editFile`, `tools.applyPatch`, `tools.gitRestore`, `tools.moveFile`, `tools.deleteFile`), 스필 출력 조회·검색(`tools.readSpill`), 무상태 구조화 진단(`tools.diagnostics`)을 수행하고, 범위·보호 브랜치·민감 경로·커밋 메시지 검증을 거쳐 `tools.publishPr`로 커밋, 푸시, PR 생성까지 완료할 수 있습니다.
+- **KV-캐시 거버넌스 및 스마트 컴팩션**: 모드와 무관한 단일 동결 프리픽스(`Block 1` + `Block 1b` + `Block 2` + `Block 3`, `.workbee/RULES.md` 1,500토큰 상한)로 스웜 전체가 하나의 `blake3` `prefix_hash`를 공유하며, `User #1`을 공유도가 높은 항목부터 세션 고유 항목 순으로 정렬합니다. 4-breakpoint 예산 내에서 롤링 및 `[CONTEXT_HANDOFF]` `cache_control` 브레이크포인트를 배치하고, `[compaction].min_prune_reclaim_tokens`(`4096`) 미만의 소규모 Layer 1 프루닝은 지연하며, LLM 요약 시에도 `tools`와 `tool_choice: "none"`을 유지하고, Anthropic `LlmUsage.input`을 총 입력 토큰 기준으로 정규화합니다.
+- **호스트 보호 및 제한된 저장소**: I/O(`max_io_concurrency = 32`)와 무거운 로컬 실행(`max_exec_concurrency = 8`) 풀을 분리하고 메모리 압박 시 `min_free_ram_ratio = 0.20`으로 스로틀링하며, macOS `/Volumes/` 마운트 검증과 `workbee gc` 자동 정리를 제공합니다.
 
 ## 아키텍처
 
 ### 1. 이중 프로토콜 및 공유 브로커 토폴로지
 
-ACP v1 stdio, Orchestrator MCP, CLI 등 모든 클라이언트는 `broker.lock`으로 단일 실행이 중재되는 공유 로컬 Unix Domain Socket 데몬(`workbee --broker`)에 연결되어 호스트 전역 동시성, RAM 압박 게이트, 공유 읽기 캐시를 통합 제어합니다.
+ACP v1 stdio, Orchestrator MCP, CLI 등 모든 클라이언트는 `broker.lock`으로 중재되는 하나의 로컬 Unix Domain Socket 데몬(`workbee --broker`)에 연결하여 호스트 전체 동시성, 메모리 압박 게이트, 공유 읽기 캐시를 함께 사용합니다.
 
 ```mermaid
 flowchart TB
     subgraph Callers["메인 에이전트 및 운영자"]
         ACPClient["T3 Code / ACP 클라이언트"]
         MCPClient["Claude Code / Codex / Cursor / OpenCode / Pi"]
-        CLI["터미널 운영자 (workbee run / status / ps)"]
+        CLI["터미널 운영 (workbee run / status / ps)"]
     end
 
     subgraph Entrypoints["단일 바이너리 (workbee)"]
         ACP["workbee (ACP v1 stdio)"]
         MCP["workbee mcp (고정 4개 도구)"]
-        CMD["CLI 하위 명령"]
+        CMD["CLI 하위 명령어"]
     end
 
-    subgraph Broker["공유 로컬 Broker (workbee --broker · UDS + broker.lock)"]
+    subgraph Broker["공유 로컬 브로커 (workbee --broker · UDS + broker.lock)"]
         Pools["이중 세마포어 (I/O <= 32 · Exec <= 8)"]
-        RAM["RAM 압박 게이트 (min_free_ram_ratio = 0.20)"]
+        RAM["메모리 압박 게이트 (min_free_ram_ratio = 0.20)"]
         Cache["RAM 전용 읽기 캐시"]
         WT["Git Worktree 및 GC 관리자"]
     end
 
-    subgraph Runtime["워커 및 외부 서비스"]
-        Bees["워커 스웜 (scout · verifier · editor)"]
+    subgraph Runtime["범용 워커 및 외부 서비스"]
+        Bees["단일 범용 Worker (readOnly: true | false)"]
         LLM["LLM 엔드포인트 (Magpie / Ollama / OpenAI / Anthropic / Gemini)"]
         Storage["제한된 데이터 디렉터리 (telemetry.jsonl · transcripts · spills · worktrees)"]
     end
@@ -82,15 +83,15 @@ flowchart TB
 
 ### 2. 단일 워커 Code Mode 및 실패-닫힘 샌드박스 파이프라인
 
-각 워커는 높은 KV-캐시 적중률을 위해 고정 프롬프트 프리픽스를 유지하며 모델에는 `search_tools`와 `execute_code`만 노출합니다. JavaScript는 내장 QuickJS-NG(`rquickjs`)에서 실행되며 정규화된 `scopePaths`와 실패-닫힘 OS 샌드박스로 보호되는 호스트 도구를 호출합니다.
+모든 워커는 모드에 관계없이 동일한 동결 프롬프트 프리픽스(`Block 1 + Block 1b + Block 2 + Block 3`)를 공유해 높은 KV-캐시 적중률을 유지하며, 모델에는 `search_tools`와 `execute_code`만 노출합니다. JavaScript는 내장 QuickJS-NG(`rquickjs`)에서 실행되어 `readOnly`, 정규화 `scopePaths`, 실패-닫힘 OS 샌드박스로 보호되는 호스트 도구 브리지로 연결됩니다.
 
 ```mermaid
 flowchart LR
-    Prefix["고정 프롬프트 프리픽스 (.workbee/RULES.md <= 1,500 tokens + blake3 Hash Guard)"]
-    Model["고속 LLM 루프 (search_tools + execute_code)"]
-    Breaker["Loop Breaker (반복 오류 차단)"]
-    JS["rquickjs Code Mode (사전 검증 · 64 MiB · 60s · 64회 호스트 호출 · 출력 스필)"]
-    Bridge["호스트 도구 브리지 (21개 도구: readFiles · gitShow · gitRestore · editFile · diagnostics · runPreset · publishPr · ...)"]
+    Prefix["동결 프롬프트 프리픽스 (Block 1 + Block 1b + Block 2 + Block 3 · blake3 해시 가드)"]
+    Model["고속 LLM 루프 (search_tools + execute_code · 롤링 cache_control)"]
+    Breaker["루프 브레이커 (반복 오류 시 중단)"]
+    JS["rquickjs Code Mode (사전 검증 · 64 MiB · 60s · 64회 호출 · 출력 스필)"]
+    Bridge["호스트 도구 브리지 (readOnly: true 14 · readOnly: false 21 · PR 비활성 20)"]
     Sandbox["실패-닫힘 OS 샌드박스 (macOS Seatbelt .sb / Linux Landlock + rlimit · process_group(0) · scopePaths)"]
 
     Prefix --> Model
@@ -98,174 +99,177 @@ flowchart LR
     Model -. "반복 실패" .-> Breaker
     JS --> Bridge
     Bridge --> Sandbox
-    Sandbox -- "제한된 출력 / 스필 참조" --> JS
+    Sandbox -- "제한된 출력 / spill 참조" --> JS
     JS -- "단계 결과" --> Model
 ```
 
-### 3. 병렬 스웜 및 자율 Editor Worktree／PR 라이프사이클
+### 3. 병렬 스웜 및 자율 워커 라이프사이클
 
-메인 에이전트가 `bee_spawn`(또는 ACP 세션)으로 겹치지 않는 `scopePaths` 작업을 분배하면, `editor` 워커가 격리된 Git worktree에서 편집과 샌드박스 프리셋 검증을 수행하고, 메인 에이전트가 `bee_status(batchId)`로 요약과 쌍별 `git merge-tree` 충돌 드라이런을 확인한 뒤 리뷰·병합합니다.
+오케스트레이터는 `bee_spawn`(또는 ACP 세션)으로 서로 겹치지 않는 작업을 분배합니다. `readOnly: true` 워커는 worktree 없이 읽기 전용 샌드박스에서 `cwd`를 탐색·진단하고, `readOnly: false` 워커는 격리된 Git worktree에서 범위 내 파일을 수정·검증한 뒤 필요 시 PR을 열어 메인 에이전트가 리뷰 및 병합할 수 있도록 넘깁니다.
 
 ```mermaid
 sequenceDiagram
     participant Orchestrator as 메인 에이전트
-    participant Broker as WorkBee Broker
-    participant Scout as Scout / Verifier 워커
-    participant Editor as Editor 워커
+    participant Broker as WorkBee 브로커
+    participant RO as 읽기 전용 워커 (readOnly: true)
+    participant RW as 읽기/쓰기 워커 (readOnly: false)
     participant GitHub as 원격 Git / PR
 
-    Orchestrator->>Broker: bee_spawn (병렬 배치 + 비중첩 scopePaths)
-    Broker->>Scout: I/O 허가 할당 (읽기 전용)
-    Broker->>Editor: 격리 Git worktree + 실행 허가 할당
-    Scout-->>Broker: 요약 조사 결과 / 리뷰 판정
-    Editor->>Editor: scopePaths 내 파일 편집 + OS 샌드박스 내 runPreset
+    Orchestrator->>Broker: bee_spawn (병렬 배치 + readOnly + 비중복 scopePaths)
+    Broker->>RO: I/O 퍼밋 할당 (읽기 전용 저장소 + session_tmp_dir, worktree 없음)
+    Broker->>RW: 격리 Git worktree 및 exec 퍼밋 할당
+    RO-->>Broker: 탐색 결과 / 진단 요약 반환
+    RW->>RW: OS 샌드박스 내 범위 파일 편집 및 runPreset / diagnostics 실행
     opt allowPublishPr 활성화 시
-        Editor->>GitHub: tools.publishPr (범위·보호 브랜치·민감 경로 검사 -> push + PR 생성)
+        RW->>GitHub: tools.publishPr (범위·브랜치·민감 경로 검증 후 push & PR 생성)
     end
-    Editor-->>Broker: changedFiles, presetRuns, worktree 및 브랜치
+    RW-->>Broker: changedFiles, presetRuns, worktree 및 브랜치 반환
     Orchestrator->>Broker: bee_status (batchId)
-    Broker-->>Orchestrator: 요약 + 쌍별 mergeConflicts 드라이런
+    Broker-->>Orchestrator: 압축 요약 + 쌍별 mergeConflicts 드라이런 결과
     Orchestrator->>GitHub: 독립 리뷰 후 PR 병합
 ```
 
-## 프로필과 안전 경계
+## 워커 모드와 안전 경계
 
-| 프로필 | 파일시스템 접근 | 내장 도구 | 명령 실행 | Git Worktree | `tools.publishPr` | 네트워크 송신 | 주요 용도 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `scout` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | **13** (읽기, 검색, 심볼, 읽기 전용 git 및 `gitShow`, `runPreset`) | 읽기 전용 프리셋만 허용 | 없음 | 비활성 | 기본 차단 | 코드베이스 매핑, 심볼 검색, 영향 분석 |
-| `verifier` | 읽기 전용 (워크스페이스 루트 및 민감 경로 정책으로 제한) | **14** (`scout` 도구 + `diagnostics`) | 설정된 검증 프리셋 | 없음 | 비활성 | 기본 차단 | 다각도 diff 리뷰, 테스트·린트 실행 |
-| `editor` | 읽기/쓰기 (쓰기는 `scopePaths` 엄격 제한) | **21** (`verifier` 도구 + 범위 제한 쓰기, `gitRestore`, `publishPr`; `allowPublishPr` 비활성 시 **20**) | 설정된 빌드/테스트 프리셋 | 격리·재사용 linked·제자리 | 선택 (`[permissions]` 및 `allowPublishPr` 제어) | 샌드박스 내 기본 차단, `publishPr`만 브로커 경유 | 병렬 기능 구현, 리팩터링, 버그 수정 |
+WorkBee는 **단일 범용 Worker**를 불리언 `readOnly` 스위치와 세 가지 직교 파라미터(`budget`, `allowPublishPr`, `scopePaths`)로 제어합니다.
 
-**21개 내장 호스트 도구** — 각 프로필에서 허용된 시그니처는 고정 프롬프트 프리픽스에 직접 포함됩니다(자세한 동작은 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) 참고):
+| 모드 | 기본 진입점 | 파일시스템 접근 | 내장 도구 수 | 명령 실행 | Git Worktree | `tools.publishPr` | 외부 네트워크 | 주요 용도 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `readOnly: true` | ACP (`[acp].default_read_only = true`) | 읽기 전용 저장소 (`session_tmp_dir`만 쓰기 가능, 민감 경로 정책 적용) | **14** (읽기·검색·Git 조회 12 + `runPreset` + `diagnostics`) | 통합 `[presets].allow` (쓰기형 git 프리셋 차단) | 없음 | 항상 비활성화 | 기본 차단 (macOS `allow_loopback` 선택 가능) | 코드베이스 탐색, 심볼 검색, diff 리뷰, 테스트·린터 실행 |
+| `readOnly: false` | MCP `bee_spawn` (`readOnly` 기본값 `false`) | 읽기/쓰기 (`scopePaths` 내부로 엄격 제한) | **21** (`14` + 쓰기 도구 `6` + `publishPr`; `allowPublishPr` 비활성 시 **20**) | 통합 `[presets].allow` | 격리, linked 재사용 또는 인플레이스 | 선택 사항 (`[permissions]` 및 `allowPublishPr`로 제어) | 샌드박스 내 차단; `publishPr`만 브로커 경유 허용 | 병렬 기능 구현, 리팩터링, 버그 수정 |
 
-- **모든 프로필(`scout`, `verifier`, `editor` — 13개)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill`(행 범위, `tailLines` 끝줄 읽기, 컨텍스트 포함 리터럴/정규식 `query` 검색), `gitStatus`, `gitDiff`, `gitLog`, `gitShow`(과거 커밋 diff 또는 `rev` 시점 파일 읽기 전용 조회), `runPreset`(프로필별 `[presets]` 허용 목록).
-- **`verifier` 및 `editor`(+1)**: `diagnostics`(`PresetAllowlist`와 OS 샌드박스로 제어되는 무상태 구조화 진단: `cargo`, `tsc`, `ruff`, `mypy`, `go`, `eslint`, `biome`, `gradle`, `mvn`, `swift`).
-- **`editor` 전용(+7)**: `gitRestore`(읽기 전용 blob 조회 + 원자적 덮어쓰기로 `scopePaths` 내 단일 파일 안전 복원), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, `publishPr`(`allowPublishPr`가 `true`일 때).
+**내장 호스트 도구 (21개)** — 동결 프롬프트 프리픽스의 Block 1b에는 모드와 무관하게 모든 내장 도구 시그니처가 동일하게 포함되므로 전체 워커가 단일 KV-캐시 프리픽스 해시를 공유합니다(세부 사양은 [Code Mode Host Tools](docs/integration.md#code-mode-host-tools) 참고).
+
+- **모든 워커 공통 (`readOnly: true` 및 `readOnly: false` — 14개)**: `readFile`, `readFiles`, `searchText`, `getOutline`, `findSymbols`, `listFiles`, `readSkill`, `readSpill`(줄 범위, `tailLines`, 리터럴/정규식 컨텍스트 포함 `query` 검색), `gitStatus`, `gitDiff`, `gitLog`, `gitShow`(지정 `rev`의 커밋 diff 또는 파일 내용 읽기 전용 조회), `runPreset`(통합 `[presets].allow`), `diagnostics`(OS 샌드박스 내 `[presets].allow`를 통한 `cargo`, `tsc`, `ruff`, `mypy`, `go`, `eslint`, `biome`, `gradle`, `mvn`, `swift` 무상태 구조화 진단).
+- **쓰기 허용 모드 전용 (`readOnly: false` — +7개, `publishPr` 비활성 시 +6개)**: `gitRestore`(`scopePaths` 내 단일 파일을 커밋 blob에서 안전하게 원자적 복원), `applyPatch`, `editFile`, `writeFile`, `deleteFile`, `moveFile`, `publishPr`(`allowPublishPr`가 `true`일 때만 허용).
+
+> **하위 호환성**: 기존 `profile` 필드(`scout`, `verifier`, `editor`), `[presets].scout|verifier|editor`, `[acp].default_profile|max_profile`, `[limits].scout_max_steps`, `[llm.profiles.*]`, CLI `--default-profile` / `--max-profile` / `--profile`은 지원 중단 경고와 함께 계속 동작합니다(`scout` / `verifier` → `readOnly: true`, `editor` → `readOnly: false`). 동일 요청에서 `readOnly`와 `profile`이 모순되는 경우 명확한 오류로 거부됩니다.
 
 ## 빠른 시작
 
 ### AI 에이전트에게 WorkBee 설치 맡기기
 
-이미 **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Antigravity**, 또는 **T3 Code**를 사용 중이라면 아래 프롬프트를 복사해 붙여넣기만 하세요. 에이전트가 OS를 감지하고 WorkBee를 설치한 뒤 Magpie 또는 기존 LLM 설정을 연결하고 `doctor`로 검증해 스스로 연동까지 마칩니다:
+이미 **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Antigravity**, **T3 Code**를 사용 중이라면 아래 프롬프트를 복사해 붙여넣기만 하면 OS 감지, 설치, Magpie 또는 기존 LLM 연결, `doctor` 검증 및 에이전트 연동까지 자동으로 처리됩니다.
 
 ````text
-Install and configure WorkBee on this machine by following https://raw.githubusercontent.com/smile-minecraft/WorkBee/main/docs/agent-install.md:
-1. Detect my OS (macOS, Linux, or Windows via WSL2; block WSL1 and tell me to upgrade) and install `workbee` (Homebrew on macOS, shell installer on Linux, or `install-wsl.ps1` on Windows).
-2. Check for Magpie first (`magpie status` / `127.0.0.1:3425`): if present, install `magpie-agent-workbee` (`magpie plugin add npm:magpie-agent-workbee`, or `./integrations/magpie-agent-workbee` from a local checkout) and wire WorkBee to a Magpie model or `group/*` route; otherwise run `workbee init -y --json` for Ollama/LM Studio or ask me for my endpoint and env-var/file key reference (never paste plaintext API keys or run `sudo` silently).
-3. Verify with `workbee doctor --json`, ask before editing my main-agent config via `workbee connect --write --install-skill` (or print `workbee connect --wsl` JSON on Windows), and run a quick `workbee run --profile scout --json "Summarize this repository in 3 bullets"` smoke check.
+https://raw.githubusercontent.com/smile-minecraft/WorkBee/main/docs/agent-install.md 지침에 따라 이 머신에 WorkBee를 설치하고 구성해 주세요:
+1. 내 OS(macOS, Linux 또는 Windows WSL2; WSL1인 경우 차단하고 업그레이드 안내)를 감지한 뒤 `workbee`를 설치합니다(macOS는 Homebrew, Linux는 shell installer, Windows는 `install-wsl.ps1`).
+2. 먼저 Magpie(`magpie status` / `127.0.0.1:3425`)를 확인하여 있으면 `magpie-agent-workbee`(`magpie plugin add npm:magpie-agent-workbee` 또는 로컬 체크아웃의 `./integrations/magpie-agent-workbee`)를 설치해 Magpie 모델이나 `group/*` 라우트를 연결하고, 없으면 Ollama/LM Studio용으로 `workbee init -y --json`을 실행하거나 엔드포인트 및 환경 변수/키 파일 경로를 물어보세요(평문 API 키를 읽거나 출력하지 말고 승인 없이 `sudo`를 실행하지 마세요).
+3. `workbee doctor --json`으로 검증하고, 메인 에이전트 설정을 수정하기 전에 동의를 구한 뒤 `workbee connect --write --install-skill`(Windows에서는 `workbee connect --wsl` JSON 출력)을 수행한 다음, `workbee run --read-only --json "Summarize this repository in 3 bullets"`로 스모크 테스트를 실행하세요.
 ````
 
-에이전트용 전체 설치 명세와 안전 수칙은 [docs/agent-install.md](docs/agent-install.md)를 참고하세요.
+전체 에이전트 사양과 안전 수칙은 [docs/agent-install.md](docs/agent-install.md)에서 확인할 수 있습니다.
 
 ### 설치
 
-WorkBee는 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/latest)에서 macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `install-wsl.ps1`(`v0.3.1`부터 포함), `sha256.sum`을 제공합니다. Homebrew tap [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)은 macOS arm64 실제 장비에서 검증되었으며, CI(`ubuntu-latest`의 `installer-smoke`)에서도 Linux 릴리스 tarball과 인스톨러(`--version`, `doctor --offline --json`, 설정 없는 ACP `initialize` 핸드셰이크)를 자동 검증하고, `windows-check`(`install-wsl.ps1` 모의 테스트 포함) 및 `magpie-plugin-test`도 함께 실행합니다.
+WorkBee는 [GitHub Releases](https://github.com/smile-minecraft/WorkBee/releases/latest)에서 macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Linux(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`)용 사전 빌드 바이너리와 `workbee-installer.sh`, `workbee.rb`, `install-wsl.ps1`(`v0.3.1+`), `sha256.sum`을 배포합니다. Homebrew 탭 [`smile-minecraft/homebrew-tap`](https://github.com/smile-minecraft/homebrew-tap)은 `macOS arm64` 실기기에서 검증되었으며, CI의 `installer-smoke`(`ubuntu-latest`), `windows-check`, `magpie-plugin-test`가 릴리스 아티팩트와 스크립트를 자동 검증합니다.
 
 | 설치 경로 | 명령어 | 적합한 경우 |
 | :--- | :--- | :--- |
-| Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | 일반 설치 및 `brew upgrade workbee` |
-| 셸 인스톨러 (macOS / Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew가 없는 깨끗한 Linux 또는 macOS 호스트; `$CARGO_HOME/bin`(`~/.cargo/bin`)에 설치, 재실행으로 업그레이드 |
-| Windows 10/11 (WSL2) | `irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 \| iex` | PowerShell에서 WSL2로 원스텝 설치(`v0.3.1+` 릴리스에 포함, 또는 로컬 체크아웃에서 `.\scripts\install-wsl.ps1`) |
-| Cargo binstall (`v0.3.1+`) | `cargo binstall workbee` | `cargo-binstall`로 GitHub Release 사전 빌드 `.tar.gz` 설치 |
-| 소스에서 빌드 | `cargo install --path crates/workbee-cli` | 체크아웃된 저장소에서 로컬 빌드 (Rust `>= 1.95` 필요) |
+| Homebrew (macOS / Linuxbrew) | `brew install smile-minecraft/tap/workbee` | 일상적인 설치 및 `brew upgrade workbee` 업그레이드 |
+| Shell 인스톨러 (macOS / Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smile-minecraft/WorkBee/releases/latest/download/workbee-installer.sh \| sh` | Homebrew 없는 Linux/macOS 환경; `$CARGO_HOME/bin`(`~/.cargo/bin`)에 설치되며 재실행으로 업그레이드 |
+| Windows 10/11 (WSL2) | `irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 \| iex` | WSL2 원스텝 PowerShell 설치(`v0.3.1+`, 또는 체크아웃 내 `.\scripts\install-wsl.ps1`) |
+| Cargo binstall (`v0.3.1+`) | `cargo binstall workbee` | `cargo-binstall`을 통한 GitHub Release `.tar.gz` 설치 |
+| 소스 빌드 | `cargo install --path crates/workbee-cli` | 로컬 저장소에서 직접 빌드 (Rust `>= 1.95` 필요) |
 
-> 릴리스 아티팩트는 `dist-workspace.toml`을 기반으로 `cargo-dist`(`0.34.0`)가 생성한 `.github/workflows/release.yml`에서 빌드되며, CI는 `dist generate --mode=ci --check`로 워크플로 동기화를 검증합니다. 단일 `workbee` 실행 파일 배포 계약을 유지하기 위해 `install-updater`는 의도적으로 비활성화되어 있으며, 업그레이드는 `brew upgrade workbee` 또는 `workbee-installer.sh` 재실행으로 진행합니다.
+> 릴리스 아티팩트는 `dist-workspace.toml` 기반으로 `cargo-dist`(`0.34.0`)가 `.github/workflows/release.yml`에서 생성합니다. 단일 바이너리 계약을 유지하기 위해 `install-updater`는 비활성화되어 있으므로 업그레이드 시 `brew upgrade workbee` 또는 `workbee-installer.sh` 재실행을 사용하세요.
 
 ### 1단계 — `workbee init`(또는 Magpie)으로 설정하기
 
 ```sh
-workbee init                      # 터미널: Magpie, Ollama, LM Studio 자동 탐지 후 질문
-workbee init --preset local       # 로컬 Ollama/LM Studio 모델, 무료, 키 불필요
-workbee init --preset per-role \
-  --llm-scout-model 저렴한-모델 --llm-editor-model 중간-모델 --llm-verifier-model 엄격한-모델
+workbee init                      # 터미널: Magpie, Ollama, LM Studio 자동 탐지 후 안내
+workbee init --preset local       # 로컬 Ollama / LM Studio 모델 (API 키 불필요)
+workbee init -y --preset cloud \
+  --llm-base-url https://api.example.com/v1 --llm-model fast-coder --llm-api-key-env MY_LLM_KEY
 workbee doctor --json
 ```
 
-`workbee init`은 `~/.config/workbee/config.toml`(또는 `$WORKBEE_CONFIG`)에 쓰고 데이터 디렉터리(기본값 `~/.workbee`, `WORKBEE_DATA_DIR` 또는 `--data-dir`로 변경 가능)를 준비합니다. macOS에서는 `/Volumes/...` 경로를 쓰기 전에 실제 마운트 지점인지 검증하므로, 마운트되지 않은 드라이브는 시스템 디스크에 쓰지 않고 실패합니다. 먼저 로컬 **Magpie 게이트웨이**(`127.0.0.1:3425/v1` 또는 `WORKBEE_MAGPIE_URL`)를 최우선으로 탐지하고, 이어서 Ollama(`127.0.0.1:11434`)와 LM Studio(`127.0.0.1:1234`)를 확인해 Magpie 모델과 `group/*` 라우팅 그룹을 구분해 보여주며, 어떤 일반적인 API 키 환경 변수가 설정돼 있는지 이름만으로 보고합니다. 키 값 자체는 절대 읽거나 출력하거나 쓰지 않으며, `[llm]`에는 키 위치(`api_key_env`, `0600` 파일인 `api_key_file`, 또는 `api_key_command`)만 기록합니다. 프리셋은 `local`, `cloud`, `per-role`(`[llm.profiles.scout|editor|verifier]` 작성), `custom`입니다. 비대화형 모드(`-y`)에서는 `--llm-protocol <openai_chat|openai_responses|anthropic_messages|google_gemini>`, `--llm-api-key-file <PATH>`, `--llm-scout-model`, `--llm-editor-model`, `--llm-verifier-model`, `--json`도 지원합니다(평문 키 플래그는 없습니다). 쓰기 전에 init은 선택한 엔드포인트로 실제 `execute_code`(QuickJS `tools.*`) 스모크 테스트를 실행합니다(`--skip-smoke-test`로 건너뛰기 가능). 터미널에서 `--llm-*` 플래그 없이 실행하면(Magpie가 실행 중이면 `magpie plugin add npm:magpie-agent-workbee`를 우선 안내) 엔드포인트를 묻고, 터미널이 없는데 `-y`도 없으면 명확한 오류로 종료합니다. 이어지는 `workbee doctor`는 플랫폼(WSL1 차단), 샌드박스 백엔드, `git`, `rg`, 실행 파일, 설정, 데이터 디렉터리, LLM 엔드포인트(오프라인 Magpie 게이트웨이 진단 포함, `--offline`은 경고로 표시), 실행 중인 브로커를 검증합니다.
+`workbee init`은 `~/.config/workbee/config.toml`(또는 `$WORKBEE_CONFIG`)에 통합된 `[llm]`과 `[presets].allow`를 기록하고 데이터 디렉터리(기본 `~/.workbee`, `WORKBEE_DATA_DIR` / `--data-dir`로 변경; macOS `/Volumes/...` 경로는 실제 마운트 지점을 먼저 확인하여 시스템 디스크 쓰기를 방지)를 준비합니다. 로컬 **Magpie** 게이트웨이(`127.0.0.1:3425/v1` 또는 `WORKBEE_MAGPIE_URL`)를 Ollama·LM Studio보다 먼저 탐지하며, API 키 환경 변수는 값 없이 "이름만" 확인해 기록합니다. 프리셋은 `local`, `cloud`, `custom`을 지원하며(기존 `per-role`도 하위 호환 및 지원 중단 경고와 함께 수용), 비대화형 모드(`-y`)에서는 `--llm-protocol`, `--llm-api-key-file`, `--json`을 사용할 수 있습니다. 설정을 저장하기 전 최소 워커로 실제 `execute_code` 스모크 테스트(`--skip-smoke-test`로 건너뛰기 가능)를 실행하며, `workbee doctor`로 플랫폼(WSL1 차단), 샌드박스, `git`, `rg`, `config.toml`(지원 중단 키 점검 포함), LLM 엔드포인트(`--offline`으로 경고 전환), 브로커 상태를 확인합니다.
 
 ### Magpie 에이전트 플러그인 (`magpie-agent-workbee`)
 
-[Magpie](https://usemagpie.ai)를 사용 중이라면 WorkBee에 내장된 무의존성 디스크립터 플러그인([`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md))을 바로 쓸 수 있습니다:
+[Magpie](https://usemagpie.ai)를 통해 모델을 라우팅한다면 의존성 없는 디스크립터 플러그인 [`integrations/magpie-agent-workbee/`](integrations/magpie-agent-workbee/README.md)를 사용할 수 있습니다.
 
 ```sh
-magpie plugin add npm:magpie-agent-workbee          # npm에서 설치
-magpie plugin add ./integrations/magpie-agent-workbee # 로컬 저장소 체크아웃에서 설치
-magpie workbee group/default                        # 또는 Magpie Agents 페이지에서 모델/라우트 그룹 선택
-magpie workbee disconnect                           # config.toml을 바이트 단위로 복원
+magpie plugin add npm:magpie-agent-workbee            # npm에서 설치
+magpie plugin add ./integrations/magpie-agent-workbee   # 로컬 저장소에서 설치
+magpie workbee group/default                          # 또는 Magpie Agents 페이지에서 선택
+magpie workbee disconnect                             # config.toml을 바이트 단위로 복원
 ```
 
-- **인플레이스 TOML 쓰기 및 `api_key` 마스킹**: Magpie 0.4.0은 `~/.config/workbee/config.toml`에 `llm.base_url`, `llm.protocol`(`openai_chat`), `llm.model`, 게이트웨이 `llm.api_key`를 직접 기록하며(브리지 프로세스나 `selection.json`, `state.json`, `magpie.key` 없음), 연결 해제 시 수정 전 바이트를 그대로 복원합니다. WorkBee는 `Debug`, `config show`, `doctor`, 로그에서 `api_key`를 항상 마스킹하며(`WORKBEE_LLM_API_KEY` 환경 변수가 계속 우선함), `config.toml`은 `0600` 권한으로 유지하는 것이 좋습니다.
-- **Magpie Library 동기화 (`~/.config/workbee/managed/`)**: Magpie는 선택한 항목을 `managed/AGENTS.md`(마커 주석 제거 후 고정 시스템 프롬프트 뒤에 추가), `managed/skills/`(심볼릭 링크로 `[rules] skill_dirs` 맨 앞에 추가), `managed/mcp.json`(stdio 및 streamable HTTP 서버 지원)으로 동기화합니다. 하이픈 등이 포함된 서버 이름은 자동 정규화되며(예: `mc-asset` → `mc_asset`), 기본값으로 **`scout`과 `verifier`에게만** 노출됩니다. `editor`에게 도구를 허용하려면 `config.toml`에 `[mcp.policy.<name>]`을 추가하세요(`editor_allow_all = true` 또는 `editor_allow = ["tool_name"]`).
-- **세션 헤더 및 브로커 재시작**: WorkBee는 HTTP 요청에 `User-Agent: workbee/<version>`을 보내고, 각 bee의 완료 요청(재시도 및 컴팩션 요약 포함)에 `X-Magpie-Session: <sessionId>`를 붙입니다. Magpie에서 동기화한 뒤에는 실행 중인 bee가 끝난 다음 `workbee broker restart`를 실행해야 새 설정이 반영됩니다.
-- **0.3.x에서 업그레이드**: **0.3.x가 설치된 상태에서 먼저** `magpie workbee disconnect`를 실행해 구형 브리지가 `[llm]`을 복원하고 `magpie.key`를 삭제하도록 한 뒤, `workbee config validate` 통과를 확인하고 0.4.0을 설치해 다시 연결하세요. 이미 먼저 업그레이드한 경우의 수동 정리 절차는 [통합 가이드의 Magpie 섹션](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)을 참고하세요.
+- **인플레이스 TOML 동기화 및 마스킹**: Magpie가 `~/.config/workbee/config.toml`에 `llm.base_url`, `llm.protocol`(`openai_chat`), `llm.model`, `llm.api_key`를 직접 기록하며(별도 브리지 프로세스나 `magpie.key` 불필요) 연결 해제 시 바이트 단위로 복구합니다. WorkBee는 `Debug`, `config show`, `doctor`, 로그에서 `api_key`를 마스킹합니다(`WORKBEE_LLM_API_KEY`가 항상 우선). `config.toml`은 `0600` 권한으로 유지하세요.
+- **Magpie Library 동기화 (`~/.config/workbee/managed/`)**: `managed/AGENTS.md`(마커 줄 제거 후 동결 시스템 프롬프트에 추가), `managed/skills/`(`[rules] skill_dirs` 최우선 심볼릭 링크), `managed/mcp.json`(stdio 및 streamable HTTP 서버)을 동기화합니다. 하이픈이 포함된 서버 이름은 자동 정규화(`mc-asset` → `mc_asset`)되며 기본적으로 `read_only` / `verification`만 노출하고 `mutating` 도구는 차단합니다. 쓰기 가능한 워커(`readOnly: false`)에 권한을 부여하려면 `config.toml`에 `[mcp.policy.<name>]`(`editor_allow_all = true` 또는 `editor_allow = [...]`)를 추가하세요.
+- **세션 헤더 및 브로커 재시작**: WorkBee는 `User-Agent: workbee/<version>`과 각 워커 완성 요청에 `X-Magpie-Session: <sessionId>`를 첨부합니다. Magpie에서 변경한 뒤에는 실행 중인 워커가 없을 때 `workbee broker restart`를 실행해 적용하세요.
+- **0.3.x에서 업그레이드**: `0.3.x` 상태에서 먼저 `magpie workbee disconnect`를 실행해 `magpie.key`를 제거하고 `workbee config validate` 통과를 확인한 뒤 `0.4.0+`로 업그레이드하세요. 자세한 내용은 [Magpie 통합 문서](docs/integration.md#magpie-agent-plugin-magpie-agent-workbee)를 참고하세요.
 
 ### 2단계 — `workbee connect`로 메인 에이전트 연결하기
 
 ```sh
-workbee connect                        # 미리보기: 대상만 출력, 아무것도 쓰지 않음
+workbee connect                        # 미리보기만 출력 (파일 수정 안 함)
 workbee connect --write --install-skill
-workbee connect --wsl                  # WSL2 내부 실행: Windows 측 MCP/ACP 브리지 JSON 출력
-workbee connect --remove               # 항목 다시 제거
+workbee connect --wsl                  # WSL2 내부에서 실행: Windows 측 MCP/ACP 브리지 JSON 출력
+workbee connect --remove               # 추가한 항목 제거
 ```
 
-`workbee connect`는 이 장비의 Claude Code, Codex CLI, Cursor를 탐지하고 각 메인 에이전트에 추가할 MCP 항목과 대상 파일(`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`)을 출력합니다. 다른 메인 에이전트(Gemini CLI, OpenCode, Pi, VS Code)에는 수동 설정을 출력합니다. 파일을 건드리는 것은 `--write`일 때뿐이며, 원본 파일을 먼저 백업하고 `workbee` 항목만 추가해 나머지 설정의 바이트는 바꾸지 않습니다. `--install-skill`을 주면 `workbee-swarm` 디스패치 가이드도 에이전트의 스킬 디렉터리에 설치됩니다 — 언제 bee를 파견하고, 언제 직접 일하고, `bee_status`로 어떻게 수렴하는지를 안내합니다. Windows WSL2 환경에서는 WSL2 안에서 `workbee connect --wsl [<DISTRO>]`를 실행하면 `wsl.exe`가 WSL 내부 절대 바이너리 경로를 직접 호출하는 Windows 측 MCP/ACP 브리지 JSON을 출력합니다(`bash -lc` 미사용, 파일 쓰기 없음).
+`workbee connect`는 Claude Code, Codex CLI, Cursor를 자동 감지해 대상 파일(`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`)에 추가할 MCP 항목을 출력합니다(Gemini CLI, OpenCode, Pi, VS Code는 수동 스니펫 출력). `--write` 사용 시에만 `.bak` 백업 후 `workbee` 항목만 추가하며, `--install-skill`은 `workbee-swarm` 디스패치 가이드를 설치합니다. Windows + WSL2에서는 `workbee connect --wsl [<DISTRO>]`가 WSL 절대 경로를 가리키는 `wsl.exe` 브리지 JSON을 출력합니다(`bash -lc` 미사용).
 
 ### 3단계 — 첫 swarm 실행하기
 
-이제 메인 에이전트는 네 가지 오케스트레이터 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 볼 수 있습니다. 60초에 재현할 수 있는 패턴 세 가지:
+이제 메인 에이전트가 4개의 오케스트레이터 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 사용할 수 있습니다. 단일 범용 Worker로 바로 써볼 수 있는 3가지 60초 패턴:
 
-1. **낯선 프로젝트 지도 그리기** — `scopePaths`가 겹치지 않는 `scout` bee 세 마리를 한 번에 띄우고("진입점 그리기", "테스트 배치 그리기", "빌드와 설정 그리기"), 전부 돌아오면 지도를 이어 붙이기.
-2. **모듈별로 나눠 고치기** — 모듈마다 `editor` bee 한 마리씩, 파일 범위와 브랜치를 나눠 띄우고, 각 diff를 검토하고 검증을 다시 돌린 뒤 병합하기.
-3. **같은 diff를 여러 관점으로 리뷰하기** — 같은 diff에 대해 관점(정확성, 보안, 테스트)이 다른 `verifier` bee들을 병렬로 실행하고, 최종 판단은 직접 종합하기.
+1. **낯선 저장소 병렬 매핑**: `readOnly: true` 워커 3개를 한 배치로 실행(“진입점 파악”, “테스트 파악”, “빌드/설정 파악”)한 뒤 결과를 종합합니다.
+2. **모듈별 병렬 수정**: 모듈마다 서로 겹치지 않는 `scopePaths`와 격리 worktree를 지정해 `readOnly: false` 워커(`bee_spawn` 기본값)를 띄우고, diff와 `presetRuns`를 검증한 뒤 병합합니다.
+3. **하나의 diff 다각도 리뷰**: 동일 변경 사항에 여러 `readOnly: true` 워커를 병렬 투입해 `diagnostics`와 서로 다른 관점(정확성, 보안, 테스트)으로 리뷰하고 최종 결론을 내립니다.
 
-터미널에서는 `workbee run "이 저장소 요약해줘"`로 bee 한 마리를 실행할 수 있습니다.
+터미널에서는 `workbee run --read-only "Summarize this repository"`(쓰기 허용 시 `--read-only` 생략)로 단일 워커를 실행할 수 있습니다.
 
 ### 운영 명령어
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `workbee status` | **브로커 → 호출자 → 작업 항목 → bee** 대화형 TUI 트리. 각 bee를 어떤 오케스트레이터(ACP/MCP 핸드셰이크의 클라이언트 이름, pid, 이를 실행한 프로세스)가 불러냈는지, 어떤 `workId`/`projectId`에서 일하는지, 프로필·상태·단계·토큰·프롬프트를 보여 줍니다. `c`는 선택한 bee 취소, `m`은 Mermaid 페이지 열기, `a`는 종료된 bee 표시 전환입니다. `--text`, `--mermaid`, `--html [PATH] [--open]`, `--json`은 터미널 없이 같은 트리를 출력합니다. HTML 페이지는 Mermaid를 jsDelivr CDN에서 불러오므로 오프라인에서는 다이어그램 소스와 표만 표시됩니다. 브로커를 시작하지 않습니다. |
-| `workbee ps [-a] [--json]` | 같은 bee를 표로 나열합니다. |
-| `workbee run "<task>" [--profile editor --keep-worktree --scope 'src/**' --work-id W-1]` | 터미널에서 bee 하나를 실행하고 단계를 stderr로 스트리밍하며 결과를 출력합니다(`-`는 stdin에서 작업을 읽음). Ctrl-C로 취소합니다. |
-| `workbee cancel <session>... [--cleanup]` | 실행 중인 bee를 취소합니다. |
-| `workbee logs [-n 100] [-f]` | 데몬 로그 `<data_dir>/logs/broker.log`(`[broker] log_max_mb`에서 회전)를 출력합니다. |
-| `workbee broker status\|start\|stop\|restart [--force]` | 공유 데몬을 확인하거나 제어합니다. bee가 실행 중이면 `stop`은 거부하며 `--force`로 취소할 수 있고, `restart`는 `config.toml` 변경을 적용합니다. |
-| `workbee config show\|path\|validate` | 적용 중인 설정과 출처, 환경 변수 재정의, 지문을 출력합니다. 검증 시 알 수 없는 키를 거부합니다. |
-| `workbee worktrees list\|diff <session>\|drop <session>` | `editor` bee가 남긴 worktree를 검토하고 삭제합니다(`diff`는 커밋되지 않은 파일과 새 파일도 포함하며, 실행 중인 bee의 `drop`은 거부). |
-| `workbee transcripts list\|show <session> [--full]` | 저장된 세션 트랜스크립트를 읽습니다. |
-| `workbee inspect <session> [--json]` | 단일 세션의 토큰, 캐시 적중, 도구 지연, 스필을 단계별로 프로파일링합니다. 브로커를 시작하지 않습니다. |
-| `workbee usage [--days 7] [--json]` | `telemetry.jsonl`에서 일별·모델별 토큰을 집계하고, `[llm.pricing]`이 있으면 예상 비용도 표시합니다. |
-| `workbee init [--preset local\|cloud\|per-role\|custom] [--llm-protocol P] [--llm-api-key-file PATH] [--llm-scout-model M --llm-editor-model M --llm-verifier-model M] [--skip-smoke-test] [--json] [-y]` | 설정(위 1단계): Magpie, Ollama, LM Studio를 우선 탐지하고 `execute_code` 실측 후 `config.toml`을 작성합니다. |
-| `workbee connect [--write] [--remove] [--install-skill] [--wsl [<DISTRO>]]` | 연결(위 2단계): Claude Code, Codex CLI, Cursor의 `workbee` MCP 항목 미리보기/쓰기/제거 또는 Windows WSL2 브리지 JSON 출력. |
-| `workbee doctor [--json] [--offline]` | 진단(위 1단계), Magpie 게이트웨이 점검 포함. |
-| `workbee gc [--dry-run] [--json]` | 오래된 worktree, 남은 스필, 만료된 트랜스크립트를 회수합니다. 실행 중인 브로커가 보유한 세션은 건드리지 않습니다. |
-| `workbee completions <bash\|zsh\|fish\|…>` | 셸 자동 완성 스크립트를 출력합니다. |
-| `workbee` / `workbee mcp` / `workbee --broker` | stdio ACP v1(기본), Orchestrator MCP 서버, 브로커 데몬(보통 필요할 때 자동 시작). |
+| `workbee status` | **broker → caller → work item → bee** 대화형 TUI 트리. 호출자, pid, `workId`/`projectId`, 모드, 상태, 스텝, 토큰, 프롬프트 표시. `--text`, `--mermaid`, `--html [PATH] [--open]`, `--json` 지원 (브로커 자동 시작 안 함). |
+| `workbee ps [-a] [--json]` | 워커 목록을 표 형식으로 출력. |
+| `workbee run "<task>" [--read-only --keep-worktree --scope 'src/**' --work-id W-1]` | 터미널에서 단일 워커를 실행하고 단계를 stderr로 스트리밍 후 결과 출력(`-`는 stdin 입력). Ctrl-C로 취소. |
+| `workbee cancel <session>... [--cleanup]` | 실행 중인 워커 세션 취소. |
+| `workbee logs [-n 100] [-f]` | `<data_dir>/logs/broker.log` 출력 (`[broker] log_max_mb` 기준 로테이션). |
+| `workbee broker status\|start\|stop\|restart [--force]` | 공유 데몬 상태 조회 및 제어. 실행 중 워커가 있으면 `stop`은 `--force` 필요; `restart`로 `config.toml` 반영. |
+| `workbee config show\|path\|validate` | 유효 설정, 환경 변수 오버라이드, 설정 지문 확인. `validate`는 알 수 없는 키를 거부. |
+| `workbee worktrees list\|diff <session>\|drop <session>` | `readOnly: false` 워커가 남긴 worktree 검토 및 정리 (`diff`는 추적되지 않은 새 파일 포함). |
+| `workbee transcripts list\|show <session> [--full]` | 저장된 세션 트랜스크립트 조회. |
+| `workbee inspect <session> [--json]` | 단일 세션의 스텝별 토큰, 캐시 적중, 도구 지연, 스필 상세 프로파일링. |
+| `workbee usage [--days 7] [--json]` | `telemetry.jsonl` 기반 일별·모델별 토큰 및 추정 비용(`[llm.pricing]` 설정 시) 집계. |
+| `workbee bench [--model M] [--read-only] [--cases ...] [--json]` | 격리된 픽스처 저장소에서 모델의 Code Mode, 탐색, 편집, 준수 규칙 적합성 벤치마크. |
+| `workbee init [--preset local\|cloud\|custom] [--llm-protocol P] [--llm-api-key-file PATH] [--skip-smoke-test] [--json] [-y]` | 초기 설정(1단계): Magpie/Ollama/LM Studio 탐지 및 `execute_code` 스모크 테스트 후 `config.toml` 작성. |
+| `workbee connect [--write] [--remove] [--install-skill] [--wsl [<DISTRO>]]` | 연결 설정(2단계): MCP 항목 미리보기/적용/제거 또는 WSL2 브리지 JSON 출력. |
+| `workbee doctor [--json] [--offline]` | 시스템 진단(1단계): Magpie 연결 상태 및 지원 중단 설정 경고 포함. |
+| `workbee gc [--dry-run] [--json]` | 만료된 worktree, 스필, 트랜스크립트 회수 (실행 중인 브로커 소유 세션은 보존). |
+| `workbee completions <bash\|zsh\|fish\|…>` | 셸 자동완성 스크립트 출력. |
+| `workbee` / `workbee mcp` / `workbee --broker` | ACP v1 stdio 에이전트(기본), Orchestrator MCP 서버, 로컬 브로커 데몬. |
 
 ## WorkBee 연동하기
 
 ### T3 Code (ACP 에이전트)
 
-T3 Code는 stdio 기반 ACP v1으로 통신합니다. 인자 없이 `workbee`를 가리키도록 커스텀 에이전트를 설정하세요:
+T3 Code는 ACP v1 stdio로 통신합니다. 커스텀 에이전트를 `workbee`로 등록하세요(일반 세션을 기본 쓰기 가능하게 하려면 `--default-read-only=false`, 읽기 전용으로 잠그려면 `--require-read-only` 전달):
 
 ```json
 {
   "agents": {
     "workbee": {
       "command": "workbee",
-      "args": []
+      "args": ["--default-read-only=false"]
     }
   }
 }
 ```
 
-에이전트는 `agentInfo { name: "workbee", version }`을 보고하고 세션의 기본 프로필을 `editor`(`scope_to_cwd = true`, `keep_worktree = true`, `reuse_linked_worktree = true`)로 설정하여 쓰기를 `scopePaths`(기본값 `cwd`)와 OS 샌드박스로 제한하며, 단계별 `session/update` 진행 상황을 스트리밍하고 `session/cancel`을 즉시 처리합니다(엄격한 읽기 전용 에이전트로 등록하려면 `--default-profile scout --max-profile scout`를 사용하세요). 범용 ACP 클라이언트의 실행 기본값은 `config.toml`의 `[acp]` 섹션(`default_profile`, `max_profile`, `scope_to_cwd`, `keep_worktree`, `reuse_linked_worktree`)에서 설정하며, `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, `--reuse-linked-worktree`(또는 `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`)로 등록별로 덮어써 역할별 엔트리를 등록하거나, `session/set_config_option`으로 `profile`과 `budget`(`quick`, `standard`, `deep`)을 전환하고, 독립된 줄에 둔 비승격 `<!-- workbee: {...} -->` 디렉티브로 추적 정보와 쓰기 범위 축소를 전달할 수 있습니다(오케스트레이터가 앞에 자체 지시문을 붙여도 동작합니다). 각 `editor` 턴이 끝나면 유지된 worktree, 브랜치, 커밋, 변경 파일을 일반 텍스트로도 보고합니다. 워커는 `tools.publishPr`로 명시적으로 커밋·브랜치 푸시·PR 생성을 수행할 수도 있습니다. `_meta.workbee`는 `profile`, `scopePaths`, `model`, `projectId`, `workId`, `tags`, `skills`, `useWorktree`, `keepWorktree`, `branchName`, `maxSteps`, `maxContextTokens`, `timeoutSecs`를 지원하며, 모든 상한은 `config.toml` 기준으로 클램핑되어 축소된 항목은 `_meta.telemetry.clampedFields`로 반환됩니다.
+에이전트는 `agentInfo { name: "workbee", version }`을 반환하고, 일반 ACP 클라이언트에서는 실패-닫힘 기본값인 `readOnly = true`(`[acp].default_read_only = true`)로 시작합니다. `readOnly = false` 전환 시에는 기본 `scope_to_cwd = true`, `keep_worktree = true`, `reuse_linked_worktree = true`에 따라 `scopePaths`와 OS 샌드박스 안에서 안전하게 편집하며, `session/update` 스트리밍과 즉각적인 `session/cancel`을 지원합니다. `[acp]` 실행 기본값(`default_read_only`, `require_read_only`, `scope_to_cwd`, `keep_worktree`, `reuse_linked_worktree`)은 대응하는 CLI 플래그나 환경 변수로 재정의할 수 있으며, `session/set_config_option`을 통해 `readOnly`, `budget`(`quick`, `standard`, `deep`), `allowPublishPr`을 전환하거나 단독 줄의 `<!-- workbee: {...} -->` 지시자로 추적 메타데이터 및 `scopePaths` 축소를 전달할 수 있습니다. 쓰기 턴 종료 후에는 유지된 worktree, 브랜치, 커밋, 변경 파일 목록을 일반 텍스트로 함께 보고합니다. `_meta.workbee`는 `readOnly`(및 지원 중단된 `profile`), `scopePaths`, `model`, `projectId`, `workId`, `tags`, `skills`, `useWorktree`, `keepWorktree`, `branchName`, `maxSteps`, `maxContextTokens`, `timeoutSecs`, `allowPublishPr`을 지원하며 `config.toml` 상한에 맞춰 클램핑된 필드를 `_meta.telemetry.clampedFields`로 알립니다.
 
-`workbee-scout` / `workbee-verifier` / `workbee-editor` 등록 예시, 단일 동적 등록, 디렉티브 축소 규칙, ACP와 `bee_spawn` MCP 선택 기준은 영문 [통합 가이드](docs/integration.md)를 참고하세요.
+정적/동적 ACP 등록 예시, Prompt Cache 최적화 세부 사항, 지시자 축소 규칙 및 ACP/MCP 선택 기준은 [통합 가이드](docs/integration.md)를 참고하세요.
 
 ### Claude Code / OpenCode / Codex / Pi (Orchestrator MCP)
 
-오케스트레이터 에이전트는 4개의 MCP 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)를 통해 스웜을 디스패치합니다. 각 `bee_spawn` 작업은 `allowPublishPr`로 비가 직접 PR을 발행할 권리를 정합니다. 생략하면 기본값 `false`라 MCP `editor` 비는 깨끗한 worktree와 브랜치만 남기고, 오케스트레이터가 직접 commit, push, PR 생성을 수행합니다(비가 직접 발행해야 할 때만 `true`로 설정하세요). `config.toml`의 `[permissions] allow_publish_pr = false`는 모든 전송의 상한이며, ACP 세션은 기본적으로 발행할 수 있지만 `_meta.workbee.allowPublishPr`, 세션 설정 옵션, 프롬프트 디렉티브로 끌 수 있습니다. 완료된 스웜을 모으려면 `bee_status`를 `batchId`로 조회하세요. 기본값은 비마다 한 줄인 compact 요약(broker가 계산한 `changedFiles`, `presetRuns`, 중단 이유, 쌍별 `mergeConflicts` 드라이런)을 반환하고, `sessionIds` 조회는 기존처럼 full을 유지합니다. 작업에 선택 사항인 `outputSchema`를 지정하면 비의 최종 답변이 검증된 JSON(`structuredOutput`)이 됩니다. `workbee mcp`를 설정하세요:
+오케스트레이터 에이전트는 4개의 MCP 도구(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`)로 스웜을 조율합니다. `bee_spawn`의 각 작업은 `readOnly`(기본값 `false`는 쓰기 가능 워커, `true`는 읽기 전용 탐색 및 `diagnostics`)와 `allowPublishPr`(생략 시 기본값 `false`로 오케스트레이터가 직접 통합, `true` 설정 시에만 워커가 PR 발행)를 지정하며 `[permissions] allow_publish_pr = false`로 전역 차단이 가능합니다. `bee_status`에 `batchId`를 넘기면 브로커가 직접 산출한 `changedFiles`, `presetRuns`, `stopDetail`, 쌍별 `mergeConflicts` 드라이런 결과를 포함한 간결한 요약을 반환하며, `outputSchema`를 지정하면 최종 응답을 JSON Schema로 검증합니다(`structuredOutput`). `workbee mcp` 설정 예시:
 
 ```json
 {
@@ -281,87 +285,97 @@ T3 Code는 stdio 기반 ACP v1으로 통신합니다. 인자 없이 `workbee`를
 }
 ```
 
-MCP 인터페이스는 이 4개 도구로만 의도적으로 고정되어 있어 `config.toml` 수정, 샌드박스 완화, 네트워크 개방 도구는 노출되지 않습니다.
+MCP 인터페이스는 이 4개 도구로 엄격히 고정되어 있어 `config.toml` 수정이나 샌드박스 완화, 네트워크 개방 경로가 전혀 노출되지 않습니다.
 
 ### 단일 브로커 공유
 
-런타임 디렉터리(기본값 `/tmp/workbee-<uid>` 또는 `WORKBEE_RUNTIME_DIR`)당 ACP나 MCP 구분 없이 모든 클라이언트 프로세스가 하나의 데몬을 공유합니다. 시작 시 `broker.lock`으로 중재되므로 20개의 클라이언트가 동시에 실행되어도 브로커는 정확히 **하나**만 시작되며, 두 프로토콜이 충돌 없이 동시에 브로커를 구동할 수 있습니다.
-
-`workbee --broker`는 데몬을 미리 예열하거나 프로세스 관리자 아래서 감독할 때만 명시적으로 실행하면 됩니다.
+ACP와 MCP를 막론하고 동일한 런타임 디렉터리(기본 `/tmp/workbee-<uid>`, `WORKBEE_RUNTIME_DIR`로 변경) 위의 모든 클라이언트는 하나의 데몬을 공유합니다. `broker.lock` 중재를 통해 20개 클라이언트가 동시에 실행되어도 브로커는 **1개**만 뜨며, 두 프로토콜은 간섭 없이 병행 동작합니다. `workbee --broker`는 사전 워밍업이나 프로세스 관리자 감독 시에만 직접 실행하세요.
 
 ### 독립 실행 및 외부 트래커 연동
 
-WorkBee는 외부 의존성 없이 단독으로 동작하며 외부 트래커 데이터베이스를 읽거나 쓰지 않습니다. SmileWork 같은 외부 작업 트래커는 단방향으로 연동됩니다. 호출 측이 `bee_spawn`, `_meta.workbee`, 또는 `<!-- workbee: {...} -->`로 `workId`, `projectId`, `tags`를 전달하면 WorkBee가 이를 `completedCommit`과 함께 `<data_dir>/telemetry.jsonl`(`schemaVersion: 1`), `bee_status`, `_meta.telemetry`에 그대로 기록하고, 트래커가 `telemetry.jsonl`을 읽기 전용으로 수집합니다. 자세한 내용은 [통합 가이드](docs/integration.md)를 참고하세요.
+WorkBee는 외부 데이터베이스에 의존하지 않고 단독 실행됩니다. SmileWork 같은 외부 트래커는 **단방향**으로만 연동되며, 호출자가 전달한 `workId`, `projectId`, `tags`와 확정 `completedCommit`을 WorkBee가 `<data_dir>/telemetry.jsonl`(`schemaVersion: 1`), `bee_status`, `_meta.telemetry`에 원형 그대로 기록하면 외부 시스템이 `telemetry.jsonl`을 읽기 전용으로 수집합니다. 자세한 내용은 [통합 가이드](docs/integration.md)를 참고하세요.
 
 ## 설정
 
-모든 설정은 `config.toml`(`~/.config/workbee/config.toml` 또는 `WORKBEE_CONFIG`)에 있습니다. 알 수 없는 키는 거부되므로 오타가 조용히 무시되지 않고 오류가 납니다. 환경 변수는 프로세스별 재정의로 계속 쓸 수 있으며, `workbee config show`로 활성화된 재정의를 확인할 수 있습니다.
+모든 설정은 `config.toml`(`~/.config/workbee/config.toml` 또는 `$WORKBEE_CONFIG`)에 모이며, 알 수 없는 키는 엄격히 거부됩니다. 프로세스 단위 환경 변수 오버라이드도 가능하며 `workbee config show`로 유효 설정과 지문을 확인할 수 있습니다.
 
 ```toml
 [llm]
-base_url = "http://127.0.0.1:4000/v1"   # OpenAI-compatible; without it bees report runner_unavailable
+base_url = "http://127.0.0.1:4000/v1"   # OpenAI 호환 엔드포인트; 미설정 시 runner_unavailable 보고
 model = "fast-coder"
-api_key_env = "MY_LLM_KEY"              # or api_key_file = "~/.config/workbee/llm.key"
-                                        # or api_key_command = ["security", "find-generic-password", "-s", "llm", "-w"]
-max_retries = 2                         # transport errors, 408/409/429 and 5xx, honouring Retry-After
+api_key_env = "MY_LLM_KEY"              # 또는 api_key_file / api_key_command
+max_retries = 2                         # 전송 오류, 408/409/429, 5xx 시 Retry-After 준수 재시도
 stream_idle_timeout_secs = 120
+cache_control_mode = "auto"             # "auto" | "anthropic_ephemeral" | "off"
 
-[llm.profiles.editor]                   # optional per-profile routing (scout / verifier / editor)
-model = "strong-coder"
-
-[llm.pricing]                           # optional, USD per million tokens, for `workbee usage`
+[llm.pricing]                           # 선택 사항: 백만 토큰당 USD 단가 (workbee usage용)
 input_per_mtok = 0.5
 output_per_mtok = 1.5
 
+[presets]
+allow = [
+  "rg", "git status", "git diff", "git log", "git branch", "git show", "git rev-parse",
+  "ls", "cat", "head", "tail", "wc", "fd",
+  "git add", "git commit", "cargo check", "cargo test", "cargo clippy", "cargo fmt",
+  "bun test", "bun run", "npm test", "npm run", "pnpm test", "pnpm run", "pytest", "go test", "make",
+]
+allow_shell = false
+env_passthrough = []
+
 [limits]
-daily_token_budget = 5_000_000          # optional: admission ceiling; running bees count at today's average
+default_max_steps = 128                 # 모든 워커 공통 스텝 상한 (0 또는 "unlimited"로 무제한)
+daily_token_budget = 5_000_000          # 선택 사항: 일일 토큰 허용 상한
+
+[compaction]
+min_prune_reclaim_tokens = 4096         # 회수 예상 토큰이 미만이면 Layer 1 프루닝 지연 (0은 매 턴 실행)
 
 [broker]
-idle_timeout_secs = 300                 # 0 keeps the daemon alive
+idle_timeout_secs = 300                 # 0이면 유휴 종료 비활성화
 log_level = "info"
 log_max_mb = 5
 
 [acp]
-carry_turns = 3                         # earlier ACP turns replayed into a follow-up (0 = independent turns)
+default_read_only = true                # 일반 ACP 클라이언트의 실패-닫힘 기본값
+require_read_only = false               # true 시 ACP 프로세스 전체를 읽기 전용으로 고정
+carry_turns = 3                         # 후속 턴에 재생할 이전 턴 수 (0은 독립 턴)
 ```
 
-- **데몬 하나, 설정 하나.** 모든 클라이언트는 하나의 브로커를 공유하고, 브로커는 시작할 때 불러온 설정을 사용하며 그 지문을 보고합니다. 자신의 설정과 다른 클라이언트는 경고를 남기고, `workbee status`, `workbee broker status`, `workbee doctor`에도 표시됩니다. `config.toml`을 고친 뒤에는 `workbee broker restart`를 실행하세요.
-- `WORKBEE_LLM_BASE_URL`과 `WORKBEE_LLM_MODEL`은 `[llm] base_url`／`model`을, `WORKBEE_DATA_DIR`은 `storage.data_dir`(둘 다 없으면 `~/.workbee`)을, `WORKBEE_RUNTIME_DIR`은 `broker.sock`과 `broker.lock`이 있는 `/tmp/workbee-<uid>`를 재정의합니다.
-- `WORKBEE_DEFAULT_PROFILE`, `WORKBEE_MAX_PROFILE`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`는 `config.toml`의 `[acp]` ACP 실행 기본값을 덮어씁니다(`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, `--reuse-linked-worktree`와 동일).
-- `config.toml`의 `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`은 기본 예산 비율(`1/3`·최소 8단계 하한, `2/3`, `1x`)을 재정의하며 항상 `[limits]` 상한 내로 클램핑됩니다.
-- `config.toml`에 `[mcp.servers.<name>]`을 선언하면 워커가 Code Mode에서 `mcp.<name>.<tool>()`로 해당 stdio 또는 streamable HTTP(`url`) MCP 서버의 도구를 호출할 수 있으며, 프로필별로 필터링됩니다(Magpie `managed/mcp.json`에서 가져온 서버의 `editor` 권한은 `[mcp.policy.<name>]`으로 제어). 서버는 로컬 운영자만 선언·허용할 수 있습니다. 자세한 내용은 [다운스트림 MCP 서버](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
-- 저장소 루트의 `.workbee/RULES.md`는 해시 버전 관리되는 간결한 워커 규칙을 제공합니다(1,500토큰 상한). `AGENTS.md` 및 `skills/` 디렉터리는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
+- **단일 데몬, 단일 설정**: `config.toml` 수정 후에는 `workbee broker restart`로 브로커에 반영하세요.
+- `WORKBEE_LLM_BASE_URL` / `WORKBEE_LLM_MODEL`로 `[llm]`을, `WORKBEE_DATA_DIR`로 `storage.data_dir`를, `WORKBEE_RUNTIME_DIR`로 `broker.sock` / `broker.lock` 위치를 재정의할 수 있습니다.
+- `WORKBEE_DEFAULT_READ_ONLY`, `WORKBEE_REQUIRE_READ_ONLY`, `WORKBEE_SCOPE_TO_CWD`, `WORKBEE_KEEP_WORKTREE`, `WORKBEE_REUSE_LINKED_WORKTREE`는 `[acp]` 실행 기본값을 재정의합니다(기존 `--default-profile` / `--max-profile`도 지원 중단 경고와 함께 유지).
+- `[budgets.quick]`, `[budgets.standard]`, `[budgets.deep]`으로 내장 예산 비율(`1/3`·최소 `8` 스텝, `2/3`, `1x`)을 재정의할 수 있으며 항상 `[limits]` 이하로 클램핑됩니다.
+- `[mcp.servers.<name>]`를 통해 stdio 또는 streamable HTTP(`url`) 하위 MCP 서버 도구를 `mcp.<name>.<tool>()`로 Code Mode에 노출할 수 있습니다(`readOnly: true`는 `read_only`와 `verification`만 허용, Magpie 동기화 서버는 `[mcp.policy.<name>]`로 제어). 자세한 내용은 [Downstream MCP Servers](docs/integration.md#downstream-mcp-servers-in-code-mode-mcpservers)를 참고하세요.
+- 저장소 루트의 `.workbee/RULES.md`는 해시 버전이 지정된 간결한 워커 규칙(최대 1,500 토큰)을 제공합니다. `AGENTS.md`와 `skills/`는 기본적으로 공유 프리픽스에 자동 로드되지 않습니다.
+- Block 1b 공유 프리픽스, `User #1` 안정성 정렬, 4-breakpoint `cache_control`, `[CONTEXT_HANDOFF]` 앵커, `min_prune_reclaim_tokens` 및 Anthropic 토큰 정규화 세부 사항은 [Prompt Cache Architecture & Context Compaction](docs/integration.md#prompt-cache-architecture--context-compaction)을 참고하세요.
 
 ## 워크스페이스 구조
 
-- `crates/workbee-core`: 핵심 타입, `PolicyProfile`, 설정/스토리지/GC, `RULES.md`/스킬 로더, 고정 프롬프트 프리픽스, Prefix Hash Guard, Loop Breaker, Telemetry/Transcript v1 스키마.
-- `crates/workbee-sandbox`: macOS Seatbelt(`.sb`) 및 Linux Landlock/`rlimit` 샌드박싱, `process_group(0)` 프로세스 트리 정리.
-- `crates/workbee-codemode`: 내장 `rquickjs`(QuickJS-NG) 샌드박스, 사전 검사기, MCP(`rmcp`) 브리지, 도구 인덱스.
-- `crates/workbee-broker`: 로컬 Unix Domain Socket 브로커, 이중 세마포어, RAM 압박 게이트, RAM 전용 읽기 캐시, Git worktree/GC 관리자.
-- `crates/workbee-acp`: 안정적인 ACP v1 에이전트 구현, 경량 stdio shim, `subagent_update` 스트리밍, 선택적 `unstable_protocol_v2` 라우터 훅.
+- `crates/workbee-core`: 핵심 타입, `read_only` 경계 및 `PolicyProfile` 호환성, 설정·스토리지·GC, `RULES.md`/스킬 로더, 모드 무관 `FrozenPrefix`, `User #1` `DynamicTaskPrompt`, Prefix Hash Guard, Loop Breaker, Telemetry/Transcript v1 스키마.
+- `crates/workbee-sandbox`: macOS Seatbelt(`.sb`) 및 Linux Landlock/`rlimit` 샌드박스와 `process_group(0)` 프로세스 트리 정리.
+- `crates/workbee-codemode`: 내장 `rquickjs`(QuickJS-NG) 샌드박스, 사전 검증기, MCP(`rmcp`) 브리지, 도구 인덱스.
+- `crates/workbee-broker`: 로컬 UDS 브로커, 이중 세마포어, 메모리 압박 게이트, RAM 전용 읽기 캐시, Git worktree/GC 관리, 롤링 `cache_control` 지원 LLM 트랜스포트 및 3계층 컨텍스트 컴팩션.
+- `crates/workbee-acp`: 안정판 ACP v1 에이전트 구현, 경량 stdio shim, `subagent_update` 스트리밍, 선택적 `unstable_protocol_v2` 라우터 훅.
 - `crates/workbee-mcp`: 경량 Orchestrator MCP 서버(`bee_spawn`, `bee_status`, `bee_cancel`, `bee_broker_info`).
-- `crates/workbee-cli`: 단일 바이너리 진입점(`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`). `cargo-dist`가 `workbee` 이름의 실행 파일을 배포하도록 패키지 이름을 `workbee`로 지정했으며, 디렉터리는 `-cli` 접미사를 유지합니다.
+- `crates/workbee-cli`: 단일 바이너리 진입점(`workbee`, `workbee mcp`, `workbee --broker`, `workbee status`, `workbee run`, `workbee ps`, `workbee broker`, `workbee config`, `workbee init`, `workbee doctor`, `workbee gc`, `workbee bench`). `cargo-dist`가 `workbee` 바이너리로 배포할 수 있도록 패키지 이름을 `workbee`로 두고 디렉터리명에만 `-cli` 접미사를 유지합니다.
 
 ### Windows에서는: WSL2 사용
 
-네이티브 Windows 바이너리는 **아직 게시되지 않았습니다**. fail-closed 샌드박스는 macOS Seatbelt와 Linux Landlock뿐입니다. Windows에서는 공식 원스텝 PowerShell 스크립트(`install-wsl.ps1`, `v0.3.1+` 릴리스에 첨부되거나 저장소 체크아웃에서 `.\scripts\install-wsl.ps1` 실행)로 **WSL2 안**에 WorkBee를 설치하고 실행하세요:
+네이티브 Windows 바이너리는 아직 배포되지 않았습니다(실패-닫힘 샌드박스는 macOS Seatbelt 및 Linux Landlock만 지원). Windows에서는 원스텝 PowerShell 인스톨러(`install-wsl.ps1`, `v0.3.1+` 릴리스 포함 또는 체크아웃의 `.\scripts\install-wsl.ps1`)로 **WSL2** 내부에 설치하고 실행하세요:
 
 ```powershell
 # PowerShell에서 실행 (WSL2가 아직 없으면 먼저 관리자로 실행: wsl --install)
 irm https://github.com/smile-minecraft/WorkBee/releases/latest/download/install-wsl.ps1 | iex
 ```
 
-`install-wsl.ps1`은 `-Distro`, `-Version`, `-SkipDoctor`, `-NonInteractive`를 지원하며, WSL1 배포판을 차단(`wsl --set-version <distro> 2` 안내)하고 `sudo`를 실행하지 않은 채 `curl`과 `git`을 확인한 뒤 WSL2 안에 Linux 바이너리를 설치하고 `workbee --version`과 `workbee doctor --offline`을 검증합니다.
+`install-wsl.ps1`은 `-Distro`, `-Version`, `-SkipDoctor`, `-NonInteractive`를 지원하며, WSL1을 차단(`wsl --set-version <distro> 2` 안내)하고 `sudo` 없이 `curl`·`git`을 검증한 뒤 WSL2 내에 Linux 바이너리를 설치하고 `workbee --version` 및 `workbee doctor --offline`을 확인합니다.
 
-**Windows 측 메인 에이전트**(Claude Code, Cursor, Codex, T3 Code)를 WSL2 내부 WorkBee에 연결하려면 WSL2 안에서 `workbee connect --wsl [<DISTRO>]`를 실행하세요. `wsl.exe`가 WSL 내부 절대 바이너리 경로를 직접 호출하는 MCP/ACP 브리지 JSON을 출력합니다(`bash -lc`를 거치지 않으므로 `.bashrc` 출력이 stdio JSON-RPC를 깨뜨리지 않으며, 출력만 하고 파일은 쓰지 않습니다). Windows의 Magpie를 WSL2 내부 WorkBee에서 사용하려면 Magpie의 "Share on local network"를 켜거나 `%USERPROFILE%\.wslconfig`에 `networkingMode=mirrored`를 설정하세요.
+**Windows 측 메인 에이전트**(Claude Code, Cursor, Codex, T3 Code)를 WSL2 내부 WorkBee에 연결하려면 WSL2에서 `workbee connect --wsl [<DISTRO>]`를 실행해 절대 경로를 가리키는 `wsl.exe` 브리지 JSON을 출력해 사용하세요(파일을 직접 수정하지 않으며 `bash -lc`도 사용하지 않습니다). Windows에서 Magpie를 함께 사용한다면 Magpie의 **“Share on local network”** 를 켜거나 `%USERPROFILE%\.wslconfig`에 `networkingMode=mirrored`를 설정하세요.
 
-`workbee doctor`는 가장 먼저 플랫폼을 검증합니다. WSL1은 차단 실패입니다(네임스페이스가 없어 Landlock이 동작하지 않음). WSL2는 통과합니다.
+WSL2 사용 시 제한 사항:
 
-WSL2 내부 제한:
-
-- 워커는 Linux 샌드박스를 통해서만 프리셋을 실행할 수 있으며, WSL2 안에서 Windows 실행 파일(`.exe`)을 호출할 수 없습니다.
-- 데이터 디렉터리와 저장소는 WSL 네이티브 파일시스템(예: `~/` 아래)에 두세요. `/mnt/<drive>/` 아래의 git worktree와 파일 I/O는 9P 브리지를 거쳐 매우 느립니다. `workbee doctor`는 데이터 디렉터리나 현재 저장소가 거기에 있으면 경고합니다.
-- 네이티브 Windows 지원은 이후 릴리스에서 예정되어 있습니다. 그 전까지 Windows에서는 WSL2가 공식 지원 경로입니다.
+- 워커는 Linux 샌드박스를 통해서만 프리셋을 실행하므로 WSL2 내부에서 Windows `.exe`를 실행할 수 없습니다.
+- 데이터 디렉터리와 저장소는 WSL 네이티브 파일시스템(예: `~/`)에 두세요. `/mnt/<drive>/` 경로는 9P 브리지로 인해 매우 느리며 `workbee doctor`가 경고를 출력합니다.
+- 네이티브 Windows 지원은 추후 릴리스에서 계획되어 있으며 그전까지는 WSL2가 공식 지원 경로입니다.
 
 ## 개발 및 테스트
 
@@ -372,11 +386,11 @@ cargo test --workspace
 cargo build --release --bin workbee
 ```
 
-`tests/swarm_stress.rs`는 빌드된 `workbee` 바이너리로 CLI 스모크 테스트를 실행하고, 20개 동시 클라이언트의 단일 브로커 중재, `max_exec_concurrency` 상한 준수, ACP와 MCP의 브로커 공유, `cargo-dist` 단일 바이너리 패키징 계약을 검증합니다.
+`tests/swarm_stress.rs`는 빌드된 `workbee` 바이너리를 대상으로 CLI 스모크 테스트, 20개 클라이언트 동시 실행을 통한 단일 브로커 중재 검증, `max_exec_concurrency` 상한, ACP/MCP 브로커 공유, `cargo-dist` 단일 바이너리 패키징 계약을 검증합니다.
 
 ## 라이선스
 
-이 프로젝트는 MIT 또는 Apache-2.0 듀얼 라이선스이며, 둘 중 하나를 선택할 수 있습니다:
+다음 중 하나의 라이선스 조건에 따라 배포됩니다:
 
 - [Apache License, Version 2.0](LICENSE-APACHE)
 - [MIT license](LICENSE-MIT)
