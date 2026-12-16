@@ -630,6 +630,20 @@ fn validate_tokens(tokens: &[Token], registry: &ToolRegistry) -> Result<(), Pref
                             Some("tools".to_string()),
                         ));
                     };
+                    // MCP tools are not built-ins under `tools.*`: they live in their own top-level
+                    // namespace. Telling the model to invoke 'tools.mcp(...)' directly here would
+                    // only loop — it must instead learn the `mcp.*` namespace and look its tools
+                    // up with `search_tools`.
+                    if method == "mcp" {
+                        return Err(PreflightRejection::new(
+                            PreflightRejectionKind::UnknownTool,
+                            "no tool is registered as 'tools.mcp': MCP tools are exposed in the \
+                             top-level namespace as 'mcp.<server>.<tool>(...)', not under \
+                             'tools.*'. Call `search_tools` to list them",
+                            Some(tok.line),
+                            Some("tools.mcp".to_string()),
+                        ));
+                    }
                     if !matches!(
                         tokens.get(i + 3),
                         Some(Token {
@@ -908,6 +922,41 @@ mod tests {
                 err.kind,
                 PreflightRejectionKind::ForbiddenConstruct,
                 "{bad}"
+            );
+        }
+    }
+
+    /// `tools.mcp.*` is the most common wrong turn: MCP tools live in their own top-level
+    /// namespace, so answering with "invoke 'tools.mcp(...)' directly" would send the model in
+    /// circles until it gives up on MCP altogether.
+    #[test]
+    fn tools_mcp_access_names_the_top_level_mcp_namespace_and_search_tools() {
+        let reg = scout_registry();
+        for bad in [
+            r#"return await tools.mcp.smilework.work_get({ id: "work-1" });"#,
+            r#"const t = tools.mcp; return t;"#,
+            r#"return await tools.mcp({ server: "smilework" });"#,
+        ] {
+            let err = run_preflight(bad, &reg, crate::MAX_SCRIPT_BYTES)
+                .expect_err(&format!("must reject: {bad}"));
+            assert_eq!(err.kind, PreflightRejectionKind::UnknownTool, "{bad}");
+            assert_eq!(err.symbol.as_deref(), Some("tools.mcp"), "{bad}");
+            assert_eq!(err.line, Some(1), "{bad}");
+            assert!(!err.consumes_step, "{bad}");
+            assert!(
+                !err.message.contains("invoke 'tools.mcp(...)' directly"),
+                "{bad}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("mcp.<server>.<tool>"),
+                "{bad}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("search_tools"),
+                "{bad}: {}",
+                err.message
             );
         }
     }

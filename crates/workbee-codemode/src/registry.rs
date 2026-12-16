@@ -170,7 +170,10 @@ impl BuiltinTool {
                 "tools.readFiles(args: { requests: { path: string, startLine?: number, endLine?: number }[] }): Promise<{ reads: ({ path, startLine, endLine, totalLines, content } | { notFound, suggestions })[], total }>"
             }
             Self::SearchText => {
-                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<{ hits: { path, line, text, contextBefore?, contextAfter? }[], total, truncated } | { files: string[], total, truncated } | { notFound, suggestions }>"
+                // An empty `hits: []` ("searched, nothing matched") and `{ notFound, suggestions }`
+                // ("that path does not exist", no `hits` key at all) must both be visible in the
+                // declared shape, or a model reads `hits` off a missing-path answer and retries it.
+                "tools.searchText(args: { query: string, path?: string, glob?: string, maxResults?: number, contextLines?: number, filesOnly?: boolean, caseSensitive?: boolean, multiline?: boolean }): Promise<{ hits: { path, line, text, contextBefore?, contextAfter? }[], total, truncated? } | { hits: [], total: 0 } | { files: string[], total, truncated? } | { notFound, suggestions }>"
             }
             Self::GetOutline => {
                 "tools.getOutline(args: { path: string }): Promise<{ path, language, symbols: { name, kind, line, endLine, container? }[], total, truncated? }>"
@@ -992,6 +995,27 @@ mod tests {
         ] {
             assert!(hit.signature.contains(expected), "{}", hit.signature);
         }
+    }
+
+    /// An empty `hits: []` means "nothing matched" while `{ notFound, suggestions }` means
+    /// "that path does not exist" and carries no `hits` key at all. A model that cannot tell the
+    /// two shapes apart retries the same bad path or reads `hits` off a missing answer.
+    #[test]
+    fn search_text_signature_distinguishes_empty_hits_from_a_missing_path() {
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        let hit = search(&editor, "searchText")
+            .tools
+            .into_iter()
+            .find(|hit| hit.name == "tools.searchText")
+            .expect("searchText is listed");
+        let signature = hit.signature;
+        assert!(signature.contains("hits: []"), "{signature}");
+        assert!(
+            signature.contains("{ notFound, suggestions }"),
+            "{signature}"
+        );
+        assert!(signature.contains("files: string[]"), "{signature}");
+        assert!(signature.contains("truncated?"), "{signature}");
     }
 
     #[test]
