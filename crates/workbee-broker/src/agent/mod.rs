@@ -760,6 +760,7 @@ impl AgentLoopRunner {
             activity,
             stalled,
             wrapup,
+            deadline,
             tokens: LlmUsage::default(),
             pricing,
             budget_wrapup: false,
@@ -803,7 +804,8 @@ impl AgentLoopRunner {
             },
             summary_requested: None,
             summary_tools_omitted: false,
-            wrapup_hinted: false,
+            wall_clock_warned: false,
+            step_budget_warned: false,
             structured_output: None,
             structured_output_error: None,
             structured_retry_done: false,
@@ -874,6 +876,8 @@ struct AgentSession {
     stalled: Arc<AtomicBool>,
     /// Raised shortly before the wall-clock deadline so the loop wraps up instead of being cut.
     wrapup: Arc<WrapupSignal>,
+    /// Session wall-clock deadline, read by the one-shot budget warning.
+    deadline: tokio::time::Instant,
     tokens: LlmUsage,
     /// Resolved price of this session's endpoint, for per-turn cost accounting.
     pricing: Option<workbee_core::llm_config::LlmPricing>,
@@ -916,8 +920,10 @@ struct AgentSession {
     /// The compaction hand-off request makes the same decision through this flag, so a provider
     /// that rejects the tool hint is not asked for it again by either summary path.
     summary_tools_omitted: bool,
-    /// `true` once the proactive wrap-up hint was attached to a tool result.
-    wrapup_hinted: bool,
+    /// `true` once the wall-clock convergence reminder was sent, so it happens once.
+    wall_clock_warned: bool,
+    /// `true` once the step-budget convergence reminder was sent, so it happens once.
+    step_budget_warned: bool,
     /// Validated JSON answer for the requested `outputSchema`, once produced.
     structured_output: Option<Value>,
     /// Why no valid structured answer exists, after the one allowed retry.
@@ -1088,6 +1094,7 @@ impl AgentSession {
             self.check_prefix();
             self.compact_context().await?;
             self.request_summary_turn_if_needed(steps);
+            self.inject_budget_warning(steps);
 
             let completion = match self.stream_turn(steps).await {
                 Ok(completion) => completion,
@@ -1459,29 +1466,114 @@ impl AgentSession {
         StepLimit::from_raw(self.task.limits.max_steps)
     }
 
-    /// Number of trailing steps that earn a proactive wrap-up hint (`max(3, 15%)`).
-    fn wrapup_window(limit: StepLimit) -> Option<u32> {
+    /// Wall-clock time left before the session deadline, saturating at zero.
+    fn wall_clock_remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// Remaining wall clock that earns the convergence reminder: `min(15%, 180s)`.
+    ///
+    /// A 90-minute session is nudged with three minutes left instead of thirteen, while a short
+    /// session keeps the percentage so the nudge still lands before its deadline. The share is
+    /// computed in milliseconds: whole seconds would round 15% of a five-second budget to zero
+    /// and never warn before the deadline.
+    fn wall_clock_warning_threshold(timeout_secs: u64) -> Duration {
+        let share_millis = timeout_secs
+            .saturating_mul(WALL_CLOCK_WARNING_PERCENT)
+            .saturating_mul(10);
+        Duration::from_millis(share_millis.min(WALL_CLOCK_WARNING_CAP_SECS * 1_000))
+    }
+
+    /// Remaining steps that earn the convergence reminder: `10%` of the ceiling, at least three.
+    ///
+    /// The floor keeps a small step ceiling warnable at all: `10%` of four steps rounds to zero,
+    /// which would only ever match once the hard ceiling already requested the summary turn.
+    fn step_budget_warning_window(limit: StepLimit) -> Option<u32> {
         match limit {
             StepLimit::Unlimited => None,
-            StepLimit::Bounded(bound) => Some(bound.saturating_mul(15).div_euclid(100).max(3)),
+            StepLimit::Bounded(bound) => Some(
+                (u64::from(bound) * u64::from(STEP_BUDGET_WARNING_PERCENT) / 100)
+                    .max(u64::from(STEP_BUDGET_WARNING_MIN_STEPS)) as u32,
+            ),
         }
     }
 
-    /// Returns the one-shot wrap-up hint once the remaining step budget is nearly spent.
-    fn take_wrapup_hint(&mut self) -> Option<String> {
-        if self.wrapup_hinted || self.summary_requested.is_some() {
+    /// Returns the one-shot convergence reminder once a budget threshold is crossed.
+    ///
+    /// The wall clock and the step ceiling latch independently, so each threshold reaches the
+    /// model at most once per session; crossing both in the same turn produces a single reminder
+    /// naming both. The hard limits stay untouched: the loop still ends with `Timeout` or
+    /// `MaxSteps` when the budget is actually spent.
+    fn take_budget_warning(&mut self) -> Option<String> {
+        if self.summary_requested.is_some() {
             return None;
         }
-        let limit = self.step_limit();
-        let window = Self::wrapup_window(limit)?;
-        let remaining = limit.remaining(self.meter.steps())?;
-        if remaining > window {
+        let mut causes: Vec<String> = Vec::new();
+        if !self.wall_clock_warned {
+            let threshold =
+                Self::wall_clock_warning_threshold(self.task.limits.timeout_secs.max(1));
+            let left = self.wall_clock_remaining();
+            if left <= threshold {
+                self.wall_clock_warned = true;
+                // Sub-second remainders are reported as one second: "0s remain" reads like the
+                // session is already over.
+                causes.push(format!(
+                    "about {}s of wall clock remain",
+                    left.as_secs().max(1)
+                ));
+            }
+        }
+        if !self.step_budget_warned {
+            let limit = self.step_limit();
+            if let Some(window) = Self::step_budget_warning_window(limit)
+                && let Some(left) = limit.remaining(self.meter.steps())
+                && left <= window
+            {
+                self.step_budget_warned = true;
+                causes.push(format!(
+                    "{left} tool step(s) remain before the hard step ceiling"
+                ));
+            }
+        }
+        if causes.is_empty() {
             return None;
         }
-        self.wrapup_hinted = true;
         Some(format!(
-            "\n\n[workbee] {remaining} tool step(s) remain before the hard step ceiling. Start wrapping up: finish the current change, run only the verification you still need, then summarize progress and remaining work."
+            "[workbee] budget warning: {}. Start converging now: finish the change in progress, run only the verification you still need, then publish the PR or leave a clear handoff of what is done, what is verified, and what remains.",
+            causes.join("; ")
         ))
+    }
+
+    /// Appends the one-shot convergence reminder to the tail of the latest user/tool turn.
+    ///
+    /// The reminder travels as its own user message after the turn's tool results instead of
+    /// being appended to a tool result, whose content the model parses as data (JSON, diffs,
+    /// file contents). It never touches the system turn or the tool schema, so the frozen prefix
+    /// behind `prefix_hash` and the provider prompt cache stay intact.
+    fn inject_budget_warning(&mut self, steps: u32) {
+        let Some(warning) = self.take_budget_warning() else {
+            return;
+        };
+        self.messages.push(ChatMessage::User {
+            content: warning.clone(),
+            images: Vec::new(),
+        });
+        self.transcript.push(transcript_entry(
+            &self.task.session_id,
+            &self.run_id,
+            self.task.work_id.as_deref(),
+            steps,
+            TranscriptRole::User,
+            None,
+            warning,
+        ));
+        self.emit(
+            steps,
+            "wrapup",
+            "budget nearly spent; convergence reminder sent",
+            None,
+        );
     }
 
     /// Turns a cancelled stop into [`StopReason::Stalled`] when the watchdog raised it.
@@ -1626,30 +1718,6 @@ impl AgentSession {
             Some(call.function.name.clone()),
             output.to_string(),
         ));
-        // The wrap-up nudge travels as its own user message instead of being appended to the tool
-        // result: tool output is data the model parses (JSON, diffs, file contents), and appending
-        // prose to it corrupts structured results.
-        if let Some(hint) = self.take_wrapup_hint() {
-            self.messages.push(ChatMessage::User {
-                content: hint.clone(),
-                images: Vec::new(),
-            });
-            self.transcript.push(transcript_entry(
-                &self.task.session_id,
-                &self.run_id,
-                self.task.work_id.as_deref(),
-                self.meter.steps(),
-                TranscriptRole::User,
-                None,
-                hint,
-            ));
-            self.emit(
-                self.meter.steps(),
-                "wrapup",
-                "step budget nearly spent; wrap-up reminder sent",
-                None,
-            );
-        }
     }
 
     async fn execute_tool(
@@ -2040,6 +2108,20 @@ enum AgentError {
 /// Budget for the single summary attempt after a stall: the endpoint already proved unresponsive,
 /// so it may not consume the rest of the session.
 const STALL_WRAPUP_TIMEOUT_SECS: u64 = 30;
+
+/// Share of the session wall clock, in percent, that earns the convergence reminder.
+const WALL_CLOCK_WARNING_PERCENT: u64 = 15;
+
+/// Ceiling on the wall-clock reminder: the model is nudged three minutes before the deadline at
+/// most, however much larger the 15% share of a long session would be.
+const WALL_CLOCK_WARNING_CAP_SECS: u64 = 180;
+
+/// Share of the step ceiling, in percent, that earns the convergence reminder.
+const STEP_BUDGET_WARNING_PERCENT: u32 = 10;
+
+/// Remaining steps that always earn the convergence reminder, so a small step ceiling is still
+/// nudged once before the hard ceiling requests the summary turn.
+const STEP_BUDGET_WARNING_MIN_STEPS: u32 = 3;
 
 #[derive(Debug)]
 enum ToolError {
@@ -2946,5 +3028,65 @@ mod tests {
         let rendered = serde_json::to_string_pretty(&result).expect("render result");
         println!("tool result: {rendered}");
         assert!(rendered.to_lowercase().contains("tokio"), "{rendered}");
+    }
+
+    #[test]
+    fn budget_warning_thresholds_prefer_the_smaller_time_share() {
+        // A 90-minute session: 15% would be 810s, so the 180s cap wins.
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(5400),
+            Duration::from_secs(180)
+        );
+        // 15% of 1200s is exactly the cap.
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(1200),
+            Duration::from_secs(180)
+        );
+        // Shorter sessions keep the share, so the reminder still precedes the deadline.
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(600),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(20),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(5),
+            Duration::from_millis(750),
+            "a short budget keeps its sub-second share instead of rounding to zero"
+        );
+        assert_eq!(
+            AgentSession::wall_clock_warning_threshold(u64::MAX),
+            Duration::from_secs(180),
+            "the cap holds for any budget without overflowing"
+        );
+    }
+
+    #[test]
+    fn step_budget_warning_window_is_ten_percent_with_a_three_step_floor() {
+        assert_eq!(
+            AgentSession::step_budget_warning_window(StepLimit::Unlimited),
+            None,
+            "an unlimited session has no step threshold to warn about"
+        );
+        assert_eq!(
+            AgentSession::step_budget_warning_window(StepLimit::Bounded(40)),
+            Some(4)
+        );
+        assert_eq!(
+            AgentSession::step_budget_warning_window(StepLimit::Bounded(30)),
+            Some(3)
+        );
+        assert_eq!(
+            AgentSession::step_budget_warning_window(StepLimit::Bounded(4)),
+            Some(3),
+            "10% of four rounds to zero, so the floor keeps the reminder reachable"
+        );
+        assert_eq!(
+            AgentSession::step_budget_warning_window(StepLimit::Bounded(u32::MAX)),
+            Some(429_496_729),
+            "a huge ceiling must not saturate the share"
+        );
     }
 }
