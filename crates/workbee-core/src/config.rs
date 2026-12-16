@@ -745,10 +745,16 @@ pub struct CompactionConfig {
     pub prune_trigger_ratio: f64,
     /// Context fill at which older turns are folded into a hand-off summary (`0.78`).
     pub compact_trigger_ratio: f64,
-    /// Most recent turns kept verbatim as working memory across a prune or compaction.
+    /// Most recent turns kept verbatim as working memory across a prune or compaction (`2`).
     pub keep_recent_turns: usize,
-    /// Share of the context ceiling the verbatim tail may occupy.
+    /// Share of the context ceiling the verbatim tail may occupy (`0.12`).
     pub tail_budget_ratio: f64,
+    /// Hard ceiling of the verbatim tail in tokens (`16384`), so a compaction of a wide window
+    /// cannot carry a whole share of it into the rebuilt conversation. The effective budget is
+    /// `min(tail_budget_ratio * ceiling, max_tail_tokens)`; `0` leaves the ratio as the only
+    /// bound. A block written before the key existed resolves to this default.
+    #[serde(default = "default_max_tail_tokens")]
+    pub max_tail_tokens: u32,
     /// Hard compaction ceiling per session; `0` means unlimited, for long runs with unlimited
     /// steps. A legacy non-zero `[guardrails].max_compactions` still caps the session.
     pub max_compactions: u32,
@@ -777,14 +783,27 @@ fn default_min_prune_reclaim_tokens() -> u32 {
     DEFAULT_MIN_PRUNE_RECLAIM_TOKENS
 }
 
+/// Default of `[compaction].max_tail_tokens`.
+///
+/// An absolute token count, not a share of the ceiling: the working memory a compaction keeps
+/// verbatim does not grow with the size of the window, so a 300K or 1M window must not carry
+/// three times or ten times as much tail as a 128K one.
+pub const DEFAULT_MAX_TAIL_TOKENS: u32 = 16_384;
+
+/// Default of `[compaction].max_tail_tokens`, applied to a block that omits the key.
+fn default_max_tail_tokens() -> u32 {
+    DEFAULT_MAX_TAIL_TOKENS
+}
+
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
             mode: CompactionMode::Hybrid,
             prune_trigger_ratio: 0.65,
             compact_trigger_ratio: 0.78,
-            keep_recent_turns: 3,
-            tail_budget_ratio: 0.30,
+            keep_recent_turns: 2,
+            tail_budget_ratio: 0.12,
+            max_tail_tokens: DEFAULT_MAX_TAIL_TOKENS,
             max_compactions: 0,
             min_reclaim_ratio: 0.15,
             min_prune_reclaim_tokens: DEFAULT_MIN_PRUNE_RECLAIM_TOKENS,
@@ -800,6 +819,17 @@ impl CompactionConfig {
             return 0;
         }
         scaled.round().min(ceiling as f64) as u64
+    }
+
+    /// Token budget of the verbatim tail: the tighter of the ratio share and the absolute cap.
+    ///
+    /// `max_tail_tokens = 0` disables the absolute cap, leaving the ratio as the only bound.
+    pub fn tail_budget_tokens(&self, ceiling: usize) -> u64 {
+        let ratio_budget = self.tokens_at(ceiling, self.tail_budget_ratio);
+        match self.max_tail_tokens {
+            0 => ratio_budget,
+            cap => ratio_budget.min(u64::from(cap)),
+        }
     }
 
     /// Fails closed on ratios and bounds that would make the three layers inconsistent.
@@ -2036,8 +2066,15 @@ on_missing_data_dir = "fallback_tmp"
         assert_eq!(compaction.mode, CompactionMode::Hybrid);
         assert!((compaction.prune_trigger_ratio - 0.65).abs() < f64::EPSILON);
         assert!((compaction.compact_trigger_ratio - 0.78).abs() < f64::EPSILON);
-        assert_eq!(compaction.keep_recent_turns, 3);
-        assert!((compaction.tail_budget_ratio - 0.30).abs() < f64::EPSILON);
+        assert_eq!(
+            compaction.keep_recent_turns, 2,
+            "two verbatim turns are working memory; the rest is cold write traffic"
+        );
+        assert!((compaction.tail_budget_ratio - 0.12).abs() < f64::EPSILON);
+        assert_eq!(
+            compaction.max_tail_tokens, DEFAULT_MAX_TAIL_TOKENS,
+            "an absolute cap keeps the tail from growing with the window"
+        );
         assert_eq!(compaction.max_compactions, 0, "0 compactions is unlimited");
         assert!((compaction.min_reclaim_ratio - 0.15).abs() < f64::EPSILON);
         assert_eq!(
@@ -2064,6 +2101,59 @@ on_missing_data_dir = "fallback_tmp"
         opted_out
             .validate()
             .expect("0 prunes whatever is reclaimable on every turn");
+    }
+
+    #[test]
+    fn a_compaction_block_written_before_the_tail_cap_still_resolves() {
+        let legacy: WorkbeeConfig =
+            toml::from_str("[compaction]\nkeep_recent_turns = 6\ntail_budget_ratio = 0.30\n")
+                .expect("parse a block written before max_tail_tokens existed");
+        assert_eq!(
+            legacy.compaction.max_tail_tokens, DEFAULT_MAX_TAIL_TOKENS,
+            "a block without the key resolves to the default cap"
+        );
+        legacy.validate().expect("the legacy block stays valid");
+        assert_eq!(
+            legacy.compaction.tail_budget_tokens(128_000),
+            u64::from(DEFAULT_MAX_TAIL_TOKENS),
+            "the 30% tail of a 128K window is capped instead of kept"
+        );
+
+        let uncapped: WorkbeeConfig = toml::from_str("[compaction]\nmax_tail_tokens = 0\n")
+            .expect("parse the opt-out of the absolute cap");
+        assert_eq!(uncapped.compaction.max_tail_tokens, 0);
+        uncapped
+            .validate()
+            .expect("0 leaves the ratio as the only bound of the tail");
+        assert_eq!(
+            uncapped.compaction.tail_budget_tokens(128_000),
+            15_360,
+            "without the cap the ratio share is the whole budget"
+        );
+    }
+
+    #[test]
+    fn the_tail_budget_is_the_tighter_of_the_ratio_share_and_the_absolute_cap() {
+        let compaction = CompactionConfig::default();
+        assert_eq!(
+            compaction.tail_budget_tokens(130_000),
+            15_600,
+            "on a 130K window the 12% share is the binding bound"
+        );
+        assert_eq!(
+            compaction.tail_budget_tokens(300_000),
+            u64::from(DEFAULT_MAX_TAIL_TOKENS),
+            "a wider window must not carry a wider verbatim tail"
+        );
+        assert_eq!(
+            compaction.tail_budget_tokens(1_000_000),
+            u64::from(DEFAULT_MAX_TAIL_TOKENS)
+        );
+        assert_eq!(
+            compaction.tail_budget_tokens(32_000),
+            3_840,
+            "a narrow window stays bound by the ratio share"
+        );
     }
 
     #[test]
