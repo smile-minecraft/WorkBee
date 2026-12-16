@@ -909,6 +909,9 @@ struct AgentSession {
     /// Why the current turn is a text-only summary turn, once the loop reached a ceiling.
     summary_requested: Option<StopReason>,
     /// `true` once the provider rejected `tool_choice: "none"` and the schema was dropped.
+    ///
+    /// The compaction hand-off request makes the same decision through this flag, so a provider
+    /// that rejects the tool hint is not asked for it again by either summary path.
     summary_tools_omitted: bool,
     /// `true` once the proactive wrap-up hint was attached to a tool result.
     wrapup_hinted: bool,

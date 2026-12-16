@@ -1296,9 +1296,14 @@ async fn context_above_the_compaction_trigger_compacts_once_with_a_model_handoff
             .to_string()
             .contains("[CONTEXT_HANDOFF]")
     );
-    assert!(
-        requests[1].get("tools").is_none(),
-        "the hand-off request is a plain text request"
+    assert_eq!(
+        requests[1]["tools"], requests[0]["tools"],
+        "the hand-off request reuses the session's frozen tool schema"
+    );
+    assert_eq!(
+        requests[1]["tool_choice"],
+        json!("none"),
+        "the hand-off request forbids tool calls instead of withdrawing the schema"
     );
     let second = requests[2]["messages"].to_string();
     assert!(
@@ -1509,7 +1514,9 @@ async fn a_failed_handoff_summary_falls_back_to_the_deterministic_summary() {
             &bulky,
             usage(500, 0, 0, 300),
         )),
-        // The hand-off request is rejected; the loop must keep the deterministic summary.
+        // The hand-off request is rejected, and so is the retry that drops the tool hint; the
+        // loop must keep the deterministic summary.
+        MockResponse::Status(400),
         MockResponse::Status(400),
         MockResponse::Chunks(text_chunks("final answer", usage(50, 0, 0, 5))),
     ])
@@ -1529,8 +1536,12 @@ async fn a_failed_handoff_summary_falls_back_to_the_deterministic_summary() {
     let records = harness.telemetry_records();
     assert_eq!(records[0].guardrails.compaction_count, 1);
     let requests = server.requests();
-    assert_eq!(requests.len(), 3);
-    let second = requests[2]["messages"].to_string();
+    assert_eq!(
+        requests.len(),
+        4,
+        "tool turn, two hand-off attempts, and the final answer"
+    );
+    let second = requests[3]["messages"].to_string();
     assert!(
         second.contains("[CONTEXT_HANDOFF] source=rules"),
         "a failed hand-off request must fall back to the deterministic summary"
@@ -1645,6 +1656,130 @@ async fn stale_tool_output_is_pruned_before_a_full_compaction() {
     );
     assert!(
         !later.contains("[CONTEXT_HANDOFF]"),
+        "pruning alone must not compact"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prune_batch_below_the_reclaim_threshold_leaves_the_history_alone() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.prune_trigger_ratio = 0.01;
+    harness.workbee.compaction.compact_trigger_ratio = 0.99;
+    harness.workbee.compaction.keep_recent_turns = 1;
+
+    // ~2k tokens of stale output: rewriting it would invalidate the cached prefix for a batch
+    // that frees less than the default `min_prune_reclaim_tokens`.
+    let small = json!({
+        "code": "return JSON.stringify({ path: 'src/old.rs', startLine: 1, endLine: 40, content: 'a'.repeat(8000) });"
+    });
+    let fresh = json!({
+        "code": "return JSON.stringify({ path: 'src/new.rs', startLine: 5, endLine: 50, content: 'b'.repeat(200) });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &small, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &fresh, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_prune_small", CancellationToken::new());
+    task.limits.max_steps = 6;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let later = requests[2]["messages"].to_string();
+    assert!(
+        later.contains(&"a".repeat(1_000)),
+        "the old tool output must stay verbatim while the reclaimable batch is too small"
+    );
+    assert!(
+        !later.contains("[pruned tool output]"),
+        "a deferred batch leaves every message untouched"
+    );
+    assert_eq!(
+        harness.telemetry_records()[0].guardrails.compaction_count,
+        0
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pruning_waits_for_one_batch_that_pays_for_the_cache_it_invalidates() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.prune_trigger_ratio = 0.01;
+    harness.workbee.compaction.compact_trigger_ratio = 0.99;
+    harness.workbee.compaction.keep_recent_turns = 1;
+
+    // ~3k tokens each: one stale result is below the reclaim threshold, two together are not.
+    let first = json!({
+        "code": "return JSON.stringify({ path: 'src/first.rs', startLine: 1, endLine: 900, content: 'a'.repeat(12000) });"
+    });
+    let second = json!({
+        "code": "return JSON.stringify({ path: 'src/second.rs', startLine: 1, endLine: 900, content: 'b'.repeat(12000) });"
+    });
+    let third = json!({"code": "return 1;"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &first, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &second, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &third, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks("done", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_prune_batch", CancellationToken::new());
+    task.limits.max_steps = 8;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "three tool turns and the final answer");
+
+    // Only the first result is stale here, and on its own it does not pay for the cache it would
+    // invalidate, so the history goes out byte-identical.
+    let deferred = requests[2]["messages"].to_string();
+    assert!(
+        deferred.contains(&"a".repeat(1_000)),
+        "the first stale result must stay verbatim until the batch is worth it"
+    );
+    assert!(!deferred.contains("[pruned tool output]"));
+
+    // Both oldest results are stale now: one batch rewrites both and pays for a single prefix
+    // invalidation.
+    let pruned = requests[3]["messages"].to_string();
+    assert_eq!(
+        pruned.matches("[pruned tool output]").count(),
+        2,
+        "the whole batch is pruned in one pass"
+    );
+    assert!(
+        !pruned.contains(&"a".repeat(1_000)) && !pruned.contains(&"b".repeat(1_000)),
+        "both stale tool outputs must be gone"
+    );
+    assert!(
+        pruned.contains("paths: src/first.rs:1-900")
+            && pruned.contains("paths: src/second.rs:1-900"),
+        "each stub keeps the file and line index"
+    );
+    assert_eq!(
+        harness.telemetry_records()[0].guardrails.compaction_count,
+        0,
         "pruning alone must not compact"
     );
 
@@ -2370,6 +2505,79 @@ async fn a_provider_that_rejects_tool_choice_gets_a_tools_free_summary() {
     assert!(
         requests[2].get("tool_choice").is_none(),
         "a request without tools must not ask for tool_choice"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_handoff_keeps_the_frozen_tool_prefix_and_retries_without_it_on_4xx() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // ~120 KiB of assistant text exceeds the 78% trigger of a 32k window.
+    let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(500, 0, 0, 300),
+        )),
+        // The provider rejects the hand-off request that keeps the tool hint.
+        MockResponse::RejectToolChoice(text_chunks("unused", usage(1, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            "objective: read src/lib.rs\nread_files: src/lib.rs:1-3",
+            usage(400, 0, 0, 40),
+        )),
+        MockResponse::Chunks(text_chunks("compacted summary", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_handoff_choice", CancellationToken::new());
+    task.limits.max_steps = 2;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "tool turn, two hand-off attempts, and the final agent turn"
+    );
+    assert_eq!(
+        requests[1]["tools"], requests[0]["tools"],
+        "the first hand-off attempt keeps the session's frozen tool schema"
+    );
+    assert_eq!(
+        requests[1]["tool_choice"],
+        json!("none"),
+        "the hand-off request forbids tool calls instead of withdrawing the schema"
+    );
+    assert!(
+        requests[2].get("tools").is_none(),
+        "the retry drops the tools field entirely"
+    );
+    assert!(
+        requests[2].get("tool_choice").is_none(),
+        "a request without tools must not ask for tool_choice"
+    );
+
+    let records = harness.telemetry_records();
+    assert_eq!(records[0].guardrails.compaction_count, 1);
+    let final_messages = requests[3]["messages"].to_string();
+    assert!(
+        final_messages.contains("[CONTEXT_HANDOFF] source=llm"),
+        "the retried hand-off must still be the model summary"
+    );
+    assert!(
+        final_messages.contains("read_files: src/lib.rs:1-3"),
+        "the model hand-off keeps its structured index"
     );
 
     server.stop().await;

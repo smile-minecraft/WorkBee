@@ -692,6 +692,25 @@ pub struct CompactionConfig {
     /// consecutive ineffective compactions still over the trigger end the session with
     /// [`crate::StopReason::ContextExhausted`].
     pub min_reclaim_ratio: f64,
+    /// Least estimated tokens one Layer 1 pruning batch must free before it rewrites history
+    /// (`4096`). A prune replaces the oldest tool output in place, which invalidates the
+    /// provider's KV cache from the first rewritten message on, so a batch that would free less
+    /// is deferred until enough stale output accumulated — or folded by the Layer 2 compaction
+    /// that rebuilds the prefix once. `0` prunes whatever is reclaimable on every turn.
+    #[serde(default = "default_min_prune_reclaim_tokens")]
+    pub min_prune_reclaim_tokens: u32,
+}
+
+/// Default of `[compaction].min_prune_reclaim_tokens`.
+///
+/// An absolute token count, not a share of the ceiling: what a prune costs in cache invalidation
+/// does not shrink with a smaller window. A configuration written before the key existed resolves
+/// to this value, so pruning every reclaimable fragment stays a deliberate choice.
+pub const DEFAULT_MIN_PRUNE_RECLAIM_TOKENS: u32 = 4_096;
+
+/// Default of `[compaction].min_prune_reclaim_tokens`, applied to a block that omits the key.
+fn default_min_prune_reclaim_tokens() -> u32 {
+    DEFAULT_MIN_PRUNE_RECLAIM_TOKENS
 }
 
 impl Default for CompactionConfig {
@@ -704,6 +723,7 @@ impl Default for CompactionConfig {
             tail_budget_ratio: 0.30,
             max_compactions: 0,
             min_reclaim_ratio: 0.15,
+            min_prune_reclaim_tokens: DEFAULT_MIN_PRUNE_RECLAIM_TOKENS,
         }
     }
 }
@@ -1804,7 +1824,30 @@ on_missing_data_dir = "fallback_tmp"
         assert!((compaction.tail_budget_ratio - 0.30).abs() < f64::EPSILON);
         assert_eq!(compaction.max_compactions, 0, "0 compactions is unlimited");
         assert!((compaction.min_reclaim_ratio - 0.15).abs() < f64::EPSILON);
+        assert_eq!(
+            compaction.min_prune_reclaim_tokens, 4_096,
+            "a prune that frees less than this is deferred instead of invalidating the cache"
+        );
         assert_eq!(WorkbeeConfig::default().max_compactions(), 0);
+    }
+
+    #[test]
+    fn a_compaction_block_written_before_the_prune_threshold_still_resolves() {
+        let legacy: WorkbeeConfig = toml::from_str("[compaction]\nprune_trigger_ratio = 0.6\n")
+            .expect("parse a block written before min_prune_reclaim_tokens existed");
+        assert_eq!(
+            legacy.compaction.min_prune_reclaim_tokens,
+            DEFAULT_MIN_PRUNE_RECLAIM_TOKENS
+        );
+        legacy.validate().expect("the legacy block stays valid");
+
+        let opted_out: WorkbeeConfig =
+            toml::from_str("[compaction]\nmin_prune_reclaim_tokens = 0\n")
+                .expect("parse the per-turn opt-out");
+        assert_eq!(opted_out.compaction.min_prune_reclaim_tokens, 0);
+        opted_out
+            .validate()
+            .expect("0 prunes whatever is reclaimable on every turn");
     }
 
     #[test]
