@@ -1092,9 +1092,15 @@ impl AgentSession {
             }
 
             self.check_prefix();
+            // Most reminders are attached after a tool result (see `push_tool_result`), which is
+            // where step consumption is observed. This top-of-turn check catches wall-clock time
+            // that elapsed while the model was answering, before compaction rebuilds the
+            // conversation; it never warns before the first tool step has been consumed.
+            if steps > 0 {
+                self.inject_budget_warning(steps);
+            }
             self.compact_context().await?;
             self.request_summary_turn_if_needed(steps);
-            self.inject_budget_warning(steps);
 
             let completion = match self.stream_turn(steps).await {
                 Ok(completion) => completion,
@@ -1718,6 +1724,9 @@ impl AgentSession {
             Some(call.function.name.clone()),
             output.to_string(),
         ));
+        // Taking the warning right after a tool result keeps it at the tail of the turn whose
+        // step budget it describes, before the next loop iteration compacts the conversation.
+        self.inject_budget_warning(self.meter.steps());
     }
 
     async fn execute_tool(
