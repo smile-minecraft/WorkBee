@@ -498,13 +498,18 @@ fn publish_worktree_pr(
 
     let commit_sha = commit_and_push_worktree(workspace, branch, commit_message, has_changes)?;
 
-    if let Some(existing_url) = existing_pr_url(workspace, branch) {
+    if let Some(existing) = existing_open_pr(workspace, branch) {
+        // The sandbox has no `gh`, so a draft PR opened by an earlier call can never be promoted
+        // by the model itself: this call promotes it when a ready PR was asked for.
+        let update = update_existing_pr(existing, draft, || mark_pr_ready(workspace, branch))?;
         return Ok(json!({
             "commitSha": commit_sha,
             "branchName": branch,
             "baseBranch": base_branch,
-            "prUrl": existing_url,
+            "prUrl": update.pr_url,
             "created": false,
+            "draft": update.draft,
+            "markedReadyForReview": update.marked_ready,
         }));
     }
 
@@ -536,6 +541,8 @@ fn publish_worktree_pr(
         "baseBranch": base_branch,
         "prUrl": pr_url,
         "created": true,
+        "draft": draft,
+        "markedReadyForReview": false,
     }))
 }
 
@@ -562,25 +569,78 @@ fn run_host_cmd(workspace: &Path, program: &str, args: &[&str]) -> Result<String
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn existing_pr_url(workspace: &Path, branch: &str) -> Option<String> {
+/// The open pull request a branch already has, as reported by `gh pr view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExistingPr {
+    url: String,
+    /// Whether the PR is still a draft, i.e. whether it needs `gh pr ready` to become reviewable.
+    is_draft: bool,
+}
+
+/// State of an existing PR after `tools.publishPr` updated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExistingPrUpdate {
+    pr_url: String,
+    /// Draft state once the update is done.
+    draft: bool,
+    /// Whether this call promoted a draft PR to ready for review.
+    marked_ready: bool,
+}
+
+/// Promotes an existing draft PR when a ready PR was requested, and reports the result.
+///
+/// `mark_ready` is injected so the draft-to-ready transition is unit-testable without `gh`.
+/// A failed promotion is returned as an error: silently leaving the PR a draft is the exact
+/// outcome this exists to prevent.
+fn update_existing_pr(
+    existing: ExistingPr,
+    draft: bool,
+    mark_ready: impl FnOnce() -> Result<(), CodeModeError>,
+) -> Result<ExistingPrUpdate, CodeModeError> {
+    let marked_ready = !draft && existing.is_draft;
+    if marked_ready {
+        mark_ready()?;
+    }
+    Ok(ExistingPrUpdate {
+        pr_url: existing.url,
+        draft: existing.is_draft && !marked_ready,
+        marked_ready,
+    })
+}
+
+/// Runs `gh pr ready <branch>` to move a draft PR to ready for review.
+fn mark_pr_ready(workspace: &Path, branch: &str) -> Result<(), CodeModeError> {
+    run_host_cmd(workspace, "gh", &["pr", "ready", branch]).map(|_| ())
+}
+
+/// Parses `gh pr view --json url,state,isDraft` output, keeping only an open PR.
+///
+/// A `gh` that does not report `isDraft` is read as a ready PR, never as a draft.
+fn parse_open_pr_view(raw: &[u8]) -> Option<ExistingPr> {
+    let parsed: Value = serde_json::from_slice(raw).ok()?;
+    let state = parsed.get("state").and_then(Value::as_str)?;
+    if !state.eq_ignore_ascii_case("OPEN") {
+        return None;
+    }
+    let url = parsed.get("url").and_then(Value::as_str)?.to_string();
+    let is_draft = parsed
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(ExistingPr { url, is_draft })
+}
+
+fn existing_open_pr(workspace: &Path, branch: &str) -> Option<ExistingPr> {
     let output = std::process::Command::new("gh")
         .current_dir(workspace)
-        .args(["pr", "view", branch, "--json", "url,state"])
+        .args(["pr", "view", branch, "--json", "url,state,isDraft"])
         .env("GH_PROMPT_DISABLED", "1")
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let state = parsed.get("state").and_then(Value::as_str)?;
-    if !state.eq_ignore_ascii_case("OPEN") {
-        return None;
-    }
-    parsed
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    parse_open_pr_view(&output.stdout)
 }
 
 #[cfg(test)]
@@ -814,5 +874,93 @@ mod publish_pr_tests {
         let err = ensure_committed_paths_allowed(ws.path(), &policy, None)
             .expect_err("internal path must be rejected");
         assert!(matches!(err, CodeModeError::PolicyDenied { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_existing_draft_pr_is_promoted_when_a_ready_pr_is_requested() {
+        let existing = ExistingPr {
+            url: "https://github.com/o/r/pull/7".to_string(),
+            is_draft: true,
+        };
+
+        let mut promotions = 0;
+        let update = update_existing_pr(existing.clone(), false, || {
+            promotions += 1;
+            Ok(())
+        })
+        .expect("promotion succeeds");
+        assert_eq!(promotions, 1, "`gh pr ready` runs exactly once");
+        assert!(update.marked_ready);
+        assert!(!update.draft, "the PR is ready for review afterwards");
+        assert_eq!(update.pr_url, existing.url);
+
+        // A draft PR that is still wanted as a draft must not be touched.
+        let mut promotions = 0;
+        let kept = update_existing_pr(existing, true, || {
+            promotions += 1;
+            Ok(())
+        })
+        .expect("no promotion needed");
+        assert_eq!(promotions, 0);
+        assert!(!kept.marked_ready);
+        assert!(kept.draft);
+    }
+
+    #[test]
+    fn a_ready_pr_is_left_alone_and_a_failed_promotion_is_reported() {
+        let ready = ExistingPr {
+            url: "https://github.com/o/r/pull/8".to_string(),
+            is_draft: false,
+        };
+        let unchanged = update_existing_pr(ready, false, || {
+            panic!("a ready PR must not be promoted again")
+        })
+        .expect("no promotion needed");
+        assert!(!unchanged.marked_ready);
+        assert!(!unchanged.draft);
+
+        let draft = ExistingPr {
+            url: "https://github.com/o/r/pull/9".to_string(),
+            is_draft: true,
+        };
+        let err = update_existing_pr(draft, false, || {
+            Err(CodeModeError::HostToolError {
+                tool: "tools.publishPr".to_string(),
+                message: "gh pr ready failed: not logged in".to_string(),
+            })
+        })
+        .expect_err("a failed promotion must surface instead of leaving a draft PR");
+        assert!(err.to_string().contains("gh pr ready failed"), "{err}");
+    }
+
+    #[test]
+    fn parse_open_pr_view_reads_the_draft_flag_and_ignores_closed_prs() {
+        let draft = parse_open_pr_view(
+            br#"{"url":"https://github.com/o/r/pull/1","state":"OPEN","isDraft":true}"#,
+        )
+        .expect("open draft");
+        assert!(draft.is_draft);
+        assert_eq!(draft.url, "https://github.com/o/r/pull/1");
+
+        let ready = parse_open_pr_view(
+            br#"{"url":"https://github.com/o/r/pull/2","state":"OPEN","isDraft":false}"#,
+        )
+        .expect("open ready for review");
+        assert!(!ready.is_draft);
+
+        // An older `gh` that omits `isDraft` must not be read as a draft.
+        let legacy =
+            parse_open_pr_view(br#"{"url":"https://github.com/o/r/pull/3","state":"OPEN"}"#)
+                .expect("open without isDraft");
+        assert!(!legacy.is_draft);
+
+        assert!(
+            parse_open_pr_view(
+                br#"{"url":"https://github.com/o/r/pull/4","state":"MERGED","isDraft":false}"#
+            )
+            .is_none(),
+            "a closed PR is not reused"
+        );
+        assert!(parse_open_pr_view(b"not json").is_none());
     }
 }
