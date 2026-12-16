@@ -505,11 +505,13 @@ impl AgentLoopRunner {
         // dynamic tail, so a swarm keeps one frozen prefix (and one provider cache) across commits.
         let repo_summary = frozen_repo_summary(&repo_name, env!("CARGO_PKG_VERSION"));
         let head = head_sha(&repo_root)?;
-        // Block 1b: the built-in signatures this profile may actually call. They live in the
-        // frozen prefix so the model never spends a turn searching for a tool it already has;
-        // `search_tools` is then only needed to discover MCP tools. The block is derived from the
-        // permitted registry entries, so narrowing the policy narrows the prompt too.
-        let builtin_tools_block = ToolRegistry::build(&policy, Vec::new()).builtin_signatures();
+        // Block 1b: every built-in signature, rendered from the static tool table rather than the
+        // active policy, so scout, verifier and editor sessions on the same repository share one
+        // frozen prefix — and therefore one provider prompt cache entry. The model still starts
+        // every session knowing the built-ins (`search_tools` is then only needed for MCP tools);
+        // the permissions live in the policy engine, pre-flight and the host, which keep rejecting
+        // a tool or preset this session may not use.
+        let builtin_tools_block = ToolRegistry::frozen_builtin_signatures();
         let prefix = FrozenPrefix::assemble_with_managed(
             &rules,
             &repo_summary,

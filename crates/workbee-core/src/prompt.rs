@@ -6,11 +6,11 @@
 //!   truncating with a warning when exceeded.
 //! - `AGENTS.md` is NEVER loaded by default (only when `rules.fallback_agents_md = true`).
 //! - Explicit skills (at most 2) are loaded from `skill_dirs` for the dynamic tail only.
-//! - Frozen prefix contains Block 1 (System Prompt), Block 1b (the built-in tool signatures the
-//!   active profile allows), Block 2 (fixed 2-tool schema serialized via `BTreeMap`), and Block 3
-//!   (`.workbee/RULES.md` + shared repo structure summary), strictly free of timestamps,
-//!   `sessionId`, worktree paths, or the checked-out commit. The commit (`head_sha`) travels in
-//!   the dynamic task tail so the prefix survives every commit.
+//! - Frozen prefix contains Block 1 (System Prompt), Block 1b (every built-in tool signature,
+//!   independent of the active profile), Block 2 (fixed 2-tool schema serialized via `BTreeMap`),
+//!   and Block 3 (`.workbee/RULES.md` + shared repo structure summary), strictly free of
+//!   timestamps, `sessionId`, worktree paths, or the checked-out commit. The commit (`head_sha`)
+//!   travels in the dynamic task tail so the prefix survives every commit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -432,8 +432,12 @@ pub fn load_explicit_skills(
 pub struct FrozenPrefix {
     /// Block 1: System prompt.
     pub system_prompt: String,
-    /// Block 1b: Concise signatures of the built-in tools the active profile allows, rendered
-    /// deterministically by the caller (the broker owns the tool registry).
+    /// Block 1b: concise signatures of all built-in tools, rendered deterministically by the
+    /// caller (the broker owns the tool registry).
+    ///
+    /// The block must not depend on the active profile, the publish permission or the preset
+    /// allowlist: every bee on the repository shares one frozen prefix, and a per-role rendering
+    /// would split the provider prompt cache per role.
     pub builtin_tools_block: String,
     /// Block 2: Deterministic JSON schema of `search_tools` and `execute_code`.
     pub tools_schema_json: String,
@@ -595,7 +599,7 @@ pub struct DynamicTaskPrompt {
     /// Optional per-session system instructions supplied by an ACP client (e.g. `systemPrompt`),
     /// placed in the dynamic tail so the shared KV-cache prefix stays frozen.
     pub extra_instructions: Option<String>,
-    /// Commit the session started from, rendered last in this dynamic tail.
+    /// Commit the session started from, rendered above the per-session trailer of this tail.
     ///
     /// It moves here precisely because it changes on every commit: the frozen prefix must stay
     /// byte-identical across commits, so the snapshot belongs to the per-session tail.
@@ -606,21 +610,29 @@ pub struct DynamicTaskPrompt {
 
 impl DynamicTaskPrompt {
     /// Renders the per-task dynamic `User #1` message without mutating the frozen prefix.
+    ///
+    /// The blocks are ordered from the most to the least shared across sessions. Bees of one
+    /// swarm share their presets, skills, session instructions, objective, acceptance criteria and
+    /// scope, and only split at the very end on the worktree, the work item and the session id.
+    /// The provider can therefore reuse the longest possible `User #1` prefix even though the
+    /// frozen prefix ends above this message, and a field that changes in every session
+    /// (`session_id`) travels last. Skills are sorted by name so two sessions that requested the
+    /// same skills in a different order still render byte-identical blocks.
     pub fn render(&self) -> String {
         let mut buf = String::new();
-        buf.push_str(&format!("session_id: {}\n", self.session_id));
-        if let Some(work_id) = &self.work_id {
-            buf.push_str(&format!("work_id: {work_id}\n"));
-        }
-        buf.push_str(&format!("profile: {:?}\n", self.profile));
-        buf.push_str(&format!("worktree: {}\n", self.worktree_path.display()));
-        if !self.scope_paths.is_empty() {
-            buf.push_str(&format!("scope_paths: {}\n", self.scope_paths.join(", ")));
-        }
         buf.push_str(&format!(
             "allowed_presets: {} (the only values tools.runPreset accepts)\n",
             crate::policy::describe_presets(self.allowed_presets.iter().map(String::as_str))
         ));
+        buf.push_str(&format!("profile: {:?}\n", self.profile));
+        if !self.skills.is_empty() {
+            let mut skills: Vec<&LoadedSkill> = self.skills.iter().collect();
+            skills.sort_by(|left, right| left.name.cmp(&right.name));
+            buf.push_str("\n[EXPLICIT_SKILLS]\n");
+            for skill in skills {
+                buf.push_str(&format!("## {}\n{}\n", skill.name, skill.content.trim()));
+            }
+        }
         if let Some(instructions) = self
             .extra_instructions
             .as_deref()
@@ -629,18 +641,15 @@ impl DynamicTaskPrompt {
         {
             buf.push_str(&format!("\n[SESSION_INSTRUCTIONS]\n{instructions}\n"));
         }
-        if !self.skills.is_empty() {
-            buf.push_str("\n[EXPLICIT_SKILLS]\n");
-            for skill in &self.skills {
-                buf.push_str(&format!("## {}\n{}\n", skill.name, skill.content.trim()));
-            }
-        }
         buf.push_str(&format!("\n[OBJECTIVE]\n{}\n", self.objective.trim()));
         if !self.acceptance.is_empty() {
             buf.push_str("\n[ACCEPTANCE]\n");
             for item in &self.acceptance {
                 buf.push_str(&format!("- {item}\n"));
             }
+        }
+        if !self.scope_paths.is_empty() {
+            buf.push_str(&format!("\nscope_paths: {}\n", self.scope_paths.join(", ")));
         }
         if let Some(head_sha) = self
             .head_sha
@@ -650,6 +659,12 @@ impl DynamicTaskPrompt {
         {
             buf.push_str(&format!("\n[REPO_HEAD]\nhead_sha: {head_sha}\n"));
         }
+        // Everything above is shared by the whole swarm; what follows identifies this session.
+        buf.push_str(&format!("\nworktree: {}\n", self.worktree_path.display()));
+        if let Some(work_id) = &self.work_id {
+            buf.push_str(&format!("work_id: {work_id}\n"));
+        }
+        buf.push_str(&format!("session_id: {}\n", self.session_id));
         buf
     }
 }
@@ -967,16 +982,126 @@ mod tests {
                 .contains(&"a".repeat(40))
         );
         assert_ne!(before_commit.render(), after_commit.render());
+        for (tail, commit) in [(&before_commit, "a"), (&after_commit, "b")] {
+            let rendered = tail.render();
+            assert!(
+                rendered.contains(&format!("[REPO_HEAD]\nhead_sha: {}\n", commit.repeat(40))),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_tail_orders_blocks_from_most_to_least_shared_across_sessions() {
+        let tail = DynamicTaskPrompt {
+            session_id: "sess_01J0000000000000000000001".to_string(),
+            work_id: Some("W-1".to_string()),
+            profile: PolicyProfile::Editor,
+            scope_paths: vec!["src/**".to_string()],
+            allowed_presets: vec!["cargo test".to_string()],
+            worktree_path: PathBuf::from("/tmp/wt"),
+            skills: vec![LoadedSkill {
+                name: "rust".to_string(),
+                path: PathBuf::from("/tmp/skills/rust/SKILL.md"),
+                content: "Use edition 2024.".to_string(),
+            }],
+            extra_instructions: Some("Answer in English.".to_string()),
+            head_sha: Some("a".repeat(40)),
+            objective: "fix the failing test".to_string(),
+            acceptance: vec!["cargo test passes".to_string()],
+        };
+
+        let rendered = tail.render();
+        let mut cursor = 0;
+        // Most shared across the swarm first, per-session identifiers last.
+        for needle in [
+            "allowed_presets: ",
+            "[EXPLICIT_SKILLS]",
+            "[SESSION_INSTRUCTIONS]",
+            "[OBJECTIVE]",
+            "[ACCEPTANCE]",
+            "scope_paths: ",
+            "[REPO_HEAD]",
+            "worktree: ",
+            "work_id: ",
+            "session_id: ",
+        ] {
+            let offset = rendered[cursor..].find(needle).unwrap_or_else(|| {
+                panic!(
+                    "{needle} must follow the blocks above it:
+{rendered}"
+                )
+            });
+            cursor += offset + needle.len();
+        }
         assert!(
-            before_commit
-                .render()
-                .ends_with(&format!("head_sha: {}\n", "a".repeat(40)))
+            rendered.ends_with("session_id: sess_01J0000000000000000000001\n"),
+            "the session id closes the dynamic tail: {rendered}"
+        );
+    }
+
+    #[test]
+    fn dynamic_tails_of_one_swarm_share_every_block_above_the_session_trailer() {
+        let skill = |name: &str, content: &str| LoadedSkill {
+            name: name.to_string(),
+            path: PathBuf::from(format!("/tmp/skills/{name}/SKILL.md")),
+            content: content.to_string(),
+        };
+        let tail = |session_id: &str, work_id: &str, worktree: &str, skills: Vec<LoadedSkill>| {
+            DynamicTaskPrompt {
+                session_id: session_id.to_string(),
+                work_id: Some(work_id.to_string()),
+                profile: PolicyProfile::Editor,
+                scope_paths: vec!["src/**".to_string()],
+                allowed_presets: vec!["cargo check".to_string(), "cargo test".to_string()],
+                worktree_path: PathBuf::from(worktree),
+                skills,
+                extra_instructions: Some("Keep commits in English.".to_string()),
+                head_sha: Some("c".repeat(40)),
+                objective: "fix the failing test".to_string(),
+                acceptance: vec!["cargo test passes".to_string()],
+            }
+        };
+
+        // Same skills requested in a different order must still render the same bytes.
+        let first = tail(
+            "sess_01J0000000000000000000001",
+            "W-1",
+            "/tmp/wt-1",
+            vec![
+                skill("rust", "Use edition 2024."),
+                skill("api", "Keep it stable."),
+            ],
+        );
+        let second = tail(
+            "sess_01J0000000000000000000002",
+            "W-2",
+            "/tmp/wt-2",
+            vec![
+                skill("api", "Keep it stable."),
+                skill("rust", "Use edition 2024."),
+            ],
+        );
+
+        let rendered_first = first.render();
+        let rendered_second = second.render();
+        let trailer = "\nworktree: ";
+        let shared = rendered_first
+            .find(trailer)
+            .expect("the session trailer is present");
+        assert_eq!(shared, rendered_second.find(trailer).expect("trailer"));
+        assert_eq!(
+            rendered_first[..shared],
+            rendered_second[..shared],
+            "two sessions of one swarm must share their whole User #1 prefix"
         );
         assert!(
-            after_commit
-                .render()
-                .ends_with(&format!("head_sha: {}\n", "b".repeat(40)))
+            rendered_first[..shared]
+                .contains("## api\nKeep it stable.\n## rust\nUse edition 2024.\n"),
+            "skills render sorted by name: {}",
+            &rendered_first[..shared]
         );
+        assert_ne!(rendered_first, rendered_second, "the trailers still differ");
     }
 
     #[test]

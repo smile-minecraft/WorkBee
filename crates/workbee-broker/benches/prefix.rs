@@ -1,13 +1,18 @@
-//! Frozen prompt-prefix benchmarks: assembly, canonical bytes, rendering, and drift checks.
+//! Frozen prompt-prefix benchmarks: assembly, canonical bytes, rendering, the dynamic task
+//! tail, and drift checks.
 //!
 //! Every session pays for this before its first model call, and a byte of drift here invalidates
 //! the provider's KV cache for the whole session, so it is worth measuring on its own.
 
+use std::path::PathBuf;
+
 use criterion::{Criterion, criterion_group, criterion_main};
+use workbee_codemode::ToolRegistry;
 use workbee_core::prompt::{
-    FrozenPrefix, LoadedRules, PrefixCheckResult, PrefixHashGuard, RulesSource,
+    DynamicTaskPrompt, FrozenPrefix, LoadedRules, LoadedSkill, PrefixCheckResult, PrefixHashGuard,
+    RulesSource,
 };
-use workbee_core::{estimate_tokens, format_blake3_hash};
+use workbee_core::{PolicyProfile, estimate_tokens, format_blake3_hash};
 
 /// Project rules of the size a real `.workbee/RULES.md` reaches.
 const RULES: &str = "\
@@ -30,6 +35,10 @@ workbee/
   tests/{acp_e2e.rs,codemode_limits.rs,swarm_stress.rs}
 ";
 
+/// Objective of a typical delegated task.
+const OBJECTIVE: &str = "\
+Fix the failing integration test, then verify the whole workspace before publishing.";
+
 fn rules() -> LoadedRules {
     LoadedRules {
         source: RulesSource::WorkbeeRules,
@@ -42,17 +51,62 @@ fn rules() -> LoadedRules {
     }
 }
 
+/// The dynamic `User #1` tail a real bee receives, including the skills and instructions one
+/// swarm shares.
+fn dynamic_tail() -> DynamicTaskPrompt {
+    DynamicTaskPrompt {
+        session_id: "sess_01J0000000000000000000001".to_string(),
+        work_id: Some("W-1".to_string()),
+        profile: PolicyProfile::Editor,
+        scope_paths: vec!["crates/workbee-core/**".to_string(), "tests/**".to_string()],
+        allowed_presets: vec![
+            "cargo build".to_string(),
+            "cargo clippy".to_string(),
+            "cargo fmt".to_string(),
+            "cargo test".to_string(),
+        ],
+        worktree_path: PathBuf::from("/Volumes/Smile-Data/t3-worktrees/workbee/task-1"),
+        skills: vec![
+            LoadedSkill {
+                name: "api-design".to_string(),
+                path: PathBuf::from("/skills/api-design/SKILL.md"),
+                content: "Keep public signatures stable and documented.".to_string(),
+            },
+            LoadedSkill {
+                name: "rust-style".to_string(),
+                path: PathBuf::from("/skills/rust-style/SKILL.md"),
+                content: "Prefer explicit error types and no unwrap in library code.".to_string(),
+            },
+        ],
+        extra_instructions: Some("Answer with concise, factual progress notes.".to_string()),
+        head_sha: Some("fc5fe84c3ae15f119294f53d22a5340db90010a0".to_string()),
+        objective: OBJECTIVE.to_string(),
+        acceptance: vec![
+            "cargo test --workspace passes".to_string(),
+            "cargo clippy --workspace --all-targets -- -D warnings passes".to_string(),
+        ],
+    }
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     let rules = rules();
-    let prefix = FrozenPrefix::assemble_default(&rules, REPO_SUMMARY);
+    // Block 1b is rendered once per session from the static tool table, so every bee shares it.
+    let builtin_block = ToolRegistry::frozen_builtin_signatures();
+    let prefix = FrozenPrefix::assemble("system", &rules, REPO_SUMMARY, &builtin_block);
     let mut guard = PrefixHashGuard::new(&prefix);
+    let tail = dynamic_tail();
 
     let mut group = c.benchmark_group("prompt_prefix");
+    group.bench_function("builtin_signatures", |b| {
+        b.iter(|| std::hint::black_box(ToolRegistry::frozen_builtin_signatures()));
+    });
     group.bench_function("assemble", |b| {
         b.iter(|| {
-            FrozenPrefix::assemble_default(
+            FrozenPrefix::assemble(
+                "system",
                 std::hint::black_box(&rules),
                 std::hint::black_box(REPO_SUMMARY),
+                std::hint::black_box(&builtin_block),
             )
         });
     });
@@ -61,6 +115,9 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
     group.bench_function("render_system_message", |b| {
         b.iter(|| std::hint::black_box(prefix.render_system_message()));
+    });
+    group.bench_function("render_dynamic_tail", |b| {
+        b.iter(|| std::hint::black_box(tail.render()));
     });
     group.bench_function("guard_check", |b| {
         b.iter(|| {
