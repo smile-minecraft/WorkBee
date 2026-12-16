@@ -224,7 +224,7 @@ impl BuiltinTool {
                 "tools.runPreset(args: { preset: string, args?: string[] }): Promise<{ preset, exitCode, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated, spilled?, hint? }>"
             }
             Self::PublishPr => {
-                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created }>"
+                "tools.publishPr(args: { commitMessage: string, title: string, body?: string, branchName?: string, baseBranch?: string, draft?: boolean }): Promise<{ commitSha, branchName, baseBranch, prUrl, created, draft: boolean, markedReadyForReview: boolean }>"
             }
             Self::Diagnostics => {
                 "tools.diagnostics(args?: { runner?: string, path?: string, includeWarnings?: boolean, maxDiagnostics?: number }): Promise<{ runner, preset, exitCode, timedOut, errorCount, warningCount, diagnostics: { path, line, column?, severity, code?, message }[], filteredSensitive, truncated, rawSpillId? }>"
@@ -866,6 +866,43 @@ mod tests {
             .find(|hit| hit.name == "tools.applyPatch")
             .expect("applyPatch is listed");
         assert!(hit.signature.contains("path?:"), "{}", hit.signature);
+    }
+
+    #[test]
+    fn publish_pr_signature_names_the_pr_state_fields_it_returns() {
+        // The host returns { commitSha, branchName, baseBranch, prUrl, created, draft,
+        // markedReadyForReview }: a draft PR can be promoted to ready by a later call, so the two
+        // state fields must be visible in the signature the model reads.
+        let signature = BuiltinTool::PublishPr.ts_signature();
+        for field in [
+            "commitSha",
+            "branchName",
+            "baseBranch",
+            "prUrl",
+            "created",
+            "draft: boolean",
+            "markedReadyForReview: boolean",
+        ] {
+            assert!(
+                signature.contains(field),
+                "{field} missing from {signature}"
+            );
+        }
+
+        // Block 1b and search_tools render the same signature, so both tell the model the state.
+        assert!(
+            ToolRegistry::frozen_builtin_signatures().contains(signature),
+            "Block 1b must carry the publishPr return fields: {signature}"
+        );
+
+        let editor = ToolRegistry::build(&policy(PolicyProfile::Editor), Vec::new());
+        let found = search(&editor, "publishPr");
+        let hit = found
+            .tools
+            .iter()
+            .find(|hit| hit.name == "tools.publishPr")
+            .expect("publishPr is listed when allowPublishPr is true");
+        assert_eq!(hit.signature, signature);
     }
 
     #[test]
