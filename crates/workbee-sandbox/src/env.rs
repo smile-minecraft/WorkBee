@@ -7,6 +7,7 @@
 //! inherited locale/identity keys plus an explicit allowlist of caller-provided keys.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::error::SandboxError;
 
@@ -25,15 +26,35 @@ pub const INHERITED_ENV_KEYS: [&str; 10] = [
 ];
 
 /// Caller-provided environment keys accepted by [`crate::PresetRequest::env`].
-pub const ALLOWED_CALLER_ENV_KEYS: [&str; 8] = [
+///
+/// The build-cache keys (`CARGO_*`, `SCCACHE_DIR`, `GOCACHE`, `CLANG_MODULE_CACHE_PATH`,
+/// `SWIFTPM_MODULECACHE_OVERRIDE`, `XDG_CACHE_HOME`) only redirect where a toolchain writes
+/// artifacts; none of them names a program to execute.
+pub const ALLOWED_CALLER_ENV_KEYS: [&str; 12] = [
     "CARGO_TARGET_DIR",
+    "CARGO_HOME",
     "CARGO_INCREMENTAL",
     "CARGO_TERM_COLOR",
     "SCCACHE_DIR",
     "GOCACHE",
+    "CLANG_MODULE_CACHE_PATH",
+    "SWIFTPM_MODULECACHE_OVERRIDE",
+    "XDG_CACHE_HOME",
     "RUST_BACKTRACE",
     "RUST_LOG",
     "NO_COLOR",
+];
+
+/// Toolchain cache keys whose unsandboxed defaults point at `~/Library/Caches` (macOS) or another
+/// unwritable location, paired with the subdirectory of the writable cache root each one is
+/// redirected to.
+///
+/// `CARGO_HOME` is deliberately absent: it is the crate registry location, and pointing it at an
+/// empty directory would hide every already-downloaded crate from `cargo --offline`.
+pub const WRITABLE_CACHE_ENV_SUBDIRS: [(&str, &str); 3] = [
+    ("CLANG_MODULE_CACHE_PATH", "clang-module-cache"),
+    ("SWIFTPM_MODULECACHE_OVERRIDE", "swiftpm-module-cache"),
+    ("XDG_CACHE_HOME", "xdg-cache"),
 ];
 
 /// Fallback `PATH` when the host process has none.
@@ -101,6 +122,30 @@ pub fn build_child_env_with_passthrough(
     Ok(env)
 }
 
+/// Points every [`WRITABLE_CACHE_ENV_SUBDIRS`] variable that `env` does not already set into
+/// `cache_root`, returning the keys it inserted.
+///
+/// `cache_root` must be a directory the sandbox allows writing to (the shared build cache, or the
+/// per-session `TMPDIR`): SwiftPM and Clang otherwise default their module and manifest caches to
+/// `~/Library/Caches`, which a Seatbelt sandbox denies, so `swift test` fails before it builds
+/// anything. Caller-provided values always win, and a run without a writable cache root gets no
+/// defaults at all.
+pub fn apply_writable_cache_defaults(
+    env: &mut BTreeMap<String, String>,
+    cache_root: &Path,
+) -> Vec<&'static str> {
+    let root = cache_root.to_string_lossy();
+    let mut inserted = Vec::new();
+    for (key, subdir) in WRITABLE_CACHE_ENV_SUBDIRS {
+        if env.contains_key(key) {
+            continue;
+        }
+        env.insert(key.to_string(), format!("{root}/{subdir}"));
+        inserted.push(key);
+    }
+    inserted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +180,95 @@ mod tests {
             INHERITED_ENV_KEYS.contains(&k.as_str())
                 || ALLOWED_CALLER_ENV_KEYS.contains(&k.as_str())
         }));
+    }
+
+    #[test]
+    fn allows_swiftpm_and_clang_module_cache_env_keys() {
+        let caller = BTreeMap::from([
+            (
+                "CLANG_MODULE_CACHE_PATH".to_string(),
+                "/tmp/cache/clang-module-cache".to_string(),
+            ),
+            (
+                "SWIFTPM_MODULECACHE_OVERRIDE".to_string(),
+                "/tmp/cache/swiftpm-module-cache".to_string(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_string(),
+                "/tmp/cache/xdg-cache".to_string(),
+            ),
+            (
+                "CARGO_HOME".to_string(),
+                "/tmp/cache/cargo-home".to_string(),
+            ),
+        ]);
+        let env = build_child_env(&caller)
+            .expect("swiftpm/clang module cache keys must be allowed inside the sandbox");
+        assert_eq!(
+            env.get("CLANG_MODULE_CACHE_PATH").map(String::as_str),
+            Some("/tmp/cache/clang-module-cache")
+        );
+        assert_eq!(
+            env.get("SWIFTPM_MODULECACHE_OVERRIDE").map(String::as_str),
+            Some("/tmp/cache/swiftpm-module-cache")
+        );
+        assert_eq!(
+            env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/tmp/cache/xdg-cache")
+        );
+        assert_eq!(
+            env.get("CARGO_HOME").map(String::as_str),
+            Some("/tmp/cache/cargo-home")
+        );
+    }
+
+    #[test]
+    fn writable_cache_defaults_point_into_the_given_root() {
+        let mut env = BTreeMap::new();
+        let inserted = apply_writable_cache_defaults(&mut env, Path::new("/tmp/cache"));
+        assert_eq!(
+            inserted,
+            [
+                "CLANG_MODULE_CACHE_PATH",
+                "SWIFTPM_MODULECACHE_OVERRIDE",
+                "XDG_CACHE_HOME"
+            ]
+        );
+        assert_eq!(
+            env.get("CLANG_MODULE_CACHE_PATH").map(String::as_str),
+            Some("/tmp/cache/clang-module-cache")
+        );
+        assert_eq!(
+            env.get("SWIFTPM_MODULECACHE_OVERRIDE").map(String::as_str),
+            Some("/tmp/cache/swiftpm-module-cache")
+        );
+        assert_eq!(
+            env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/tmp/cache/xdg-cache")
+        );
+        assert!(
+            !env.contains_key("CARGO_HOME"),
+            "cargo's registry location must never be redirected to an empty cache directory"
+        );
+        // Everything `apply_writable_cache_defaults` inserts is accepted back by the allowlist.
+        build_child_env(&env).expect("defaulted cache keys must be in the caller allowlist");
+    }
+
+    #[test]
+    fn writable_cache_defaults_never_override_caller_values() {
+        let mut env = BTreeMap::from([(
+            "XDG_CACHE_HOME".to_string(),
+            "/tmp/session/scratch-cache".to_string(),
+        )]);
+        let inserted = apply_writable_cache_defaults(&mut env, Path::new("/tmp/cache"));
+        assert_eq!(
+            env.get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/tmp/session/scratch-cache")
+        );
+        assert_eq!(
+            inserted,
+            ["CLANG_MODULE_CACHE_PATH", "SWIFTPM_MODULECACHE_OVERRIDE"]
+        );
     }
 
     #[test]
