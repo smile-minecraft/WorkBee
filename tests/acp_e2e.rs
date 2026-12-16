@@ -35,9 +35,9 @@ use workbee_acp::protocol::v1::schema::{
     ImageContent, InitializeRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
     NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, SubagentUpdate,
-    TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolKind,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate,
+    SubagentUpdate, TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolKind,
 };
 use workbee_acp::protocol::{Agent, Channel, Client, ErrorCode};
 use workbee_acp::{
@@ -135,7 +135,7 @@ fn strict_config() -> WorkbeeConfig {
     config.limits.max_io_concurrency = 4;
     config.limits.max_exec_concurrency = 2;
     config.limits.default_max_steps = 6;
-    config.limits.scout_max_steps = 4;
+    config.limits.scout_max_steps = Some(4);
     config.limits.default_timeout_secs = 30;
     config.limits.max_context_tokens = 2_000;
     config.rules.max_explicit_skills = 1;
@@ -1934,6 +1934,23 @@ fn select_option(options: &[SessionConfigOption], id: &str) -> (String, Vec<Stri
     )
 }
 
+/// Current value of one boolean config option.
+fn boolean_option(options: &[SessionConfigOption], id: &str) -> bool {
+    let option = options
+        .iter()
+        .find(|option| option.id.0.as_ref() == id)
+        .unwrap_or_else(|| panic!("config option {id} missing: {options:?}"));
+    let SessionConfigKind::Boolean(boolean) = &option.kind else {
+        panic!("config option {id} must be a boolean");
+    };
+    boolean.current_value
+}
+
+/// Whether `id` is advertised at all.
+fn has_option(options: &[SessionConfigOption], id: &str) -> bool {
+    options.iter().any(|option| option.id.0.as_ref() == id)
+}
+
 fn new_session_options(session: &NewSessionResponse) -> Vec<SessionConfigOption> {
     session
         .config_options
@@ -1942,7 +1959,7 @@ fn new_session_options(session: &NewSessionResponse) -> Vec<SessionConfigOption>
 }
 
 #[tokio::test]
-async fn a_generic_client_without_flags_or_meta_defaults_to_editor() {
+async fn a_generic_client_without_flags_or_meta_defaults_to_read_only() {
     let harness = Harness::start().await;
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
@@ -1960,12 +1977,13 @@ async fn a_generic_client_without_flags_or_meta_defaults_to_editor() {
     });
 
     let options = new_session_options(&session);
-    assert_eq!(
-        select_option(&options, "profile"),
-        (
-            "editor".to_string(),
-            vec!["scout".into(), "verifier".into(), "editor".into()]
-        )
+    assert!(
+        boolean_option(&options, "readOnly"),
+        "the fail-closed default is a read-only session: {options:?}"
+    );
+    assert!(
+        !has_option(&options, "profile"),
+        "the deprecated profile select must not be advertised: {options:?}"
     );
     assert_eq!(
         select_option(&options, "budget"),
@@ -1976,16 +1994,20 @@ async fn a_generic_client_without_flags_or_meta_defaults_to_editor() {
     );
 
     let observed = runner.observed_run();
-    assert_eq!(observed.limits.profile, PolicyProfile::Editor);
+    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
     assert!(
         !observed.limits.use_worktree,
-        "non-git workspace runs in place"
+        "a read-only worker never gets a worktree"
     );
-    assert_eq!(observed.scope_paths, ["**".to_string()]);
+    assert!(
+        observed.scope_paths.is_empty(),
+        "a read-only session has no write scope: {:?}",
+        observed.scope_paths
+    );
 
     // Without any external tracker the summary carries no tracking placeholders.
     let telemetry = telemetry(&response);
-    assert_eq!(telemetry["profile"], json!("editor"));
+    assert_eq!(telemetry["profile"], json!("scout"));
     for absent in [
         "workId",
         "projectId",
@@ -2011,8 +2033,8 @@ async fn default_editor_with_scope_to_cwd_locks_writes_to_the_cwd_subtree() {
     let plain = harness.workspace();
     let runner = Arc::clone(&harness.runner);
     let defaults = AcpDefaults::new(AcpConfig {
-        default_profile: PolicyProfile::Editor,
-        max_profile: PolicyProfile::Editor,
+        default_read_only: false,
+        require_read_only: false,
         scope_to_cwd: true,
         keep_worktree: false,
         ..Default::default()
@@ -2059,8 +2081,8 @@ async fn a_generic_client_gets_kept_editor_changes_reported_in_plain_text() {
     let harness = Harness::start().await;
     let repo = harness.repo();
     let defaults = AcpDefaults::new(AcpConfig {
-        default_profile: PolicyProfile::Editor,
-        max_profile: PolicyProfile::Editor,
+        default_read_only: false,
+        require_read_only: false,
         scope_to_cwd: true,
         keep_worktree: true,
         ..Default::default()
@@ -2167,13 +2189,13 @@ async fn a_generic_client_gets_kept_editor_changes_reported_in_plain_text() {
 }
 
 #[tokio::test]
-async fn set_config_option_switches_profile_and_budget_under_max_profile() {
+async fn set_config_option_keeps_a_required_read_only_session_read_only() {
     let harness = Harness::start().await;
     let workspace = harness.workspace();
     let runner = Arc::clone(&harness.runner);
     let defaults = AcpDefaults::new(AcpConfig {
-        default_profile: PolicyProfile::Scout,
-        max_profile: PolicyProfile::Verifier,
+        default_read_only: true,
+        require_read_only: true,
         ..AcpConfig::default()
     })
     .expect("defaults");
@@ -2204,20 +2226,20 @@ async fn set_config_option_switches_profile_and_budget_under_max_profile() {
             let escalate = cx
                 .send_request(SetSessionConfigOptionRequest::new(
                     id.clone(),
-                    "profile",
-                    "editor",
+                    "readOnly",
+                    SessionConfigOptionValue::boolean(false),
                 ))
                 .block_task()
                 .await
-                .expect_err("editor exceeds --max-profile verifier");
+                .expect_err("a read-write session is refused by --require-read-only");
             let meta_escalate = cx
                 .send_request(
                     NewSessionRequest::new(workspace)
-                        .meta(workbee_meta(json!({ "profile": "editor" }))),
+                        .meta(workbee_meta(json!({ "readOnly": false }))),
                 )
                 .block_task()
                 .await
-                .expect_err("_meta.workbee.profile is bounded by --max-profile too");
+                .expect_err("_meta.workbee.readOnly is bounded by --require-read-only too");
             let response = cx
                 .send_request(text_prompt(&id, "verify"))
                 .block_task()
@@ -2225,36 +2247,35 @@ async fn set_config_option_switches_profile_and_budget_under_max_profile() {
             Ok::<_, acp::Error>((session, switched, budget, escalate, meta_escalate, response))
         });
 
-    assert_eq!(
-        select_option(&new_session_options(&session), "profile").1,
-        vec!["scout".to_string(), "verifier".to_string()]
+    let advertised = new_session_options(&session);
+    assert!(
+        !has_option(&advertised, "readOnly"),
+        "a required read-only agent must not advertise a read-write switch: {advertised:?}"
     );
-    assert_eq!(
-        select_option(&switched.config_options, "profile").0,
-        "verifier"
+    assert!(
+        !has_option(&advertised, "profile"),
+        "the deprecated profile select must not be advertised: {advertised:?}"
     );
+    // The deprecated `profile` value id is still accepted and folds into read-only.
+    assert!(!has_option(&switched.config_options, "readOnly"));
     assert_eq!(select_option(&budget.config_options, "budget").0, "quick");
-    assert_eq!(
-        select_option(&budget.config_options, "profile").0,
-        "verifier"
-    );
     for err in [&escalate, &meta_escalate] {
         assert!(
-            format!("{err:?}").contains("--max-profile"),
+            format!("{err:?}").contains("--require-read-only"),
             "unexpected error: {err:?}"
         );
     }
 
     let observed = runner.observed_run();
-    assert_eq!(observed.limits.profile, PolicyProfile::Verifier);
-    // strict_config: verifier ceiling 6 steps / 30 s / 2 000 tokens; quick is 1/3 rounded up on
-    // steps and keeps the full context window (context scaling is opt-in).
+    assert_eq!(observed.limits.profile, PolicyProfile::Scout);
+    // strict_config: the read-only ceiling is 4 steps / 30 s / 2 000 tokens; quick is 1/3
+    // rounded up on steps and keeps the full context window (context scaling is opt-in).
     assert_eq!(observed.limits.max_steps, 2);
     assert_eq!(observed.limits.timeout_secs, 10);
     assert_eq!(observed.limits.max_context_tokens, 2_000);
     let telemetry = telemetry(&response);
     assert_eq!(telemetry["budget"], json!("quick"));
-    assert_eq!(telemetry["profile"], json!("verifier"));
+    assert_eq!(telemetry["profile"], json!("scout"));
 
     harness.stop().await;
 }
@@ -2753,8 +2774,8 @@ async fn confirm_turn(
     let repo = harness.repo();
     let runner = Arc::clone(&harness.runner);
     let defaults = AcpDefaults::new(AcpConfig {
-        default_profile: PolicyProfile::Editor,
-        max_profile: PolicyProfile::Editor,
+        default_read_only: false,
+        require_read_only: false,
         scope_to_cwd: true,
         keep_worktree: true,
         confirm_publish_pr: confirm_enabled,
@@ -2884,8 +2905,8 @@ async fn publish_confirmation_fails_closed_when_the_client_disconnects() {
     let repo = harness.repo();
     let runner = Arc::clone(&harness.runner);
     let defaults = AcpDefaults::new(AcpConfig {
-        default_profile: PolicyProfile::Editor,
-        max_profile: PolicyProfile::Editor,
+        default_read_only: false,
+        require_read_only: false,
         scope_to_cwd: true,
         keep_worktree: true,
         confirm_publish_pr: true,

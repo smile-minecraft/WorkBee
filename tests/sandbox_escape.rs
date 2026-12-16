@@ -12,7 +12,7 @@ use tempfile::{TempDir, tempdir, tempdir_in};
 
 use tokio_util::sync::CancellationToken;
 use workbee_broker::BrokerClient;
-use workbee_core::{NetworkAccess, PolicyProfile, PresetsConfig, SensitivePathPolicy};
+use workbee_core::{NetworkAccess, PresetsConfig, SensitivePathPolicy};
 use workbee_sandbox::{
     LinuxResourceLimits, NetworkIsolationStatus, PresetRequest, SandboxConfig, SandboxError,
     SandboxRunner, process_exists,
@@ -77,7 +77,7 @@ async fn path_traversal_and_symlink_escape_are_blocked_by_run_preset() {
     }
 
     // Shell commands and non-allowlisted presets must also be denied.
-    for denied in ["sh -c", "bash", "touch", "cargo test"] {
+    for denied in ["sh -c", "bash", "touch"] {
         let req = PresetRequest::new(denied, vec![]);
         let err = runner
             .run_preset(&req, CancellationToken::new())
@@ -91,10 +91,22 @@ async fn path_traversal_and_symlink_escape_are_blocked_by_run_preset() {
             "expected PresetDenied/InvalidPreset for '{denied}', got {err:?}"
         );
     }
+
+    // A read-only worker may run verification presets such as `cargo test`, but mutating
+    // presets stay refused even when allowlisted.
+    let mutating = PresetRequest::new("git add", vec![]);
+    let err = runner
+        .run_preset(&mutating, CancellationToken::new())
+        .await
+        .expect_err("expected mutating preset 'git add' to be rejected for a read-only worker");
+    assert!(
+        matches!(err, SandboxError::MutatingPresetDenied { .. }),
+        "expected MutatingPresetDenied for 'git add', got {err:?}"
+    );
 }
 
 #[tokio::test]
-async fn scout_profile_blocks_all_writes_in_os_sandbox() {
+async fn read_only_worker_denies_workspace_writes_in_os_sandbox() {
     let parent = tempdir().expect("parent tempdir");
     let ws = parent.path().join("workspace");
     let tmp = parent.path().join("tmp");
@@ -102,7 +114,7 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
     std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
     let cfg = SandboxConfig {
-        profile: PolicyProfile::Scout,
+        read_only: true,
         workspace_root: ws.clone(),
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
@@ -112,10 +124,10 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
         linux_limits: LinuxResourceLimits::default(),
         sensitive: SensitivePathPolicy::default(),
     };
-    let runner = SandboxRunner::new(cfg).expect("create scout runner");
+    let runner = SandboxRunner::new(cfg).expect("create read-only runner");
 
     // Attempt writing inside workspace: must be denied by OS sandbox.
-    let ws_target = ws.join("scout_should_not_exist.txt");
+    let ws_target = ws.join("read_only_should_not_exist.txt");
     let out_ws = runner
         .probe_write_attempt(
             &ws_target,
@@ -123,18 +135,20 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
             CancellationToken::new(),
         )
         .await
-        .expect("probe scout workspace write");
+        .expect("probe read-only workspace write");
     assert!(
         !out_ws.success(),
-        "scout OS sandbox must deny writes to workspace"
+        "read-only OS sandbox must deny writes to workspace"
     );
     assert!(
         !ws_target.exists(),
-        "workspace file must not be created in scout mode"
+        "workspace file must not be created in read-only mode"
     );
 
-    // Attempt writing inside session_tmp_dir: scout forbids ALL writes.
-    let tmp_target = tmp.join("scout_tmp_should_not_exist.txt");
+    // The session temp directory is the one path a read-only worker may write, so the
+    // denial above comes from the filesystem policy rather than from a sandbox that refuses
+    // every write.
+    let tmp_target = tmp.join("read_only_tmp_output.txt");
     let out_tmp = runner
         .probe_write_attempt(
             &tmp_target,
@@ -142,19 +156,17 @@ async fn scout_profile_blocks_all_writes_in_os_sandbox() {
             CancellationToken::new(),
         )
         .await
-        .expect("probe scout tmp write");
+        .expect("probe read-only tmp write");
     assert!(
-        !out_tmp.success(),
-        "scout OS sandbox must deny writes to session_tmp_dir"
+        out_tmp.success(),
+        "a read-only worker may write inside session_tmp_dir: {}",
+        String::from_utf8_lossy(&out_tmp.stderr)
     );
-    assert!(
-        !tmp_target.exists(),
-        "tmp file must not be created in scout mode"
-    );
+    assert!(tmp_target.exists());
 }
 
 #[tokio::test]
-async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
+async fn read_write_worker_may_write_the_workspace_in_os_sandbox() {
     let parent = tempdir().expect("parent tempdir");
     let ws = parent.path().join("workspace");
     let tmp = parent.path().join("tmp");
@@ -162,7 +174,7 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
     std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
     let cfg = SandboxConfig {
-        profile: PolicyProfile::Verifier,
+        read_only: false,
         workspace_root: ws.clone(),
         session_tmp_dir: Some(tmp.clone()),
         build_cache_dir: None,
@@ -172,10 +184,10 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
         linux_limits: LinuxResourceLimits::default(),
         sensitive: SensitivePathPolicy::default(),
     };
-    let runner = SandboxRunner::new(cfg).expect("create verifier runner");
+    let runner = SandboxRunner::new(cfg).expect("create read-write runner");
 
     // Writing to session_tmp_dir is allowed.
-    let tmp_target = tmp.join("verifier_report.json");
+    let tmp_target = tmp.join("read_write_report.json");
     let out_tmp = runner
         .probe_write_attempt(
             &tmp_target,
@@ -183,16 +195,16 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
             CancellationToken::new(),
         )
         .await
-        .expect("probe verifier tmp write");
+        .expect("probe read-write tmp write");
     assert!(
         out_tmp.success(),
-        "verifier should be allowed to write to session_tmp_dir: {}",
+        "a read-write worker may write inside session_tmp_dir: {}",
         String::from_utf8_lossy(&out_tmp.stderr)
     );
     assert!(tmp_target.exists());
 
-    // Writing to workspace is denied.
-    let ws_target = ws.join("verifier_forbidden.txt");
+    // Writing to the workspace is what the read-write switch unlocks.
+    let ws_target = ws.join("read_write_allowed.txt");
     let out_ws = runner
         .probe_write_attempt(
             &ws_target,
@@ -200,12 +212,13 @@ async fn verifier_profile_allows_tmp_writes_but_denies_workspace_writes() {
             CancellationToken::new(),
         )
         .await
-        .expect("probe verifier ws write");
+        .expect("probe read-write ws write");
     assert!(
-        !out_ws.success(),
-        "verifier OS sandbox must deny writes to workspace"
+        out_ws.success(),
+        "a read-write worker must be allowed to write to the workspace: {}",
+        String::from_utf8_lossy(&out_ws.stderr)
     );
-    assert!(!ws_target.exists());
+    assert!(ws_target.exists());
 }
 
 #[tokio::test]
@@ -313,104 +326,96 @@ async fn socket_probe(runner: &SandboxRunner, kind: &str, target: &str) -> Strin
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Builds a loopback-mode runner for `profile` that may run the `python3` socket probe.
+/// Builds a loopback-mode runner for the unified `read_only` switch that may run the
+/// `python3` socket probe.
 #[cfg(target_os = "macos")]
-fn loopback_runner(profile: PolicyProfile, ws: &Path, tmp: &Path) -> SandboxRunner {
-    let mut cfg = SandboxConfig::scout(ws.to_path_buf());
-    cfg.profile = profile;
+fn loopback_runner(read_only: bool, ws: &Path, tmp: &Path) -> SandboxRunner {
+    let mut cfg = SandboxConfig::read_write(ws.to_path_buf());
+    cfg.read_only = read_only;
     cfg.network_access = NetworkAccess::Loopback;
     cfg.session_tmp_dir = Some(tmp.to_path_buf());
-    let python = vec!["python3".to_string()];
     cfg.presets = PresetsConfig {
-        editor: python.clone(),
-        verifier: python,
+        allow: Some(vec!["python3".to_string()]),
         ..PresetsConfig::default()
     };
     SandboxRunner::new(cfg).expect("loopback runner")
 }
 
-/// macOS-only: in loopback mode Editor and Verifier may bind and connect loopback TCP and
+/// macOS-only: in loopback mode a read-write worker may bind and connect loopback TCP and
 /// Unix sockets under the session TMPDIR from inside the sandbox, while external TCP and
 /// Unix sockets anywhere else are denied by the sandbox itself (EPERM, not a network
-/// error). Scout stays fully denied.
+/// error). A read-only worker stays fully denied.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn loopback_mode_allows_loopback_and_tmpdir_uds_but_denies_external_and_scout() {
+async fn loopback_mode_allows_loopback_and_tmpdir_uds_but_denies_external_and_read_only() {
     let ws = tempdir().expect("ws");
     let tmp = short_tempdir().expect("loopback tmpdir");
     let tmp_sock = tmp.path().join("in.sock");
     let tmp_sock = tmp_sock.to_str().expect("tmpdir sock path");
-    // The workspace is writable for Editor, so a failed bind there can only come from the
-    // network rules, not from the filesystem policy.
+    // The workspace is writable for a read-write worker, so a failed bind there can only come
+    // from the network rules, not from the filesystem policy.
     let ws_sock = ws.path().join("out.sock");
     let ws_sock = ws_sock.to_str().expect("workspace sock path");
 
-    for profile in [PolicyProfile::Editor, PolicyProfile::Verifier] {
-        let runner = loopback_runner(profile, ws.path(), tmp.path());
-        let _ = std::fs::remove_file(tmp_sock);
-        assert_eq!(
-            socket_probe(&runner, "tcp-self", "127.0.0.1").await,
-            "ok",
-            "{profile:?}: loopback IPv4 bind+connect inside the sandbox"
-        );
-        assert_eq!(
-            socket_probe(&runner, "tcp-self", "::1").await,
-            "ok",
-            "{profile:?}: loopback IPv6 bind+connect inside the sandbox"
-        );
-        assert_eq!(
-            socket_probe(&runner, "uds-self", tmp_sock).await,
-            "ok",
-            "{profile:?}: Unix socket bind+connect under TMPDIR"
-        );
-        assert_eq!(
-            socket_probe(&runner, "tcp-connect", "1.1.1.1:443").await,
-            "eperm",
-            "{profile:?}: external TCP must be denied by the sandbox"
-        );
-        if std::path::Path::new("/var/run/mDNSResponder").exists() {
-            assert_eq!(
-                socket_probe(&runner, "uds-connect", "/var/run/mDNSResponder").await,
-                "eperm",
-                "{profile:?}: Unix socket outside TMPDIR must be denied"
-            );
-        }
-    }
-
-    let editor = loopback_runner(PolicyProfile::Editor, ws.path(), tmp.path());
+    let worker = loopback_runner(false, ws.path(), tmp.path());
+    let _ = std::fs::remove_file(tmp_sock);
     assert_eq!(
-        socket_probe(&editor, "uds-self", ws_sock).await,
+        socket_probe(&worker, "tcp-self", "127.0.0.1").await,
+        "ok",
+        "loopback IPv4 bind+connect inside the sandbox"
+    );
+    assert_eq!(
+        socket_probe(&worker, "tcp-self", "::1").await,
+        "ok",
+        "loopback IPv6 bind+connect inside the sandbox"
+    );
+    assert_eq!(
+        socket_probe(&worker, "uds-self", tmp_sock).await,
+        "ok",
+        "Unix socket bind+connect under TMPDIR"
+    );
+    assert_eq!(
+        socket_probe(&worker, "tcp-connect", "1.1.1.1:443").await,
         "eperm",
-        "Editor: Unix socket bind in the writable workspace (outside TMPDIR) must be denied"
+        "external TCP must be denied by the sandbox"
+    );
+    if std::path::Path::new("/var/run/mDNSResponder").exists() {
+        assert_eq!(
+            socket_probe(&worker, "uds-connect", "/var/run/mDNSResponder").await,
+            "eperm",
+            "Unix socket outside TMPDIR must be denied"
+        );
+    }
+    assert_eq!(
+        socket_probe(&worker, "uds-self", ws_sock).await,
+        "eperm",
+        "a Unix socket bind in the writable workspace (outside TMPDIR) must be denied"
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let addr = listener.local_addr().expect("addr");
-    let probed = editor
+    let probed = worker
         .probe_tcp_connect(addr, Duration::from_secs(10), CancellationToken::new())
         .await
-        .expect("probe editor loopback");
+        .expect("probe read-write loopback");
     assert_eq!(
         probed.network_isolation,
         NetworkIsolationStatus::LoopbackOnly
     );
-    assert!(probed.success(), "Editor loopback TCP connect must succeed");
+    assert!(
+        probed.success(),
+        "a read-write worker's loopback TCP connect must succeed"
+    );
 
-    let mut scout_cfg = SandboxConfig::scout(ws.path().to_path_buf());
-    scout_cfg.network_access = NetworkAccess::Loopback;
-    scout_cfg.session_tmp_dir = Some(tmp.path().to_path_buf());
-    let scout = SandboxRunner::new(scout_cfg).expect("scout loopback runner");
-    let blocked_scout = scout
+    let read_only = loopback_runner(true, ws.path(), tmp.path());
+    let blocked = read_only
         .probe_tcp_connect(addr, Duration::from_secs(10), CancellationToken::new())
         .await
-        .expect("probe scout loopback");
-    assert_eq!(
-        blocked_scout.network_isolation,
-        NetworkIsolationStatus::Enforced
-    );
+        .expect("probe read-only loopback");
+    assert_eq!(blocked.network_isolation, NetworkIsolationStatus::Enforced);
     assert!(
-        !blocked_scout.success(),
-        "scout must stay fully denied in loopback mode"
+        !blocked.success(),
+        "a read-only worker must stay fully denied in loopback mode"
     );
 }
 

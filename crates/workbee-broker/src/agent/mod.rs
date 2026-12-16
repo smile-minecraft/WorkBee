@@ -465,10 +465,10 @@ impl AgentLoopRunner {
             allow_in_place: true,
             network_access: self.config.workbee.permissions.network_access(),
             presets: self.config.workbee.presets.clone(),
-            mcp_allowlist: if task.limits.profile == PolicyProfile::Editor {
-                self.config.workbee.mcp.editor_allowlist()
-            } else {
+            mcp_allowlist: if task.limits.profile.is_read_only() {
                 std::collections::BTreeSet::new()
+            } else {
+                self.config.workbee.mcp.editor_allowlist()
             },
             extra_read_roots: task.additional_directories.clone(),
             extra_sensitive_patterns: self
@@ -558,7 +558,8 @@ impl AgentLoopRunner {
             acceptance: task.acceptance.clone(),
         };
 
-        let build_cache_dir = if task.limits.profile == PolicyProfile::Editor
+        // The shared build cache is a read-write privilege: a read-only worker never mounts it.
+        let build_cache_dir = if !task.limits.profile.is_read_only()
             && self.config.workbee.storage.share_build_caches
             && !task.env.is_empty()
         {
@@ -578,9 +579,11 @@ impl AgentLoopRunner {
 
         let sandbox = Arc::new(
             SandboxRunner::new(SandboxRunnerConfig {
-                profile: task.limits.profile,
+                read_only: task.limits.profile.is_read_only(),
                 workspace_root: workspace.clone(),
-                session_tmp_dir: (task.limits.profile != PolicyProfile::Scout).then_some(temp_dir),
+                // Every session gets a writable session temp dir; it is the only writable path
+                // of a read-only worker.
+                session_tmp_dir: Some(temp_dir),
                 build_cache_dir,
                 presets: self.config.workbee.presets.clone(),
                 require_network_isolation: false,
@@ -595,7 +598,7 @@ impl AgentLoopRunner {
         let session_spills_dir = self.config.storage.spills_dir().join(&task.session_id);
         // `tools.publishPr` is permitted for any `editor` session running inside a git repository
         // (isolated worktree, reused linked worktree, or feature-branch checkout).
-        let can_publish_pr = task.limits.profile == PolicyProfile::Editor
+        let can_publish_pr = !task.limits.profile.is_read_only()
             && (task.worktree_path.is_some()
                 || matches!(
                     inspect_git_checkout(&workspace)?,

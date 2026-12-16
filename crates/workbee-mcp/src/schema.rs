@@ -17,17 +17,20 @@ use workbee_core::{PolicyProfile, Tags};
 
 use crate::ORCHESTRATOR_TOOLS;
 
-/// Execution policy profile accepted by `bee_spawn`.
+/// Deprecated execution-profile name accepted by `bee_spawn`.
+///
+/// Kept as a compatibility alias of `readOnly`: `scout` and `verifier` mean `readOnly: true`
+/// and `editor` means `readOnly: false`. New callers should send `readOnly` instead.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileArg {
-    /// Read-only workspace access and read-only presets only.
+    /// Deprecated alias of `readOnly: true`.
     Scout,
-    /// Primary mode: edit files in an isolated git worktree (or in place in non-git directories
-    /// and allowed feature branches) and publish PRs via `tools.publishPr`.
+    /// Deprecated alias of `readOnly: false`: edit files in an isolated git worktree (or in place
+    /// in non-git directories and allowed feature branches) and publish PRs via `tools.publishPr`.
     #[default]
     Editor,
-    /// Read-only workspace access plus allowlisted verification presets.
+    /// Deprecated alias of `readOnly: true`.
     Verifier,
 }
 
@@ -120,9 +123,16 @@ pub struct BeeSpawnTaskInput {
     pub work_id: Option<String>,
     /// Absolute path to the target repository or workspace directory.
     pub cwd: String,
-    /// Requested permission profile. Defaults to `"editor"` when omitted.
+    /// Deprecated alias of `readOnly`: `scout`/`verifier` mean read-only, `editor` means
+    /// read-write. Naming both `readOnly` and `profile` with contradictory values is rejected
+    /// as `invalid_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileArg>,
+    /// Read-only switch. `true` runs the worker against a read-only workspace: no file mutation,
+    /// no worktree, no `publishPr`, and only read-only and verification upstream MCP tools.
+    /// `false` (the default) runs the full read, edit, verify, publish loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     /// Glob allowlist restricting `editor` writes inside the workspace or worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_paths: Vec<String>,
@@ -182,6 +192,33 @@ pub struct BeeSpawnTaskInput {
     /// annotations, and the documented keyword subset is enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+}
+
+impl BeeSpawnTaskInput {
+    /// Resolves the unified `readOnly` switch, folding the deprecated `profile` alias.
+    ///
+    /// A task that names neither defaults to read-write (`readOnly: false`), which is what the
+    /// historical `profile: "editor"` default meant. Naming both with contradictory values is an
+    /// error rather than a silent winner, so a caller can never widen a session by accident.
+    pub fn resolved_read_only(&self) -> Result<bool, String> {
+        let alias = self.profile.map(|profile| {
+            let policy: PolicyProfile = profile.into();
+            policy.is_read_only()
+        });
+        match (self.read_only, alias) {
+            (Some(read_only), Some(alias)) if read_only != alias => Err(format!(
+                "readOnly={read_only} contradicts profile=\"{}\"",
+                match self.profile {
+                    Some(ProfileArg::Scout) => "scout",
+                    Some(ProfileArg::Verifier) => "verifier",
+                    _ => "editor",
+                }
+            )),
+            (Some(read_only), _) => Ok(read_only),
+            (None, Some(alias)) => Ok(alias),
+            (None, None) => Ok(false),
+        }
+    }
 }
 
 /// Non-blocking admission receipt returned per task by `bee_spawn`.

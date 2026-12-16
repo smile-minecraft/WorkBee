@@ -297,7 +297,7 @@ mod tests {
         WorkbeeConfig {
             limits: LimitsConfig {
                 default_max_steps,
-                scout_max_steps,
+                scout_max_steps: Some(scout_max_steps),
                 default_timeout_secs,
                 max_context_tokens,
                 ..LimitsConfig::default()
@@ -356,11 +356,12 @@ mod tests {
     fn builtin_budgets_scale_the_profile_ceiling() {
         let cfg = WorkbeeConfig::default();
 
+        // One step ceiling serves every worker, so both modes derive the same budgets.
         let scout = PolicyProfile::Scout;
         assert_eq!(
             cfg.budget_limits(scout, Budget::Quick),
             BudgetLimits {
-                max_steps: 32,
+                max_steps: 43,
                 timeout_secs: 200,
                 max_context_tokens: 128_000,
             }
@@ -368,7 +369,7 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(scout, Budget::Standard),
             BudgetLimits {
-                max_steps: 64,
+                max_steps: 86,
                 timeout_secs: 400,
                 max_context_tokens: 128_000,
             }
@@ -376,10 +377,14 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 96,
+                max_steps: 128,
                 timeout_secs: 600,
                 max_context_tokens: 128_000,
             }
+        );
+        assert_eq!(
+            cfg.budget_limits(scout, Budget::Deep),
+            cfg.budget_limits(PolicyProfile::Editor, Budget::Deep)
         );
 
         let editor = PolicyProfile::Editor;
@@ -493,7 +498,7 @@ mod tests {
         assert_eq!(
             cfg.budget_limits(PolicyProfile::Scout, Budget::Deep),
             BudgetLimits {
-                max_steps: 96,
+                max_steps: 128,
                 timeout_secs: 600,
                 max_context_tokens: 128_000,
             }

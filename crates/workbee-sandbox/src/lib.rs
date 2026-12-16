@@ -106,14 +106,15 @@ impl Default for LinuxResourceLimits {
 /// Configuration for constructing a [`SandboxRunner`].
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
-    /// Active execution profile (`Scout`, `Editor`, or `Verifier`).
-    pub profile: PolicyProfile,
+    /// Unified permission switch: `true` keeps the workspace read-only, `false` makes it
+    /// writable.
+    pub read_only: bool,
     /// Workspace directory (canonicalized at construction time).
     pub workspace_root: PathBuf,
-    /// Per-session temporary directory (required for `Verifier` and `Editor`; ignored for `Scout`
-    /// writes since `Scout` is strictly read-only).
+    /// Per-session temporary directory: the only writable path of a read-only worker, and
+    /// required for a read-write one.
     pub session_tmp_dir: Option<PathBuf>,
-    /// Optional shared build cache root (only writable under `Editor` when configured).
+    /// Optional shared build cache root (only writable by a read-write worker when configured).
     pub build_cache_dir: Option<PathBuf>,
     /// Preset allowlist configuration from `WorkbeeConfig::presets`.
     pub presets: PresetsConfig,
@@ -130,10 +131,10 @@ pub struct SandboxConfig {
 }
 
 impl SandboxConfig {
-    /// Creates a default `Scout` sandbox configuration rooted at `workspace_root`.
-    pub fn scout(workspace_root: PathBuf) -> Self {
+    /// Creates a read-only sandbox configuration rooted at `workspace_root`.
+    pub fn read_only(workspace_root: PathBuf) -> Self {
         Self {
-            profile: PolicyProfile::Scout,
+            read_only: true,
             workspace_root,
             session_tmp_dir: None,
             build_cache_dir: None,
@@ -143,6 +144,29 @@ impl SandboxConfig {
             linux_limits: LinuxResourceLimits::default(),
             sensitive: SensitivePathPolicy::default(),
         }
+    }
+
+    /// Creates a read-write sandbox configuration rooted at `workspace_root`.
+    pub fn read_write(workspace_root: PathBuf) -> Self {
+        Self {
+            read_only: false,
+            workspace_root,
+            session_tmp_dir: None,
+            build_cache_dir: None,
+            presets: PresetsConfig::default(),
+            require_network_isolation: false,
+            network_access: NetworkAccess::Deny,
+            linux_limits: LinuxResourceLimits::default(),
+            sensitive: SensitivePathPolicy::default(),
+        }
+    }
+
+    /// Creates a read-only sandbox configuration rooted at `workspace_root`.
+    ///
+    /// Kept for callers written against the per-profile API; identical to
+    /// [`Self::read_only`].
+    pub fn scout(workspace_root: PathBuf) -> Self {
+        Self::read_only(workspace_root)
     }
 }
 
@@ -256,7 +280,7 @@ pub fn probe_platform_capabilities() -> SandboxCapabilities {
 /// Cross-platform OS sandbox runner for allowlisted `run_preset` commands.
 #[derive(Debug, Clone)]
 pub struct SandboxRunner {
-    profile: PolicyProfile,
+    read_only: bool,
     canonical_workspace: PathBuf,
     canonical_tmp: Option<PathBuf>,
     canonical_build_cache: Option<PathBuf>,
@@ -307,8 +331,8 @@ impl SandboxRunner {
             None => None,
         };
 
-        let canonical_build_cache = match (config.profile, config.build_cache_dir) {
-            (PolicyProfile::Editor, Some(dir)) => {
+        let canonical_build_cache = match (!config.read_only, config.build_cache_dir) {
+            (true, Some(dir)) => {
                 let canon = std::fs::canonicalize(&dir).map_err(|err| {
                     SandboxError::InvalidSandboxPath {
                         label: "build_cache_dir",
@@ -340,25 +364,18 @@ impl SandboxRunner {
             }
         }
 
-        if matches!(
-            config.profile,
-            PolicyProfile::Verifier | PolicyProfile::Editor
-        ) && canonical_tmp.is_none()
-        {
+        if !config.read_only && canonical_tmp.is_none() {
             return Err(SandboxError::InvalidSandboxPath {
                 label: "session_tmp_dir",
                 path: canonical_workspace,
-                reason: format!(
-                    "{:?} profile requires a canonicalized session_tmp_dir",
-                    config.profile
-                ),
+                reason: "a read-write sandbox requires a canonicalized session_tmp_dir".to_string(),
             });
         }
 
         let capabilities = probe_platform_capabilities();
 
         Ok(Self {
-            profile: config.profile,
+            read_only: config.read_only,
             canonical_workspace,
             canonical_tmp,
             canonical_build_cache,
@@ -371,9 +388,14 @@ impl SandboxRunner {
         })
     }
 
-    /// Returns the active [`PolicyProfile`].
+    /// Returns the compatibility [`PolicyProfile`] of the active mode.
     pub fn profile(&self) -> PolicyProfile {
-        self.profile
+        PolicyProfile::from_read_only(self.read_only)
+    }
+
+    /// Returns `true` when the sandbox keeps the workspace read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Returns the canonicalized workspace root path.
@@ -399,7 +421,7 @@ impl SandboxRunner {
         cancel: CancellationToken,
     ) -> Result<SandboxOutput, SandboxError> {
         let resolved = validate_and_resolve_preset(
-            self.profile,
+            self.read_only,
             &self.presets,
             &self.sensitive,
             &self.canonical_workspace,
@@ -543,7 +565,7 @@ impl SandboxRunner {
         {
             let _ = (&self.linux_limits, self.require_network_isolation);
             macos::build_sandboxed_command(macos::MacosCommandSpec {
-                profile: self.profile,
+                read_only: self.read_only,
                 canonical_workspace: &self.canonical_workspace,
                 canonical_tmp: self.canonical_tmp.as_deref(),
                 canonical_build_cache: self.canonical_build_cache.as_deref(),
@@ -556,7 +578,7 @@ impl SandboxRunner {
         #[cfg(target_os = "linux")]
         {
             linux::build_sandboxed_command(linux::LinuxCommandSpec {
-                profile: self.profile,
+                read_only: self.read_only,
                 canonical_workspace: &self.canonical_workspace,
                 canonical_tmp: self.canonical_tmp.as_deref(),
                 canonical_build_cache: self.canonical_build_cache.as_deref(),
@@ -634,7 +656,7 @@ mod tests {
     async fn a_preset_with_a_missing_executable_names_the_preset_and_program() {
         let ws = tempdir().expect("ws");
         let cfg = SandboxConfig {
-            profile: PolicyProfile::Scout,
+            read_only: true,
             workspace_root: ws.path().to_path_buf(),
             session_tmp_dir: None,
             build_cache_dir: None,
@@ -681,7 +703,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
         let cfg = SandboxConfig {
-            profile: PolicyProfile::Editor,
+            read_only: false,
             workspace_root: ws,
             session_tmp_dir: Some(tmp),
             build_cache_dir: None,
@@ -750,7 +772,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
         let cfg = SandboxConfig {
-            profile: PolicyProfile::Editor,
+            read_only: false,
             workspace_root: ws.clone(),
             session_tmp_dir: Some(tmp.clone()),
             build_cache_dir: None,
@@ -817,7 +839,7 @@ mod tests {
         std::fs::create_dir_all(&cache).expect("mkdir cache");
 
         let cfg = SandboxConfig {
-            profile: PolicyProfile::Editor,
+            read_only: false,
             workspace_root: ws,
             session_tmp_dir: Some(tmp),
             build_cache_dir: Some(cache.clone()),

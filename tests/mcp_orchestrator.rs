@@ -197,7 +197,7 @@ fn strict_config() -> WorkbeeConfig {
     config.limits.max_io_concurrency = 4;
     config.limits.max_exec_concurrency = 2;
     config.limits.default_max_steps = 6;
-    config.limits.scout_max_steps = 4;
+    config.limits.scout_max_steps = Some(4);
     config.limits.default_timeout_secs = 30;
     config.limits.max_context_tokens = 2_000;
     config.rules.max_explicit_skills = 1;
@@ -513,6 +513,7 @@ async fn tools_list_exposes_exactly_the_four_orchestrator_tools() {
         "workId",
         "cwd",
         "profile",
+        "readOnly",
         "scopePaths",
         "prompt",
         "model",
@@ -601,7 +602,9 @@ async fn batch_spawn_returns_immediately_and_status_waits_for_all() {
     assert_eq!(items[0]["workId"], "W-scout");
     assert_eq!(items[0]["effectiveLimits"]["profile"], "scout");
     assert!(items[0].get("worktreePath").is_none());
-    assert_eq!(items[1]["effectiveLimits"]["profile"], "verifier");
+    // The deprecated `profile` alias folds into the unified read-only switch, whose
+    // compatibility profile is `scout`.
+    assert_eq!(items[1]["effectiveLimits"]["profile"], "scout");
 
     let editor = &items[2];
     assert_eq!(editor["workId"], "W-edit");
@@ -1029,6 +1032,113 @@ async fn broker_info_is_a_read_only_capacity_snapshot() {
         "dataDir",
     ] {
         assert_eq!(first[key], second[key], "bee_broker_info changed {key}");
+    }
+
+    harness.stop().await;
+}
+
+/// `readOnly` and the deprecated `profile` alias resolve to one session mode, and a
+/// contradiction is refused instead of silently widening a session.
+#[tokio::test]
+async fn read_only_switch_and_deprecated_profile_alias_resolve_one_session_mode() {
+    let harness = Harness::start().await;
+    let workspace = harness.workspace();
+    let repo = harness.repo();
+
+    let spawned = harness
+        .call_ok(
+            "bee_spawn",
+            json!({
+                "tasks": [
+                    {
+                        "cwd": path_str(&workspace),
+                        "prompt": "scan",
+                        "readOnly": true,
+                        "workId": "W-ro"
+                    },
+                    {
+                        "cwd": path_str(&repo),
+                        "prompt": "edit",
+                        "readOnly": false,
+                        "scopePaths": ["src/**"],
+                        "workId": "W-rw"
+                    },
+                    {
+                        "cwd": path_str(&workspace),
+                        "prompt": "verify",
+                        "profile": "verifier",
+                        "workId": "W-alias"
+                    }
+                ]
+            }),
+        )
+        .await;
+
+    let items = spawned.as_array().expect("array");
+    assert_eq!(items.len(), 3);
+
+    assert_eq!(items[0]["effectiveLimits"]["profile"], "scout");
+    assert!(
+        items[0].get("worktreePath").is_none(),
+        "a read-only worker never gets a worktree: {}",
+        items[0]
+    );
+
+    assert_eq!(items[1]["effectiveLimits"]["profile"], "editor");
+    assert!(
+        items[1]["worktreePath"].as_str().is_some(),
+        "readOnly=false runs in an isolated worktree: {}",
+        items[1]
+    );
+
+    // The deprecated alias still works and folds into the read-only switch.
+    assert_eq!(items[2]["effectiveLimits"]["profile"], "scout");
+    assert!(
+        items[2].get("worktreePath").is_none(),
+        "the profile alias is read-only: {}",
+        items[2]
+    );
+
+    // Non-atomic mode reports a rejected task as a per-entry failure, not a whole-call error.
+    let rejected = harness
+        .call_ok(
+            "bee_spawn",
+            json!({
+                "tasks": [{
+                    "cwd": path_str(&workspace),
+                    "prompt": "contradiction",
+                    "readOnly": true,
+                    "profile": "editor"
+                }]
+            }),
+        )
+        .await;
+    let rejected_items = rejected.as_array().expect("array");
+    assert_eq!(rejected_items.len(), 1, "{rejected}");
+    assert_eq!(rejected_items[0]["index"], 0);
+    assert!(
+        rejected_items[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("contradicts")),
+        "{rejected}"
+    );
+    assert!(rejected_items[0].get("sessionId").is_none(), "{rejected}");
+
+    let ids = session_ids(&spawned);
+    let status = harness
+        .call_ok(
+            "bee_status",
+            json!({
+                "sessionIds": ids,
+                "wait": true,
+                "waitMode": "all",
+                "waitTimeoutSecs": 10
+            }),
+        )
+        .await;
+    for id in &ids {
+        let session = &sessions_by_id(&status)[id];
+        assert_eq!(session["state"], "finished", "{session}");
     }
 
     harness.stop().await;

@@ -431,14 +431,16 @@ pub fn prompt_preview(prompt: &str, max_chars: usize) -> Option<String> {
 
 /// Clamps a [`SpawnTask`] into [`EffectiveLimits`] using the configured ceilings.
 ///
-/// `scout` is the fail-closed default and is the only profile that never gets a worktree.
+/// Read-only is the fail-closed default and is the only mode that never gets a worktree.
 pub fn resolve_limits(
     task: &SpawnTask,
     limits: &LimitsConfig,
     rules: &RulesConfig,
     permissions: &PermissionsConfig,
 ) -> Result<EffectiveLimits, BrokerError> {
-    let profile = task.profile.unwrap_or_default();
+    let profile = task
+        .resolved_profile()
+        .map_err(BrokerError::InvalidRequest)?;
     if task.skills.len() > rules.max_explicit_skills {
         return Err(BrokerError::TooManySkills {
             requested: task.skills.len(),
@@ -510,6 +512,7 @@ mod tests {
             project_id: None,
             work_id: None,
             cwd: PathBuf::from("/repo"),
+            read_only: None,
             profile,
             scope_paths: Vec::new(),
             prompt: "do it".to_string(),
@@ -540,11 +543,16 @@ mod tests {
 
         let resolved = resolve_limits(&task(None), &limits, &rules, &PermissionsConfig::default())
             .expect("limits");
+        // Absent means fail-closed read-only, and one step ceiling serves every worker.
         assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert_eq!(resolved.max_steps, 96, "scout ceiling applies");
+        assert!(resolved.profile.is_read_only());
+        assert_eq!(resolved.max_steps, 128, "the shared ceiling applies");
         assert_eq!(resolved.timeout_secs, 600);
         assert_eq!(resolved.max_context_tokens, 128_000);
-        assert!(!resolved.use_worktree, "scout never gets a worktree");
+        assert!(
+            !resolved.use_worktree,
+            "a read-only worker never gets a worktree"
+        );
         assert!(!resolved.keep_worktree);
 
         let mut requested = task(Some(PolicyProfile::Editor));
@@ -580,7 +588,10 @@ mod tests {
         scout.use_worktree = Some(true);
         let resolved =
             resolve_limits(&scout, &limits, &rules, &PermissionsConfig::default()).expect("limits");
-        assert!(!resolved.use_worktree, "scout can never request a worktree");
+        assert!(
+            !resolved.use_worktree,
+            "a read-only worker can never request a worktree"
+        );
         assert!(!resolved.keep_worktree);
     }
 

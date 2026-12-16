@@ -105,13 +105,15 @@ pub struct LimitsConfig {
     pub max_io_concurrency: usize,
     pub max_exec_concurrency: usize,
     pub min_free_ram_ratio: f64,
-    /// Step ceiling for `editor`/`verifier`. `0` (or `"unlimited"`) removes the ceiling and the
+    /// Step ceiling shared by every worker. `0` (or `"unlimited"`) removes the ceiling and the
     /// session then runs until it finishes, stalls, or hits the wall-clock timeout.
     #[serde(deserialize_with = "deserialize_max_steps")]
     pub default_max_steps: u32,
-    /// Step ceiling for `scout`; same `0`/`"unlimited"` semantics as `default_max_steps`.
-    #[serde(deserialize_with = "deserialize_max_steps")]
-    pub scout_max_steps: u32,
+    /// Deprecated step ceiling for read-only workers. When set it overrides
+    /// `default_max_steps` for `readOnly = true` sessions; when unset every worker shares
+    /// `default_max_steps`.
+    #[serde(deserialize_with = "deserialize_max_steps_option")]
+    pub scout_max_steps: Option<u32>,
     pub default_timeout_secs: u64,
     /// Wall-clock ceiling for one `tools.runPreset` command. A run is also cut off by the
     /// session's remaining time, whichever comes first.
@@ -157,7 +159,7 @@ impl Default for LimitsConfig {
             max_exec_concurrency: 8,
             min_free_ram_ratio: 0.20,
             default_max_steps: 128,
-            scout_max_steps: 96,
+            scout_max_steps: None,
             default_timeout_secs: 600,
             preset_timeout_secs: 300,
             stall_timeout_secs: 1_800,
@@ -226,10 +228,14 @@ where
 impl LimitsConfig {
     /// Returns the configured maximum step ceiling for the given [`PolicyProfile`]; `0` means no
     /// ceiling.
+    ///
+    /// Every worker shares `default_max_steps`; the deprecated `scout_max_steps` still overrides
+    /// it for a read-only worker when it is set.
     pub fn max_steps_for(&self, profile: PolicyProfile) -> u32 {
-        match profile {
-            PolicyProfile::Scout => self.scout_max_steps,
-            PolicyProfile::Editor | PolicyProfile::Verifier => self.default_max_steps,
+        if profile.is_read_only() {
+            self.scout_max_steps.unwrap_or(self.default_max_steps)
+        } else {
+            self.default_max_steps
         }
     }
 
@@ -387,15 +393,57 @@ impl Default for RetentionConfig {
     }
 }
 
+/// Unified default preset allowlist available to every worker.
+///
+/// It is the union of the read-only inspection commands, the git read commands, and the build
+/// and test commands the former per-profile defaults shipped, so one worker needs one list.
+/// A read-only worker is refused the mutating entries (`git add`, `git commit`) at run time.
+pub const DEFAULT_PRESET_ALLOW: [&str; 28] = [
+    "rg",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
+    "git rev-parse",
+    "git add",
+    "git commit",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "fd",
+    "cargo check",
+    "cargo test",
+    "cargo clippy",
+    "cargo fmt",
+    "bun test",
+    "bun run",
+    "npm test",
+    "npm run",
+    "pnpm test",
+    "pnpm run",
+    "pytest",
+    "go test",
+    "make",
+];
+
 /// Command preset allowlists and sandbox execution options (`[presets]`).
 ///
-/// Every profile's allowlist is configurable in `config.toml`; defaults provide practical
-/// read-only and development verification commands out of the box.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One worker runs one allowlist: `[presets].allow`. The former per-profile keys
+/// (`scout`, `verifier`, `editor`) are still parsed and merged into that list with a
+/// deprecation warning, so an existing `config.toml` keeps working unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PresetsConfig {
+    /// Unified allowlist. `None` falls back to `DEFAULT_PRESET_ALLOW`.
+    pub allow: Option<Vec<String>>,
+    /// Deprecated per-profile allowlist; merged into `effective_allow`.
     pub scout: Vec<String>,
+    /// Deprecated per-profile allowlist; merged into `effective_allow`.
     pub editor: Vec<String>,
+    /// Deprecated per-profile allowlist; merged into `effective_allow`.
     pub verifier: Vec<String>,
     /// Allow shell entrypoints (`sh`, `bash`, `zsh`, etc.) when explicitly listed in a preset.
     pub allow_shell: bool,
@@ -438,6 +486,77 @@ impl PresetsConfig {
             .iter()
             .any(|entry| matches_preset_name(trimmed, entry))
     }
+
+    /// Deprecated per-profile keys this configuration still sets, as `[presets].<key>` names.
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if !self.scout.is_empty() {
+            keys.push("[presets].scout");
+        }
+        if !self.verifier.is_empty() {
+            keys.push("[presets].verifier");
+        }
+        if !self.editor.is_empty() {
+            keys.push("[presets].editor");
+        }
+        keys
+    }
+
+    /// The effective unified allowlist.
+    ///
+    /// 1. `allow` only: used as written.
+    /// 2. Legacy keys only: every provided list is merged and deduplicated.
+    /// 3. Both: the union, so no configured command is silently dropped.
+    /// 4. Neither: `DEFAULT_PRESET_ALLOW`.
+    pub fn effective_allow(&self) -> Vec<String> {
+        let legacy = self
+            .scout
+            .iter()
+            .chain(self.verifier.iter())
+            .chain(self.editor.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        let has_legacy = legacy.iter().any(|entry| !entry.trim().is_empty());
+        match (&self.allow, has_legacy) {
+            (Some(allow), false) => dedup_presets(allow.iter().cloned()),
+            (Some(allow), true) => dedup_presets(allow.iter().cloned().chain(legacy)),
+            (None, true) => dedup_presets(legacy),
+            (None, false) => DEFAULT_PRESET_ALLOW
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect(),
+        }
+    }
+
+    /// Appends `preset` to the unified allowlist, seeding it from the effective list first so the
+    /// default entries survive.
+    pub fn push_allow(&mut self, preset: &str) {
+        let mut allow = self.effective_allow();
+        if !allow.iter().any(|entry| entry == preset) {
+            allow.push(preset.to_string());
+        }
+        self.allow = Some(allow);
+        // The merged legacy lists are folded into the unified list now; keeping them would
+        // reintroduce their entries on the next merge.
+        self.scout.clear();
+        self.verifier.clear();
+        self.editor.clear();
+    }
+}
+
+/// Trims, drops empties, and removes duplicates while keeping the first occurrence order.
+fn dedup_presets(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|entry| entry == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Returns `true` when `preset` is `entry`, or continues `entry` after a space.
@@ -445,61 +564,6 @@ fn matches_preset_name(preset: &str, entry: &str) -> bool {
     match preset.strip_prefix(entry) {
         Some(rest) => rest.is_empty() || rest.starts_with(' '),
         None => false,
-    }
-}
-
-impl Default for PresetsConfig {
-    fn default() -> Self {
-        Self {
-            scout: vec![
-                "rg".to_string(),
-                "git status".to_string(),
-                "git diff".to_string(),
-                "git log".to_string(),
-                "ls".to_string(),
-                "cat".to_string(),
-                "head".to_string(),
-                "tail".to_string(),
-                "wc".to_string(),
-            ],
-            editor: vec![
-                "rg".to_string(),
-                "git status".to_string(),
-                "git diff".to_string(),
-                "git log".to_string(),
-                "git add".to_string(),
-                "git commit".to_string(),
-                "cargo check".to_string(),
-                "cargo test".to_string(),
-                "cargo clippy".to_string(),
-                "cargo fmt".to_string(),
-                "bun test".to_string(),
-                "bun run".to_string(),
-                "npm test".to_string(),
-                "npm run".to_string(),
-                "pnpm test".to_string(),
-                "pnpm run".to_string(),
-                "pytest".to_string(),
-                "go test".to_string(),
-                "make".to_string(),
-            ],
-            verifier: vec![
-                "rg".to_string(),
-                "git status".to_string(),
-                "git diff".to_string(),
-                "git log".to_string(),
-                "cargo check".to_string(),
-                "cargo test".to_string(),
-                "cargo clippy".to_string(),
-                "bun test".to_string(),
-                "npm test".to_string(),
-                "pnpm test".to_string(),
-                "pytest".to_string(),
-                "go test".to_string(),
-            ],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
-        }
     }
 }
 
@@ -797,16 +861,25 @@ impl Default for GuardrailsConfig {
 /// Launch defaults for ACP mode (`[acp]`).
 ///
 /// Generic ACP clients cannot send `_meta.workbee`, so these settings decide what a session
-/// starts with. `--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`, and
-/// `--reuse-linked-worktree` (and their `WORKBEE_*` environment variables) override the matching
-/// key for one registration.
+/// starts with. `--default-read-only`, `--require-read-only`, `--scope-to-cwd`,
+/// `--keep-worktree`, and `--reuse-linked-worktree` (and their `WORKBEE_*` environment
+/// variables) override the matching key for one registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AcpConfig {
-    /// Profile a session starts with when the client names none.
-    pub default_profile: PolicyProfile,
-    /// Highest profile any session may reach, including through `session/set_config_option`.
-    pub max_profile: PolicyProfile,
+    /// Whether a session starts read-only (no workspace writes, no worktree, no publish) when
+    /// the client names neither `readOnly` nor the deprecated `profile`. Defaults to `true`
+    /// (fail-closed).
+    pub default_read_only: bool,
+    /// Refuse read-write sessions entirely: `readOnly = false` is rejected and the
+    /// `readOnly` config option is not advertised. Defaults to `false`.
+    pub require_read_only: bool,
+    /// Deprecated alias of `default_read_only` (`scout`/`verifier` are read-only, `editor`
+    /// is read-write). When set it wins over `default_read_only` and emits a deprecation warning.
+    pub default_profile: Option<PolicyProfile>,
+    /// Deprecated alias of `require_read_only`: `scout`/`verifier` forbid read-write sessions,
+    /// `editor` allows them. Emits a deprecation warning.
+    pub max_profile: Option<PolicyProfile>,
     /// Lock `editor` writes to the session `cwd` when no `scopePaths` are given.
     pub scope_to_cwd: bool,
     /// Keep an `editor` worktree after the turn so the caller can review and merge it.
@@ -837,11 +910,40 @@ pub struct AcpConfig {
     pub max_image_bytes: usize,
 }
 
+impl AcpConfig {
+    /// Effective read-only default after folding the deprecated `default_profile`.
+    pub fn effective_default_read_only(&self) -> bool {
+        match self.default_profile {
+            Some(profile) => profile.is_read_only(),
+            None => self.default_read_only,
+        }
+    }
+
+    /// Effective read-only requirement after folding the deprecated `max_profile`.
+    pub fn effective_require_read_only(&self) -> bool {
+        self.require_read_only || self.max_profile.is_some_and(PolicyProfile::is_read_only)
+    }
+
+    /// Deprecated keys this section still sets, as `[acp].<key>` names.
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.default_profile.is_some() {
+            keys.push("[acp].default_profile");
+        }
+        if self.max_profile.is_some() {
+            keys.push("[acp].max_profile");
+        }
+        keys
+    }
+}
+
 impl Default for AcpConfig {
     fn default() -> Self {
         Self {
-            default_profile: PolicyProfile::Editor,
-            max_profile: PolicyProfile::Editor,
+            default_read_only: true,
+            require_read_only: false,
+            default_profile: None,
+            max_profile: None,
             scope_to_cwd: true,
             keep_worktree: true,
             reuse_linked_worktree: true,
@@ -966,6 +1068,55 @@ impl WorkbeeConfig {
             (canonical, 0) => canonical,
             (canonical, legacy) => canonical.min(legacy),
         }
+    }
+
+    /// Advisory messages for deprecated configuration keys that still work.
+    ///
+    /// Each entry names the deprecated key and its replacement so the load path and
+    /// `workbee doctor` print the same guidance. None of these keys is an error.
+    pub fn deprecation_warnings(&self) -> Vec<String> {
+        fn join(keys: &[&str]) -> String {
+            keys.join(", ")
+        }
+        let mut warnings = Vec::new();
+        let presets = self.presets.deprecated_keys();
+        if !presets.is_empty() {
+            warnings.push(format!(
+                "{} deprecated; the lists are merged into [presets].allow",
+                join(&presets)
+            ));
+        }
+        let acp = self.acp.deprecated_keys();
+        if !acp.is_empty() {
+            warnings.push(format!(
+                "{} deprecated; use [acp].default_read_only and [acp].require_read_only",
+                join(&acp)
+            ));
+        }
+        if self.limits.scout_max_steps.is_some() {
+            warnings.push(
+                "[limits].scout_max_steps is deprecated; it still overrides \
+                 [limits].default_max_steps for read-only workers"
+                    .to_string(),
+            );
+        }
+        let mut profile_sections = Vec::new();
+        if self.llm.profiles.scout.is_some() {
+            profile_sections.push("[llm.profiles.scout]");
+        }
+        if self.llm.profiles.verifier.is_some() {
+            profile_sections.push("[llm.profiles.verifier]");
+        }
+        if self.llm.profiles.editor.is_some() {
+            profile_sections.push("[llm.profiles.editor]");
+        }
+        if !profile_sections.is_empty() {
+            warnings.push(format!(
+                "{} deprecated; a per-profile endpoint override still wins over [llm]",
+                join(&profile_sections)
+            ));
+        }
+        warnings
     }
 
     /// Effective context token ceiling for `profile`.
@@ -1136,6 +1287,14 @@ impl WorkbeeConfig {
     /// Checks cross-field rules that the TOML schema cannot express.
     pub fn validate(&self) -> Result<(), CoreError> {
         self.budgets.validate()?;
+        if self.acp.effective_require_read_only() && !self.acp.effective_default_read_only() {
+            return Err(CoreError::Config(
+                "[acp].require_read_only refuses read-write sessions but the default ACP session \
+                 is read-write; set [acp].default_read_only = true or drop \
+                 [acp].require_read_only"
+                    .to_string(),
+            ));
+        }
         self.mcp.validate()?;
         self.llm.validate()?;
         if self.broker.log_level.trim().is_empty() {
@@ -1469,10 +1628,15 @@ mod tests {
     }
 
     #[test]
-    fn acp_section_defaults_to_editor_and_parses_overrides() {
+    fn acp_section_defaults_to_read_only_and_parses_overrides() {
         assert_eq!(WorkbeeConfig::default().acp, AcpConfig::default());
-        assert_eq!(AcpConfig::default().default_profile, PolicyProfile::Editor);
-        assert_eq!(AcpConfig::default().max_profile, PolicyProfile::Editor);
+        // Fail-closed: an ACP session starts read-only unless the operator opts out.
+        assert!(AcpConfig::default().default_read_only);
+        assert!(!AcpConfig::default().require_read_only);
+        assert!(AcpConfig::default().effective_default_read_only());
+        assert!(!AcpConfig::default().effective_require_read_only());
+        assert_eq!(AcpConfig::default().default_profile, None);
+        assert_eq!(AcpConfig::default().max_profile, None);
         assert!(AcpConfig::default().scope_to_cwd);
         assert!(AcpConfig::default().keep_worktree);
         assert!(AcpConfig::default().reuse_linked_worktree);
@@ -1481,7 +1645,7 @@ mod tests {
         assert_eq!(AcpConfig::default().max_image_bytes, 5_242_880);
 
         let parsed: WorkbeeConfig = toml::from_str(
-            "[acp]\ndefault_profile = \"scout\"\nscope_to_cwd = false\nkeep_worktree = false\n\
+            "[acp]\nrequire_read_only = true\nscope_to_cwd = false\nkeep_worktree = false\n\
              reuse_linked_worktree = false\nimages_enabled = false\n\
              max_images_per_turn = 1\nmax_image_bytes = 1024\n",
         )
@@ -1489,8 +1653,7 @@ mod tests {
         assert_eq!(
             parsed.acp,
             AcpConfig {
-                default_profile: PolicyProfile::Scout,
-                max_profile: PolicyProfile::Editor,
+                require_read_only: true,
                 scope_to_cwd: false,
                 keep_worktree: false,
                 reuse_linked_worktree: false,
@@ -1501,6 +1664,57 @@ mod tests {
             }
         );
         assert!(toml::from_str::<WorkbeeConfig>("[acp]\nmax_profile = \"admin\"\n").is_err());
+        assert!(toml::from_str::<WorkbeeConfig>("[acp]\ndefault_read_only = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn acp_legacy_profile_keys_still_map_onto_the_read_only_switch() {
+        // An old config keeps working: the legacy profile keys fold into the unified switch and
+        // the operator gets a deprecation warning.
+        let legacy: WorkbeeConfig =
+            toml::from_str("[acp]\ndefault_profile = \"editor\"\nmax_profile = \"editor\"\n")
+                .expect("parse legacy acp keys");
+        assert!(!legacy.acp.effective_default_read_only());
+        assert!(!legacy.acp.effective_require_read_only());
+        assert_eq!(
+            legacy.acp.deprecated_keys(),
+            vec!["[acp].default_profile", "[acp].max_profile"]
+        );
+        let warnings = legacy.deprecation_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("[acp].default_profile")),
+            "{warnings:?}"
+        );
+
+        let legacy_scout: WorkbeeConfig =
+            toml::from_str("[acp]\ndefault_profile = \"scout\"\nmax_profile = \"verifier\"\n")
+                .expect("parse legacy read-only acp keys");
+        assert!(legacy_scout.acp.effective_default_read_only());
+        assert!(legacy_scout.acp.effective_require_read_only());
+
+        // A read-only requirement with a read-write default cannot start.
+        let contradictory: WorkbeeConfig =
+            toml::from_str("[acp]\ndefault_read_only = false\nrequire_read_only = true\n")
+                .expect("parse");
+        let err = contradictory
+            .validate()
+            .expect_err("read-write default under require_read_only must fail");
+        let message = err.to_string();
+        assert!(message.contains("require_read_only"), "{message}");
+        assert!(message.contains("default_read_only"), "{message}");
+
+        // The legacy read-only ceiling enforces the same rule.
+        let legacy_contradiction: WorkbeeConfig =
+            toml::from_str("[acp]\ndefault_read_only = false\nmax_profile = \"scout\"\n")
+                .expect("parse");
+        assert!(
+            legacy_contradiction.validate().is_err(),
+            "a read-only ceiling must refuse a read-write default"
+        );
+        let compatible: WorkbeeConfig =
+            toml::from_str("[acp]\ndefault_read_only = true\nrequire_read_only = true\n")
+                .expect("parse");
+        assert!(compatible.validate().is_ok());
     }
 
     #[test]
@@ -1562,7 +1776,7 @@ mod tests {
         assert_eq!(cfg.limits.max_exec_concurrency, 8);
         assert!((cfg.limits.min_free_ram_ratio - 0.20).abs() < f64::EPSILON);
         assert_eq!(cfg.limits.default_max_steps, 128);
-        assert_eq!(cfg.limits.scout_max_steps, 96);
+        assert_eq!(cfg.limits.scout_max_steps, None);
         assert_eq!(cfg.limits.default_timeout_secs, 600);
         assert_eq!(cfg.limits.preset_timeout_secs, 300);
         assert_eq!(cfg.limits.stall_timeout_secs, 1_800);
@@ -1745,7 +1959,9 @@ on_missing_data_dir = "fallback_tmp"
     #[test]
     fn limits_clamp_respects_profile_ceiling() {
         let limits = LimitsConfig::default();
-        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(500)), 96);
+        // One ceiling serves every worker; a client may narrow it but never widen it.
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(500)), 128);
+        assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(96)), 96);
         assert_eq!(limits.clamp_max_steps(PolicyProfile::Scout, Some(4)), 4);
         assert_eq!(
             limits.clamp_max_steps(PolicyProfile::Editor, Some(100)),
@@ -1766,7 +1982,7 @@ on_missing_data_dir = "fallback_tmp"
 
         let unlimited = LimitsConfig {
             default_max_steps: 0,
-            scout_max_steps: 0,
+            scout_max_steps: Some(0),
             ..LimitsConfig::default()
         };
         assert_eq!(unlimited.max_steps_for(PolicyProfile::Editor), 0);
@@ -1787,7 +2003,7 @@ on_missing_data_dir = "fallback_tmp"
             toml::from_str("[limits]\ndefault_max_steps = \"unlimited\"\nscout_max_steps = 0\n")
                 .expect("parse unlimited step ceilings");
         assert_eq!(cfg.limits.default_max_steps, 0);
-        assert_eq!(cfg.limits.scout_max_steps, 0);
+        assert_eq!(cfg.limits.scout_max_steps, Some(0));
         assert!(!StepLimit::from_raw(cfg.limits.default_max_steps).reached(10_000));
 
         let bounded: WorkbeeConfig = toml::from_str("[limits]\ndefault_max_steps = 96\n")
@@ -1978,6 +2194,86 @@ on_missing_data_dir = "fallback_tmp"
             cfg.budget_limits(PolicyProfile::Editor, Budget::Standard)
                 .max_context_tokens,
             300_000
+        );
+    }
+
+    #[test]
+    fn presets_allow_is_unified_and_legacy_keys_merge_with_a_warning() {
+        // 1. The new key on its own is used as written and warns about nothing.
+        let unified: WorkbeeConfig =
+            toml::from_str("[presets]\nallow = [\"rg\", \"cargo test\"]\n").expect("parse allow");
+        assert_eq!(unified.presets.effective_allow(), vec!["rg", "cargo test"]);
+        assert!(unified.presets.deprecated_keys().is_empty());
+        assert!(unified.deprecation_warnings().is_empty());
+
+        // 4. Neither key falls back to the built-in unified default.
+        let defaults = WorkbeeConfig::default();
+        let allow = defaults.presets.effective_allow();
+        assert_eq!(allow.len(), DEFAULT_PRESET_ALLOW.len());
+        for expected in [
+            "rg",
+            "git diff",
+            "git commit",
+            "fd",
+            "cargo test",
+            "cargo fmt",
+            "make",
+        ] {
+            assert!(allow.iter().any(|entry| entry == expected), "{expected}");
+        }
+        assert!(allow.iter().all(|entry| !entry.trim().is_empty()));
+        assert!(defaults.presets.deprecated_keys().is_empty());
+
+        // 2. Legacy keys only: every provided list merges and deduplicates.
+        let legacy: WorkbeeConfig = toml::from_str(
+            "[presets]\nscout = [\"rg\"]\neditor = [\"cargo test\", \"rg\"]\n\
+             verifier = [\"bun test\"]\n",
+        )
+        .expect("parse legacy presets");
+        assert_eq!(
+            legacy.presets.effective_allow(),
+            vec!["rg", "bun test", "cargo test"]
+        );
+        assert_eq!(
+            legacy.presets.deprecated_keys(),
+            vec!["[presets].scout", "[presets].verifier", "[presets].editor"]
+        );
+        let warnings = legacy.deprecation_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("[presets].scout"), "{warnings:?}");
+        assert!(warnings[0].contains("[presets].allow"), "{warnings:?}");
+
+        // 3. Mixing the new key with a legacy one keeps the union.
+        let mixed: WorkbeeConfig =
+            toml::from_str("[presets]\nallow = [\"make\"]\nscout = [\"rg\"]\n")
+                .expect("parse mixed presets");
+        assert_eq!(mixed.presets.effective_allow(), vec!["make", "rg"]);
+        assert_eq!(mixed.presets.deprecated_keys(), vec!["[presets].scout"]);
+        assert_eq!(mixed.deprecation_warnings().len(), 1);
+
+        // The table stays closed: unknown keys are still a parse error.
+        assert!(toml::from_str::<WorkbeeConfig>("[presets]\nadmin = [\"rm\"]\n").is_err());
+        assert!(toml::from_str::<WorkbeeConfig>("[presets]\nallow_shell = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn scout_max_steps_is_a_deprecated_override_for_read_only_workers() {
+        let defaults = LimitsConfig::default();
+        assert_eq!(defaults.max_steps_for(PolicyProfile::Scout), 128);
+        assert_eq!(defaults.max_steps_for(PolicyProfile::Editor), 128);
+        assert_eq!(defaults.max_steps_for(PolicyProfile::Verifier), 128);
+
+        let legacy: WorkbeeConfig =
+            toml::from_str("[limits]\nscout_max_steps = 96\n").expect("parse");
+        assert_eq!(legacy.limits.scout_max_steps, Some(96));
+        assert_eq!(legacy.limits.max_steps_for(PolicyProfile::Scout), 96);
+        assert_eq!(legacy.limits.max_steps_for(PolicyProfile::Verifier), 96);
+        assert_eq!(legacy.limits.max_steps_for(PolicyProfile::Editor), 128);
+        assert!(
+            legacy
+                .deprecation_warnings()
+                .iter()
+                .any(|warning| warning.contains("[limits].scout_max_steps"))
         );
     }
 

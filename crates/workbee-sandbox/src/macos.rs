@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use tokio::process::Command;
-use workbee_core::{NetworkAccess, PolicyProfile};
+use workbee_core::NetworkAccess;
 
 use crate::error::SandboxError;
 use crate::{
@@ -25,7 +25,7 @@ pub const TASKPOLICY_PATH: &str = "/usr/sbin/taskpolicy";
 /// loose: binding `0.0.0.0` also succeeds in this mode.
 pub const LOOPBACK_NETWORK_RULES: &str = "(allow network-bind network-inbound (local ip \"localhost:*\"))\n(allow network-outbound (remote ip \"localhost:*\"))\n(allow network-bind network-outbound (local unix-socket (subpath (param \"TMPDIR\"))) (remote unix-socket (subpath (param \"TMPDIR\"))))";
 
-/// Read-only empty system directory used as `TMPDIR` parameter under `PolicyProfile::Scout`
+/// Read-only empty system directory used as `TMPDIR` parameter for a read-only worker
 /// so that `seatbelt-readonly.sb` permits zero writable paths in scout mode.
 const SCOUT_UNWRITABLE_TMPDIR: &str = "/var/empty";
 
@@ -85,7 +85,7 @@ pub fn probe_capabilities() -> SandboxCapabilities {
 /// Parameters for building a macOS sandboxed [`Command`].
 #[derive(Debug)]
 pub struct MacosCommandSpec<'a> {
-    pub profile: PolicyProfile,
+    pub read_only: bool,
     pub canonical_workspace: &'a Path,
     pub canonical_tmp: Option<&'a Path>,
     pub canonical_build_cache: Option<&'a Path>,
@@ -100,7 +100,7 @@ pub fn build_sandboxed_command(
     spec: MacosCommandSpec<'_>,
 ) -> Result<(Command, NetworkIsolationStatus), SandboxError> {
     let MacosCommandSpec {
-        profile,
+        read_only,
         canonical_workspace,
         canonical_tmp,
         canonical_build_cache,
@@ -122,40 +122,29 @@ pub fn build_sandboxed_command(
 
     let workspace_param = validate_seatbelt_param("workspace_root", canonical_workspace)?;
 
-    let (seatbelt_profile, tmp_param, build_cache_param) = match profile {
-        PolicyProfile::Scout => (
-            SEATBELT_READONLY_PROFILE,
-            SCOUT_UNWRITABLE_TMPDIR.to_string(),
-            None,
-        ),
-        PolicyProfile::Verifier => {
-            let tmp = canonical_tmp.ok_or_else(|| SandboxError::InvalidSandboxPath {
-                label: "session_tmp_dir",
-                path: canonical_workspace.to_path_buf(),
-                reason: "verifier profile requires a canonicalized session_tmp_dir".to_string(),
-            })?;
-            (
-                SEATBELT_READONLY_PROFILE,
-                validate_seatbelt_param("session_tmp_dir", tmp)?,
-                None,
-            )
-        }
-        PolicyProfile::Editor => {
-            let tmp = canonical_tmp.ok_or_else(|| SandboxError::InvalidSandboxPath {
-                label: "session_tmp_dir",
-                path: canonical_workspace.to_path_buf(),
-                reason: "editor profile requires a canonicalized session_tmp_dir".to_string(),
-            })?;
-            let tmp_param = validate_seatbelt_param("session_tmp_dir", tmp)?;
-            let cache_param = match canonical_build_cache {
-                Some(cache) => validate_seatbelt_param("build_cache_dir", cache)?,
-                None => tmp_param.clone(),
-            };
-            (SEATBELT_WORKSPACE_PROFILE, tmp_param, Some(cache_param))
-        }
+    // Read-only keeps the repository unwritable and only ever lends the session temp directory;
+    // read-write additionally lends the workspace and, when configured, the build cache.
+    let (seatbelt_profile, tmp_param, build_cache_param) = if read_only {
+        let tmp_param = match canonical_tmp {
+            Some(tmp) => validate_seatbelt_param("session_tmp_dir", tmp)?,
+            None => SCOUT_UNWRITABLE_TMPDIR.to_string(),
+        };
+        (SEATBELT_READONLY_PROFILE, tmp_param, None)
+    } else {
+        let tmp = canonical_tmp.ok_or_else(|| SandboxError::InvalidSandboxPath {
+            label: "session_tmp_dir",
+            path: canonical_workspace.to_path_buf(),
+            reason: "a read-write sandbox requires a canonicalized session_tmp_dir".to_string(),
+        })?;
+        let tmp_param = validate_seatbelt_param("session_tmp_dir", tmp)?;
+        let cache_param = match canonical_build_cache {
+            Some(cache) => validate_seatbelt_param("build_cache_dir", cache)?,
+            None => tmp_param.clone(),
+        };
+        (SEATBELT_WORKSPACE_PROFILE, tmp_param, Some(cache_param))
     };
 
-    let rendered_profile = render_seatbelt_profile(seatbelt_profile, profile, network_access);
+    let rendered_profile = render_seatbelt_profile(seatbelt_profile, read_only, network_access);
 
     let mut cmd = Command::new(TASKPOLICY_PATH);
     cmd.arg("-b")
@@ -177,24 +166,24 @@ pub fn build_sandboxed_command(
     cmd.envs(env);
     cmd.env("TMPDIR", &tmp_param);
 
-    let net_status = network_status_for(profile, network_access);
+    let net_status = network_status_for(read_only, network_access);
     Ok((cmd, net_status))
 }
 
-/// Renders the effective Seatbelt profile text for `profile` under `network_access`.
+/// Renders the effective Seatbelt profile text for `read_only` under `network_access`.
 ///
 /// - Full: replaces (deny network*) with (allow network*) (unchanged legacy behavior).
-/// - Loopback on Editor/Verifier: keeps (deny network*) and injects LOOPBACK_NETWORK_RULES
+/// - Loopback on a read-write worker: keeps (deny network*) and injects LOOPBACK_NETWORK_RULES
 ///   right after it.
-/// - Deny, and Loopback on Scout (always fully denied): template returned unchanged.
+/// - Deny, and Loopback on a read-only worker (always fully denied): template unchanged.
 pub fn render_seatbelt_profile(
     template: &str,
-    profile: PolicyProfile,
+    read_only: bool,
     network_access: NetworkAccess,
 ) -> String {
     match network_access {
         NetworkAccess::Full => template.replace("(deny network*)", "(allow network*)"),
-        NetworkAccess::Loopback if profile != PolicyProfile::Scout => template.replacen(
+        NetworkAccess::Loopback if !read_only => template.replacen(
             "(deny network*)",
             &format!("(deny network*)\n{LOOPBACK_NETWORK_RULES}"),
             1,
@@ -203,19 +192,17 @@ pub fn render_seatbelt_profile(
     }
 }
 
-/// Effective NetworkIsolationStatus for a run of `profile` under `network_access`.
-/// Scout stays fully enforced even in loopback mode.
+/// Effective NetworkIsolationStatus for a run under `network_access`.
+/// A read-only worker stays fully enforced even in loopback mode.
 pub fn network_status_for(
-    profile: PolicyProfile,
+    read_only: bool,
     network_access: NetworkAccess,
 ) -> NetworkIsolationStatus {
     match network_access {
         NetworkAccess::Full => NetworkIsolationStatus::Unavailable {
             reason: "network access explicitly enabled by [permissions].allow_network".to_string(),
         },
-        NetworkAccess::Loopback if profile != PolicyProfile::Scout => {
-            NetworkIsolationStatus::LoopbackOnly
-        }
+        NetworkAccess::Loopback if !read_only => NetworkIsolationStatus::LoopbackOnly,
         NetworkAccess::Deny | NetworkAccess::Loopback => NetworkIsolationStatus::Enforced,
     }
 }
@@ -236,14 +223,10 @@ mod tests {
 
     #[test]
     fn deny_rendering_matches_templates_byte_for_byte() {
-        for profile in [
-            PolicyProfile::Scout,
-            PolicyProfile::Verifier,
-            PolicyProfile::Editor,
-        ] {
+        for read_only in [true, false] {
             for template in [SEATBELT_READONLY_PROFILE, SEATBELT_WORKSPACE_PROFILE] {
                 assert_eq!(
-                    render_seatbelt_profile(template, profile, NetworkAccess::Deny),
+                    render_seatbelt_profile(template, read_only, NetworkAccess::Deny),
                     template
                 );
             }
@@ -252,46 +235,37 @@ mod tests {
 
     #[test]
     fn loopback_injects_rules_for_editor_and_verifier_but_never_scout() {
-        // Each profile is rendered from the template `build_sandboxed_command` uses for it.
-        for (profile, template) in [
-            (PolicyProfile::Verifier, SEATBELT_READONLY_PROFILE),
-            (PolicyProfile::Editor, SEATBELT_WORKSPACE_PROFILE),
-        ] {
-            let rendered = render_seatbelt_profile(template, profile, NetworkAccess::Loopback);
+        // Each mode is rendered from the template `build_sandboxed_command` uses for it.
+        for template in [SEATBELT_READONLY_PROFILE, SEATBELT_WORKSPACE_PROFILE] {
+            let rendered = render_seatbelt_profile(template, false, NetworkAccess::Loopback);
             assert!(
                 rendered.contains(LOOPBACK_NETWORK_RULES),
-                "{profile:?} must inject loopback rules"
+                "a read-write worker must inject loopback rules"
             );
             assert!(rendered.contains("(deny network*)"));
             assert!(!rendered.contains("(allow network*)"));
             assert_eq!(
-                network_status_for(profile, NetworkAccess::Loopback),
+                network_status_for(false, NetworkAccess::Loopback),
                 NetworkIsolationStatus::LoopbackOnly
             );
         }
-        let scout = render_seatbelt_profile(
-            SEATBELT_READONLY_PROFILE,
-            PolicyProfile::Scout,
-            NetworkAccess::Loopback,
-        );
-        assert_eq!(scout, SEATBELT_READONLY_PROFILE);
+        let read_only =
+            render_seatbelt_profile(SEATBELT_READONLY_PROFILE, true, NetworkAccess::Loopback);
+        assert_eq!(read_only, SEATBELT_READONLY_PROFILE);
         assert_eq!(
-            network_status_for(PolicyProfile::Scout, NetworkAccess::Loopback),
+            network_status_for(true, NetworkAccess::Loopback),
             NetworkIsolationStatus::Enforced
         );
     }
 
     #[test]
     fn full_rendering_replaces_deny_with_allow() {
-        let rendered = render_seatbelt_profile(
-            SEATBELT_WORKSPACE_PROFILE,
-            PolicyProfile::Editor,
-            NetworkAccess::Full,
-        );
+        let rendered =
+            render_seatbelt_profile(SEATBELT_WORKSPACE_PROFILE, false, NetworkAccess::Full);
         assert!(rendered.contains("(allow network*)"));
         assert!(!rendered.contains("(deny network*)"));
         assert!(matches!(
-            network_status_for(PolicyProfile::Editor, NetworkAccess::Full),
+            network_status_for(false, NetworkAccess::Full),
             NetworkIsolationStatus::Unavailable { .. }
         ));
     }

@@ -4049,7 +4049,7 @@ mod tests {
         );
         let sandbox = Arc::new(
             SandboxRunner::new(SandboxRunnerConfig {
-                profile: PolicyProfile::Editor,
+                read_only: false,
                 workspace_root: workspace.clone(),
                 session_tmp_dir: Some(spills_dir.clone()),
                 build_cache_dir: None,

@@ -45,6 +45,7 @@ mod tests {
             work_id: None,
             cwd: cwd.to_string_lossy().to_string(),
             profile: None,
+            read_only: None,
             scope_paths: Vec::new(),
             prompt: "inspect the repository".to_string(),
             model: None,
@@ -82,11 +83,12 @@ mod tests {
     }
 
     #[test]
-    fn spawn_defaults_to_editor_and_clamps_over_ceiling_values() {
+    fn spawn_defaults_to_read_write_and_clamps_over_ceiling_values() {
         let dir = tempdir().expect("tempdir");
         let config = WorkbeeConfig::default();
 
-        // Default profile is Editor; in a non-git directory it edits in place.
+        // No switch means read-write, which is what the historical editor default meant; in a
+        // non-git directory it edits in place.
         let default_task = base_task(dir.path());
         let validated = validate_and_clamp_spawn_task(default_task, &config).expect("validated");
         assert_eq!(validated.spawn_task.profile, Some(PolicyProfile::Editor));
@@ -97,9 +99,9 @@ mod tests {
         assert_eq!(validated.spawn_task.use_worktree, Some(false));
         assert_eq!(validated.spawn_task.keep_worktree, Some(false));
 
-        // Explicit Scout clamps over-ceiling limits and worktree flags.
+        // An explicit read-only switch clamps over-ceiling limits and worktree flags.
         let mut task = base_task(dir.path());
-        task.profile = Some(ProfileArg::Scout);
+        task.read_only = Some(true);
         task.max_steps = Some(999);
         task.timeout_secs = Some(9_999);
         task.max_context_tokens = Some(1_000_000);
@@ -107,10 +109,11 @@ mod tests {
         task.keep_worktree = Some(true);
 
         let validated = validate_and_clamp_spawn_task(task, &config).expect("validated");
-        assert_eq!(validated.spawn_task.profile, Some(PolicyProfile::Scout));
+        assert_eq!(validated.spawn_task.read_only, Some(true));
+        // One step ceiling serves every worker, so a read-only task is clamped to it too.
         assert_eq!(
             validated.spawn_task.max_steps,
-            Some(config.limits.scout_max_steps)
+            Some(config.limits.default_max_steps)
         );
         assert_eq!(
             validated.spawn_task.timeout_secs,
@@ -294,6 +297,72 @@ mod tests {
         let err = serde_json::from_value::<BeeBrokerInfoInput>(info_payload)
             .expect_err("bee_broker_info must reject parameters");
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn read_only_switch_is_accepted_and_the_profile_alias_still_works() {
+        let dir = tempdir().expect("tempdir");
+        let config = WorkbeeConfig::default();
+
+        // The canonical switch.
+        let mut read_only = base_task(dir.path());
+        read_only.read_only = Some(true);
+        let validated = validate_and_clamp_spawn_task(read_only, &config).expect("validated");
+        assert_eq!(validated.spawn_task.read_only, Some(true));
+        assert_eq!(validated.spawn_task.profile, Some(PolicyProfile::Scout));
+        assert_eq!(validated.spawn_task.use_worktree, Some(false));
+        assert_eq!(validated.spawn_task.keep_worktree, Some(false));
+
+        // The deprecated alias selects the same mode.
+        for (alias, expected) in [
+            (ProfileArg::Scout, true),
+            (ProfileArg::Verifier, true),
+            (ProfileArg::Editor, false),
+        ] {
+            let mut aliased = base_task(dir.path());
+            aliased.profile = Some(alias);
+            let validated = validate_and_clamp_spawn_task(aliased, &config).expect("validated");
+            assert_eq!(
+                validated.spawn_task.read_only,
+                Some(expected),
+                "alias {alias:?} must select read_only={expected}"
+            );
+            assert_eq!(
+                validated
+                    .spawn_task
+                    .profile
+                    .is_some_and(|p| p.is_read_only()),
+                expected
+            );
+        }
+
+        // Agreeing pairs are accepted too, in either spelling.
+        let mut agreeing = base_task(dir.path());
+        agreeing.read_only = Some(true);
+        agreeing.profile = Some(ProfileArg::Verifier);
+        assert!(validate_and_clamp_spawn_task(agreeing, &config).is_ok());
+    }
+
+    #[test]
+    fn contradictory_read_only_and_profile_is_an_invalid_request() {
+        let dir = tempdir().expect("tempdir");
+        let config = WorkbeeConfig::default();
+
+        for (read_only, profile) in [
+            (true, ProfileArg::Editor),
+            (false, ProfileArg::Scout),
+            (false, ProfileArg::Verifier),
+        ] {
+            let mut task = base_task(dir.path());
+            task.read_only = Some(read_only);
+            task.profile = Some(profile);
+            let err = validate_and_clamp_spawn_task(task, &config)
+                .expect_err("contradictory readOnly/profile must be rejected");
+            assert!(matches!(err, McpServerError::InvalidInput(_)), "{err:?}");
+            let message = err.to_string();
+            assert!(message.contains("readOnly"), "{message}");
+            assert!(message.contains("profile"), "{message}");
+        }
     }
 
     #[test]

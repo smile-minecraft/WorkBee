@@ -286,16 +286,15 @@ impl BuiltinTool {
         }
     }
 
-    /// Returns whether this built-in tool is allowed to be exposed under `profile`.
+    /// Returns whether this built-in tool is exposed under the unified `read_only` switch.
     ///
-    /// Fail-closed: file mutation and PR publishing tools are only exposed under
-    /// [`PolicyProfile::Editor`]. `readFiles` is a read primitive, so every profile that may
-    /// already call `readFile` may call it too, and the read-only git inspection tools add no
-    /// write capability. `diagnostics` runs compiler/linter presets, so it is limited to
-    /// [`PolicyProfile::Verifier`] and [`PolicyProfile::Editor`] (never Scout). Publishing
-    /// additionally requires the session's `allowPublishPr` resolution; see
-    /// [`BuiltinTool::is_allowed_with_policy`].
-    pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
+    /// Fail-closed: file mutation and PR publishing are read-write only, so a read-only worker
+    /// never sees `editFile`, `applyPatch`, `writeFile`, `deleteFile`, `moveFile`,
+    /// `gitRestore` or `publishPr`. Everything else - the read primitives, the read-only git
+    /// inspection tools, `runPreset` (bounded by `[presets].allow`) and `diagnostics` - is
+    /// available to both modes. Publishing additionally requires the session's
+    /// `allowPublishPr` resolution; see [`BuiltinTool::is_allowed_with_policy`].
+    pub fn is_allowed_in_mode(self, read_only: bool) -> bool {
         match self {
             Self::ReadFile
             | Self::ReadFiles
@@ -309,18 +308,21 @@ impl BuiltinTool {
             | Self::GitDiff
             | Self::GitLog
             | Self::GitShow
-            | Self::RunPreset => true,
-            Self::Diagnostics => matches!(profile, PolicyProfile::Verifier | PolicyProfile::Editor),
+            | Self::RunPreset
+            | Self::Diagnostics => true,
             Self::ApplyPatch
             | Self::EditFile
             | Self::WriteFile
             | Self::DeleteFile
             | Self::MoveFile
             | Self::GitRestore
-            | Self::PublishPr => {
-                matches!(profile, PolicyProfile::Editor)
-            }
+            | Self::PublishPr => !read_only,
         }
+    }
+
+    /// Compatibility wrapper keyed by [`PolicyProfile`].
+    pub fn is_allowed_in_profile(self, profile: PolicyProfile) -> bool {
+        self.is_allowed_in_mode(profile.is_read_only())
     }
 
     /// Returns whether this built-in tool is exposed under `policy`.
@@ -329,7 +331,7 @@ impl BuiltinTool {
     /// resolved `allowPublishPr` is `false` must not discover it, see it in the frozen
     /// prompt prefix, or call it (pre-flight rejects the symbol), even as `editor`.
     pub fn is_allowed_with_policy(self, policy: &PolicyEngine) -> bool {
-        self.is_allowed_in_profile(policy.profile())
+        self.is_allowed_in_mode(policy.is_read_only())
             && match self {
                 Self::PublishPr => policy.allows_publish_pr(),
                 _ => true,
@@ -467,6 +469,11 @@ impl ToolRegistry {
     /// Returns the active [`PolicyProfile`].
     pub fn profile(&self) -> PolicyProfile {
         self.profile
+    }
+
+    /// Returns `true` when the index was built for a read-only worker.
+    pub fn is_read_only(&self) -> bool {
+        self.profile.is_read_only()
     }
 
     /// Checks whether a qualified symbol (`tools.<name>` or `mcp.<server>.<tool>`) is registered
@@ -1074,8 +1081,9 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_is_exposed_only_to_verifier_and_editor() {
-        assert!(!BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Scout));
+    fn diagnostics_is_exposed_to_both_modes() {
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_mode(true));
+        assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Scout));
         assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Verifier));
         assert!(BuiltinTool::Diagnostics.is_allowed_in_profile(PolicyProfile::Editor));
         assert_eq!(BuiltinTool::Diagnostics.js_name(), "diagnostics");
@@ -1088,15 +1096,20 @@ mod tests {
             Some(BuiltinTool::Diagnostics)
         );
 
-        let scout = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
+        let read_only = ToolRegistry::build(&policy(PolicyProfile::Scout), Vec::new());
         assert_eq!(
-            scout.check_symbol("tools.diagnostics"),
-            SymbolStatus::DeniedByProfile,
-            "scout must not call diagnostics"
+            read_only.check_symbol("tools.diagnostics"),
+            SymbolStatus::Allowed,
+            "a read-only worker may run diagnostics presets"
         );
-        assert!(search(&scout, "diagnostics").tools.is_empty());
-        // Block 1b is shared by every bee on the repository, so it lists diagnostics for scout
-        // too; `check_symbol` and `search_tools` above are what keep it out of reach.
+        assert!(
+            search(&read_only, "diagnostics")
+                .tools
+                .iter()
+                .any(|hit| hit.name == "tools.diagnostics"),
+            "a read-only worker may discover diagnostics"
+        );
+        // Block 1b is shared by every bee on the repository, so it is mode-independent.
         assert!(
             ToolRegistry::frozen_builtin_signatures().contains("- tools.diagnostics("),
             "Block 1b must stay profile-independent"

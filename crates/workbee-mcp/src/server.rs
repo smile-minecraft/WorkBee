@@ -370,6 +370,7 @@ mod tests {
             work_id: Some("W-1".to_string()),
             cwd: cwd.display().to_string(),
             profile: None,
+            read_only: None,
             scope_paths: Vec::new(),
             prompt: prompt.to_string(),
             model: None,

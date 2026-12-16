@@ -10,7 +10,7 @@ use landlock::{
     RulesetAttr, RulesetCreated, RulesetCreatedAttr,
 };
 use tokio::process::Command;
-use workbee_core::{NetworkAccess, PolicyProfile};
+use workbee_core::NetworkAccess;
 
 use crate::error::SandboxError;
 use crate::{LinuxResourceLimits, NetworkIsolationStatus, SandboxCapabilities};
@@ -46,7 +46,7 @@ pub fn probe_capabilities() -> SandboxCapabilities {
 /// Input specification for constructing a Linux sandboxed [`Command`].
 #[derive(Debug)]
 pub struct LinuxCommandSpec<'a> {
-    pub profile: PolicyProfile,
+    pub read_only: bool,
     pub canonical_workspace: &'a Path,
     pub canonical_tmp: Option<&'a Path>,
     pub canonical_build_cache: Option<&'a Path>,
@@ -101,7 +101,7 @@ pub fn build_sandboxed_command(
     // so Loopback relaxes nothing on Linux: it enforces exactly like Deny.
     let enforce_net = !full_network && caps.network_isolation.is_enforced();
     let mut ruleset = Some(prepare_landlock_ruleset(
-        spec.profile,
+        spec.read_only,
         spec.canonical_workspace,
         spec.canonical_tmp,
         spec.canonical_build_cache,
@@ -139,7 +139,7 @@ pub fn build_sandboxed_command(
 }
 
 fn prepare_landlock_ruleset(
-    profile: PolicyProfile,
+    read_only: bool,
     canonical_workspace: &Path,
     canonical_tmp: Option<&Path>,
     canonical_build_cache: Option<&Path>,
@@ -187,16 +187,10 @@ fn prepare_landlock_ruleset(
     }
 
     let rw_access = AccessFs::from_all(target_abi);
-    match profile {
-        PolicyProfile::Scout => {
-            // Completely read-only (no write paths added).
-        }
-        PolicyProfile::Verifier => {
-            let tmp = canonical_tmp.ok_or_else(|| SandboxError::InvalidSandboxPath {
-                label: "session_tmp_dir",
-                path: canonical_workspace.to_path_buf(),
-                reason: "verifier profile requires a canonicalized session_tmp_dir".to_string(),
-            })?;
+    if read_only {
+        // The repository stays read-only; only the session temp directory is writable, and only
+        // when the session configured one.
+        if let Some(tmp) = canonical_tmp {
             let tmp_fd = PathFd::new(tmp)
                 .map_err(|e| SandboxError::PlatformSandbox(format!("landlock open tmp: {e}")))?;
             created = created
@@ -205,37 +199,34 @@ fn prepare_landlock_ruleset(
                     SandboxError::PlatformSandbox(format!("landlock add tmp rule: {e}"))
                 })?;
         }
-        PolicyProfile::Editor => {
-            let ws_fd = PathFd::new(canonical_workspace).map_err(|e| {
-                SandboxError::PlatformSandbox(format!("landlock open workspace: {e}"))
+    } else {
+        let ws_fd = PathFd::new(canonical_workspace)
+            .map_err(|e| SandboxError::PlatformSandbox(format!("landlock open workspace: {e}")))?;
+        created = created
+            .add_rule(PathBeneath::new(ws_fd, rw_access))
+            .map_err(|e| {
+                SandboxError::PlatformSandbox(format!("landlock add workspace rule: {e}"))
+            })?;
+
+        if let Some(tmp) = canonical_tmp {
+            let tmp_fd = PathFd::new(tmp)
+                .map_err(|e| SandboxError::PlatformSandbox(format!("landlock open tmp: {e}")))?;
+            created = created
+                .add_rule(PathBeneath::new(tmp_fd, rw_access))
+                .map_err(|e| {
+                    SandboxError::PlatformSandbox(format!("landlock add tmp rule: {e}"))
+                })?;
+        }
+
+        if let Some(cache) = canonical_build_cache {
+            let cache_fd = PathFd::new(cache).map_err(|e| {
+                SandboxError::PlatformSandbox(format!("landlock open build cache: {e}"))
             })?;
             created = created
-                .add_rule(PathBeneath::new(ws_fd, rw_access))
+                .add_rule(PathBeneath::new(cache_fd, rw_access))
                 .map_err(|e| {
-                    SandboxError::PlatformSandbox(format!("landlock add workspace rule: {e}"))
+                    SandboxError::PlatformSandbox(format!("landlock add build cache rule: {e}"))
                 })?;
-
-            if let Some(tmp) = canonical_tmp {
-                let tmp_fd = PathFd::new(tmp).map_err(|e| {
-                    SandboxError::PlatformSandbox(format!("landlock open tmp: {e}"))
-                })?;
-                created = created
-                    .add_rule(PathBeneath::new(tmp_fd, rw_access))
-                    .map_err(|e| {
-                        SandboxError::PlatformSandbox(format!("landlock add tmp rule: {e}"))
-                    })?;
-            }
-
-            if let Some(cache) = canonical_build_cache {
-                let cache_fd = PathFd::new(cache).map_err(|e| {
-                    SandboxError::PlatformSandbox(format!("landlock open build cache: {e}"))
-                })?;
-                created = created
-                    .add_rule(PathBeneath::new(cache_fd, rw_access))
-                    .map_err(|e| {
-                        SandboxError::PlatformSandbox(format!("landlock add build cache rule: {e}"))
-                    })?;
-            }
         }
     }
 

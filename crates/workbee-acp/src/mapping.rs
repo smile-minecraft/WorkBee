@@ -583,6 +583,7 @@ mod tests {
     fn resolved() -> ResolvedSession {
         ResolvedSession {
             cwd: PathBuf::from("/tmp"),
+            read_only: false,
             profile: PolicyProfile::Editor,
             budget: workbee_core::Budget::Deep,
             scope_paths: vec!["src/**".to_string()],

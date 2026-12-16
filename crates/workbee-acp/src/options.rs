@@ -23,7 +23,8 @@ use crate::error::AcpError;
 pub const META_KEY: &str = "workbee";
 
 /// Every `_meta.workbee` field this agent understands.
-const KNOWN_FIELDS: [&str; 14] = [
+const KNOWN_FIELDS: [&str; 15] = [
+    "readOnly",
     "profile",
     "scopePaths",
     "model",
@@ -45,9 +46,10 @@ const KNOWN_FIELDS: [&str; 14] = [
 /// Generic ACP orchestrators cannot send `_meta.workbee`, so these settings decide where a
 /// session starts. They come from the `[acp]` section of `config.toml`, and launch flags
 /// (`--default-profile`, `--max-profile`, `--scope-to-cwd`, `--keep-worktree`) override them so
-/// one binary can be registered several times (for example `workbee-scout`, `workbee-editor`).
-/// They only ever *bound* what a session may do: the default profile must fit under the ceiling,
-/// and nothing a client sends can exceed the ceiling.
+/// one binary can be registered several times (for example a read-only `workbee-review` and a
+/// read-write `workbee-edit`). They only ever *bound* what a session may do: a read-only
+/// requirement cannot be paired with a read-write default, and nothing a client sends can exceed
+/// the ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpDefaults {
     launch: AcpConfig,
@@ -69,7 +71,13 @@ impl Default for AcpDefaults {
 /// Per-registration launch flags that override the `[acp]` section of `config.toml`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AcpOverrides {
+    /// `--default-read-only`: whether a session starts read-only.
+    pub default_read_only: Option<bool>,
+    /// `--require-read-only`: refuse read-write sessions entirely.
+    pub require_read_only: Option<bool>,
+    /// Deprecated `--default-profile`; folds into `default_read_only`.
     pub default_profile: Option<PolicyProfile>,
+    /// Deprecated `--max-profile`; folds into `require_read_only`.
     pub max_profile: Option<PolicyProfile>,
     pub scope_to_cwd: Option<bool>,
     pub keep_worktree: Option<bool>,
@@ -81,15 +89,16 @@ pub struct AcpOverrides {
 }
 
 impl AcpDefaults {
-    /// Validates the launch defaults; a default profile above the ceiling is a startup error.
+    /// Validates the launch defaults; a read-write default under a read-only requirement is a
+    /// startup error, so a misconfigured registration fails before the first session.
     pub fn new(launch: AcpConfig) -> Result<Self, AcpError> {
-        if !launch.default_profile.is_within(launch.max_profile) {
-            return Err(AcpError::LaunchFlags(format!(
-                "default profile {} exceeds max profile {} (check --default-profile, \
-                 --max-profile, and the [acp] section of config.toml)",
-                launch.default_profile.as_str(),
-                launch.max_profile.as_str()
-            )));
+        if launch.effective_require_read_only() && !launch.effective_default_read_only() {
+            return Err(AcpError::LaunchFlags(
+                "read-write sessions are refused but the default session is read-write (check \
+                 --require-read-only, --default-read-only, --max-profile, --default-profile, and \
+                 the [acp] section of config.toml)"
+                    .to_string(),
+            ));
         }
         Ok(Self {
             launch,
@@ -97,11 +106,39 @@ impl AcpDefaults {
         })
     }
 
+    /// Deprecation warnings for the launch flags and config keys this launch still uses.
+    pub fn deprecation_warnings(&self) -> Vec<String> {
+        let mut warnings = self.launch.deprecated_keys();
+        warnings.sort_unstable();
+        warnings
+            .into_iter()
+            .map(|key| format!("{key} is deprecated; use the read-only switch instead"))
+            .collect()
+    }
+
     /// Applies `overrides` on top of `config` and validates the result.
     pub fn resolve(config: &AcpConfig, overrides: AcpOverrides) -> Result<Self, AcpError> {
+        // An explicit read-only flag supersedes the deprecated per-profile key it replaces, so a
+        // registration can always be corrected from the command line.
+        let default_profile = if overrides.default_read_only.is_some() {
+            None
+        } else {
+            overrides.default_profile.or(config.default_profile)
+        };
+        let max_profile = if overrides.require_read_only.is_some() {
+            None
+        } else {
+            overrides.max_profile.or(config.max_profile)
+        };
         let mut defaults = Self::new(AcpConfig {
-            default_profile: overrides.default_profile.unwrap_or(config.default_profile),
-            max_profile: overrides.max_profile.unwrap_or(config.max_profile),
+            default_read_only: overrides
+                .default_read_only
+                .unwrap_or(config.default_read_only),
+            require_read_only: overrides
+                .require_read_only
+                .unwrap_or(config.require_read_only),
+            default_profile,
+            max_profile,
             scope_to_cwd: overrides.scope_to_cwd.unwrap_or(config.scope_to_cwd),
             keep_worktree: overrides.keep_worktree.unwrap_or(config.keep_worktree),
             reuse_linked_worktree: overrides
@@ -134,14 +171,25 @@ impl AcpDefaults {
         self.max_context_tokens
     }
 
-    /// Profile a session starts with when the client names none (`scout` unless configured).
-    pub fn default_profile(&self) -> PolicyProfile {
-        self.launch.default_profile
+    /// Whether a session starts read-only when the client names neither `readOnly` nor the
+    /// deprecated `profile`.
+    pub fn default_read_only(&self) -> bool {
+        self.launch.effective_default_read_only()
     }
 
-    /// Highest profile any session may reach.
+    /// Whether this agent refuses read-write sessions entirely.
+    pub fn require_read_only(&self) -> bool {
+        self.launch.effective_require_read_only()
+    }
+
+    /// Compatibility profile a session starts with.
+    pub fn default_profile(&self) -> PolicyProfile {
+        PolicyProfile::from_read_only(self.default_read_only())
+    }
+
+    /// Compatibility highest profile any session may reach.
     pub fn max_profile(&self) -> PolicyProfile {
-        self.launch.max_profile
+        PolicyProfile::from_read_only(self.require_read_only())
     }
 
     /// Whether a `max_steps` turn that produced a summary is reported as `end_turn`.
@@ -170,11 +218,20 @@ impl AcpDefaults {
     }
 
     /// Profiles a client may select, in increasing privilege order.
+    ///
+    /// Kept for the compatibility `profile` config option. A read-only launch offers only the
+    /// read-only names; a read-write launch offers every name.
     pub fn allowed_profiles(&self) -> Vec<PolicyProfile> {
+        let ceiling = self.max_profile();
         PolicyProfile::ALL
             .into_iter()
-            .filter(|profile| profile.is_within(self.launch.max_profile))
+            .filter(|profile| profile.is_within(ceiling))
             .collect()
+    }
+
+    /// Whether a client may select `readOnly` through `session/set_config_option`.
+    pub fn read_only_option_exposed(&self) -> bool {
+        !self.require_read_only()
     }
 }
 
@@ -184,7 +241,10 @@ impl AcpDefaults {
 /// ceilings on every change.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
-    /// Profile selected with the `profile` config option.
+    /// Read-only switch selected with the `readOnly` config option (`profile` is accepted as a
+    /// deprecated alias and folds into this field).
+    pub read_only: Option<bool>,
+    /// Deprecated `profile` config option as the client sent it.
     pub profile: Option<PolicyProfile>,
     /// Publishing rights selected with the `allowPublishPr` config option.
     pub allow_publish_pr: Option<bool>,
@@ -197,7 +257,9 @@ pub struct SessionSettings {
 pub struct ResolvedSession {
     /// Working directory handed to the broker (canonicalized).
     pub cwd: PathBuf,
-    /// Effective policy profile; `scout` unless the client asked for more.
+    /// Effective read-only switch: `true` when the session may not write the workspace.
+    pub read_only: bool,
+    /// Compatibility profile of `read_only`; read-only unless the client asked for more.
     pub profile: PolicyProfile,
     /// Effective execution budget preset.
     pub budget: Budget,
@@ -251,6 +313,7 @@ impl ResolvedSession {
             work_id: self.work_id.clone(),
             tags: self.tags.clone(),
             cwd: self.cwd.clone(),
+            read_only: Some(self.read_only),
             profile: Some(self.profile),
             scope_paths: self.scope_paths.clone(),
             prompt,
@@ -277,7 +340,9 @@ impl ResolvedSession {
 /// Raw `_meta.workbee` options exactly as the client sent them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
-    /// Requested policy profile; absent means the launch default (fail-closed `scout`).
+    /// Requested read-only switch; absent means the launch default (fail-closed read-only).
+    pub read_only: Option<bool>,
+    /// Deprecated `profile` alias exactly as the client sent it.
     pub profile: Option<PolicyProfile>,
     /// Requested editor write scope (relative globs).
     pub scope_paths: Vec<String>,
@@ -338,8 +403,20 @@ impl SessionOptions {
             )));
         }
 
+        let profile = parse_profile(object)?;
+        let read_only = optional_bool(object, "readOnly")?;
+        if let (Some(read_only), Some(profile)) = (read_only, profile)
+            && read_only != profile.is_read_only()
+        {
+            return Err(AcpError::Options(format!(
+                "`readOnly` = {read_only} contradicts `profile` = \"{}\"",
+                profile.as_str()
+            )));
+        }
+
         Ok(Self {
-            profile: parse_profile(object)?,
+            read_only: read_only.or_else(|| profile.map(PolicyProfile::is_read_only)),
+            profile,
             scope_paths: string_array(object, "scopePaths")?,
             model: optional_string(object, "model")?,
             project_id: optional_string(object, "projectId")?,
@@ -365,9 +442,10 @@ impl SessionOptions {
 
 /// Validates a session's options and clamps every ceiling to `config`.
 ///
-/// Profile precedence is `session/set_config_option` > `_meta.workbee.profile` >
-/// `--default-profile` > `scout`, and the result must fit under `--max-profile`. Explicit
-/// `_meta.workbee` limits win over the selected budget; both are clamped to `config.toml`.
+/// Read-only precedence is `session/set_config_option` > `_meta.workbee.readOnly` >
+/// `--default-read-only` > read-only, and a read-write session is refused when
+/// `--require-read-only` is set. Explicit `_meta.workbee` limits win over the selected budget;
+/// both are clamped to `config.toml`.
 pub fn resolve_session(
     cwd: &Path,
     options: &SessionOptions,
@@ -377,17 +455,20 @@ pub fn resolve_session(
     defaults: &AcpDefaults,
 ) -> Result<ResolvedSession, AcpError> {
     let cwd = validate_cwd(cwd)?;
-    let profile = settings
-        .profile
-        .or(options.profile)
-        .unwrap_or_else(|| defaults.default_profile());
-    if !profile.is_within(defaults.max_profile()) {
-        return Err(AcpError::Options(format!(
-            "profile '{}' exceeds this agent's --max-profile '{}'",
-            profile.as_str(),
-            defaults.max_profile().as_str()
-        )));
+    let read_only = settings
+        .read_only
+        .or(settings.profile.map(PolicyProfile::is_read_only))
+        .or(options.read_only)
+        .unwrap_or_else(|| defaults.default_read_only());
+    if defaults.require_read_only() && !read_only {
+        return Err(AcpError::Options(
+            "read-write sessions are refused by this agent (--require-read-only / \
+             [acp].require_read_only); send `readOnly: true` or switch the `readOnly` config \
+             option back on"
+                .to_string(),
+        ));
     }
+    let profile = PolicyProfile::from_read_only(read_only);
     validate_scope_paths(&options.scope_paths)?;
     validate_skills(&options.skills, config.rules.max_explicit_skills)?;
     validate_tags(&options.tags).map_err(|err| AcpError::Options(err.to_string()))?;
@@ -447,8 +528,16 @@ pub fn resolve_session(
         })?;
     }
 
-    let (use_worktree, keep_worktree) = match profile {
-        PolicyProfile::Editor => match inspect_git_checkout(&cwd)? {
+    let (use_worktree, keep_worktree) = if read_only {
+        if options.use_worktree == Some(true) {
+            clamped.push("useWorktree".to_string());
+        }
+        if options.keep_worktree == Some(true) {
+            clamped.push("keepWorktree".to_string());
+        }
+        (false, false)
+    } else {
+        match inspect_git_checkout(&cwd)? {
             GitCheckoutState::NotAGitRepo => {
                 // Non-git directories edit in place when allowed; when `allow_non_git_editor` is
                 // false we still allow `session/new` so the client can switch profiles via
@@ -482,7 +571,7 @@ pub fn resolve_session(
                         (false, false)
                     } else {
                         return Err(AcpError::Options(
-                            "editor profile requires an isolated git worktree on protected \
+                            "a read-write session requires an isolated git worktree on protected \
                              branches unless [permissions].allow_protected_branch_in_place = true"
                                 .to_string(),
                         ));
@@ -494,19 +583,10 @@ pub fn resolve_session(
                     )
                 }
             }
-        },
-        PolicyProfile::Scout | PolicyProfile::Verifier => {
-            if options.use_worktree == Some(true) {
-                clamped.push("useWorktree".to_string());
-            }
-            if options.keep_worktree == Some(true) {
-                clamped.push("keepWorktree".to_string());
-            }
-            (false, false)
         }
     };
 
-    let scope_paths = if profile == PolicyProfile::Editor
+    let scope_paths = if !read_only
         && defaults.scope_to_cwd()
         && config.permissions.default_editor_scope_to_cwd
         && options.scope_paths.is_empty()
@@ -518,6 +598,7 @@ pub fn resolve_session(
 
     Ok(ResolvedSession {
         cwd,
+        read_only,
         profile,
         budget: settings.budget,
         scope_paths,
@@ -788,7 +869,7 @@ mod tests {
     fn strict_config() -> WorkbeeConfig {
         let mut config = WorkbeeConfig::default();
         config.limits.default_max_steps = 6;
-        config.limits.scout_max_steps = 4;
+        config.limits.scout_max_steps = Some(4);
         config.limits.default_timeout_secs = 30;
         config.limits.max_context_tokens = 2_000;
         config.rules.max_explicit_skills = 1;
@@ -815,14 +896,20 @@ mod tests {
     }
 
     #[test]
-    fn absent_meta_defaults_to_editor_with_ceiling_values() {
+    fn absent_meta_defaults_to_read_only_with_ceiling_values() {
         let cwd = std::env::temp_dir();
         let resolved = resolve(&cwd, &SessionOptions::default(), 0).expect("ok");
-        assert_eq!(resolved.profile, PolicyProfile::Editor);
-        assert!(!resolved.use_worktree, "non-git temp dir runs in place");
+        // Fail-closed: a client that names nothing gets a read-only session.
+        assert!(resolved.read_only);
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert!(
+            !resolved.use_worktree,
+            "a read-only session never gets a worktree"
+        );
         assert!(!resolved.keep_worktree);
-        assert_eq!(resolved.scope_paths, ["**".to_string()]);
-        assert_eq!(resolved.max_steps, 6);
+        assert!(resolved.scope_paths.is_empty());
+        // The deprecated scout_max_steps still overrides the shared ceiling for read-only runs.
+        assert_eq!(resolved.max_steps, 4);
         assert_eq!(resolved.timeout_secs, 30);
         assert_eq!(resolved.max_context_tokens, 2_000);
         assert!(resolved.clamped.is_empty());
@@ -1030,13 +1117,13 @@ mod tests {
     }
 
     fn defaults(
-        default_profile: Option<PolicyProfile>,
-        max_profile: PolicyProfile,
+        default_read_only: bool,
+        require_read_only: bool,
         scope_to_cwd: bool,
     ) -> AcpDefaults {
         AcpDefaults::new(AcpConfig {
-            default_profile: default_profile.unwrap_or_default(),
-            max_profile,
+            default_read_only,
+            require_read_only,
             scope_to_cwd,
             keep_worktree: false,
             ..Default::default()
@@ -1054,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn no_flags_and_no_meta_default_to_editor_and_allow_scout_override() {
+    fn no_flags_and_no_meta_default_to_read_only_and_allow_a_read_write_opt_in() {
         let resolved = resolve_with(
             &std::env::temp_dir(),
             &SessionOptions::default(),
@@ -1062,92 +1149,144 @@ mod tests {
             &AcpDefaults::default(),
         )
         .expect("ok");
-        assert_eq!(resolved.profile, PolicyProfile::Editor);
-        assert_eq!(resolved.scope_paths, ["**".to_string()]);
+        // Fail-closed: a client that names nothing gets a read-only session.
+        assert!(resolved.read_only);
+        assert_eq!(resolved.profile, PolicyProfile::Scout);
+        assert!(resolved.scope_paths.is_empty());
         assert!(resolved.tags.is_empty());
         assert!(resolved.work_id.is_none() && resolved.project_id.is_none());
 
-        let scout = defaults(Some(PolicyProfile::Scout), PolicyProfile::Editor, true);
+        let editor = defaults(false, false, true);
         let resolved = resolve_with(
             &std::env::temp_dir(),
             &SessionOptions::default(),
             SessionSettings::default(),
-            &scout,
+            &editor,
         )
-        .expect("scout override");
-        assert_eq!(resolved.profile, PolicyProfile::Scout);
-        assert!(resolved.scope_paths.is_empty());
+        .expect("read-write launch default");
+        assert!(!resolved.read_only);
+        assert_eq!(resolved.profile, PolicyProfile::Editor);
+        assert_eq!(resolved.scope_paths, ["**".to_string()]);
     }
 
     #[test]
-    fn launch_defaults_reject_a_default_above_the_ceiling() {
+    fn launch_defaults_reject_a_read_write_default_under_require_read_only() {
         let err = AcpDefaults::new(AcpConfig {
-            default_profile: PolicyProfile::Editor,
-            max_profile: PolicyProfile::Verifier,
+            default_read_only: false,
+            require_read_only: true,
             ..AcpConfig::default()
         })
         .expect_err("must be rejected");
-        assert!(err.to_string().contains("--max-profile"));
+        assert!(err.to_string().contains("read-only"), "{err}");
+        // The deprecated per-profile ceiling enforces the same rule.
+        let legacy_err = AcpDefaults::new(AcpConfig {
+            default_profile: Some(PolicyProfile::Editor),
+            max_profile: Some(PolicyProfile::Scout),
+            ..AcpConfig::default()
+        })
+        .expect_err("legacy keys must be rejected too");
+        assert!(legacy_err.to_string().contains("read-only"), "{legacy_err}");
+
         assert_eq!(
-            defaults(None, PolicyProfile::Verifier, false).allowed_profiles(),
-            [PolicyProfile::Scout, PolicyProfile::Verifier]
+            defaults(false, false, false).allowed_profiles(),
+            PolicyProfile::ALL.to_vec()
+        );
+        assert_eq!(
+            defaults(true, true, false).allowed_profiles(),
+            [PolicyProfile::Scout]
         );
     }
 
     #[test]
-    fn profile_precedence_and_ceiling_cover_meta_and_config_options() {
+    fn read_only_precedence_covers_meta_and_config_options() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let verifier_default = defaults(
-            Some(PolicyProfile::Verifier),
-            PolicyProfile::Verifier,
-            false,
-        );
+        // A read-write launch that a client may switch back to read-only.
+        let read_write = defaults(false, false, false);
         let cwd = tmp.path();
 
         let resolved = resolve_with(
             cwd,
             &SessionOptions::default(),
             SessionSettings::default(),
-            &verifier_default,
+            &read_write,
         )
         .expect("default applies");
-        assert_eq!(resolved.profile, PolicyProfile::Verifier);
+        assert!(!resolved.read_only);
 
-        let meta_scout = options(json!({ "profile": "scout" }));
+        let meta_read_only = options(json!({ "readOnly": true }));
         let resolved = resolve_with(
             cwd,
-            &meta_scout,
+            &meta_read_only,
             SessionSettings::default(),
-            &verifier_default,
+            &read_write,
         )
         .expect("meta wins over the default");
+        assert!(resolved.read_only);
         assert_eq!(resolved.profile, PolicyProfile::Scout);
 
+        // The deprecated `profile` alias selects the same switch.
+        let meta_alias = options(json!({ "profile": "scout" }));
+        let resolved = resolve_with(cwd, &meta_alias, SessionSettings::default(), &read_write)
+            .expect("the profile alias still works");
+        assert!(resolved.read_only);
+
         let switched = SessionSettings {
-            profile: Some(PolicyProfile::Verifier),
+            read_only: Some(false),
             ..SessionSettings::default()
         };
-        let resolved = resolve_with(cwd, &meta_scout, switched, &verifier_default)
+        let resolved = resolve_with(cwd, &meta_read_only, switched, &read_write)
             .expect("config option wins over meta");
-        assert_eq!(resolved.profile, PolicyProfile::Verifier);
+        assert!(!resolved.read_only);
 
-        let meta_editor = options(json!({ "profile": "editor" }));
-        let err = resolve_with(
-            cwd,
-            &meta_editor,
-            SessionSettings::default(),
-            &verifier_default,
-        )
-        .expect_err("meta cannot exceed --max-profile");
-        assert!(err.to_string().contains("--max-profile"));
-
-        let escalate = SessionSettings {
+        // The legacy `profile` config option folds into the same switch.
+        let legacy_switch = SessionSettings {
             profile: Some(PolicyProfile::Editor),
             ..SessionSettings::default()
         };
-        let err = resolve_with(cwd, &SessionOptions::default(), escalate, &verifier_default)
-            .expect_err("config option cannot exceed --max-profile");
-        assert!(err.to_string().contains("--max-profile"));
+        let resolved = resolve_with(cwd, &meta_read_only, legacy_switch, &read_write)
+            .expect("the legacy profile option wins over meta");
+        assert!(!resolved.read_only);
+
+        // Contradictory meta is rejected outright.
+        let err = SessionOptions::from_meta(Some(&meta(json!({
+            META_KEY: { "readOnly": true, "profile": "editor" }
+        }))))
+        .expect_err("contradictory meta must be rejected");
+        assert!(err.to_string().contains("readOnly"), "{err}");
+    }
+
+    #[test]
+    fn require_read_only_refuses_a_read_write_request() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let locked = defaults(true, true, false);
+        let cwd = tmp.path();
+
+        let resolved = resolve_with(
+            cwd,
+            &SessionOptions::default(),
+            SessionSettings::default(),
+            &locked,
+        )
+        .expect("a read-only default always fits");
+        assert!(resolved.read_only);
+
+        let meta_editor = options(json!({ "readOnly": false }));
+        let err = resolve_with(cwd, &meta_editor, SessionSettings::default(), &locked)
+            .expect_err("meta cannot exceed --require-read-only");
+        assert!(err.to_string().contains("read-write"), "{err}");
+
+        let legacy_meta = options(json!({ "profile": "editor" }));
+        let err = resolve_with(cwd, &legacy_meta, SessionSettings::default(), &locked)
+            .expect_err("the profile alias cannot exceed --require-read-only");
+        assert!(err.to_string().contains("read-write"), "{err}");
+
+        let escalate = SessionSettings {
+            read_only: Some(false),
+            ..SessionSettings::default()
+        };
+        let err = resolve_with(cwd, &SessionOptions::default(), escalate, &locked)
+            .expect_err("config option cannot exceed --require-read-only");
+        assert!(err.to_string().contains("read-write"), "{err}");
     }
 
     #[test]
@@ -1221,7 +1360,7 @@ mod tests {
         config
             .llm
             .profiles
-            .editor
+            .scout
             .get_or_insert_with(Default::default)
             .max_context_tokens = Some(9_000);
 
@@ -1236,11 +1375,11 @@ mod tests {
         .expect("ok");
         assert_eq!(resolved.max_context_tokens, 9_000);
 
-        let scout = resolve_session(
+        let editor = resolve_session(
             &cwd,
             &SessionOptions::default(),
             SessionSettings {
-                profile: Some(PolicyProfile::Scout),
+                read_only: Some(false),
                 ..SessionSettings::default()
             },
             0,
@@ -1249,7 +1388,7 @@ mod tests {
         )
         .expect("ok");
         assert_eq!(
-            scout.max_context_tokens, 2_000,
+            editor.max_context_tokens, 2_000,
             "profiles without a window keep the global ceiling"
         );
 
@@ -1305,7 +1444,7 @@ mod tests {
         symlink(repo.join("top.txt"), repo.join("pkg/escape.txt")).expect("symlink");
         symlink(tmp.path(), repo.join("pkg/outside")).expect("symlink");
 
-        let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
+        let editor = defaults(false, false, true);
         let resolved = resolve_with(
             &repo.join("pkg"),
             &SessionOptions::default(),
@@ -1398,8 +1537,8 @@ mod tests {
 
     fn reuse_defaults(reuse: bool) -> AcpDefaults {
         AcpDefaults::new(AcpConfig {
-            default_profile: PolicyProfile::Editor,
-            max_profile: PolicyProfile::Editor,
+            default_read_only: false,
+            require_read_only: false,
             reuse_linked_worktree: reuse,
             ..AcpConfig::default()
         })
@@ -1497,7 +1636,7 @@ mod tests {
     #[test]
     fn scope_to_cwd_outside_git_uses_wildcard_and_escapes_glob_metacharacters() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let editor = defaults(Some(PolicyProfile::Editor), PolicyProfile::Editor, true);
+        let editor = defaults(false, false, true);
         let resolved = resolve_with(
             tmp.path(),
             &SessionOptions::default(),
@@ -1541,7 +1680,7 @@ mod tests {
         assert!(engine.check_write(Path::new("app/[id]/page.tsx")).is_ok());
         assert!(engine.check_write(Path::new("app/other/page.tsx")).is_err());
 
-        let scout = defaults(Some(PolicyProfile::Scout), PolicyProfile::Editor, true);
+        let scout = defaults(true, false, true);
         let resolved = resolve_with(
             tmp.path(),
             &SessionOptions::default(),

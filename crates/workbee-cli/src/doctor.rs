@@ -243,6 +243,8 @@ pub struct LoadedHostState {
     pub mcp_import: ManagedMcpReport,
     /// `[presets]` allowlists, checked for executables that are not installed.
     pub presets: PresetsConfig,
+    /// Deprecated configuration keys still in effect. They keep working, so doctor only advises.
+    pub deprecations: Vec<String>,
     /// `[rules] rules_max_tokens`: the budget the managed instructions share.
     pub rules_max_tokens: usize,
     /// Sandbox network mode derived from `[permissions] allow_network` / `allow_loopback`.
@@ -262,6 +264,7 @@ impl From<RuntimeContext> for LoadedHostState {
             managed_dir: context.managed_dir().map(Path::to_path_buf),
             mcp_import: context.mcp_import().clone(),
             presets: context.config().presets.clone(),
+            deprecations: context.config().deprecation_warnings(),
             rules_max_tokens: context.config().rules.rules_max_tokens,
             network_access: context.config().permissions.network_access(),
             fingerprint: context.fingerprint(),
@@ -352,6 +355,7 @@ pub fn diagnose(probe: &dyn HostProbe, loaded: &LoadedHost) -> Report {
             checks.push(storage_check(&state.layout));
             checks.push(network_check(&capabilities, state.network_access));
             checks.extend(preset_checks(probe, &state.presets));
+            checks.extend(deprecation_checks(&state.deprecations));
             checks.extend(api_key_warning_checks(&state.llm));
             checks.extend(llm_checks(probe, &state.llm));
             checks.push(managed_check(
@@ -793,10 +797,10 @@ fn network_check(capabilities: &SandboxCapabilities, access: NetworkAccess) -> C
         ),
         NetworkAccess::Loopback if capabilities.platform == "macos" => (
             Level::Ok,
-            "allow_loopback = true: Editor and Verifier presets may use loopback TCP \
-             (127.0.0.1 / ::1) and Unix sockets under the session temp dir; external access stays \
-             denied and Scout stays fully denied. Seatbelt also lets presets bind 0.0.0.0 in this \
-             mode"
+            "allow_loopback = true: read-write presets may use loopback TCP (127.0.0.1 / ::1) \
+             and Unix sockets under the session temp dir; external access stays denied and \
+             read-only sessions stay fully denied. Seatbelt also lets presets bind 0.0.0.0 in \
+             this mode"
                 .to_string(),
         ),
         NetworkAccess::Loopback if capabilities.platform == "linux" => (
@@ -906,16 +910,30 @@ fn git_version_check(probe: &dyn HostProbe) -> Option<Check> {
 ///
 /// `tools.runPreset` resolves the executable before it launches anything, so a missing tool is a
 /// clear runtime error; doctor reports it before a bee runs into it. Presets sharing a program
-/// (`rg` is in every profile's default allowlist) produce one warning naming an example preset.
-fn preset_checks(probe: &dyn HostProbe, presets: &PresetsConfig) -> Vec<Check> {
-    let mut missing: Vec<(&str, &str)> = Vec::new();
-    for preset in presets
-        .scout
+/// (`rg` is in the default allowlist) produce one warning naming an example preset. The unified
+/// `[presets].allow` list is what runs, so that is what is checked.
+/// Advisory check for deprecated configuration keys that still work.
+///
+/// Nothing is emitted when the configuration uses only current keys, so the check list is
+/// unchanged for a clean config.
+fn deprecation_checks(deprecations: &[String]) -> Vec<Check> {
+    deprecations
         .iter()
-        .chain(&presets.editor)
-        .chain(&presets.verifier)
-    {
-        let preset = preset.trim();
+        .map(|warning| Check {
+            name: "config_keys",
+            level: Level::Warn,
+            detail: format!("{warning}; run `workbee init` for a current template"),
+        })
+        .collect()
+}
+
+fn preset_checks(probe: &dyn HostProbe, presets: &PresetsConfig) -> Vec<Check> {
+    // The unified allowlist merges `[presets].allow` with the deprecated per-profile keys, so
+    // it has to outlive the loop that borrows preset names out of it.
+    let allow = presets.effective_allow();
+    let mut missing: Vec<(&str, &str)> = Vec::new();
+    for preset in &allow {
+        let preset = preset.as_str();
         let Some(program) = preset.split_whitespace().next() else {
             continue;
         };
@@ -1117,12 +1135,10 @@ mod tests {
             llm: configured_llm(),
             managed_dir: Some(data_dir.join("managed")),
             mcp_import: ManagedMcpReport::default(),
+            deprecations: Vec::new(),
             presets: PresetsConfig {
-                scout: vec!["rg".to_string(), "git status".to_string()],
-                editor: Vec::new(),
-                verifier: Vec::new(),
-                allow_shell: false,
-                env_passthrough: Vec::new(),
+                allow: Some(vec!["rg".to_string(), "git status".to_string()]),
+                ..PresetsConfig::default()
             },
             rules_max_tokens: RulesConfig::default().rules_max_tokens,
             network_access: NetworkAccess::Deny,
@@ -1813,12 +1829,10 @@ mod tests {
             llm: configured_llm(),
             managed_dir: None,
             mcp_import: ManagedMcpReport::default(),
+            deprecations: Vec::new(),
             presets: PresetsConfig {
-                scout: Vec::new(),
-                editor: Vec::new(),
-                verifier: Vec::new(),
-                allow_shell: false,
-                env_passthrough: Vec::new(),
+                allow: Some(Vec::new()),
+                ..PresetsConfig::default()
             },
             rules_max_tokens: RulesConfig::default().rules_max_tokens,
             network_access: NetworkAccess::Deny,
@@ -1856,7 +1870,7 @@ mod tests {
         assert_eq!(mac.level, Level::Ok);
         assert!(mac.detail.contains("loopback TCP"), "{}", mac.detail);
         assert!(
-            mac.detail.contains("Scout stays fully denied"),
+            mac.detail.contains("read-only sessions stay fully denied"),
             "{}",
             mac.detail
         );
@@ -2045,11 +2059,13 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut state = state_at(tmp.path().to_path_buf());
         state.presets = PresetsConfig {
-            scout: vec!["rg".to_string()],
-            editor: vec!["cargo test".to_string(), "cargo fmt".to_string()],
-            verifier: vec!["workbee-missing-tool --check".to_string()],
-            allow_shell: false,
-            env_passthrough: Vec::new(),
+            allow: Some(vec![
+                "rg".to_string(),
+                "cargo test".to_string(),
+                "cargo fmt".to_string(),
+                "workbee-missing-tool --check".to_string(),
+            ]),
+            ..PresetsConfig::default()
         };
         let report = diagnose(&FakeProbe::healthy(), &Ok(state));
         let preset: Vec<&Check> = report

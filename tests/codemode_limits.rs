@@ -335,15 +335,15 @@ async fn search_tools_filters_by_profile_and_caps_at_the_limit() {
             .all(|hit| hit.name != "tools.applyPatch" && hit.name != "tools.editFile"),
         "scout must not expose tools.applyPatch or tools.editFile"
     );
-    assert_eq!(built_in_res.tools.len(), 13);
+    assert_eq!(built_in_res.tools.len(), 14);
 
-    // Unfiltered search across 13 built-ins + 12 MCP tools must cap at MAX_SEARCH_RESULTS hits.
+    // Unfiltered search across 14 built-ins + 12 MCP tools must cap at MAX_SEARCH_RESULTS hits.
     let all_res = engine.search_tools(&SearchToolsRequest {
         query: String::new(),
         namespace: None,
     });
     assert_eq!(all_res.tools.len(), MAX_SEARCH_RESULTS);
-    assert_eq!(all_res.total_matches, 25);
+    assert_eq!(all_res.total_matches, 26);
     assert!(all_res.truncated);
     assert_eq!(engine.metrics().search_calls, 2);
 
@@ -1058,7 +1058,8 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
     let ws = tempdir().expect("ws");
     let overrides = BTreeMap::from([("mock.verify_suite".to_string(), McpToolKind::Verification)]);
 
-    // --- 1. Scout: ONLY read-only (`lookup_doc`) allowed; destructive/unannotated denied ---
+    // --- 1. Read-only worker: read-only (`lookup_doc`) and verification (`verify_suite`)
+    // allowed; destructive/unannotated denied ---
     {
         let (bridge, server_task) =
             connect_mock_mcp(MockMcpServer::standard(), "mock", overrides.clone()).await;
@@ -1075,7 +1076,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             namespace: Some(ToolNamespace::Mcp),
         });
         let names: Vec<&str> = search.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["mcp.mock.lookup_doc"]);
+        assert_eq!(names, vec!["mcp.mock.lookup_doc", "mcp.mock.verify_suite"]);
 
         // Calling read-only MCP tool succeeds end-to-end.
         let res = engine
@@ -1095,8 +1096,25 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
         assert_eq!(val["tool"], "lookup_doc");
         assert_eq!(val["args"]["q"], "rust");
 
-        // Mutating / verification / destructive tools are blocked at pre-flight.
-        for denied in ["verify_suite", "write_ticket", "delete_item"] {
+        // Verification tools stay reachable for a read-only worker.
+        let res = engine
+            .execute_code(
+                &ExecuteCodeRequest {
+                    code: r#"return await mcp.mock.verify_suite({ q: "rust" });"#.to_string(),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("a read-only worker may call verification MCP tools");
+        let ExecuteCodeOutput::Inline(text) = res.output else {
+            panic!("expected inline output");
+        };
+        let val: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(val["tool"], "verify_suite");
+
+        // Mutating / destructive tools are blocked at pre-flight.
+        for denied in ["write_ticket", "delete_item"] {
             let err = engine
                 .execute_code(
                     &ExecuteCodeRequest {
@@ -1106,7 +1124,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
                     CancellationToken::new(),
                 )
                 .await
-                .expect_err(&format!("scout must reject {denied}"));
+                .expect_err(&format!("a read-only worker must reject {denied}"));
             assert!(matches!(
                 err,
                 CodeModeError::PreflightRejected(ref r)
@@ -1186,7 +1204,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
         let _ = server_task.await;
     }
 
-    // --- 3. Verifier: ONLY verification-class tools (`verify_suite`) allowed ---
+    // --- 3. The deprecated `verifier` profile alias resolves to the same read-only policy ---
     {
         let (bridge, server_task) =
             connect_mock_mcp(MockMcpServer::standard(), "mock", overrides).await;
@@ -1216,7 +1234,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
             namespace: Some(ToolNamespace::Mcp),
         });
         let names: Vec<&str> = search.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["mcp.mock.verify_suite"]);
+        assert_eq!(names, vec!["mcp.mock.lookup_doc", "mcp.mock.verify_suite"]);
 
         let res = engine
             .execute_code(
@@ -1227,7 +1245,7 @@ async fn downstream_mcp_bridge_filters_tools_per_profile_fail_closed() {
                 CancellationToken::new(),
             )
             .await
-            .expect("verifier MCP tool must succeed");
+            .expect("a read-only verifier session must still run verification MCP tools");
         let ExecuteCodeOutput::Inline(text) = res.output else {
             panic!("expected inline output");
         };
