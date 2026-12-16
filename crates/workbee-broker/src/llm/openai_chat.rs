@@ -6,15 +6,17 @@
 //! (`reasoning_effort`, `prompt_cache_key`, `prompt_cache_retention`) are only added when the
 //! operator configured them, so an unmodified `[llm]` keeps producing byte-identical requests.
 //! `cache_control_mode = "anthropic_ephemeral"` opts into Anthropic-style cache breakpoints for
-//! gateways that proxy them: the system prefix becomes a cache-controlled text block and the last
-//! tool definition carries `cache_control`.
+//! gateways that proxy them: the system prefix becomes a cache-controlled text block, the last
+//! tool definition carries `cache_control`, and the last stable conversation turn keeps a rolling
+//! marker, so a long session stays cached across turns.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Assembler, CacheControlMode, ChatMessage, EventOutcome, LlmClientConfig, LlmError, LlmUsage,
-    PreparedRequest, ToolChoice, normalize_stop_reason, parse_event, slice_is_empty,
+    Assembler, BreakpointBudget, CacheControlMode, ChatMessage, EventOutcome, LlmClientConfig,
+    LlmError, LlmUsage, PreparedRequest, RequestOptions, ToolChoice, normalize_stop_reason,
+    parse_event, slice_is_empty,
 };
 
 /// Path appended to `base_url`.
@@ -26,10 +28,12 @@ pub(crate) fn prepare(
     messages: &[ChatMessage],
     tools: &[Value],
     tool_choice: Option<ToolChoice>,
+    options: RequestOptions,
 ) -> Result<PreparedRequest, LlmError> {
     // `anthropic_ephemeral` turns on the breakpoints Anthropic-style gateways understand: a text
-    // block covering the system prefix and a marker on the last tool definition. The default
-    // path serializes the message structs unchanged, so an unmodified config stays byte-identical.
+    // block covering the system prefix, a marker on the last tool definition, and a rolling
+    // marker on the last stable conversation turn. The default path serializes the message
+    // structs unchanged, so an unmodified config stays byte-identical.
     let cached = config.cache_control_mode == CacheControlMode::AnthropicEphemeral;
     let last_tool = tools.len().saturating_sub(1);
     let tools: Vec<Value> = tools
@@ -49,8 +53,22 @@ pub(crate) fn prepare(
     let has_images = messages
         .iter()
         .any(|message| matches!(message, ChatMessage::User { images, .. } if !images.is_empty()));
+    // The frozen prefix spends the first breakpoints; the conversation markers get what is left.
+    let marked = if cached {
+        let system_breakpoints = messages
+            .iter()
+            .filter(|message| matches!(message, ChatMessage::System { .. }))
+            .count();
+        conversation_markers(
+            messages,
+            options,
+            system_breakpoints + usize::from(!tools.is_empty()),
+        )
+    } else {
+        Vec::new()
+    };
     let messages = if cached || has_images {
-        ChatMessages::CacheControlled(wire_messages(messages, cached)?)
+        ChatMessages::CacheControlled(wire_messages(messages, cached, &marked)?)
     } else {
         ChatMessages::Plain(messages)
     };
@@ -83,15 +101,74 @@ fn ephemeral_cache() -> Value {
     json!({ "type": "ephemeral" })
 }
 
+/// Message indices whose last content block earns a `cache_control` marker.
+///
+/// The newest message is never marked because it changes on every request: the rolling marker
+/// goes on the newest message before it that can hold one, which is the last prefix the next
+/// request repeats verbatim. A compaction also hands over the `[CONTEXT_HANDOFF]` turn that
+/// closes the prefix it rebuilt, and that anchor only adds a marker when it is not already the
+/// rolling one. Both markers are dropped once the frozen prefix spent the breakpoint budget.
+fn conversation_markers(
+    messages: &[ChatMessage],
+    options: RequestOptions,
+    spent: usize,
+) -> Vec<usize> {
+    let mut budget = BreakpointBudget::with_spent(spent);
+    let mut marked = Vec::new();
+    let conversation: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !matches!(message, ChatMessage::System { .. }))
+        .map(|(index, _)| index)
+        .collect();
+    let rolling = conversation
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|index| can_be_marked(&messages[**index]));
+    if let Some(rolling) = rolling
+        && budget.take()
+    {
+        marked.push(*rolling);
+    }
+    if let Some(anchor) = options.stable_anchor
+        && anchor < messages.len()
+        && can_be_marked(&messages[anchor])
+        && !marked.contains(&anchor)
+        && budget.take()
+    {
+        marked.push(anchor);
+    }
+    marked
+}
+
+/// Whether a message has a content block a `cache_control` marker can attach to.
+///
+/// An assistant turn that only carries tool calls serializes without any content, so the rolling
+/// marker walks back to the newest message that does have one.
+fn can_be_marked(message: &ChatMessage) -> bool {
+    match message {
+        ChatMessage::Assistant { content, .. } => {
+            content.as_deref().is_some_and(|text| !text.is_empty())
+        }
+        _ => true,
+    }
+}
+
 /// Serializes the conversation, adding provider-native image blocks only where needed.
 ///
 /// With no images and no cache-control mode, callers keep the plain struct encoding. When either
 /// feature is active, each message is converted individually so a text-only turn stays in its
 /// original shape.
-fn wire_messages(messages: &[ChatMessage], cached: bool) -> Result<Vec<Value>, LlmError> {
+fn wire_messages(
+    messages: &[ChatMessage],
+    cached: bool,
+    marked: &[usize],
+) -> Result<Vec<Value>, LlmError> {
     messages
         .iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(index, message)| {
             let mut value = serde_json::to_value(message).map_err(|err| {
                 LlmError::InvalidConfig(format!("cannot encode chat message: {err}"))
             })?;
@@ -117,9 +194,42 @@ fn wire_messages(messages: &[ChatMessage], cached: bool) -> Result<Vec<Value>, L
                 }));
                 value["content"] = Value::Array(parts);
             }
+            if cached && marked.contains(&index) {
+                mark_last_block(&mut value);
+            }
             Ok(value)
         })
         .collect()
+}
+
+/// Adds the rolling or anchor `cache_control` to the last content block of one message.
+///
+/// A body that is still a plain string becomes a single cache-controlled text block; an array
+/// body (a user turn carrying inline images) keeps every block as it was and only its last one
+/// gains the marker, so no text or image payload is reshaped.
+fn mark_last_block(value: &mut Value) {
+    let Some(content) = value.get_mut("content") else {
+        return;
+    };
+    if let Some(blocks) = content.as_array_mut() {
+        if let Some(block) = blocks.last_mut().and_then(Value::as_object_mut)
+            && !block.contains_key("cache_control")
+        {
+            block.insert("cache_control".to_string(), ephemeral_cache());
+        }
+        return;
+    }
+    if let Some(text) = content.as_str() {
+        if text.is_empty() {
+            return;
+        }
+        let text = text.to_string();
+        *content = json!([{
+            "type": "text",
+            "text": text,
+            "cache_control": ephemeral_cache(),
+        }]);
+    }
 }
 
 /// Applies one `data:` payload of the Chat Completions stream.

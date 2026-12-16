@@ -14,7 +14,7 @@ use workbee_core::{
     format_blake3_hash, truncate_to_tokens,
 };
 
-use crate::llm::{ChatCompletion, ChatMessage, LlmUsage};
+use crate::llm::{ChatCompletion, ChatMessage, LlmUsage, RequestOptions};
 
 use super::{AgentError, AgentSession, transcript_entry, truncate_chars};
 
@@ -102,6 +102,16 @@ impl ContextCalibration {
 pub(super) struct CacheBreakpoint {
     /// Messages before this index form the stable prefix shared with the next requests.
     stable_through: usize,
+}
+
+impl CacheBreakpoint {
+    /// Index of the message that closes the stable prefix.
+    ///
+    /// `stable_through` is an exclusive bound, so the message just before it is the
+    /// `[CONTEXT_HANDOFF]` turn the transports mark with an extra `cache_control` breakpoint.
+    pub(super) fn anchor_message(&self) -> Option<usize> {
+        self.stable_through.checked_sub(1)
+    }
 }
 
 /// What one pruning pass freed.
@@ -379,6 +389,7 @@ impl AgentSession {
                 None,
                 &self.io_cancel,
                 Some(&move || activity.touch()),
+                RequestOptions::default(),
             ),
         )
         .await;

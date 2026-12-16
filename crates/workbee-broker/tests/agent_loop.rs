@@ -22,6 +22,7 @@ use workbee_broker::{
     AgentLoopConfig, AgentLoopRunner, ApiKeyFuture, ApiKeyProvider, FixedMemoryProbe,
     LlmClientConfig, RamGate, ReadCache, Scheduler, SessionMeter, SessionRunner, SessionTask,
 };
+use workbee_core::llm_config::CacheControlMode;
 use workbee_core::{
     LimitsConfig, McpServerConfig, McpToolKind, MissingDataDirPolicy, PolicyProfile,
     RetentionConfig, RunTelemetry, StopReason, StorageLayout, TranscriptEntry, TranscriptWriter,
@@ -1328,6 +1329,169 @@ async fn context_above_the_compaction_trigger_compacts_once_with_a_model_handoff
             .iter()
             .any(|entry| entry.content.contains("[CONTEXT_HANDOFF]")),
         "compaction must be visible in the transcript"
+    );
+
+    server.stop().await;
+}
+
+/// Every `cache_control` marker in one recorded request body, wherever it sits.
+fn cache_breakpoints(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(cache_breakpoints).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(cache_breakpoints).sum(),
+        _ => 0,
+    }
+}
+
+/// Index of the `[CONTEXT_HANDOFF]` message inside one recorded message array.
+fn handoff_index(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .and_then(|blocks| blocks.first())
+                .and_then(|block| block["text"].as_str())
+                .is_some_and(|text| text.starts_with("[CONTEXT_HANDOFF]"))
+        })
+        .expect("the compacted conversation carries the hand-off")
+}
+
+/// The `cache_control` type on the last content block of one recorded message, if any.
+fn last_block_marker(message: &Value) -> Option<&str> {
+    message["content"]
+        .as_array()?
+        .last()?
+        .get("cache_control")?
+        .get("type")?
+        .as_str()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_hands_its_anchor_to_the_transport_within_the_breakpoint_budget() {
+    let harness = Harness::new(TranscriptsMode::All);
+    // ~120 KiB of assistant text exceeds the 78% trigger of a 32k window.
+    let bulky = "lorem ipsum dolor sit amet ".repeat(4_400);
+    let call = json!({"query": "file"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            &bulky,
+            usage(500, 0, 0, 300),
+        )),
+        // The hand-off summary the compaction asks the model for.
+        MockResponse::Chunks(text_chunks(
+            "objective: read src/lib.rs",
+            usage(400, 300, 20, 40),
+        )),
+        // The loop keeps going after the compaction, so the rolling marker moves past the
+        // hand-off and the anchor has to hold a breakpoint of its own.
+        MockResponse::Chunks(tool_chunks(
+            "search_tools",
+            &call,
+            "small result",
+            usage(60, 40, 5, 10),
+        )),
+        MockResponse::Chunks(text_chunks("compacted summary", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let scheduler = Arc::new(Scheduler::new(
+        4,
+        2,
+        Arc::new(RamGate::new(Arc::new(FixedMemoryProbe::new(0.9)), 0.2)),
+    ));
+    let cache = Arc::new(ReadCache::new(8 * 1024 * 1024));
+    let mut llm = LlmClientConfig::new(server.base_url(), "mock-model");
+    llm.cache_control_mode = CacheControlMode::AnthropicEphemeral;
+    let config =
+        AgentLoopConfig::new(harness.workbee.clone(), harness.layout.clone()).with_llm(llm);
+    let runner: Arc<AgentLoopRunner> = Arc::new(AgentLoopRunner::new(
+        config,
+        scheduler,
+        cache,
+        events,
+        workbee_broker::agent::confirmations::shared(),
+    ));
+    let mut task = harness.task("sess_handoff_anchor", CancellationToken::new());
+    task.limits.max_steps = 2;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "tool turn, hand-off turn, a turn past the compaction, and the final answer"
+    );
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("[CONTEXT_HANDOFF]"),
+        "the first turn runs before any compaction"
+    );
+
+    // The request right after the compaction: the hand-off turn is the newest conversation
+    // message, so it is both the anchor and the rolling turn and earns a single breakpoint.
+    let after_compaction = &requests[2];
+    let messages = after_compaction["messages"].as_array().expect("messages");
+    let handoff = handoff_index(messages);
+    assert_eq!(
+        last_block_marker(&messages[handoff]),
+        Some("ephemeral"),
+        "the hand-off turn must carry a breakpoint"
+    );
+    assert_eq!(cache_breakpoints(after_compaction), 3);
+
+    // One turn later the rolling marker has moved on while the hand-off anchor keeps its own
+    // breakpoint: system, last tool, rolling turn, and anchor — the full budget of four.
+    let body = &requests[3];
+    let messages = body["messages"].as_array().expect("messages");
+    let handoff = handoff_index(messages);
+    assert!(
+        handoff + 1 < messages.len(),
+        "the anchor is no longer the newest message"
+    );
+    assert_eq!(last_block_marker(&messages[handoff]), Some("ephemeral"));
+    assert_eq!(
+        last_block_marker(messages.last().expect("message")),
+        None,
+        "the newest message never earns a breakpoint"
+    );
+    let rolling: Vec<usize> = (1..messages.len() - 1)
+        .filter(|index| *index != handoff)
+        .filter(|index| last_block_marker(&messages[*index]).is_some())
+        .collect();
+    assert_eq!(
+        rolling.len(),
+        1,
+        "exactly one rolling marker besides the anchor"
+    );
+    assert_eq!(
+        messages[0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        body["tools"]
+            .as_array()
+            .expect("tools")
+            .last()
+            .expect("tool")["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        cache_breakpoints(body),
+        4,
+        "system, last tool, rolling turn, and the hand-off anchor"
     );
 
     server.stop().await;
