@@ -169,8 +169,8 @@ Anthropic Messages (`cache_control_mode = "auto"` default, or `"anthropic_epheme
 
 `[compaction]` protects long-running sessions without destroying cache efficiency on every small step:
 
-- **Layer 1 — Batch-Deferred Pruning (`prune_trigger_ratio = 0.65`)**: Plans the full batch of stale tool outputs older than `keep_recent_turns` (`3`) first. Because rewriting an earlier tool message invalidates the KV cache from that index onward, WorkBee applies the prune batch **only** if total reclaimable tokens reach `[compaction].min_prune_reclaim_tokens` (default `4096`; set `0` to prune on every turn without deferral).
-- **Layer 2 — Hand-Off Summary (`compact_trigger_ratio = 0.78`)**: Folds older turns into a `[CONTEXT_HANDOFF]` summary turn. When `mode` uses an LLM hand-off summary (`hybrid` or `llm`), the summary request preserves the warmed frozen `system` prefix and frozen `tools` array with `tool_choice: "none"` (falling back once without `tools` and caching that choice only if a provider rejects `tool_choice: "none"` with a 4xx), avoiding a cache miss on the summary turn.
+- **Layer 1 — Batch-Deferred Pruning (`prune_trigger_ratio = 0.65`)**: Plans the full batch of stale tool outputs older than `keep_recent_turns` (`2`) first. Because rewriting an earlier tool message invalidates the KV cache from that index onward, WorkBee applies the prune batch **only** if total reclaimable tokens reach `[compaction].min_prune_reclaim_tokens` (default `4096`; set `0` to prune on every turn without deferral).
+- **Layer 2 — Hand-Off Summary (`compact_trigger_ratio = 0.78`)**: Folds older turns into a `[CONTEXT_HANDOFF]` summary turn, keeping at most `keep_recent_turns` (`2`) recent turns verbatim within a tail budget of `min(tail_budget_ratio * context ceiling, max_tail_tokens)`. Defaults are `tail_budget_ratio = 0.12` and `max_tail_tokens = 16384` (a block written before the key existed resolves to that default; `0` disables the absolute cap and leaves the ratio as the only bound). If the kept tail still overflows — including the newest turn group that is always kept whole — oversized tool results are replaced oldest-first with `[pruned tool output]` stubs that keep the tool name, `paths:` line ranges, and `spill:` id. When `mode` uses an LLM hand-off summary (`hybrid` or `llm`), the summary request preserves the warmed frozen `system` prefix and frozen `tools` array with `tool_choice: "none"` (falling back once without `tools` and caching that choice only if a provider rejects `tool_choice: "none"` with a 4xx), avoiding a cache miss on the summary turn.
 - **Layer 3 — Rebuilt Prefix Anchor**: Keeps `[CONTEXT_HANDOFF]` directly behind the frozen system turn and `User #1`, marking it as `stable_anchor` for the fourth `cache_control` breakpoint.
 
 ### 5. Anthropic `LlmUsage.input` Normalization
@@ -335,8 +335,10 @@ max_consecutive_preset_denies = 5
 mode = "hybrid"
 prune_trigger_ratio = 0.65
 compact_trigger_ratio = 0.78
-keep_recent_turns = 3
-tail_budget_ratio = 0.30
+keep_recent_turns = 2
+tail_budget_ratio = 0.12
+# Absolute ceiling of the verbatim tail in tokens, applied together with the ratio (`0` disables the cap).
+max_tail_tokens = 16384
 max_compactions = 0
 min_reclaim_ratio = 0.15
 # Minimum estimated tokens freed before Layer 1 pruning rewrites history (`0` prunes every turn).
