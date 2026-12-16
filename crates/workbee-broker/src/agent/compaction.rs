@@ -14,7 +14,7 @@ use workbee_core::{
     format_blake3_hash, truncate_to_tokens,
 };
 
-use crate::llm::{ChatCompletion, ChatMessage, LlmUsage, RequestOptions};
+use crate::llm::{ChatCompletion, ChatMessage, LlmError, LlmUsage, RequestOptions, ToolChoice};
 
 use super::{AgentError, AgentSession, transcript_entry, truncate_chars};
 
@@ -53,6 +53,8 @@ pub(super) struct CompactionCeilings {
     tail_budget: u64,
     /// Reclaim below which one compaction counts as ineffective.
     min_reclaim_tokens: u64,
+    /// Reclaim below which a Layer 1 pruning batch is deferred instead of invalidating the cache.
+    min_prune_reclaim_tokens: u64,
 }
 
 impl CompactionCeilings {
@@ -66,6 +68,9 @@ impl CompactionCeilings {
             keep_recent_turns: config.keep_recent_turns.max(1),
             tail_budget: tokens_at(config.tail_budget_ratio),
             min_reclaim_tokens: tokens_at(config.min_reclaim_ratio),
+            // Absolute rather than a share of the ceiling: what a prune costs in cache
+            // invalidation does not shrink with the size of the window.
+            min_prune_reclaim_tokens: u64::from(config.min_prune_reclaim_tokens),
         }
     }
 }
@@ -124,11 +129,26 @@ struct PruneOutcome {
     in_baseline: usize,
 }
 
+/// One stale tool result the pruning layer can replace with a stub.
+///
+/// The batch is planned before anything is rewritten, so a pass that frees too little to pay for
+/// the cache it invalidates can be dropped without touching the history.
+#[derive(Debug)]
+struct PruneCandidate {
+    /// Position of the message in the session's message list.
+    index: usize,
+    /// Estimated tokens the stub frees.
+    freed: usize,
+    /// Text that replaces the tool output, keeping the facts the model needs to avoid re-reading.
+    stub: String,
+}
+
 impl AgentSession {
     /// Applies the three layers of context compaction before a turn is sent.
     ///
     /// Layer 1 (`prune_trigger_ratio`) replaces stale tool output with stubs, which frees the most
-    /// space per prefix invalidation and postpones the full compaction. Layer 2
+    /// space per prefix invalidation and postpones the full compaction; it rewrites history only
+    /// when the batch frees enough to pay for the prefix it invalidates. Layer 2
     /// (`compact_trigger_ratio`) folds the older turns into one structured hand-off summary -
     /// written by the model when `[compaction].mode` allows it, and by the deterministic
     /// summarizer otherwise or when that request fails. Layer 3 rebuilds the cacheable prefix with
@@ -310,7 +330,42 @@ impl AgentSession {
     /// Only tool results older than the `keep_recent_turns` window (and outside the rebuilt cache
     /// prefix) are touched. The stub keeps the facts the model needs to avoid re-reading: the tool
     /// name, file paths with line ranges, and the spill id holding the full output.
+    ///
+    /// Rewriting an old message invalidates the provider's KV cache from that message on, so the
+    /// whole batch is planned first and applied only when it frees at least
+    /// `[compaction].min_prune_reclaim_tokens`. A batch below that threshold is deferred: the
+    /// history stays untouched until enough stale tool output accumulated, or until the Layer 2
+    /// compaction folds the prefix once and rebuilds it.
     fn prune_stale_tool_results(&mut self) -> PruneOutcome {
+        let plan = self.prune_plan();
+        let reclaimable: u64 = plan.iter().map(|candidate| candidate.freed as u64).sum();
+        if reclaimable < self.compaction.min_prune_reclaim_tokens {
+            return PruneOutcome::default();
+        }
+        let verified_through = self
+            .calibration
+            .map(|calibration| calibration.verified_through)
+            .unwrap_or_default();
+        let mut outcome = PruneOutcome::default();
+        for candidate in plan {
+            let Some(ChatMessage::Tool { content, .. }) = self.messages.get_mut(candidate.index)
+            else {
+                continue;
+            };
+            *content = candidate.stub;
+            outcome.total = outcome.total.saturating_add(candidate.freed);
+            if candidate.index < verified_through {
+                outcome.in_baseline = outcome.in_baseline.saturating_add(candidate.freed);
+            }
+        }
+        outcome
+    }
+
+    /// Plans the Layer 1 batch without rewriting any message.
+    ///
+    /// Every stale, bulky tool result outside the verbatim tail and the rebuilt cache prefix is a
+    /// candidate. The caller weighs the whole batch before paying for the cache it invalidates.
+    fn prune_plan(&self) -> Vec<PruneCandidate> {
         let keeps = self.compaction.keep_recent_turns;
         let groups = group_conversation_turns(&self.messages[2..]);
         let mut split_at = 2 + groups[..groups.len().saturating_sub(keeps)]
@@ -320,10 +375,6 @@ impl AgentSession {
         if let Some(breakpoint) = &self.cache_breakpoint {
             split_at = split_at.max(breakpoint.stable_through.min(self.messages.len()));
         }
-        let verified_through = self
-            .calibration
-            .map(|calibration| calibration.verified_through)
-            .unwrap_or_default();
         let mut tool_names: BTreeMap<String, String> = BTreeMap::new();
         for message in &self.messages[..split_at] {
             if let ChatMessage::Assistant { tool_calls, .. } = message {
@@ -333,8 +384,8 @@ impl AgentSession {
             }
         }
 
-        let mut outcome = PruneOutcome::default();
-        for (index, message) in self.messages.iter_mut().enumerate().take(split_at).skip(2) {
+        let mut plan = Vec::new();
+        for (index, message) in self.messages.iter().enumerate().take(split_at).skip(2) {
             let ChatMessage::Tool {
                 content,
                 tool_call_id,
@@ -351,21 +402,22 @@ impl AgentSession {
             }
             let stub = pruned_tool_stub(tool_names.get(tool_call_id).map(String::as_str), content);
             let freed = tokens.saturating_sub(estimate_tokens(&stub));
-            outcome.total = outcome.total.saturating_add(freed);
-            if index < verified_through {
-                outcome.in_baseline = outcome.in_baseline.saturating_add(freed);
+            if freed == 0 {
+                // A stub that frees nothing only costs the cached prefix it rewrites.
+                continue;
             }
-            *content = stub;
+            plan.push(PruneCandidate { index, freed, stub });
         }
-        outcome
+        plan
     }
 
     /// Asks the model to rewrite the deterministic hand-off into its structured form.
     ///
-    /// The request reuses the session's frozen system turn and sends only the bounded
-    /// deterministic summary as source material, so the compaction call itself cannot overflow the
-    /// window. Any failure, timeout, or empty answer returns `None` and the loop keeps the
-    /// deterministic summary.
+    /// The request reuses the session's frozen system turn and frozen tool schema and sends only
+    /// the bounded deterministic summary as source material, so the compaction call itself cannot
+    /// overflow the window and does not drop the prefix the main conversation already warmed. Any
+    /// failure, timeout, or empty answer returns `None` and the loop keeps the deterministic
+    /// summary.
     async fn handoff_summary_from_llm(
         &mut self,
         rules_summary: &str,
@@ -379,20 +431,8 @@ impl AgentSession {
                 images: Vec::new(),
             },
         ];
-        let activity = Arc::clone(&self.activity);
         let timeout = Duration::from_secs(HANDOFF_SUMMARY_TIMEOUT_SECS);
-        let outcome = tokio::time::timeout(
-            timeout,
-            self.llm.stream_chat_with(
-                &request,
-                &[],
-                None,
-                &self.io_cancel,
-                Some(&move || activity.touch()),
-                RequestOptions::default(),
-            ),
-        )
-        .await;
+        let outcome = tokio::time::timeout(timeout, self.stream_handoff_summary(&request)).await;
         let completion = match outcome {
             Ok(Ok(completion)) => completion,
             Ok(Err(err)) => {
@@ -452,6 +492,56 @@ impl AgentSession {
         Some(format!(
             "{HANDOFF_MARKER} source=llm digest={digest}\n{capped}"
         ))
+    }
+
+    /// Sends the hand-off summary request on the prefix the main conversation already warmed.
+    ///
+    /// The first attempt carries the session's real tool schema with `tool_choice: "none"`, so the
+    /// request keeps the frozen `tools` prefix instead of dropping it and invalidating the
+    /// provider's prompt cache. Only a provider that rejects that combination (a 4xx) makes the
+    /// loop retry once as a plain text request without any `tools` field, and the rejection is
+    /// remembered in `summary_tools_omitted` so later summary turns do not hit it again.
+    async fn stream_handoff_summary(
+        &mut self,
+        request: &[ChatMessage],
+    ) -> Result<ChatCompletion, LlmError> {
+        loop {
+            let omit_tools = self.summary_tools_omitted;
+            let tools: &[Value] = if omit_tools { &[] } else { &self.tools };
+            let tool_choice = (!omit_tools).then_some(ToolChoice::None);
+            let activity = Arc::clone(&self.activity);
+            let result = self
+                .llm
+                .stream_chat_with(
+                    request,
+                    tools,
+                    tool_choice,
+                    &self.io_cancel,
+                    Some(&move || activity.touch()),
+                    // The hand-off request has no rebuilt prefix of its own: it is the frozen system
+                    // turn plus the summary prompt, and the frozen schema above is what keeps it on
+                    // the cached prefix.
+                    RequestOptions::default(),
+                )
+                .await;
+            match result {
+                Ok(completion) => return Ok(completion),
+                Err(LlmError::HttpStatus(status))
+                    if !omit_tools && (400..500).contains(&status) =>
+                {
+                    self.summary_tools_omitted = true;
+                    self.emit(
+                        self.meter.steps(),
+                        "compaction",
+                        &format!(
+                            "provider rejected the tool hint on the hand-off summary (HTTP {status}); retrying without tools"
+                        ),
+                        None,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Records the compacted prefix as the cacheable boundary the next requests continue from.
