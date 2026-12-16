@@ -485,6 +485,27 @@ impl BrokerHostTools {
         })
     }
 
+    /// Result of a `tools.searchText` whose target path does not exist.
+    ///
+    /// The answer carries the empty fields of a successful search — `hits`, `total`,
+    /// `truncated`, plus `files` for a `filesOnly` search — so a script can map over its
+    /// results instead of tripping over a missing property, while `notFound` and `suggestions`
+    /// still say which path was missing and what exists nearby.
+    fn search_not_found_value(&self, requested: &str, resolved: &Path, files_only: bool) -> Value {
+        let suggestions = self.path_suggestions(resolved);
+        let mut value = json!({
+            "notFound": requested,
+            "suggestions": suggestions,
+            "hits": [],
+            "total": 0,
+            "truncated": false,
+        });
+        if files_only {
+            value["files"] = Value::Array(Vec::new());
+        }
+        value
+    }
+
     /// Up to [`NOT_FOUND_MAX_SUGGESTIONS`] existing entries near a missing path, best match first.
     fn path_suggestions(&self, resolved: &Path) -> Vec<String> {
         // Walk up to the nearest existing directory: both the file and some of its parents may
@@ -1436,7 +1457,7 @@ impl HostTools for BrokerHostTools {
             });
             let decision = self.exploration_check(
                 &format!("readFile:{}", req.path),
-                Some(read_range(req.start_line, req.end_line)),
+                explored_range(start, end, total_lines),
             );
             apply_exploration_decision(&mut value, decision, "tools.readFile")?;
             Ok(value)
@@ -1489,7 +1510,7 @@ impl HostTools for BrokerHostTools {
                     decision,
                     self.exploration_check(
                         &format!("readFile:{}", range.path),
-                        Some(read_range(range.start_line, range.end_line)),
+                        explored_range(start, end, total_lines),
                     ),
                 );
             }
@@ -1541,7 +1562,7 @@ impl HostTools for BrokerHostTools {
                     .await
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
             {
-                return Ok(self.not_found_value(requested, &root));
+                return Ok(self.search_not_found_value(requested, &root, req.files_only));
             }
             let options = SearchOptions {
                 query: &req.query,
@@ -2010,8 +2031,10 @@ impl HostTools for BrokerHostTools {
                     "totalLines": total_lines,
                     "content": lines[total_lines - count..].join("\n"),
                 });
-                let decision = self
-                    .exploration_check(&format!("readSpill:{id}:tail:{count}"), Some((start, end)));
+                let decision = self.exploration_check(
+                    &format!("readSpill:{id}:tail:{count}"),
+                    explored_range(start, end, total_lines),
+                );
                 apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
                 return Ok(value);
             }
@@ -2122,7 +2145,7 @@ impl HostTools for BrokerHostTools {
                         },
                         if req.regex { "regex" } else { "literal" }
                     ),
-                    Some((range_start, range_end.min(total_lines.max(1)))),
+                    explored_range(range_start, range_end, total_lines),
                 );
                 apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
                 return Ok(value);
@@ -2159,7 +2182,7 @@ impl HostTools for BrokerHostTools {
             });
             let decision = self.exploration_check(
                 &format!("readSpill:{id}"),
-                Some(read_range(req.start_line, req.end_line)),
+                explored_range(start, end, total_lines),
             );
             apply_exploration_decision(&mut value, decision, "tools.readSpill")?;
             Ok(value)
@@ -3308,13 +3331,18 @@ async fn read_blob_bytes(
     Ok(output.stdout)
 }
 
-/// 1-based inclusive line range one read request covers.
+/// Lines one read call really returned, as the exploration guard must see them.
 ///
-/// A missing end line means "to the end of the file", which [`workbee_core::guard::WHOLE_FILE_RANGE`]
-/// represents as `usize::MAX` so overlap comparisons stay exact.
-fn read_range(start_line: Option<usize>, end_line: Option<usize>) -> (usize, usize) {
-    let start = start_line.unwrap_or(1).max(1);
-    (start, end_line.unwrap_or(usize::MAX).max(start))
+/// The guard keys on the answer, not the request: a spill page is clamped to the per-read line
+/// budget and a range may end past the last line, so recording the requested window would make
+/// the next, untouched page look like a re-read of lines that were never returned. `None` (an
+/// empty file, or a start past the end) covers no lines and so repeats no other read.
+fn explored_range(start: usize, end: usize, total_lines: usize) -> Option<(usize, usize)> {
+    if total_lines == 0 || start > total_lines {
+        return None;
+    }
+    let start = start.max(1).min(total_lines);
+    Some((start, end.clamp(start, total_lines)))
 }
 
 /// Combines two exploration decisions, keeping the most severe one (and its hint).
@@ -5557,6 +5585,172 @@ diff --git a/src/b.rs b/src/b.rs
             assert!(matches!(err, CodeModeError::Core(_)), "{path}: {err:?}");
             assert!(!err.to_string().contains("notFound"), "{path}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn search_text_on_a_missing_path_answers_with_empty_result_arrays() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn answer() {}\n").expect("lib");
+        let host = test_host_tools(ws.path(), spills.path());
+        let search = |files_only: bool| SearchTextRequest {
+            query: "fn".to_string(),
+            path: Some("src/nope".to_string()),
+            glob: None,
+            max_results: None,
+            context_lines: None,
+            files_only,
+            case_sensitive: false,
+            multiline: false,
+        };
+
+        // A caller that maps over the hits must not trip on a missing property.
+        let hits = host
+            .search_text(search(false))
+            .await
+            .expect("missing search root");
+        assert_eq!(hits["notFound"], "src/nope", "{hits}");
+        assert_eq!(hits["hits"], json!([]), "{hits}");
+        assert_eq!(hits["total"], 0, "{hits}");
+        assert_eq!(hits["truncated"], false, "{hits}");
+        assert!(
+            !hits["suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .is_empty(),
+            "{hits}"
+        );
+
+        // A filesOnly search answers with an empty `files` array for the same reason.
+        let listed = host
+            .search_text(search(true))
+            .await
+            .expect("missing filesOnly search root");
+        assert_eq!(listed["notFound"], "src/nope", "{listed}");
+        assert_eq!(listed["files"], json!([]), "{listed}");
+        assert_eq!(listed["total"], 0, "{listed}");
+        assert_eq!(listed["truncated"], false, "{listed}");
+    }
+
+    #[tokio::test]
+    async fn segmented_reads_page_forward_while_a_repeated_range_is_blocked() {
+        let ws = tempdir().expect("ws");
+        let spills = tempdir().expect("spills");
+        std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        let lines: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(ws.path().join("src/many.txt"), lines).expect("many lines");
+        let spill: String = (1..=600)
+            .map(|line| format!("spill-line-{line}\n"))
+            .collect();
+        std::fs::write(spills.path().join("0003-exec.txt"), spill).expect("spill");
+        let host = test_host_tools(ws.path(), spills.path());
+        let read = |start: usize, end: usize| ReadFileRequest {
+            path: "src/many.txt".to_string(),
+            start_line: Some(start),
+            end_line: Some(end),
+        };
+
+        // Consecutive segments of one file add new lines every time, so none of them may be
+        // mistaken for repeated exploration.
+        for (start, end, first_line) in [
+            (1, 60, "line 1\n"),
+            (120, 200, "line 120\n"),
+            (240, 300, "line 240\n"),
+        ] {
+            let segment = host
+                .read_file(read(start, end))
+                .await
+                .unwrap_or_else(|err| panic!("segment {start}..{end} must not be blocked: {err}"));
+            assert!(
+                segment["content"]
+                    .as_str()
+                    .expect("content")
+                    .starts_with(first_line),
+                "{segment}"
+            );
+            assert!(segment.get("explorationHint").is_none(), "{segment}");
+        }
+
+        // Reading the segment that was already returned is a repeat: hinted, then blocked.
+        for _ in 0..2 {
+            let hinted = host
+                .read_file(read(1, 60))
+                .await
+                .expect("a repeat read is still served with a hint");
+            assert!(hinted["explorationHint"].is_string(), "{hinted}");
+        }
+        let blocked = host
+            .read_file(read(1, 60))
+            .await
+            .expect_err("the fourth call for the same lines must be blocked");
+        assert!(
+            blocked.to_string().contains("Repeated exploration"),
+            "{blocked}"
+        );
+
+        // A spill page is clamped to the per-read line budget, so the page that came back is
+        // what counts: the untouched next page is never a repeat of the first one.
+        let first_page = host
+            .read_spill(read_spill_req(
+                "0003-exec.txt",
+                None,
+                None,
+                None,
+                SpillSearch::default(),
+            ))
+            .await
+            .expect("first spill page");
+        assert_eq!(first_page["startLine"], 1, "{first_page}");
+        assert_eq!(first_page["endLine"], 200, "{first_page}");
+        assert!(first_page.get("explorationHint").is_none(), "{first_page}");
+
+        for (start, end) in [(201, 400), (401, 600)] {
+            let page = host
+                .read_spill(read_spill_req(
+                    "0003-exec.txt",
+                    Some(start),
+                    None,
+                    None,
+                    SpillSearch::default(),
+                ))
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("spill page from line {start} must not be blocked: {err}")
+                });
+            assert_eq!(page["startLine"], start, "{page}");
+            assert_eq!(page["endLine"], end, "{page}");
+            assert!(page.get("explorationHint").is_none(), "{page}");
+        }
+
+        // Re-reading a delivered page is a repeat: hinted, then blocked.
+        for _ in 0..2 {
+            let hinted = host
+                .read_spill(read_spill_req(
+                    "0003-exec.txt",
+                    Some(201),
+                    None,
+                    None,
+                    SpillSearch::default(),
+                ))
+                .await
+                .expect("a repeat spill page is still served with a hint");
+            assert!(hinted["explorationHint"].is_string(), "{hinted}");
+        }
+        let blocked = host
+            .read_spill(read_spill_req(
+                "0003-exec.txt",
+                Some(201),
+                None,
+                None,
+                SpillSearch::default(),
+            ))
+            .await
+            .expect_err("the fourth call for the same spill page must be blocked");
+        assert!(
+            blocked.to_string().contains("Repeated exploration"),
+            "{blocked}"
+        );
     }
 
     #[tokio::test]

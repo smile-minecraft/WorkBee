@@ -198,10 +198,59 @@ pub enum NoOpDecision {
 struct ExplorationRecord {
     /// Stable identity of what was explored (tool plus path, query, or preset).
     target: String,
-    /// Union of the explored 1-based inclusive line ranges; `None` for non-range targets.
-    range: Option<(usize, usize)>,
-    /// How many overlapping calls hit this record, including the first one.
+    /// Lines this target has covered so far, merged across every call that hit it.
+    coverage: ExploredCoverage,
+    /// How many calls in a row repeated this target without adding new lines, counting the
+    /// call that started the record.
     repeats: u32,
+}
+
+/// What the calls of one exploration target have covered so far.
+///
+/// Range reads remember the exact 1-based inclusive lines they returned, so two disjoint
+/// segments of one file add up instead of being mistaken for a re-read of each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExploredCoverage {
+    /// A target without a line dimension (search query, git view, preset): calls match on
+    /// identity alone.
+    Whole,
+    /// Merged, disjoint, ascending 1-based inclusive line intervals that were read.
+    Lines(Vec<(usize, usize)>),
+}
+
+impl ExploredCoverage {
+    /// Coverage of a first call: identity only, or exactly the lines it returned.
+    fn of(range: Option<(usize, usize)>) -> Self {
+        match range {
+            Some((start, end)) => Self::Lines(vec![normalize_range(start, end)]),
+            None => Self::Whole,
+        }
+    }
+
+    /// Percentage of `range` already covered here.
+    fn coverage_percent(&self, range: Option<(usize, usize)>) -> u32 {
+        match (self, range) {
+            (Self::Whole, None) => 100,
+            (Self::Lines(lines), Some((start, end))) => {
+                covered_percent(lines, normalize_range(start, end))
+            }
+            // A target without lines never stands in for line coverage, and a call that
+            // returned no lines (an empty file, a start past the end) repeats nothing.
+            _ => 0,
+        }
+    }
+
+    /// Folds one call into what this target covers.
+    fn absorb(&mut self, range: Option<(usize, usize)>) {
+        let Some(new) = range.map(|(start, end)| normalize_range(start, end)) else {
+            // A call that returned no lines adds no line coverage.
+            return;
+        };
+        match self {
+            Self::Lines(lines) => merge_interval(lines, new),
+            Self::Whole => *self = Self::Lines(vec![new]),
+        }
+    }
 }
 
 /// Blocks repeated identical tool calls and steers away from repeated exploration.
@@ -283,54 +332,50 @@ impl NoOpGuard {
     /// Records one read-only host call and decides whether it repeats recent exploration.
     ///
     /// `target` identifies what was explored (tool plus path, query, or preset) and `range` is the
-    /// 1-based inclusive line interval for range reads ([`WHOLE_FILE_RANGE`] for a whole file).
-    /// A call whose range is at least [`EXPLORATION_OVERLAP_PERCENT`] percent covered by an earlier
-    /// read of the same target counts as a repeat: the second repeat earns a [`NoOpDecision::Hint`]
-    /// and [`Self::block_threshold`] repeats block it. Reading new lines, another file, or the same
-    /// target after [`Self::record_mutation`] always starts a fresh record.
+    /// 1-based inclusive line interval the call actually returned ([`WHOLE_FILE_RANGE`] for a whole
+    /// file, `None` for a target without lines or a call that returned none). A call whose range is
+    /// at least [`EXPLORATION_OVERLAP_PERCENT`] percent covered by the lines already explored for
+    /// that target counts as a repeat: the second repeat in a row earns a [`NoOpDecision::Hint`] and
+    /// [`Self::block_threshold`] of them block it. Lines that are still unexplored, another file, or
+    /// the same target after [`Self::record_mutation`] are never treated as repeats.
     pub fn check_exploration(
         &mut self,
         target: &str,
         range: Option<(usize, usize)>,
     ) -> NoOpDecision {
-        let range = range.map(|(start, end)| {
-            let start = start.max(1);
-            (start, end.max(start))
+        let matched = self.exploration.iter().position(|record| {
+            record.target == target
+                && record.coverage.coverage_percent(range) >= EXPLORATION_OVERLAP_PERCENT
         });
-        let mut matched: Option<usize> = None;
-        let mut best_ratio = 0u32;
-        for (index, record) in self.exploration.iter().enumerate() {
-            if record.target != target {
-                continue;
-            }
-            let ratio = match (record.range, range) {
-                (Some(previous), Some(new)) => overlap_percent(previous, new),
-                (None, None) => 100,
-                _ => 0,
-            };
-            if ratio >= EXPLORATION_OVERLAP_PERCENT && ratio > best_ratio {
-                best_ratio = ratio;
-                matched = Some(index);
-            }
-        }
 
         let Some(index) = matched else {
-            self.exploration.push_back(ExplorationRecord {
-                target: target.to_string(),
-                range,
-                repeats: 1,
-            });
-            while self.exploration.len() > self.history_capacity {
-                self.exploration.pop_front();
+            // New information: grow what this target covers and restart the repeat streak.
+            match self
+                .exploration
+                .iter_mut()
+                .find(|record| record.target == target)
+            {
+                Some(record) => {
+                    record.coverage.absorb(range);
+                    record.repeats = 1;
+                }
+                None => {
+                    self.exploration.push_back(ExplorationRecord {
+                        target: target.to_string(),
+                        coverage: ExploredCoverage::of(range),
+                        repeats: 1,
+                    });
+                    while self.exploration.len() > self.history_capacity {
+                        self.exploration.pop_front();
+                    }
+                }
             }
             return NoOpDecision::Allow;
         };
 
         let record = &mut self.exploration[index];
         record.repeats = record.repeats.saturating_add(1);
-        if let (Some(previous), Some(new)) = (record.range, range) {
-            record.range = Some((previous.0.min(new.0), previous.1.max(new.1)));
-        }
+        record.coverage.absorb(range);
         let repeats = record.repeats;
         if repeats >= self.block_threshold {
             // Deliberately count-free: an identical repeated block keeps one error fingerprint,
@@ -367,16 +412,43 @@ impl NoOpGuard {
     }
 }
 
-/// Percentage of `new` covered by `previous`.
-fn overlap_percent(previous: (usize, usize), new: (usize, usize)) -> u32 {
-    let start = previous.0.max(new.0);
-    let end = previous.1.min(new.1);
-    if start > end {
-        return 0;
-    }
-    let overlap = (end - start) as u128 + 1;
+/// Clamps a requested 1-based inclusive range into the shape the overlap math expects.
+fn normalize_range(start: usize, end: usize) -> (usize, usize) {
+    let start = start.max(1);
+    (start, end.max(start))
+}
+
+/// Percentage of `new` covered by `explored`, whose intervals are merged and disjoint.
+fn covered_percent(explored: &[(usize, usize)], new: (usize, usize)) -> u32 {
+    let covered: u128 = explored
+        .iter()
+        .map(|&(start, end)| {
+            let overlap_start = start.max(new.0);
+            let overlap_end = end.min(new.1);
+            if overlap_start > overlap_end {
+                0u128
+            } else {
+                (overlap_end - overlap_start) as u128 + 1
+            }
+        })
+        .sum();
     let new_len = (new.1 - new.0) as u128 + 1;
-    ((overlap * 100) / new_len) as u32
+    ((covered.min(new_len) * 100) / new_len) as u32
+}
+
+/// Adds one interval to merged, disjoint, ascending intervals.
+fn merge_interval(intervals: &mut Vec<(usize, usize)>, new: (usize, usize)) {
+    intervals.push(new);
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals.drain(..) {
+        match merged.last_mut() {
+            // Overlapping and adjacent intervals describe one continuous block of read lines.
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    *intervals = merged;
 }
 
 #[cfg(test)]
@@ -578,5 +650,109 @@ mod tests {
             guard.check_exploration("readFile:src/a.rs", Some((1, 10))),
             NoOpDecision::Allow
         );
+    }
+
+    #[test]
+    fn exploration_guard_allows_paged_spill_reads_but_blocks_a_repeated_page() {
+        let mut guard = NoOpGuard::default();
+        let target = "readSpill:0001-exec.txt";
+
+        // Paging forward through one spill returns new lines every single time.
+        assert_eq!(
+            guard.check_exploration(target, Some((1, 400))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration(target, Some((401, 800))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration(target, Some((801, 1200))),
+            NoOpDecision::Allow
+        );
+
+        // A page that was already returned is a repeat, and repeating it blocks.
+        assert!(matches!(
+            guard.check_exploration(target, Some((401, 800))),
+            NoOpDecision::Hint {
+                repeat_count: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guard.check_exploration(target, Some((401, 800))),
+            NoOpDecision::Hint {
+                repeat_count: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guard.check_exploration(target, Some((401, 800))),
+            NoOpDecision::Blocked {
+                repeat_count: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn exploration_guard_unions_segmented_reads_before_calling_one_a_repeat() {
+        let mut guard = NoOpGuard::default();
+        let target = "readFile:src/big.rs";
+
+        assert_eq!(
+            guard.check_exploration(target, Some((1, 100))),
+            NoOpDecision::Allow
+        );
+        assert_eq!(
+            guard.check_exploration(target, Some((101, 200))),
+            NoOpDecision::Allow
+        );
+        // Both segments were returned, so asking for their union back is a repeat even
+        // though no single earlier call covered all of it.
+        assert!(matches!(
+            guard.check_exploration(target, Some((1, 200))),
+            NoOpDecision::Hint {
+                repeat_count: 2,
+                ..
+            }
+        ));
+        // Overlap alone is not a repeat: most of this range was never read.
+        assert_eq!(
+            guard.check_exploration(target, Some((190, 300))),
+            NoOpDecision::Allow
+        );
+    }
+
+    #[test]
+    fn exploration_guard_never_credits_a_call_that_returned_no_lines() {
+        let mut guard = NoOpGuard::default();
+
+        assert_eq!(
+            guard.check_exploration("readFile:src/empty.rs", Some((1, 40))),
+            NoOpDecision::Allow
+        );
+        // A read past the end of the file returns no lines, so it repeats nothing...
+        assert_eq!(
+            guard.check_exploration("readFile:src/empty.rs", None),
+            NoOpDecision::Allow
+        );
+        // ...and it must not make the next read of real lines look like a repeat.
+        assert_eq!(
+            guard.check_exploration("readFile:src/empty.rs", Some((41, 80))),
+            NoOpDecision::Allow
+        );
+        // A target without a line dimension still reports its own repeats.
+        assert_eq!(
+            guard.check_exploration("searchText:needle|src|", None),
+            NoOpDecision::Allow
+        );
+        assert!(matches!(
+            guard.check_exploration("searchText:needle|src|", None),
+            NoOpDecision::Hint {
+                repeat_count: 2,
+                ..
+            }
+        ));
     }
 }
