@@ -1890,6 +1890,12 @@ async fn consecutive_ineffective_compactions_end_with_context_exhausted() {
     harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
     harness.workbee.compaction.prune_trigger_ratio = 0.01;
     harness.workbee.compaction.compact_trigger_ratio = 0.02;
+    // A wide verbatim tail and a large reclaim floor reproduce the kitchen-sink regime this guard
+    // watches: every compaction only drops the oldest turn, and nothing else is left to free.
+    harness.workbee.compaction.keep_recent_turns = 3;
+    harness.workbee.compaction.tail_budget_ratio = 0.90;
+    harness.workbee.compaction.max_tail_tokens = 0;
+    harness.workbee.compaction.min_reclaim_ratio = 0.90;
     harness.workbee.compaction.max_compactions = 0;
     let call = json!({"query": "file"});
     let bulky = "lorem ipsum dolor sit amet ".repeat(2_000);
@@ -5611,6 +5617,132 @@ async fn every_bee_request_carries_its_own_session_and_the_workbee_user_agent() 
         let expected = if index < 2 { "bee-alpha" } else { "bee-beta" };
         assert_eq!(session[0], expected);
     }
+    server.stop().await;
+}
+
+/// Estimates the tokens of one recorded request the way compaction counts them.
+fn request_token_estimate(request: &Value) -> usize {
+    let text = request["messages"].to_string();
+    text.len().div_ceil(4)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_of_a_130k_window_lands_near_30k_tokens() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.mode = workbee_core::CompactionMode::Heuristic;
+    let call = json!({"code": "return 'lorem ipsum dolor sit amet '.repeat(20000);"});
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks(
+            "execute_code",
+            &call,
+            "",
+            usage(130_000, 0, 0, 300),
+        )),
+        MockResponse::Chunks(text_chunks("final answer", usage(50, 0, 0, 5))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_compact_130k", CancellationToken::new());
+    task.limits.max_steps = 8;
+    task.limits.max_context_tokens = 130_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+    let records = harness.telemetry_records();
+    assert_eq!(
+        records[0].guardrails.compaction_count, 1,
+        "the oversized window compacted once"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one tool turn and the final answer");
+    let before = request_token_estimate(&requests[0]);
+    assert!(
+        before < 40_000,
+        "the first request is only the frozen prefix: {before}"
+    );
+    let after = request_token_estimate(&requests[1]);
+    assert!(
+        after < 40_000,
+        "a 130K compaction must land near 30K, not near 70K: {after}"
+    );
+    let compacted = requests[1]["messages"].to_string();
+    assert!(compacted.contains("[CONTEXT_HANDOFF] source=rules"));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_tool_output_in_the_kept_tail_becomes_a_stub() {
+    let mut harness = Harness::new(TranscriptsMode::All);
+    harness.workbee.code_mode.spill_threshold_bytes = 10_000_000;
+    harness.workbee.compaction.prune_trigger_ratio = 0.99;
+    harness.workbee.compaction.compact_trigger_ratio = 0.05;
+    harness.workbee.compaction.keep_recent_turns = 2;
+    harness.workbee.compaction.tail_budget_ratio = 0.12;
+    harness.workbee.compaction.max_tail_tokens = 4_096;
+    let older = json!({
+        "code": "return JSON.stringify({ path: 'src/old.rs', startLine: 1, endLine: 900, spillId: 'spill_older', content: 'a'.repeat(40000) });"
+    });
+    let newest = json!({
+        "code": "return JSON.stringify({ path: 'src/huge.rs', startLine: 3, endLine: 900, spillId: 'spill_new', content: 'b'.repeat(120000) });"
+    });
+    let server = MockLlmServer::start(vec![
+        MockResponse::Chunks(tool_chunks("execute_code", &older, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(tool_chunks("execute_code", &newest, "", usage(0, 0, 0, 1))),
+        MockResponse::Chunks(text_chunks(
+            "objective: x\nnext_steps: y",
+            usage(0, 0, 0, 1),
+        )),
+        MockResponse::Chunks(text_chunks("done", usage(0, 0, 0, 1))),
+    ])
+    .await;
+    let (events, _rx) = broadcast::channel(64);
+    let runner = harness.runner(&server, events);
+    let mut task = harness.task("sess_tail_stub", CancellationToken::new());
+    task.limits.max_steps = 6;
+    task.limits.max_context_tokens = 32_000;
+
+    let outcome = runner
+        .run(task, Arc::new(SessionMeter::new()))
+        .await
+        .expect("session");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(
+        harness.telemetry_records()[0].guardrails.compaction_count,
+        1,
+        "the oversized tail must be folded by one Layer 2 compaction"
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "two tool turns, the hand-off request, and the final answer"
+    );
+    let later = requests[3]["messages"].to_string();
+    assert!(
+        later.contains("[pruned tool output] tool=execute_code"),
+        "the oversized kept tool output must become a stub"
+    );
+    assert!(
+        later.contains("paths: src/huge.rs:3-900"),
+        "the stub keeps the file window"
+    );
+    assert!(
+        later.contains("spill: spill_new"),
+        "the stub keeps the spill id"
+    );
+    assert!(
+        !later.contains(&"b".repeat(1_000)),
+        "the oversized output must not survive the compaction"
+    );
+
     server.stop().await;
 }
 
